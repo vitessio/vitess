@@ -194,6 +194,16 @@ func (pr *PlannedReparenter) preflightChecks(
 		}
 	}
 
+	// A shard whose record names a restoring primary takes the no-clear-primary path,
+	// which promotes without catching the primary-elect up to the old primary. Refuse
+	// it before election so that the restoring primary is reported even when the
+	// primary-elect fails an election check, such as a stopped replica or a backup.
+	if FindCurrentPrimary(tabletMap, pr.logger) == nil && ev.ShardInfo.PrimaryTermStartTime != nil {
+		if err := checkShardPrimaryNotRestoring(&ev.ShardInfo, tabletMap); err != nil {
+			return true, err
+		}
+	}
+
 	event.DispatchUpdate(ev, "electing a primary candidate")
 	opts.NewPrimaryAlias, err = ElectNewPrimary(ctx, pr.tmc, &ev.ShardInfo, tabletMap, innodbBufferPoolData, opts, pr.logger)
 	if err != nil {
@@ -886,11 +896,9 @@ func (pr *PlannedReparenter) reparentShardLocked(
 		needsRefresh = true
 	case currentPrimary == nil && ev.ShardInfo.PrimaryTermStartTime != nil:
 		// Case (2): no clear current primary. Try to find a safe promotion
-		// candidate, and promote to it.
-		err = checkShardPrimaryNotRestoring(&ev.ShardInfo, tabletMap)
-		if err == nil {
-			err = pr.performPotentialPromotion(ctx, keyspace, shard, ev.NewPrimary, tabletMap, primaryElectExplicit)
-		}
+		// candidate, and promote to it. preflightChecks has already refused a
+		// shard primary that is restoring.
+		err = pr.performPotentialPromotion(ctx, keyspace, shard, ev.NewPrimary, tabletMap, primaryElectExplicit)
 		// We need to call `PromoteReplica` when we reparent the tablets.
 		promoteReplicaRequired = true
 	case topoproto.TabletAliasEqual(currentPrimary.Alias, opts.NewPrimaryAlias):

@@ -4295,7 +4295,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 				}{
 					"zone1-0000000200": {
 						Position: &replicationdatapb.Status{
-							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							Position:             "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							ReplicationLagUnknown: true,
 						},
 					},
 				},
