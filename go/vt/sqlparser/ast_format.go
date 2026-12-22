@@ -2434,8 +2434,17 @@ func (node *ShowCreate) Format(buf *TrackedBuffer) {
 
 // Format formats the node.
 func (node *ShowEngine) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "show engine ")
-	formatID(buf, node.EngineName, NoAt)
+	buf.literal("show engine ")
+	switch {
+	case node.All:
+		buf.literal("all")
+	case node.NameIsString:
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(node.EngineName)).EncodeSQL(buf)
+	default:
+		// Always back-quoted: a bare name could be a word that MySQL
+		// reserves, or ALL.
+		writeEscapedString(buf, node.EngineName)
+	}
 	buf.astPrintf(node, " %s", node.Action)
 }
 
