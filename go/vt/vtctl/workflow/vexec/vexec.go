@@ -118,6 +118,17 @@ func NewVExec(keyspace string, workflow string, ts *topo.Server, tmc tmclient.Ta
 	}
 }
 
+// NewVExecForPrimaries returns a new instance that makes vexec queries to the
+// given primary tablets (at least one is required) without reading the topo.
+func NewVExecForPrimaries(workflow string, primaries []*topo.TabletInfo, tmc tmclient.TabletManagerClient, parser *sqlparser.Parser) *VExec {
+	return &VExec{
+		tmc:       tmc,
+		workflow:  workflow,
+		primaries: primaries,
+		parser:    parser,
+	}
+}
+
 func (vx *VExec) SetShardSubset(shardSubset []string) {
 	vx.shardSubset = shardSubset
 }

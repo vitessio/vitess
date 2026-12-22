@@ -325,6 +325,11 @@ func (wf *workflowFetcher) buildWorkflows(
 	}
 
 	if req.IncludeLogs {
+		primaries := make([]*topo.TabletInfo, 0, len(results))
+		for _, sw := range results {
+			primaries = append(primaries, sw.tablet)
+		}
+
 		var fetchLogsWG sync.WaitGroup
 
 		for _, workflow := range workflowsMap {
@@ -332,7 +337,7 @@ func (wf *workflowFetcher) buildWorkflows(
 			fetchLogsWG.Add(1)
 			go func(ctx context.Context, workflow *vtctldatapb.Workflow) {
 				defer fetchLogsWG.Done()
-				wf.fetchStreamLogs(ctx, req.Keyspace, workflow)
+				wf.fetchStreamLogs(ctx, req.Keyspace, primaries, workflow)
 			}(ctx, workflow)
 		}
 
@@ -495,7 +500,10 @@ func updateWorkflowWithMetadata(workflow *vtctldatapb.Workflow, meta *workflowMe
 	workflow.MaxVReplicationTransactionLag = int64(meta.maxVReplicationTransactionLag)
 }
 
-func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string, workflow *vtctldatapb.Workflow) {
+// fetchStreamLogs reads the logs of the workflow's streams from the given
+// primary tablets of the keyspace and adds them to the streams. If a tablet
+// cannot be read, it records the error on every stream of the workflow.
+func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string, primaries []*topo.TabletInfo, workflow *vtctldatapb.Workflow) {
 	span, ctx := trace.NewSpan(ctx, "workflowFetcher.workflow.fetchStreamLogs")
 	defer span.Finish()
 
@@ -518,7 +526,7 @@ func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string,
 		return
 	}
 
-	vx := vexec.NewVExec(keyspace, workflow.Name, wf.ts, wf.tmc, wf.parser)
+	vx := vexec.NewVExecForPrimaries(workflow.Name, primaries, wf.tmc, wf.parser)
 	results, err := vx.QueryContext(ctx, query)
 	if err != nil {
 		// Note that we do not return here. If there are any query results
