@@ -464,8 +464,8 @@ func TestQueryExecutorPlans(t *testing.T) {
 		logWant:    "release savepoint a",
 		inTxWant:   "release savepoint a",
 	}, {
-		// FLUSH is sent as generated from the AST, as on the streaming
-		// path, so a versioned comment in the client's text is fine.
+		// FLUSH is sent as generated from the AST, so a versioned comment
+		// in the client's text is fine.
 		input: "flush /*!99999 select 1 */ tables test_table",
 		dbResponses: []dbResponse{{
 			query:  "flush tables test_table",

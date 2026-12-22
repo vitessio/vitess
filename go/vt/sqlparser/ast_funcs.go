@@ -2385,7 +2385,7 @@ func formatShowEngineName(name string) string {
 }
 
 // IsShowEngine reports whether node holds a SHOW ENGINE statement. Unlike
-// the other ShowOther commands, which skip the rest of the statement, it
+// the other ShowOther commands, which don't hold the whole statement, it
 // formats as the whole statement.
 func (node *ShowOther) IsShowEngine() bool {
 	return strings.HasPrefix(node.Command, showEngineCommand+" ")

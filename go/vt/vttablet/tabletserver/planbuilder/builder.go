@@ -173,7 +173,8 @@ func analyzeShow(show *sqlparser.Show, dbName string) (plan *Plan, err error) {
 		// The parser reads the whole of a SHOW ENGINE statement, so MySQL
 		// runs the statement that VTTablet parsed, not the client's text,
 		// which may carry a versioned comment. The other ShowOther
-		// statements skip the rest of the text and are sent as written.
+		// statements don't hold the whole statement and are sent as
+		// written.
 		if showInternal.IsShowEngine() {
 			return &Plan{
 				PlanID:    PlanOtherRead,
