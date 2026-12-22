@@ -21,6 +21,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,11 +201,13 @@ func TestReconnectWhenCallerGivesUp(t *testing.T) {
 // TestReconnectIgnoresSerializableReads checks that a member without a leader
 // still counts as stalled when it answers a serializable read in the meantime.
 func TestReconnectIgnoresSerializableReads(t *testing.T) {
-	var once sync.Once
+	var stalledCalls atomic.Int64
 	reached := make(chan struct{})
 	release := make(chan struct{})
 	etcd := newFakeEtcd(t, func(context.Context, string) error {
-		once.Do(func() { close(reached) })
+		if stalledCalls.Add(1) == 1 {
+			close(reached)
+		}
 		<-release
 		return rpctypes.ErrGRPCTimeout
 	})
@@ -223,6 +226,9 @@ func TestReconnectIgnoresSerializableReads(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, <-done)
 	assert.Equal(t, 2, etcd.connections())
+	// The etcd client retries the read, so there would also be two connections if
+	// only a second failure made it reconnect.
+	assert.EqualValues(t, 1, stalledCalls.Load())
 }
 
 // TestNoReconnect checks that a call that fails for reasons other than a stalled
