@@ -565,11 +565,16 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 		if err != nil {
 			return handleError("failed to reload the workflow state under the keyspace locks", err)
 		}
+		if lockedTS == nil {
+			return handleError("workflow changed while waiting for the locks", errors.New(
+				"workflow is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams"))
+		}
 		if lockedTS.allFrozen {
 			lockedTS.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", lockedTS.WorkflowName())
 			return 0, sw.logs(), nil
 		}
-		if !lockedTS.frozen || !lockedWS.WritesSwitched || lockedTS.id != ts.id {
+		writesSwitchedToTargets := lockedWS.WritesSwitched != strings.HasSuffix(ts.workflow, "_reverse")
+		if !lockedTS.frozen || !writesSwitchedToTargets || lockedTS.id != ts.id {
 			return handleError("workflow changed while waiting for the locks", errors.New(
 				"workflow is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams"))
 		}

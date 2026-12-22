@@ -3378,7 +3378,8 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			lockedTS.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", lockedTS.WorkflowName())
 			return 0, sw.logs(), nil
 		}
-		if !lockedTS.frozen || !lockedState.WritesSwitched || lockedTS.id != ts.id {
+		writesSwitchedToTargets := lockedState.WritesSwitched != lockedState.IsReverse
+		if !lockedTS.frozen || !writesSwitchedToTargets || lockedTS.id != ts.id {
 			return handleError("workflow changed while waiting for the locks", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 				"workflow %s.%s is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams",
 				ts.targetKeyspace, ts.workflow))

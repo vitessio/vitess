@@ -3805,6 +3805,64 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 	}
 }
 
+// TestSwitchWritesAfterPartialReverseFreeze checks that retrying SwitchWrites
+// on a partially frozen _reverse workflow completes the freeze when writes are
+// routed back to the original source (where getWorkflowState reports
+// IsReverse=true and WritesSwitched=false).
+func TestSwitchWritesAfterPartialReverseFreeze(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(cancel)
+
+	const (
+		origSourceKeyspace = "sourceks"
+		origTargetKeyspace = "targetks"
+		reverseWorkflow    = "wf1_reverse"
+		tableName          = "t1"
+	)
+	env := newTestEnv(t, ctx, defaultCellName,
+		&testKeyspace{KeyspaceName: origSourceKeyspace, ShardNames: []string{"-80", "80-"}},
+		&testKeyspace{KeyspaceName: origTargetKeyspace, ShardNames: []string{"0"}})
+	t.Cleanup(env.close)
+	env.tmc.reverse.Store(true)
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+
+	// The reverse workflow's targets are origSourceKeyspace's shards (-80, 80-).
+	neg80UID := uint32(startingSourceTabletUID)
+	pos80UID := uint32(startingSourceTabletUID + tabletUIDStep)
+	env.tmc.freezeTablet(neg80UID)
+	// Routing rules point to origSourceKeyspace, as after a reverse switch.
+	env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, origSourceKeyspace, origTargetKeyspace, origSourceKeyspace)
+
+	freezeQuery := fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", origSourceKeyspace, reverseWorkflow)
+	env.tmc.expectVRQuery(int(neg80UID), freezeQuery, &sqltypes.Result{})
+	env.tmc.expectVRQuery(int(pos80UID), freezeQuery, &sqltypes.Result{})
+
+	ts, state, err := env.ws.getWorkflowState(ctx, origSourceKeyspace, reverseWorkflow)
+	require.NoError(t, err)
+	require.True(t, state.IsReverse)
+	require.False(t, state.WritesSwitched)
+
+	_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+		Keyspace: origSourceKeyspace,
+		Workflow: reverseWorkflow,
+	}, ts, state, time.Second, false)
+	require.NoError(t, err)
+	for _, uid := range []uint32{neg80UID, pos80UID} {
+		require.Empty(t, env.tmc.vrQueries[int(uid)], "the freeze query was not executed on tablet %d", uid)
+	}
+
+	tsAfter, _, err := env.ws.getWorkflowState(t.Context(), origSourceKeyspace, reverseWorkflow)
+	require.NoError(t, err)
+	require.True(t, tsAfter.allFrozen, "expected the streams of every reverse target to be frozen")
+}
+
 func TestWorkflowSwitchTrafficFailsForInvalidMoveTablesSourceKeyspace(t *testing.T) {
 	ctx := t.Context()
 

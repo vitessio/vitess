@@ -2204,7 +2204,10 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		// streamIDsChanged has one target report replacement stream IDs (while
 		// still frozen) once the keyspace locks are taken.
 		streamIDsChanged bool
-		wantErr          string
+		// workflowDeleted simulates another operation deleting the workflow's
+		// streams before the keyspace locks are acquired.
+		workflowDeleted bool
+		wantErr         string
 	}{
 		{
 			name:    "cannot be canceled",
@@ -2227,6 +2230,11 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			name:             "refuses to freeze when stream IDs changed",
 			streamIDsChanged: true,
 			wantErr:          "no longer the same partially frozen workflow",
+		},
+		{
+			name:            "refuses to freeze when workflow was deleted",
+			workflowDeleted: true,
+			wantErr:         "no longer the same partially frozen workflow",
 		},
 	}
 	for _, tc := range testcases {
@@ -2281,9 +2289,19 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 				tme.dbTargetClients[0].addQuery(streamInfoKs2, frozen, nil)
 				tme.dbTargetClients[0].addQuery(streamInfoKs2, recreated, nil)
 			}
+			if tc.workflowDeleted {
+				// First read (before locking) sees the partial freeze; second
+				// read (under locks) sees no streams, causing getWorkflowState
+				// to return (nil, nil, nil).
+				frozen0 := tme.dbTargetClients[0].getInvariant(streamInfoKs2)
+				tme.dbTargetClients[0].addQuery(streamInfoKs2, frozen0, nil)
+				tme.dbTargetClients[0].addQuery(streamInfoKs2, &sqltypes.Result{}, nil)
+				tme.dbTargetClients[1].addQuery(streamInfoKs2, tme.dbTargetClients[1].getInvariant(streamInfoKs2), nil)
+				tme.dbTargetClients[1].addQuery(streamInfoKs2, &sqltypes.Result{}, nil)
+			}
 			// The freeze only runs when the switch still finds the same partial
 			// freeze under the locks.
-			if !tc.cancel && !tc.recreateStreams && !tc.streamIDsChanged && !tc.freezeEveryTarget {
+			if !tc.cancel && !tc.recreateStreams && !tc.streamIDsChanged && !tc.workflowDeleted && !tc.freezeEveryTarget {
 				expectFreeze(tme)
 			}
 
@@ -2296,6 +2314,62 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			verifyQueries(t, tme.allDBClients)
 		})
 	}
+}
+
+// TestSwitchWritesAfterPartialReverseFreeze checks that legacy SwitchWrites
+// completes the freeze on a partially frozen _reverse workflow when writes are
+// routed back to the original source (where getWorkflowState reports
+// WritesSwitched=false).
+func TestSwitchWritesAfterPartialReverseFreeze(t *testing.T) {
+	ctx := t.Context()
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.close(t) })
+
+	// Routing rules point to ks1 (original source), as after a reverse switch.
+	err := topotools.SaveRoutingRules(ctx, tme.wr.ts, map[string][]string{
+		"t1":     {"ks1.t1"},
+		"ks2.t1": {"ks1.t1"},
+		"t2":     {"ks1.t2"},
+		"ks2.t2": {"ks1.t2"},
+	})
+	require.NoError(t, err)
+
+	reverseStreamInfoKs1 := "select id, source, message, cell, tablet_types, workflow_type, workflow_sub_type, defer_secondary_keys from _vt.vreplication where workflow='test_reverse' and db_name='vt_ks1'"
+	for i, dc := range tme.dbSourceClients {
+		msg := ""
+		if i == 0 {
+			msg = "FROZEN"
+		}
+		var rows []string
+		for j, targetShard := range tme.targetShards {
+			bls := &binlogdatapb.BinlogSource{
+				Keyspace: "ks2",
+				Shard:    targetShard,
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t1",
+						Filter: fmt.Sprintf("select * from t1 where in_keyrange('%s')", tme.sourceShards[i]),
+					}, {
+						Match:  "t2",
+						Filter: fmt.Sprintf("select * from t2 where in_keyrange('%s')", tme.sourceShards[i]),
+					}},
+				},
+			}
+			rows = append(rows, fmt.Sprintf("%d|%v|%s|||1|0|0", j+1, bls, msg))
+		}
+		dc.addInvariant(reverseStreamInfoKs1, sqltypes.MakeTestResult(sqltypes.MakeTestFields(
+			"id|source|message|cell|tablet_types|workflow_type|workflow_sub_type|defer_secondary_keys",
+			"int64|varchar|varchar|varchar|varchar|int64|int64|int64"),
+			rows...))
+		dc.addQuery("select id from _vt.vreplication where db_name = 'vt_ks1' and workflow = 'test_reverse'", resultid12, nil)
+		dc.addQuery("update _vt.vreplication set message = 'FROZEN' where id in (1, 2)", &sqltypes.Result{}, nil)
+		dc.addQuery("select * from _vt.vreplication where id = 1", stoppedResult(1), nil)
+		dc.addQuery("select * from _vt.vreplication where id = 2", stoppedResult(2), nil)
+	}
+
+	_, _, err = tme.wr.SwitchWrites(ctx, "ks1", "test_reverse", time.Second, false, false, false, false, false)
+	require.NoError(t, err)
+	verifyQueries(t, tme.allDBClients)
 }
 
 func getResult(id int, state string, keyspace string, shard string) *sqltypes.Result {
