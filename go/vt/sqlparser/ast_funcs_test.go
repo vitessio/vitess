@@ -512,3 +512,36 @@ func TestVersionedCommentParsing(t *testing.T) {
 		})
 	}
 }
+
+// TestShortVariableNames checks variables whose name is a single backtick, and system
+// variables that have a scope but no name.
+func TestShortVariableNames(t *testing.T) {
+	parser := NewTestParser()
+	for sql, name := range map[string]string{
+		"select @````":              "`",
+		"select @@````":             "`",
+		"set @```` = 1":             "`",
+		"set ```` = 1":              "`",
+		"set session ```` = 1":      "`",
+		"select @@session.`":        "`",
+		"select @@local.":           "",
+		"select @@session.":         "",
+		"select @@global.":          "",
+		"select @@vitess_metadata.": "",
+		"set @@session. = 1":        "",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parser.Parse(sql)
+			require.NoError(t, err)
+
+			var names []string
+			_ = Walk(func(node SQLNode) (bool, error) {
+				if v, ok := node.(*Variable); ok {
+					names = append(names, v.Name.String())
+				}
+				return true, nil
+			}, stmt)
+			require.Equal(t, []string{name}, names)
+		})
+	}
+}
