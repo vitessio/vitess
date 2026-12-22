@@ -233,7 +233,18 @@ func (e *evalBytes) decodeNumeric(maxBytes int, last rune) string {
 }
 
 func (e *evalBytes) withCollation(col collations.TypedCollation) *evalBytes {
-	return newEvalRaw(e.SQLType(), e.bytes, col)
+	out := newEvalRaw(e.SQLType(), e.bytes, col)
+	out.encoded = e.encoded
+	return out
+}
+
+// derivedText returns new text computed from e's bytes in e's character set,
+// such as a substring or a case conversion. It keeps e's encoding provenance,
+// as the compiler does when it rewrites the value in place.
+func (e *evalBytes) derivedText(b []byte, col collations.TypedCollation) *evalBytes {
+	out := newEvalText(b, col)
+	out.encoded = e.encoded
+	return out
 }
 
 func (e *evalBytes) truncateInPlace(size int) {

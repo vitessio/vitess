@@ -258,6 +258,45 @@ func TestMultiByteColumnNumericText(t *testing.T) {
 	}
 }
 
+// TestMultiByteNumericTextComposed checks that text the evalengine encoded in
+// a multi-byte character set is still decoded before it is read as a number
+// after COLLATE or a string function, in the interpreter and the compiler, and
+// with and without constant folding.
+func TestMultiByteNumericTextComposed(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for expression, want := range map[string]string{
+		"CAST((_utf16 X'00310032' COLLATE utf16_general_ci) AS SIGNED)":     "INT64(12)",
+		"CAST((_utf16le X'31003200' COLLATE utf16le_general_ci) AS SIGNED)": "INT64(12)",
+		"CAST(LEFT(_utf16 X'003100320033', 2) AS SIGNED)":                   "INT64(12)",
+		"CAST(RIGHT(_utf16 X'003100320033', 2) AS SIGNED)":                  "INT64(23)",
+		"CAST(CONCAT(_utf16 X'0031', _utf16 X'0032') AS SIGNED)":            "INT64(12)",
+		"CONCAT(CONVERT('1' USING utf16), CONVERT('2' USING utf16)) + 0":    "FLOAT64(12)",
+	} {
+		for _, folding := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/folding=%v", expression, folding), func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(expression)
+				require.NoError(t, err)
+
+				converted, err := evalengine.Translate(expr, &evalengine.Config{
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: !folding,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				res, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "interpreter")
+
+				res, err = env.Evaluate(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "compiler")
+			})
+		}
+	}
+}
+
 func TestCompilerSingle(t *testing.T) {
 	testCases := []struct {
 		expression string

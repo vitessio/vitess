@@ -4654,13 +4654,16 @@ func (asm *assembler) Fn_CONCAT(tt querypb.Type, tc collations.TypedCollation, a
 			total += len(env.vm.stack[env.vm.sp-args+i].(*evalBytes).bytes)
 		}
 		buf := make([]byte, 0, total)
+		encoded := true
 		for i := range args {
 			arg := env.vm.stack[env.vm.sp-args+i].(*evalBytes)
 			buf = append(buf, arg.bytes...)
+			encoded = encoded && arg.encoded
 		}
 
 		ret := env.vm.stack[env.vm.sp-args].(*evalBytes)
 		ret.bytes = buf
+		ret.encoded = encoded
 		ret.tt = int16(tt)
 		ret.col = tc
 		env.vm.sp -= args - 1
