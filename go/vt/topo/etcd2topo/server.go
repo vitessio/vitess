@@ -113,7 +113,9 @@ func (s *Server) Close() {
 	s.cli = nil
 }
 
-func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
+// newTLSConfig returns the etcd client's TLS config, or nil for none. endpoint
+// is the client's first endpoint, whose scheme decides whether it uses TLS.
+func newTLSConfig(endpoint, certPath, keyPath, caPath string) (*tls.Config, error) {
 	var tlscfg *tls.Config
 	// If TLS is enabled, attach TLS config info.
 	if certPath != "" && keyPath != "" {
@@ -136,7 +138,7 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 		}
 
 		tlscfg = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
+			MinVersion:         tls.VersionTLS13,
 			RootCAs:            cp,
 			InsecureSkipVerify: false,
 		}
@@ -144,7 +146,20 @@ func newTLSConfig(certPath, keyPath, caPath string) (*tls.Config, error) {
 			tlscfg.Certificates = []tls.Certificate{*cert}
 		}
 	}
+	// Without a config, the etcd client still uses TLS for an https:// or
+	// unixs:// first endpoint, at gRPC's TLS 1.2 minimum. A config makes it use
+	// TLS for a bare host:port endpoint too, so give one only to those schemes.
+	if tlscfg == nil && requiresTLS(endpoint) {
+		tlscfg = &tls.Config{MinVersion: tls.VersionTLS13}
+	}
 	return tlscfg, nil
+}
+
+// requiresTLS reports whether the etcd client uses TLS for endpoint even
+// without a TLS config.
+func requiresTLS(endpoint string) bool {
+	endpoint = strings.ToLower(endpoint)
+	return strings.HasPrefix(endpoint, "https://") || strings.HasPrefix(endpoint, "unixs:")
 }
 
 // NewServerWithOpts creates a new server with the provided TLS options
@@ -155,7 +170,7 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 		DialTimeout: 5 * time.Second,
 	}
 
-	tlscfg, err := newTLSConfig(certPath, keyPath, caPath)
+	tlscfg, err := newTLSConfig(config.Endpoints[0], certPath, keyPath, caPath)
 	if err != nil {
 		return nil, err
 	}

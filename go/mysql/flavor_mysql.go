@@ -562,7 +562,9 @@ func (mysqlFlavor) setReplicationSourceCommand(params *ConnParams, host string, 
 		fmt.Sprintf("SOURCE_CONNECT_RETRY = %d", connectRetry),
 	}
 	if params.SslEnabled() {
-		args = append(args, "SOURCE_SSL = 1")
+		// The replica's mysqld negotiates this connection: ask it for TLS 1.3,
+		// which every TLS connection that Vitess configures requires.
+		args = append(args, "SOURCE_SSL = 1", "SOURCE_TLS_VERSION = 'TLSv1.3'")
 	} else {
 		args = append(args, "GET_SOURCE_PUBLIC_KEY = 1")
 	}
@@ -594,6 +596,9 @@ func (mysqlFlavor) catchupToGTIDCommands(params *ConnParams, replPos replication
 	if params.SslCa != "" || params.SslCert != "" {
 		// We need to use TLS
 		cmd := fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_HOST='%s', SOURCE_PORT=%d, SOURCE_USER='%s', SOURCE_PASSWORD='%s', SOURCE_AUTO_POSITION=1, SOURCE_SSL=1", params.Host, params.Port, params.Uname, params.Pass)
+		// The replica's mysqld negotiates this connection: ask it for TLS 1.3,
+		// which every TLS connection that Vitess configures requires.
+		cmd += ", SOURCE_TLS_VERSION='TLSv1.3'"
 		if params.SslCa != "" {
 			cmd += fmt.Sprintf(", SOURCE_SSL_CA='%s'", params.SslCa)
 		}

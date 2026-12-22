@@ -47,6 +47,8 @@ func TestWatchSrvKeyspaceCallbackAfterContextCancelled(t *testing.T) {
 	cancel()
 
 	assert.NotPanics(t, func() {
-		srvTopoServer.WatchSrvKeyspace(cancelledCtx, "cell1", "ks", throttler.WatchSrvKeyspaceCallback)
+		srvTopoServer.WatchSrvKeyspace(cancelledCtx, "cell1", "ks", func(srvks *topodatapb.SrvKeyspace, err error) bool {
+			return throttler.WatchSrvKeyspaceCallback(cancelledCtx, srvks, err)
+		})
 	})
 }

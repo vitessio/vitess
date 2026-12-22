@@ -48,7 +48,7 @@ func commandStart(cmd *cobra.Command, args []string) error {
 	// There ought to be an existing my.cnf, so use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to find mysql config: %v", err)
+		return fmt.Errorf("failed to load mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 
