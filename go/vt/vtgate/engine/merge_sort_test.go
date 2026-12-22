@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 
@@ -418,4 +419,31 @@ func (sr *shardResult) StreamExecute(_ context.Context, _ VCursor, _ map[string]
 		}
 	}
 	return sr.sendErr
+}
+
+// slowStream keeps running until its context is canceled.
+type slowStream struct {
+	shardRoute
+
+	finished bool
+}
+
+func (s *slowStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]*querypb.BindVariable, _ bool, _ bool, _ func(*sqltypes.Result) error) error {
+	<-ctx.Done()
+	time.Sleep(50 * time.Millisecond)
+	s.finished = true
+	return ctx.Err()
+}
+
+// TestMergeSortWaitsForStreams tests that a failed merge sort does not return
+// while the streams of the other shards are still running.
+func TestMergeSortWaitsForStreams(t *testing.T) {
+	slow := &slowStream{}
+	ms := MergeSort{
+		Primitives: []StreamExecutor{&shardResult{sendErr: errors.New("shard failed")}, slow},
+	}
+
+	err := ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(*sqltypes.Result) error { return nil })
+	require.EqualError(t, err, "shard failed")
+	require.True(t, slow.finished)
 }
