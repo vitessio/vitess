@@ -2943,6 +2943,7 @@ func TestReserveExecute_WithTx(t *testing.T) {
 func TestRelease(t *testing.T) {
 	type testcase struct {
 		begin, reserve  bool
+		releaseTarget   *querypb.Target // defaults to the tablet's target
 		expectedQueries []string
 		err             bool
 	}
@@ -2961,6 +2962,19 @@ func TestRelease(t *testing.T) {
 		begin:   false,
 		reserve: false,
 		err:     true,
+	}, {
+		// A release is accepted for the previous tablet type, so resources
+		// reserved before a type change can be freed.
+		reserve:       true,
+		releaseTarget: &querypb.Target{TabletType: topodatapb.TabletType_RDONLY},
+	}, {
+		reserve:       true,
+		releaseTarget: &querypb.Target{Keyspace: "other", TabletType: topodatapb.TabletType_PRIMARY},
+		err:           true,
+	}, {
+		reserve:       true,
+		releaseTarget: &querypb.Target{Shard: "0", TabletType: topodatapb.TabletType_PRIMARY},
+		err:           true,
 	}}
 
 	for i, test := range tests {
@@ -3003,7 +3017,11 @@ func TestRelease(t *testing.T) {
 
 			db.ResetQueryLog()
 
-			err := tsv.Release(ctx, &target, transactionID, reservedID)
+			releaseTarget := test.releaseTarget
+			if releaseTarget == nil {
+				releaseTarget = &target
+			}
+			err := tsv.Release(ctx, releaseTarget, transactionID, reservedID)
 			if test.err {
 				require.Error(t, err)
 			} else {
@@ -3570,6 +3588,14 @@ func addTabletServerSupportedQueries(db *fakesqldb.DB) {
 			}},
 			Rows: [][]sqltypes.Value{
 				{sqltypes.NewVarBinary("0")},
+			},
+		},
+		"select @@global.lower_case_table_names": {
+			Fields: []*querypb.Field{{
+				Type: sqltypes.Int64,
+			}},
+			Rows: [][]sqltypes.Value{
+				{sqltypes.NewInt64(0)},
 			},
 		},
 		"select @@global.wait_timeout": {
