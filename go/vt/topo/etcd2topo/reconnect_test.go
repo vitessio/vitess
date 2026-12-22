@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -32,6 +33,7 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -50,6 +52,10 @@ type fakeEtcd struct {
 	// stalled handles a linearizable read on the member without a leader.
 	stalled func(ctx context.Context, key string) error
 
+	// write handles a write on the member without a leader. If nil, the write
+	// succeeds.
+	write func(ctx context.Context) error
+
 	grpcServer *grpc.Server
 
 	mu sync.Mutex
@@ -67,16 +73,19 @@ func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) err
 	return f
 }
 
-func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+// onStalled returns whether a call reached the member without a leader.
+func (f *fakeEtcd) onStalled(ctx context.Context) bool {
 	p, _ := peer.FromContext(ctx)
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if !slices.Contains(f.clients, p.Addr.String()) {
 		f.clients = append(f.clients, p.Addr.String())
 	}
-	onStalled := f.clients[0] == p.Addr.String()
-	f.mu.Unlock()
+	return f.clients[0] == p.Addr.String()
+}
 
-	if onStalled && !req.Serializable {
+func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	if f.onStalled(ctx) && !req.Serializable {
 		if err := f.stalled(ctx, string(req.Key)); err != nil {
 			return nil, err
 		}
@@ -86,6 +95,15 @@ func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*
 		Kvs:    []*mvccpb.KeyValue{{Key: req.Key, Value: []byte("value")}},
 		Count:  1,
 	}, nil
+}
+
+func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
+	if f.onStalled(ctx) && f.write != nil {
+		if err := f.write(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return &etcdserverpb.TxnResponse{Header: &etcdserverpb.ResponseHeader{}, Succeeded: true}, nil
 }
 
 func (f *fakeEtcd) connections() int {
@@ -312,12 +330,12 @@ func TestReconnectCountsTimeSinceConnecting(t *testing.T) {
 
 	p := &peer.Peer{Addr: conn.RemoteAddr(), LocalAddr: conn.LocalAddr()}
 	callErr := status.FromContextError(context.DeadlineExceeded).Err()
-	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), "method", callErr)
+	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), true, "method", callErr)
 	_, err = conn.Write([]byte("x"))
 	require.NoError(t, err)
 
 	resetter.conns[listener.Addr().String()].dialed = time.Now().Add(-time.Minute)
-	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), "method", callErr)
+	resetter.resetIfStalled(p, time.Now().Add(-time.Hour), true, "method", callErr)
 	_, err = conn.Write([]byte("x"))
 	require.ErrorIs(t, err, net.ErrClosed)
 }
@@ -330,6 +348,153 @@ func TestConnResetterDialOptions(t *testing.T) {
 	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock"} {
 		assert.Empty(t, newConnResetter().dialOptions([]string{"localhost:2379", endpoint}), endpoint)
 	}
+}
+
+// TestReconnectWithWriteInFlight checks what a stalled read does to a write in
+// flight. If the reader gave up, the member may only be slow, so the write gets to
+// finish, and its success keeps the connection open. If the member itself reports
+// a timeout, the client reconnects without waiting for the write.
+func TestReconnectWithWriteInFlight(t *testing.T) {
+	testcases := []struct {
+		name            string
+		memberErr       error
+		writeErr        error
+		wantConnections int
+	}{{
+		name:            "reader gives up and write succeeds",
+		wantConnections: 1,
+	}, {
+		// This error doesn't show a stall by itself.
+		name:            "reader gives up and write fails",
+		writeErr:        rpctypes.ErrGRPCNoSpace,
+		wantConnections: 2,
+	}, {
+		name:            "member times out",
+		memberErr:       rpctypes.ErrGRPCTimeout,
+		wantConnections: 2,
+	}, {
+		name:            "member reports deadline exceeded",
+		memberErr:       context.DeadlineExceeded,
+		wantConnections: 2,
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			readCtx, readCancel := context.WithCancel(ctx)
+			defer readCancel()
+			etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
+				if key != "/slow" {
+					return nil
+				}
+				if tc.memberErr != nil {
+					return tc.memberErr
+				}
+				readCancel()
+				return hang(ctx, key)
+			})
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			etcd.write = func(ctx context.Context) error {
+				close(reached)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return tc.writeErr
+			}
+			server := newResettingClient(t, etcd, 0)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := server.Create(ctx, "new", nil)
+				done <- err
+			}()
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				require.Fail(t, "the write did not reach etcd")
+			}
+			_, _, err := server.Get(readCtx, "slow")
+			if tc.memberErr != nil {
+				// The read was retried on the new connection, and the write cut off.
+				require.NoError(t, err)
+				require.Equal(t, codes.Unavailable, status.Code(<-done))
+			} else {
+				require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
+				close(release)
+				if err := <-done; tc.writeErr == nil {
+					require.NoError(t, err)
+				} else {
+					require.True(t, topo.IsErrType(err, topo.ResourceExhausted), "unexpected error: %v", err)
+				}
+			}
+
+			_, _, err = server.Get(ctx, "fast")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantConnections, etcd.connections())
+		})
+	}
+}
+
+// TestMaxWriteWait checks that a write that never ends delays closing a stalled
+// connection only for so long, and that the wait starts again when the connection
+// serves a call and stalls later.
+func TestMaxWriteWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, member := net.Pipe()
+		defer client.Close()
+		defer member.Close()
+		resetter := newConnResetter()
+		resetter.writes = 1
+		resetter.conns["etcd"] = &trackedConn{Conn: client, dialed: time.Now()}
+		p := &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
+		giveUp := func() {
+			time.Sleep(minStallDuration)
+			callErr := status.FromContextError(context.DeadlineExceeded).Err()
+			resetter.mu.Lock()
+			defer resetter.mu.Unlock()
+			resetter.resetIfStalled(p, time.Now().Add(-minStallDuration), true, "method", callErr)
+		}
+		isOpen := func() bool {
+			synctest.Wait()
+			return client.SetDeadline(time.Time{}) == nil
+		}
+
+		giveUp()
+		resetter.mu.Lock()
+		resetter.markServed(p)
+		resetter.mu.Unlock()
+		giveUp()
+		// Another call that gives up doesn't extend the wait.
+		giveUp()
+		time.Sleep(maxWriteWait - minStallDuration - time.Second)
+		assert.True(t, isOpen())
+		time.Sleep(time.Second)
+		assert.False(t, isOpen())
+	})
+}
+
+// lateContext is a context that hasn't noticed yet that its deadline has passed.
+type lateContext struct {
+	context.Context
+}
+
+func (lateContext) Err() error { return nil }
+
+// TestCallerGaveUp checks how the end of the caller's context is told apart from
+// the member giving up.
+func TestCallerGaveUp(t *testing.T) {
+	assert.False(t, callerGaveUp(t.Context()))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	assert.False(t, callerGaveUp(ctx))
+	cancel()
+	assert.True(t, callerGaveUp(ctx))
+
+	ctx, cancel = context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	assert.True(t, callerGaveUp(lateContext{ctx}))
 }
 
 // TestCallWithoutConnection checks that a call times out, rather than panics, when

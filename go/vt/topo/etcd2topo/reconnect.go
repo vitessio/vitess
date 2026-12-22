@@ -42,6 +42,10 @@ import (
 // caller giving up on it counts as a sign of a stalled member.
 const minStallDuration = 3 * time.Second
 
+// maxWriteWait is how long writes in flight can delay closing a connection. It
+// is how long etcd itself works on a write before it gives up, by default.
+const maxWriteWait = 7 * time.Second
+
 // connResetter closes the etcd client's connection to a member that has stopped
 // serving requests, so that the client dials again.
 //
@@ -58,6 +62,9 @@ type connResetter struct {
 	minStall time.Duration
 
 	mu sync.Mutex
+	// writes is the number of writes in flight, on any connection: the peer of a
+	// call isn't known until the call ends.
+	writes int
 	// conns holds the latest connection to each endpoint address.
 	conns map[string]*trackedConn
 }
@@ -67,6 +74,16 @@ type trackedConn struct {
 	dialed time.Time
 	// lastServed is when a call that needs the leader last succeeded.
 	lastServed time.Time
+	// stall is why the connection is to be closed once no writes are in flight,
+	// or nil if it isn't.
+	stall *stall
+}
+
+// stall describes a call that failed because the member is stalled.
+type stall struct {
+	method  string
+	elapsed time.Duration
+	err     error
 }
 
 func newConnResetter() *connResetter {
@@ -124,21 +141,49 @@ func (cr *connResetter) dial(ctx context.Context, addr string) (net.Conn, error)
 // intercept makes a unary call, and closes the connection it used if the call
 // failed because the member is stalled.
 func (cr *connResetter) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	read, isRead := req.(*etcdserverpb.RangeRequest)
+	if !isRead {
+		cr.mu.Lock()
+		cr.writes++
+		cr.mu.Unlock()
+	}
+
 	var p peer.Peer
 	start := time.Now()
 	err := invoker(ctx, method, req, reply, cc, append(slices.Clip(opts), grpc.Peer(&p))...)
+
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if !isRead {
+		cr.writes--
+	}
 	switch {
 	case p.LocalAddr == nil:
 		// The call never got a connection.
 	case err == nil:
 		// A member answers serializable reads without its leader.
-		if r, ok := req.(*etcdserverpb.RangeRequest); !ok || !r.Serializable {
+		if !isRead || !read.Serializable {
 			cr.markServed(&p)
 		}
 	default:
-		cr.resetIfStalled(&p, start, method, err)
+		cr.resetIfStalled(&p, start, callerGaveUp(ctx), method, err)
+	}
+	if cr.writes == 0 {
+		cr.closeStalled()
 	}
 	return err
+}
+
+// callerGaveUp returns whether the caller of a call that has just failed ran out
+// of time or canceled it. If not, the member gave up.
+func callerGaveUp(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	// The member also enforces the caller's deadline, and its answer can arrive
+	// just before the context reports that the deadline has passed.
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // isStalled returns whether err, from a call that took elapsed, suggests that
@@ -172,20 +217,24 @@ func (cr *connResetter) find(p *peer.Peer) (string, *trackedConn) {
 	return "", nil
 }
 
+// markServed records that the connection that p describes has served a call that
+// needs the leader, so the member is working. The caller must hold cr.mu.
 func (cr *connResetter) markServed(p *peer.Peer) {
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
 	if _, conn := cr.find(p); conn != nil {
 		conn.lastServed = time.Now()
+		conn.stall = nil
 	}
 }
 
 // resetIfStalled closes the connection that p describes if err, from a call made
 // at start, shows that the member is stalled. If the connection has served
 // another call since then, the member is working and only the one call was slow.
-func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, method string, err error) {
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
+//
+// If the caller gave up, the member may only be slow, and closing the connection
+// would make writes in flight fail that etcd may still commit. Those get up to
+// maxWriteWait to finish first. If the member gave up, waiting would only make more
+// calls hang, including retries. The caller must hold cr.mu.
+func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, gaveUp bool, method string, err error) {
 	addr, conn := cr.find(p)
 	if conn == nil || conn.lastServed.After(start) {
 		return
@@ -198,11 +247,50 @@ func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, method str
 	if !isStalled(err, elapsed, cr.minStall) {
 		return
 	}
+	reason := &stall{method: method, elapsed: elapsed, err: err}
+	if gaveUp && cr.writes > 0 {
+		cr.closeAfterWrites(addr, conn, reason)
+		return
+	}
+	cr.close(addr, conn, reason)
+}
+
+// closeAfterWrites closes conn once no writes are in flight, or after
+// maxWriteWait, unless it serves a call before then. New calls still use conn in
+// the meantime, and closing it makes those writes fail. The caller must hold cr.mu.
+func (cr *connResetter) closeAfterWrites(addr string, conn *trackedConn, reason *stall) {
+	if conn.stall != nil {
+		return
+	}
+	conn.stall = reason
+	time.AfterFunc(maxWriteWait, func() {
+		cr.mu.Lock()
+		defer cr.mu.Unlock()
+		// Do nothing if the connection has served a call or been closed since.
+		if cr.conns[addr] == conn && conn.stall == reason {
+			cr.close(addr, conn, reason)
+		}
+	})
+}
+
+// closeStalled closes the connections that were waiting for writes to finish. The
+// caller must hold cr.mu.
+func (cr *connResetter) closeStalled() {
+	for addr, conn := range cr.conns {
+		if conn.stall != nil {
+			cr.close(addr, conn, conn.stall)
+		}
+	}
+}
+
+// close closes conn, so that the etcd client dials again. The caller must hold
+// cr.mu.
+func (cr *connResetter) close(addr string, conn *trackedConn, reason *stall) {
 	delete(cr.conns, addr)
 	log.Warn("Reconnecting to etcd because the current member is not serving requests",
 		slog.String("endpoint", addr),
-		slog.String("method", method),
-		slog.Duration("elapsed", elapsed),
-		slog.Any("error", err))
+		slog.String("method", reason.method),
+		slog.Duration("elapsed", reason.elapsed),
+		slog.Any("error", reason.err))
 	conn.Close()
 }
