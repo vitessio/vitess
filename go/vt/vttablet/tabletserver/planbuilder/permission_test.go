@@ -1098,16 +1098,7 @@ func TestBuildPermissions(t *testing.T) {
 		input:  "with c as (select a from t) select a from (with t as (select 5 a) select a from c) d",
 		output: nil,
 	}, {
-		// r is used where the inner x is visible, so r's definition reads the
-		// inner x, whose definition reads r. MySQL rejects a RECURSIVE CTE
-		// that uses itself through another CTE, so the tables are
-		// undetermined.
-		input:        "with recursive r as (select 1 a union all select a+1 from x where a < 3) select * from (with x as (select * from r) select * from r) d",
-		output:       nil,
-		undetermined: true,
-	}, {
-		// A RECURSIVE CTE may use itself once in the FROM of each SELECT of
-		// its UNION; that use reads no table.
+		// A RECURSIVE CTE that uses itself reads its own rows, no table.
 		input:  "with recursive r as (select 1 a union all select a+1 from r where a < 3 union all select a+2 from r where a < 2) select * from r",
 		output: nil,
 	}, {
@@ -1126,38 +1117,68 @@ func TestBuildPermissions(t *testing.T) {
 			Role:      tableacl.READER,
 		}},
 	}, {
-		// MySQL rejects a RECURSIVE CTE that uses itself twice in one SELECT,
-		// in a subquery or derived table, or without a UNION.
-		input:        "with recursive r as (select 1 a union all select r.a+1 from r join r b on b.a = r.a where r.a < 3) select * from r",
-		output:       nil,
-		undetermined: true,
+		// So does a use where more CTEs are visible than where the walk of its
+		// definition started.
+		input:  "with recursive r as (select 1 a union all (with x as (select 1 b) select a+1 from r, x where a < 3)) select * from r",
+		output: nil,
 	}, {
-		input: "with recursive r as (select 1 a union all select a+1 from t1 where a in (select a from r)) select * from r",
+		// Only the last visible CTE of a RECURSIVE clause is the one whose
+		// definition is being walked. c is an earlier one, so r's definition
+		// reads t through it.
+		input: "with recursive c as (select a from t), r as (select 1 a union all select a from c) select a from r",
 		output: []Permission{{
-			TableName: "t1",
+			TableName: "t",
 			Role:      tableacl.READER,
 		}},
-		undetermined: true,
 	}, {
-		input:        "with recursive r as (select 1 a union all select a+1 from (select a from r) d where a < 3) select * from r",
-		output:       nil,
-		undetermined: true,
-	}, {
-		input:        "with recursive r as (select a from r) select * from r",
-		output:       nil,
-		undetermined: true,
-	}, {
-		// c is used from inside r's definition, where r is visible as the
-		// CTE whose definition is walked, and before that from the body of
-		// d, where r is visible as an ordinary CTE. The same CTEs are visible
-		// at both uses, but only the second uses r through c, which MySQL
-		// rejects.
-		input: "with c as (select * from r) select * from (with recursive r as (select 1 a union all select a+1 from c where a < 3) select * from c union all select * from r) d",
+		// c is used from inside r's definition, where r is visible as the CTE
+		// whose definition is being walked, and then from the second arm,
+		// where r is visible as an ordinary CTE. The same CTEs are visible at
+		// both uses, but only the second walks r's definition, where c is
+		// hidden, so that c is table c. (MySQL rejects this statement, as r
+		// uses itself through another CTE.)
+		input: "with c as (select * from r) select * from (with recursive r as (select 1 a union all select a+1 from c where a < 3) select * from r union all select * from c) d",
 		output: []Permission{{
 			TableName: "c",
 			Role:      tableacl.READER,
 		}},
-		undetermined: true,
+	}, {
+		// An UPDATE's own WITH clause is visible in its subqueries, where c is
+		// used. The inner t is visible there, so c's definition reads u. The
+		// inner d isn't visible in the WHERE, so that d is table d.
+		input: "with c as (select a from t) update tgt set a = (with t as (select a from u), d as (select a from r) select max(a) from c) where exists (select a from d)",
+		output: []Permission{{
+			TableName: "tgt",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "u",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "d",
+			Role:      tableacl.READER,
+		}},
+	}, {
+		// A VALUES statement's own WITH clause is visible in its rows, where
+		// c is used, and not outside it, where u is table u.
+		input: "select 1 from (with c as (select a from t), u as (select 1 a) values row((select max(a) from c))) x join (select a from u) y",
+		output: []Permission{{
+			TableName: "t",
+			Role:      tableacl.READER,
+		}, {
+			TableName: "u",
+			Role:      tableacl.READER,
+		}},
+	}, {
+		// The WITH clause of an INSERT's UNION is visible in its ON DUPLICATE
+		// KEY UPDATE.
+		input: "insert into tgt(a) with c as (select a from t) select 1 a union all select 2 on duplicate key update a = (select max(a) from c)",
+		output: []Permission{{
+			TableName: "tgt",
+			Role:      tableacl.WRITER,
+		}, {
+			TableName: "t",
+			Role:      tableacl.READER,
+		}},
 	}, {
 		// c is used in d1, where the inner t is visible, and in d2, where
 		// it isn't: the same definition reads s1 at the first use and t at
@@ -1198,10 +1219,10 @@ func TestBuildPermissions(t *testing.T) {
 	}
 }
 
-// TestBuildPermissionsCTEResolutionWork checks that a definition is not walked
-// again when the same CTEs are visible, and that a statement that needs more
-// walking than maxCTEResolutionWork gets tablesUndetermined instead of an
-// incomplete list.
+// TestBuildPermissionsCTEResolutionWork checks what counts towards
+// maxCTEResolutionWork and maxCTENesting: a statement that stays within them
+// gets the tables it reads however large it is, and one that goes past them is
+// undetermined.
 func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 	build := func(t *testing.T, query string) ([]Permission, bool) {
 		t.Helper()
@@ -1209,115 +1230,154 @@ func TestBuildPermissionsCTEResolutionWork(t *testing.T) {
 		require.NoError(t, err)
 		return BuildPermissions(stmt)
 	}
-
-	// inList returns "1, 2, ..., n": a cheap way to make a CTE's definition
-	// large without making it read more tables.
-	inList := func(n int) string {
-		var b strings.Builder
-		for i := 1; i <= n; i++ {
-			if i > 1 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%d", i)
+	reader := func(tables ...string) (permissions []Permission) {
+		for _, table := range tables {
+			permissions = append(permissions, Permission{TableName: table, Role: tableacl.READER})
 		}
-		return b.String()
+		return permissions
+	}
+	// repeat returns n strings made by f, separated by sep.
+	repeat := func(n int, sep string, f func(i int) string) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = f(i)
+		}
+		return strings.Join(parts, sep)
+	}
+	// tables returns "t, t, ..., t", n times: each costs the number of WITH
+	// clauses visible when the definition that names it is walked again.
+	tables := func(n int) string {
+		return strings.Repeat("t, ", n-1) + "t"
 	}
 
 	t.Run("large definition used once", func(t *testing.T) {
-		// c's definition alone has more nodes than the limit allows, but it
-		// is walked only once, as part of the statement.
-		query := fmt.Sprintf("with c as (select a from t where a in (%s)) select * from c", inList(300000))
-		stmt, err := sqlparser.NewTestParser().Parse(query)
-		require.NoError(t, err)
-		cte := stmt.(*sqlparser.Select).With.CTEs[0]
-		require.Greater(t, (&permissionBuilder{}).size(cte), maxCTEResolutionWork)
-		permissions, undetermined := BuildPermissions(stmt)
+		// c's definition alone would cost more than the limit allows, but it
+		// is walked only once, which is free.
+		permissions, undetermined := build(t, fmt.Sprintf("with c as (select 1 from %s) select * from c", tables(maxCTEResolutionWork+1)))
 		assert.False(t, undetermined)
-		assert.Equal(t, []Permission{{TableName: "t", Role: tableacl.READER}}, permissions)
+		assert.Equal(t, reader("t"), permissions)
 	})
 
-	t.Run("nested definitions walked twice", func(t *testing.T) {
-		// c's definition is a chain of 250 nested WITH clauses. c is used
-		// in two derived tables with a WITH clause of their own each, so
-		// c and every CTE of the chain are walked twice. Walking a
-		// definition doesn't enter the definitions nested in it, so the
-		// second walks together cost about as much as the chain's nodes.
+	t.Run("large expression walked again", func(t *testing.T) {
+		// c is used in 33 places with different CTEs visible, so its
+		// definition is walked 33 times. Its WHERE is large, but names no
+		// table, so walking it again costs nothing.
+		where := repeat(20000, " or ", func(int) string { return "a = 1" })
+		columns := repeat(33, ", ", func(i int) string {
+			return fmt.Sprintf("(with d as (select %d k) select count(*) from c, d where a < k)", i)
+		})
+		permissions, undetermined := build(t, fmt.Sprintf("with c as (select a from t where %s) select %s", where, columns))
+		assert.False(t, undetermined)
+		assert.Equal(t, reader("t"), permissions)
+	})
+
+	t.Run("nested definitions walked again", func(t *testing.T) {
+		// c's definition is a chain of 60 nested WITH clauses, and c is used
+		// in two places with different CTEs visible, so every definition of
+		// the chain is walked twice. Walking one doesn't enter the ones nested
+		// in it, so each is charged once, not once for every level around it.
 		query := "select * from t"
-		for i := 1; i <= 250; i++ {
-			query = fmt.Sprintf("with a%d as (%s) select * from a%d", i, query, i)
+		for i := range 60 {
+			query = fmt.Sprintf("with a%d as (%s) select * from a%d, %s", i, query, i, tables(200))
 		}
 		query = fmt.Sprintf("with c as (%s) select * from (with x as (select 1) select * from c) d1, (with y as (select 1) select * from c) d2", query)
 		permissions, undetermined := build(t, query)
 		assert.False(t, undetermined)
-		assert.Equal(t, []Permission{{TableName: "t", Role: tableacl.READER}}, permissions)
+		assert.Equal(t, reader("t"), permissions)
 	})
 
 	t.Run("same CTEs visible", func(t *testing.T) {
 		// Each a_i uses a_(i-1) twice, so a8 uses a0 256 times, always with
-		// the same CTEs visible. a0's definition is large, so walking it at
-		// every use would take more than the limit allows; it is walked once,
-		// and reads table c through the inner x, as in TestBuildPermissions.
-		var b strings.Builder
-		fmt.Fprintf(&b, "with x as (select 1 a), c as (select * from x), a0 as (select * from (with x as (select * from c) select * from c) d where a in (%s))", inList(2000))
-		for i := 1; i <= 8; i++ {
-			fmt.Fprintf(&b, ", a%d as (select * from a%d join a%d b)", i, i-1, i-1)
-		}
-		b.WriteString(" select * from a8")
-		permissions, undetermined := build(t, b.String())
+		// the same CTEs visible. Walking a0's definition at every use would
+		// take more than the limit allows; it is walked once, and reads table
+		// c through the inner x, as in TestBuildPermissions.
+		chain := repeat(8, ", ", func(i int) string {
+			return fmt.Sprintf("a%d as (select * from a%d join a%d b)", i+1, i, i)
+		})
+		permissions, undetermined := build(t, fmt.Sprintf("with x as (select 1 a), c as (select * from x), a0 as (select * from (with x as (select * from c) select * from c) d, %s), %s select * from a8", tables(5000), chain))
 		assert.False(t, undetermined)
-		assert.Equal(t, []Permission{{TableName: "c", Role: tableacl.READER}}, permissions)
+		assert.Equal(t, reader("t", "c"), permissions)
+	})
+
+	t.Run("many CTEs in one WITH clause", func(t *testing.T) {
+		// A large WITH clause is searched through an index of its names. A
+		// definition still sees only the CTEs before its own: c5 uses c4, and
+		// c7 uses table c8.
+		ctes := repeat(100, ", ", func(i int) string {
+			switch i {
+			case 4:
+				return "c4 as (select 1 from t)"
+			case 5:
+				return "c5 as (select 1 from c4)"
+			case 7:
+				return "c7 as (select 1 from c8)"
+			}
+			return fmt.Sprintf("c%d as (select 1)", i)
+		})
+		permissions, undetermined := build(t, fmt.Sprintf("with %s select 1 from c5, c7, c8, c99, c100", ctes))
+		assert.False(t, undetermined)
+		assert.Equal(t, reader("t", "c8", "c100"), permissions)
 	})
 
 	t.Run("work runs out", func(t *testing.T) {
-		// c is used from 150 derived tables, each with a WITH clause of its
-		// own, so the CTEs visible differ at every use and c's definition is
-		// walked 150 times: more than the limit allows.
-		var b strings.Builder
-		fmt.Fprintf(&b, "with c as (select a from t where a in (%s)) select 1 from ", inList(2000))
-		for i := range 150 {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "(with d%d as (select 1) select * from c) as x%d", i, i)
-		}
-		_, undetermined := build(t, b.String())
+		// c is used in 300 places with different CTEs visible, so its
+		// definition is walked 300 times, which costs more than the limit
+		// allows.
+		uses := repeat(300, ", ", func(i int) string {
+			return fmt.Sprintf("(with d%d as (select 1) select * from c) x%d", i, i)
+		})
+		_, undetermined := build(t, fmt.Sprintf("with c as (select 1 from %s) select 1 from %s", tables(2000), uses))
 		assert.True(t, undetermined)
 	})
 
-	t.Run("deeply nested WITH clauses", func(t *testing.T) {
-		// Each a_i uses a_(i-1) through a WITH clause of its own, so the
-		// WITH clauses visible grow at every step down the chain. The
-		// definitions are small, but keeping track of the visible clauses
-		// at every step is work too, and adds up past the limit.
-		var b strings.Builder
-		b.WriteString("with a0 as (select * from t)")
-		for i := 1; i <= 2000; i++ {
-			fmt.Fprintf(&b, ", a%d as (with b as (select * from a%d) select * from b)", i, i-1)
+	// nest wraps "select 1 from <innermost>" in n derived tables, each with a
+	// WITH clause of its own and from in its FROM.
+	nest := func(n int, innermost, from string) string {
+		query := "select 1 from " + innermost
+		for i := range n {
+			query = fmt.Sprintf("with w%d as (select 1) select 1 from (%s) e%d%s", i, query, i, from)
 		}
-		b.WriteString(" select * from a2000")
-		_, undetermined := build(t, b.String())
-		assert.True(t, undetermined)
-	})
+		return query
+	}
 
 	t.Run("many uses under nested WITH clauses", func(t *testing.T) {
-		// c is used 1000 times under 300 nested WITH clauses, always with
+		// c is used 4000 times under 300 nested WITH clauses, always with
 		// the same CTEs visible, so its definition is walked once. Looking
 		// it up at each use still takes the visible clauses into account,
 		// and adds up past the limit.
-		var b strings.Builder
-		b.WriteString("with c as (select a from t) select * from ")
-		for i := range 300 {
-			fmt.Fprintf(&b, "(with w%d as (select 1) select * from ", i)
-		}
-		b.WriteString("(select 1 from c")
-		for range 999 {
-			b.WriteString(", c")
-		}
-		b.WriteString(") d")
-		for i := range 300 {
-			fmt.Fprintf(&b, ") e%d", i)
-		}
-		_, undetermined := build(t, b.String())
+		uses := repeat(4000, ", ", func(int) string { return "c" })
+		_, undetermined := build(t, fmt.Sprintf("with c as (select a from t) select * from (%s) d", nest(300, uses, "")))
 		assert.True(t, undetermined)
+	})
+
+	t.Run("WITH clauses walked again under nested WITH clauses", func(t *testing.T) {
+		// c is used at each of 300 nested levels, with different CTEs visible
+		// at each, and its definition has 40 WITH clauses. Adding one of them
+		// to the visible ones takes all of those into account every time the
+		// definition is walked, and adds up past the limit.
+		clauses := repeat(40, ", ", func(i int) string {
+			return fmt.Sprintf("(with d%d as (select 1) select 1) x%d", i, i)
+		})
+		_, undetermined := build(t, fmt.Sprintf("with c as (select 1 from %s) select * from (%s) d", clauses, nest(300, "c", ", c")))
+		assert.True(t, undetermined)
+	})
+
+	t.Run("nesting", func(t *testing.T) {
+		// Each a_i uses a_(i-1), so walking the last one's definition walks
+		// all n, each inside the one before. MySQL 8.0 and 8.4 run this
+		// statement with up to 63 CTEs.
+		chain := func(n int) string {
+			ctes := repeat(n-1, ", ", func(i int) string {
+				return fmt.Sprintf("a%d as (select a from a%d)", i+1, i)
+			})
+			return fmt.Sprintf("with a0 as (select a from t), %s select a from a%d", ctes, n-1)
+		}
+		permissions, undetermined := build(t, chain(maxCTENesting))
+		assert.False(t, undetermined)
+		assert.Equal(t, reader("t"), permissions)
+
+		permissions, undetermined = build(t, chain(maxCTENesting+1))
+		assert.True(t, undetermined)
+		assert.Empty(t, permissions)
 	})
 }

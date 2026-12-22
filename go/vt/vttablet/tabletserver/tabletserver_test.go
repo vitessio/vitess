@@ -3459,9 +3459,15 @@ func TestTabletServerQueryThrottlerSkippedStatements(t *testing.T) {
 	require.ErrorContains(t, err, "always throttle SELECT on PRIMARY with priority 20: "+selectTable)
 	_, err = tsv.Execute(ctx, nil, target, "flush logs", nil, 0, 0, options)
 	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a statement other than SELECT must be throttled even if it names no table")
-	// MySQL rejects a RECURSIVE CTE that uses itself without a UNION, so the planner leaves the
-	// tables of this SELECT undetermined, with no permission to name.
-	_, err = tsv.Execute(ctx, nil, target, "with recursive r as (select a from r) select * from r", nil, 0, 0, options)
+	// The CTEs of this SELECT nest deeper than the planner follows them, so it leaves the tables
+	// undetermined, with no permission to name.
+	var nestedCTEs strings.Builder
+	nestedCTEs.WriteString("with a0 as (select 1 from test_table)")
+	for i := range 100 {
+		fmt.Fprintf(&nestedCTEs, ", a%d as (select 1 from a%d)", i+1, i)
+	}
+	nestedCTEs.WriteString(" select 1 from a100")
+	_, err = tsv.Execute(ctx, nil, target, nestedCTEs.String(), nil, 0, 0, options)
 	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a SELECT whose tables are undetermined must be throttled even if it names no table")
 	err = tsv.StreamExecute(ctx, nil, target, selectTable, nil, 0, 0, options, noop)
 	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "an autocommit streamed statement must be throttled")
