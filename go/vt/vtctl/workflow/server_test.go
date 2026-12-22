@@ -3678,6 +3678,15 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		cancel bool
 		// freezeErr, when set, is the error that the freeze query returns.
 		freezeErr string
+		// reverseSwitchCompleted simulates a concurrent reverse switch having
+		// moved the writes back to the source after ts was built.
+		reverseSwitchCompleted bool
+		// anotherSwitchFrozeEverything simulates a concurrent switch having
+		// completed the freeze after ts was built.
+		anotherSwitchFrozeEverything bool
+		// streamIDsChanged simulates a concurrent reverse switch having
+		// replaced the workflow's streams with new IDs after ts was built.
+		streamIDsChanged bool
 		// wantAllFrozen is whether the streams of every target must end up frozen.
 		wantAllFrozen bool
 		wantErr       string
@@ -3697,6 +3706,21 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			freezeErr: "injected freeze failure",
 			wantErr:   "failed to freeze the workflow in the targetks keyspace",
 		},
+		{
+			name:                   "refuses the retry when the writes moved back to the source",
+			reverseSwitchCompleted: true,
+			wantErr:                "no longer the same partially frozen workflow",
+		},
+		{
+			name:                         "does nothing when another switch completed the freeze",
+			anotherSwitchFrozeEverything: true,
+			wantAllFrozen:                true,
+		},
+		{
+			name:             "refuses the retry when stream IDs changed",
+			streamIDsChanged: true,
+			wantErr:          "no longer the same partially frozen workflow",
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3709,6 +3733,9 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			t.Cleanup(env.close)
 			env.tmc.schema = schema
 			env.tmc.freezeTablet(frozenTargetUID)
+			// The writes are switched to the target keyspace, as the failed
+			// switch left them.
+			env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
 
 			// The freeze is repeated on the target that is already frozen.
 			freezeQR := &queryResult{
@@ -3732,12 +3759,28 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			if tc.freezeErr != "" {
 				freezeQR.err = errors.New(tc.freezeErr)
 			}
-			if !tc.cancel {
+			// The freeze only runs when the retry still finds the same partial
+			// freeze under the locks.
+			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged
+			if freezeRuns {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
 			}
 
 			ts, state, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
 			require.NoError(t, err)
+			if tc.reverseSwitchCompleted {
+				// A concurrent reverse switch moved the writes back to the
+				// source after ts was built.
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+			}
+			if tc.anotherSwitchFrozeEverything {
+				// A concurrent switch completed the freeze after ts was built.
+				env.tmc.freezeTablet(frozenTargetUID + tabletUIDStep)
+			}
+			if tc.streamIDsChanged {
+				// Simulate a different migration ID from the reloaded streams.
+				ts.id++
+			}
 
 			_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 				Keyspace: targetKeyspaceName,

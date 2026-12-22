@@ -512,8 +512,7 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 		return 0, nil, werr
 	}
 
-	ts, ws, err := wr.getWorkflowState(ctx, targetKeyspace, workflowName)
-	_ = ws
+	ts, _, err := wr.getWorkflowState(ctx, targetKeyspace, workflowName)
 	if err != nil {
 		return handleError("failed to get the current workflow state", err)
 	}
@@ -557,8 +556,31 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 			defer targetUnlock(&err)
 		}
 
+		// The ts snapshot was taken before the locks. A concurrent switch, such
+		// as a reverse one, can move the writes and recreate the workflow's
+		// streams before this retry acquires the locks. Re-read the state under
+		// the locks and only complete the freeze if it is still the same
+		// partial freeze that the snapshot described.
+		lockedTS, lockedWS, err := wr.getWorkflowState(ctx, ts.targetKeyspace, ts.workflow)
+		if err != nil {
+			return handleError("failed to reload the workflow state under the keyspace locks", err)
+		}
+		if lockedTS.allFrozen {
+			lockedTS.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", lockedTS.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		if !lockedTS.frozen || !lockedWS.WritesSwitched || lockedTS.id != ts.id {
+			return handleError("workflow changed while waiting for the locks", errors.New(
+				"workflow is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams"))
+		}
+		// Freeze through the reloaded targets in case a primary changed while
+		// waiting for the locks.
+		if !dryRun {
+			sw = &switcher{ts: lockedTS, wr: wr}
+		}
+
 		if err := sw.freezeTargetVReplication(ctx); err != nil {
-			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", ts.TargetKeyspaceName()), err)
+			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", lockedTS.TargetKeyspaceName()), err)
 		}
 		return 0, sw.logs(), nil
 	}

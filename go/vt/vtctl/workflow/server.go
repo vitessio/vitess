@@ -3364,14 +3364,39 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			ctx = lockCtx
 			defer targetUnlock(&err)
 		}
+
+		// The ts snapshot was taken before the locks. A concurrent switch, such
+		// as a reverse one, can move the writes and recreate the workflow's
+		// streams before this retry acquires the locks. Re-read the state under
+		// the locks and only complete the freeze if it is still the same
+		// partial freeze that the snapshot described.
+		lockedTS, lockedState, err := s.getWorkflowState(ctx, ts.targetKeyspace, ts.workflow)
+		if err != nil {
+			return handleError("failed to reload the workflow state under the keyspace locks", err)
+		}
+		if lockedTS.allFrozen {
+			lockedTS.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", lockedTS.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		if !lockedTS.frozen || !lockedState.WritesSwitched || lockedTS.id != ts.id {
+			return handleError("workflow changed while waiting for the locks", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"workflow %s.%s is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams",
+				ts.targetKeyspace, ts.workflow))
+		}
+		// Freeze through the reloaded targets in case a primary changed while
+		// waiting for the locks.
+		if !req.DryRun {
+			sw = &switcher{ts: lockedTS, s: s}
+		}
+
 		ctx, postJournalCancel := startPostJournalCtx(ctx)
 		defer postJournalCancel()
 
-		ts.logger.Infof("Marking workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)
+		lockedTS.logger.Infof("Marking workflow frozen %s.%s", lockedTS.targetKeyspace, lockedTS.workflow)
 		if err := sw.freezeTargetVReplication(ctx); err != nil {
-			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", ts.TargetKeyspaceName()), err)
+			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", lockedTS.TargetKeyspaceName()), err)
 		}
-		ts.logger.Infof("Marked workflow frozen %s.%s", ts.targetKeyspace, ts.workflow)
+		lockedTS.logger.Infof("Marked workflow frozen %s.%s", lockedTS.targetKeyspace, lockedTS.workflow)
 		return 0, sw.logs(), nil
 	}
 
