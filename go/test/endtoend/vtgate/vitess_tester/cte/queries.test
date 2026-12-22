@@ -67,6 +67,19 @@ WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
 SELECT *
 FROM emp_cte;
 
+# Recursive CTE joined with a normal table in the WHERE clause
+WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
+                         FROM edges
+                         WHERE src = 1
+                         UNION ALL
+                         SELECT e.src, e.dst, paths.hops + 1
+                         FROM edges e,
+                              paths
+                         WHERE e.src = paths.dst
+                           AND paths.hops < 3)
+SELECT *
+FROM paths;
+
 # Recursive CTE used in a derived table outside the CTE definition
 WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
                            FROM employees
@@ -100,6 +113,57 @@ WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
                            WHERE e.name LIKE 'Engineer%')
 SELECT *
 FROM emp_cte;
+
+# Recursive CTE with filtering on the CTE in the recursive part
+WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
+                         FROM edges
+                         WHERE src = 1
+                         UNION ALL
+                         SELECT e.src, e.dst, paths.hops + 1
+                         FROM edges e
+                                  INNER JOIN paths ON e.src = paths.dst
+                         WHERE paths.hops < 3
+                           AND paths.src <> 3)
+SELECT *
+FROM paths;
+
+# Recursive CTE with a subquery on the CTE in the recursive part
+WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
+                         FROM edges
+                         WHERE src = 1
+                         UNION ALL
+                         SELECT e.src, e.dst, paths.hops + 1
+                         FROM edges e,
+                              paths
+                         WHERE e.src = paths.dst
+                           AND EXISTS (SELECT 1 FROM edges back WHERE back.dst = paths.src AND back.id > paths.hops * 5))
+SELECT *
+FROM paths;
+
+# Recursive CTE joined with an aggregated derived table in the recursive part
+WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
+                         FROM edges
+                         WHERE src = 1
+                         UNION ALL
+                         SELECT fanout.src, fanout.edges, paths.hops + 1
+                         FROM paths,
+                              (SELECT src, count(*) AS edges FROM edges GROUP BY src) AS fanout
+                         WHERE fanout.src = paths.dst
+                           AND paths.hops < 3)
+SELECT *
+FROM paths;
+
+# Recursive CTE with an outer join in the recursive part
+WITH RECURSIVE paths AS (SELECT src, dst, 1 AS hops
+                         FROM edges
+                         WHERE src = 1
+                         UNION ALL
+                         SELECT e.src, e.dst, paths.hops + 1
+                         FROM paths
+                                  LEFT JOIN edges e ON e.src = paths.dst AND e.dst > paths.src
+                         WHERE paths.hops < 3)
+SELECT *
+FROM paths;
 
 # Recursive CTE with limit
 WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
@@ -174,6 +238,19 @@ WITH RECURSIVE reachable AS (SELECT dst, name, code
                              FROM edges e
                                       INNER JOIN reachable ON e.src = reachable.dst)
 SELECT dst, name, code
+FROM reachable;
+
+# Recursive CTE with UNION DISTINCT over a cycle, joined in the WHERE clause
+WITH RECURSIVE reachable AS (SELECT dst
+                             FROM edges
+                             WHERE src = 1
+                             UNION
+                             SELECT e.dst
+                             FROM edges e,
+                                  reachable
+                             WHERE e.src = reachable.dst
+                               AND reachable.dst <> 3)
+SELECT dst
 FROM reachable;
 
 # Recursive CTE with UNION DISTINCT and a LIMIT that the first rows of its seed, which are duplicates, do not fill
@@ -274,6 +351,23 @@ FROM employee_hierarchy h1
          LEFT JOIN
      employee_hierarchy h2 ON h1.manager_id = h2.id
 ORDER BY h1.level, h1.id;
+
+# Two employees on another shard than the other seven
+INSERT INTO employees (id, name, manager_id)
+VALUES (8, 'Intern1', 4),
+       (10, 'Intern2', 6);
+
+# Recursive CTE joined with a normal table by its WHERE clause alone
+WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id
+                           FROM employees
+                           WHERE manager_id IS NULL
+                           UNION ALL
+                           SELECT e.id, e.name, e.manager_id
+                           FROM employees e,
+                                emp_cte cte
+                           WHERE e.manager_id = cte.id)
+SELECT *
+FROM emp_cte;
 
 # Recursive CTE that selects the same column twice in its non-recursive part, joined to itself
 WITH RECURSIVE reports AS (SELECT id AS root, id AS employee

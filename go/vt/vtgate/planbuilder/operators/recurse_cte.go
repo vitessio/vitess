@@ -47,7 +47,7 @@ type RecurseCTE struct {
 	Projections []*plancontext.RecurseExpression
 
 	// Vars is the map of variables that are sent between the two parts of the recursive CTE
-	// It's filled in at offset planning time
+	// It's filled in at offset planning time, and once the queries of the term are built
 	Vars map[string]int
 
 	// MyTableID is the id of the CTE
@@ -267,11 +267,6 @@ func (r *RecurseCTE) checkCols(ctx *plancontext.PlanningContext) []engine.CheckC
 	if !isSelect {
 		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and more than one non-recursive SELECT"))
 	}
-	if term, isSelect := union.Right.(*sqlparser.Select); isSelect && term.Where != nil && ctx.SemTable.DirectDeps(term.Where.Expr).IsOverlapping(r.LeftID) {
-		// Only the predicates of a JOIN ... ON are bound to the rows of the CTE. A term that loses
-		// the others recurses until it is aborted, but would end, with the wrong rows, once duplicates are dropped.
-		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and a WHERE clause that uses the CTE"))
-	}
 
 	collationEnv := ctx.VSchema.Environment().CollationEnv()
 	columns := seed.GetColumns()
@@ -320,6 +315,32 @@ func textCheckType(ctx *plancontext.PlanningContext, expr sqlparser.Expr, typ ev
 		return evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID), ""
 	}
 	return typ, ""
+}
+
+// AddArguments adds the columns of the recursion table that the queries of the term, once they are built, take as arguments
+func (r *RecurseCTE) AddArguments(ctx *plancontext.PlanningContext) error {
+	for expr, name := range ctx.ReservedArguments {
+		if col, isCol := expr.(*sqlparser.ColName); isCol && ctx.SemTable.DirectDeps(col) == r.LeftID {
+			offset := r.columnOffset(col.Name)
+			if offset == -1 {
+				return vterrors.VT13001("couldn't find column")
+			}
+			r.Vars[name] = offset
+		}
+	}
+	return nil
+}
+
+// isRecursionTable returns whether table is the table of a recursive CTE that VTGate runs itself
+func isRecursionTable(table semantics.TableInfo) bool {
+	cte, isCTE := table.(*semantics.CTETable)
+	return isCTE && !cte.Merged
+}
+
+// isRecursionColumn returns whether col is a column of the table of a recursive CTE that VTGate runs itself
+func isRecursionColumn(ctx *plancontext.PlanningContext, col *sqlparser.ColName) bool {
+	table, _ := ctx.SemTable.TableInfoForExpr(col)
+	return isRecursionTable(table)
 }
 
 func (r *RecurseCTE) introducesTableID() semantics.TableSet {

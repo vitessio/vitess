@@ -463,7 +463,6 @@ A recursive CTE written with `UNION` or `UNION DISTINCT` that VTGate can't send 
 - a text column of the non-recursive part is anything but a column of a table, or is in another character set than the connection's;
 - the non-recursive part is itself a `UNION`;
 - the CTE's `UNION` has a `LIMIT` of its own, which VTGate would otherwise drop;
-- the `WHERE` clause of the recursive part uses the CTE, which VTGate only supports in a `JOIN ... ON` so far;
 - the recursive part returns a value of another kind than its column, such as a `DECIMAL` for an integer column or a `DATETIME` for a `DATE` column.
 
 Where these statements ran before, they returned the rows of a `UNION ALL`.

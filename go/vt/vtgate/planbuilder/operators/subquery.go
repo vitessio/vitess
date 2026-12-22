@@ -65,6 +65,10 @@ func (sq *SubQuery) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	}
 	for _, jc := range columns {
 		for _, lhsExpr := range jc.LHSExprs {
+			if col, isCol := lhsExpr.Expr.(*sqlparser.ColName); isCol && isRecursionColumn(ctx, col) {
+				// the recursive part of the CTE takes it as an argument already
+				continue
+			}
 			offset := sq.Outer.AddColumn(ctx, true, false, aeWrap(lhsExpr.Expr))
 			sq.Vars[lhsExpr.Name] = offset
 		}
