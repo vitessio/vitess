@@ -2399,14 +2399,89 @@ var validSQL = []struct {
 	output: "show databases like '%'",
 }, {
 	input:  "show engine INNODB status",
-	output: "show engine innodb status",
+	output: "show engine `INNODB` status",
 }, {
 	input:  "show engine INNODB mutex",
-	output: "show engine innodb mutex",
+	output: "show engine `INNODB` mutex",
 }, {
-	// an engine name is written as an identifier, so it cannot end the statement
-	input:  "show engine `innodb; insert into t values (1); -- ` status",
-	output: "show engine `innodb; insert into t values (1); -- ` status",
+	input:  "show engine innodb LOGS",
+	output: "show engine `innodb` logs",
+}, {
+	input: "show engine all status",
+}, {
+	input:  "show engine ALL mutex",
+	output: "show engine all mutex",
+}, {
+	input: "show engine all logs",
+}, {
+	input:  "show engine memory status",
+	output: "show engine `memory` status",
+}, {
+	input:  "show engine csv status",
+	output: "show engine `csv` status",
+}, {
+	input:  "show engine status status",
+	output: "show engine `status` status",
+}, {
+	input:  "show engine mutex mutex",
+	output: "show engine `mutex` mutex",
+}, {
+	input:  "show engine logs logs",
+	output: "show engine `logs` logs",
+}, {
+	input:  "show engine next status",
+	output: "show engine `next` status",
+}, {
+	// function names, which Vitess reads as keywords
+	input:  "show engine extract status",
+	output: "show engine `extract` status",
+}, {
+	input:  "show engine SubStr status",
+	output: "show engine `SubStr` status",
+}, {
+	input:  "show engine substring mutex",
+	output: "show engine `substring` mutex",
+}, {
+	input:  "show engine now logs",
+	output: "show engine `now` logs",
+}, {
+	// a quoted all is an engine named all, not every engine
+	input: "show engine `all` status",
+}, {
+	input: "show engine 'all' status",
+}, {
+	// a string stays a string
+	input: "show engine 'innodb' status",
+}, {
+	input:  "show engine \"innodb\" status",
+	output: "show engine 'innodb' status",
+}, {
+	// MySQL reports an unknown engine for an empty name
+	input: "show engine '' status",
+}, {
+	input:  "show engine \"\" mutex",
+	output: "show engine '' mutex",
+}, {
+	input:  "show engine 'inno''db' logs",
+	output: "show engine 'inno\\'db' logs",
+}, {
+	input: "show engine 'innodb\\0' status",
+}, {
+	// A string is written back byte for byte, also if it isn't valid UTF-8.
+	input: "show engine 'innodb\xff' status",
+}, {
+	// MySQL reserves except, so it has to stay quoted
+	input: "show engine `except` status",
+}, {
+	input: "show engine `innodb ` status",
+}, {
+	input: "show engine 'a`b' status",
+}, {
+	input:  "show /*!40100 ENGINE*/ INNODB STATUS",
+	output: "show engine `INNODB` status",
+}, {
+	// a back-quoted engine name stays quoted, so it cannot end the statement
+	input: "show engine `innodb; insert into t values (1); -- ` status",
 }, {
 	input: "show engines",
 }, {
@@ -4304,12 +4379,59 @@ func TestParallelValid(t *testing.T) {
 	wg.Wait()
 }
 
+// TestShowEngineKeywordNames checks that SHOW ENGINE takes every Vitess keyword
+// that MySQL doesn't reserve as an engine name. A keyword that fails here
+// belongs in non_reserved_keyword or, if it can't go there, in
+// show_engine_keyword_name.
+func TestShowEngineKeywordNames(t *testing.T) {
+	mysqlReserved := readMySQLKeywords(t)
+	parser := NewTestParser()
+	for _, kw := range keywords {
+		// The character set introducers, such as _utf8mb4, are not in MySQL's
+		// list, but MySQL doesn't take them as a name either.
+		if mysqlReserved[strings.ToUpper(kw.name)] || strings.HasPrefix(kw.name, "_") {
+			continue
+		}
+		stmt, err := parser.Parse("show engine " + kw.name + " status")
+		if assert.NoErrorf(t, err, "%s is not accepted as an engine name", kw.name) {
+			assert.Equal(t, "show engine `"+kw.name+"` status", String(stmt))
+		}
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	invalidSQL := []struct {
 		input string
 		err   string
 	}{
 		{
+			input: "show engine innodb",
+			err:   "syntax error at position 19",
+		}, {
+			input: "show engine all",
+			err:   "syntax error at position 16",
+		}, {
+			input: "show engine innodb mutexes",
+			err:   "syntax error at position 27 near 'mutexes'",
+		}, {
+			input: "show engine select status",
+			err:   "syntax error at position 19 near 'select'",
+		}, {
+			input: "show engine innodb status like 'x'",
+			err:   "syntax error at position 31 near 'like'",
+		}, {
+			input: "show engine innodb mutex status",
+			err:   "syntax error at position 32 near 'status'",
+		}, {
+			input: "show engine innodb.x status",
+			err:   "syntax error at position 20",
+		}, {
+			input: "show engine N'innodb' status",
+			err:   "syntax error at position 22 near 'innodb'",
+		}, {
+			input: "show engine 'inno' 'db' status",
+			err:   "syntax error at position 24 near 'db'",
+		}, {
 			input: "select a, b from (select * from tbl) sort by a",
 			err:   "syntax error",
 		}, {

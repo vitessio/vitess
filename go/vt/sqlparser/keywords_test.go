@@ -27,12 +27,15 @@ var vitessReserved = map[string]bool{
 	"SQL_NO_CACHE": true,
 }
 
-func TestCompatibility(t *testing.T) {
+// readMySQLKeywords returns the words in testdata/mysql_keywords.txt, in
+// uppercase, and whether MySQL reserves them.
+func readMySQLKeywords(t *testing.T) map[string]bool {
+	t.Helper()
 	file, err := os.Open(path.Join("testdata", "mysql_keywords.txt"))
 	require.NoError(t, err)
 	defer file.Close()
 
-	parser := NewTestParser()
+	words := make(map[string]bool)
 	scanner := bufio.NewScanner(file)
 	skipStep := 4
 	for scanner.Scan() {
@@ -42,7 +45,17 @@ func TestCompatibility(t *testing.T) {
 		}
 
 		afterSplit := strings.SplitN(scanner.Text(), "\t", 2)
-		word, reserved := afterSplit[0], afterSplit[1] == "1"
+		require.Lenf(t, afterSplit, 2, "unexpected line %q", scanner.Text())
+		words[afterSplit[0]] = afterSplit[1] == "1"
+	}
+	require.NoError(t, scanner.Err())
+	require.NotEmpty(t, words)
+	return words
+}
+
+func TestCompatibility(t *testing.T) {
+	parser := NewTestParser()
+	for word, reserved := range readMySQLKeywords(t) {
 		if reserved || vitessReserved[word] {
 			word = "`" + word + "`"
 		}
