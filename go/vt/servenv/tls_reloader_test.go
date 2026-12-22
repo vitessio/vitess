@@ -297,6 +297,74 @@ func TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails(t *testing.T) {
 		"the failed reload must be counted once, whatever the CRL reload does")
 }
 
+// TestTLSReloaderKeepsRevocationsAlreadyInForceWhenTheCRLFileIsAnotherCAs checks
+// that the CRL a failed reload falls back to keeps the revocations already in
+// force. Halfway through a rotation to another CA the CRL file holds that CA's
+// CRL, which says nothing about the CA the server still trusts, and on its own it
+// revokes nobody: applying it in place of the CRL in force admitted a client the
+// server refuses a moment before, and kept it admitted until a reload succeeded,
+// which is the opposite of what the fallback is for.
+func TestTLSReloaderKeepsRevocationsAlreadyInForceWhenTheCRLFileIsAnotherCAs(t *testing.T) {
+	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, oldCerts)
+
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	client := func(certs tlstest.ClientServerKeyPairs, cert, key string) *tls.Config {
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		return config
+	}
+	revoked := func() tlsHandshakeResult {
+		return tryTLSHandshake(t, sink.current(), client(oldCerts, oldCerts.RevokedClientCert, oldCerts.RevokedClientKey))
+	}
+	res := revoked()
+	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the CRL in force must revoke this client for this test to be meaningful")
+	res = tryTLSHandshake(t, sink.current(), client(oldCerts, oldCerts.ClientCert, oldCerts.ClientKey))
+	require.NoError(t, res.serverErr, "the server must trust this client's CA for this test to be meaningful")
+
+	// The files rotate to another CA's set, with the key not written yet, as a
+	// rotation that copied the CRL before it finished the key leaves them. No
+	// reload of every file makes a config out of that, and the CRL file now holds
+	// the new CA's CRL, which revokes nobody of the CA in force.
+	installTLSFiles(t, files, newCerts)
+	require.NoError(t, os.WriteFile(files.Key, nil, 0o600))
+
+	errorsBefore := tlsReloadErrors.Counts()[t.Name()]
+	require.Error(t, reloader.Reload(false), "a key file that is empty makes no config")
+	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
+
+	res = revoked()
+	require.ErrorContains(t, res.serverErr, "Certificate revoked",
+		"the CRL of a CA that is not in use yet revokes nobody of the CA in force, so it must not drop the revocations already in force")
+	res = tryTLSHandshake(t, sink.current(), client(oldCerts, oldCerts.ClientCert, oldCerts.ClientKey))
+	require.NoError(t, res.serverErr, "a client of the CA in force that no CRL revokes must still be accepted")
+	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf(), "the server must keep serving the certificate it had")
+
+	// A CRL file that holds nothing is reported rather than obeyed: an empty
+	// file, as a rotation that truncated it leaves one, must not stand between a
+	// server and the revocations it already enforces.
+	require.NoError(t, os.WriteFile(files.CRL, nil, 0o600))
+	require.Error(t, reloader.Reload(false), "a CRL file that holds no CRL is a file that cannot be used")
+	res = revoked()
+	require.ErrorContains(t, res.serverErr, "Certificate revoked",
+		"a CRL file that holds nothing is reported, and leaves the revocations already in force alone")
+
+	// The rotation finishes, and the config built from the new files checks
+	// clients against the new CA and its CRL alone: what the old CA revoked is
+	// nothing to the new one, and no revocation of a CA no longer trusted is kept
+	// to refuse a client of the new one.
+	installTLSFiles(t, files, newCerts)
+	require.NoError(t, reloader.Reload(false))
+	res = tryTLSHandshake(t, sink.current(), client(newCerts, newCerts.RevokedClientCert, newCerts.RevokedClientKey))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked", "the reloaded config must check clients against the CRL of its own CA")
+	res = tryTLSHandshake(t, sink.current(), client(newCerts, newCerts.ClientCert, newCerts.ClientKey))
+	require.NoError(t, res.serverErr)
+}
+
 // TestTLSReloaderReloadCRLRefusesACRLTheCADoesNotValidate checks that
 // ReloadCRL validates the CRL under the CA the config was built from,
 // rather than under no CA or the CA file on disk, and keeps the previous

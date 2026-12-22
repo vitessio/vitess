@@ -388,7 +388,7 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 			// there would be nothing to check the CRL against.
 			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "a CRL is configured without a CA: no client certificate is requested without one, so the CRL could not apply")
 		}
-		crls, err := parseCRLSet(files.CRL.Path, files.CRL.Contents)
+		crls, err := ParseCRLs(files.CRL)
 		if err != nil {
 			return nil, err
 		}
@@ -402,16 +402,69 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 	return config, nil
 }
 
-// ServerConfigWithCRL returns a copy of config, which ServerConfig built
-// from the CA file ca, that checks client certificates against the CRLs in
-// crl, what that file holds now, under the certificates of ca. The
-// certificate, key and CA of config stay as they are: a server reloads its
-// CRL alone with it.
-func ServerConfigWithCRL(config *tls.Config, ca, crl TLSFileContents) (*tls.Config, error) {
-	crls, err := parseCRLSet(crl.Path, crl.Contents)
-	if err != nil {
-		return nil, err
+// ParseCRLs returns the CRLs that the contents of the CRL file crl hold, the
+// CRLs a server's config checks client certificates against. A server keeps
+// the CRLs of the config it has in use, and gives them to ServerConfigWithCRL
+// with the CRLs of the CRL file, so that applying the file to a config it keeps
+// keeps the revocations already in force. A CRL file that holds nothing
+// parsable, an empty one above all, is an error here: a server that keeps its
+// config has to be told its CRL file cannot be used, rather than have that file
+// quietly left out of what it checks against.
+func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
+	if !crl.used() {
+		return nil, nil
 	}
+	return parseCRLSet(crl.Path, crl.Contents)
+}
+
+// MergeCRLs returns the CRLs of kept and of fresh, each of them once. A server
+// that keeps a config applies its CRL file with the CRLs that config already
+// checks, see ServerConfigWithCRL, and keeps the two together for the next time
+// it does.
+//
+// Nothing is dropped here as superseded by another CRL of the same issuer:
+// newestCompleteCRLs makes that decision among the CRLs one issuer certificate
+// validated, and which certificate validates a CRL is known only to a checker
+// built for it, so two generations of one issuer, or the CRLs of two CAs that
+// share a name as a re-keyed CA and its predecessor do, are all kept here. A
+// checker built from them keeps the newest of each issuer and scope, so what is
+// kept costs memory and enforces nothing beyond what the newest of its issuer
+// enforces. A CRL read again unchanged, as a reload on a timer reads the same
+// file again and again, is not kept twice.
+func MergeCRLs(kept, fresh []*x509.RevocationList) []*x509.RevocationList {
+	merged := make([]*x509.RevocationList, 0, len(kept)+len(fresh))
+	seen := make(map[string]struct{}, len(kept)+len(fresh))
+	for _, crls := range [][]*x509.RevocationList{kept, fresh} {
+		for _, crl := range crls {
+			if crl == nil {
+				continue
+			}
+			// Raw is the CRL's own DER encoding, so it tells one CRL read twice
+			// from two CRLs that happen to agree on a number.
+			if _, done := seen[string(crl.Raw)]; done {
+				continue
+			}
+			seen[string(crl.Raw)] = struct{}{}
+			merged = append(merged, crl)
+		}
+	}
+	return merged
+}
+
+// ServerConfigWithCRL returns a copy of config, which ServerConfig built
+// from the CA file ca, that checks client certificates against crls, under
+// the certificates of ca. The certificate, key and CA of config stay as they
+// are: a server reloads its CRL alone with it.
+//
+// crls are what a caller read with ParseCRLs, usually the CRL file's CRLs
+// together with the CRLs config already checks, which MergeCRLs joins. They
+// belong together because the CRL file can hold another CA's CRL while a
+// rotation is going on, which says nothing about the CA this config still
+// trusts: a config that is kept has to keep the revocations it puts in force,
+// or a client the server refuses today is admitted by the CRL of a CA that is
+// not in use yet. Of two CRLs of one issuer the newest is the one that
+// applies, so a CRL that supersedes one in force takes effect all the same.
+func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls []*x509.RevocationList) (*tls.Config, error) {
 	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(ca.Contents))
 	if err != nil {
 		return nil, err
