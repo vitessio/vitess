@@ -19,7 +19,6 @@ package servenv
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"os"
 	"os/signal"
 	"path"
@@ -59,7 +58,7 @@ func TestRunClientTLSReload(t *testing.T) {
 				}
 			}
 			clientCert := func() []byte {
-				config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, "", "", tls.VersionTLS12)
+				config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, "", "")
 				require.NoError(t, err)
 				return config.Certificates[0].Certificate[0]
 			}
@@ -114,7 +113,7 @@ func (f clientFiles) install(certs tlstest.ClientServerKeyPairs) {
 // clientCert returns the certificate that a config the client builds
 // now presents.
 func (f clientFiles) clientCert() []byte {
-	config, err := vttls.ClientConfig(vttls.VerifyIdentity, f.cert, f.key, f.ca, "", "", tls.VersionTLS12)
+	config, err := vttls.ClientConfig(vttls.VerifyIdentity, f.cert, f.key, f.ca, "", "")
 	require.NoError(f.t, err)
 	return config.Certificates[0].Certificate[0]
 }

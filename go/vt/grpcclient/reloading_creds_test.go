@@ -65,7 +65,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	// serve serves gRPC health checks on addr with the server
 	// certificate of root, to clients with a certificate root issued.
 	serve := func(root, addr string) *grpc.Server {
-		config, err := vttls.ServerConfig(path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "", tls.VersionTLS12)
+		config, err := vttls.ServerConfig(path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "")
 		require.NoError(t, err)
 		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
 		healthpb.RegisterHealthServer(server, health.NewServer())
@@ -149,7 +149,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	require.NoError(t, os.WriteFile(crl, nil, 0o600))
 	_, err = vttls.ReloadCachedFiles()
 	require.ErrorContains(t, err, crl)
-	_, err = vttls.ClientConfig(vttls.VerifyIdentity, path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com", tls.VersionTLS12)
+	_, err = vttls.ClientConfig(vttls.VerifyIdentity, path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
 	require.Error(t, err, "a client must not be built from a CRL file that cannot be used")
 	newServer.Stop()
 	serve(newRoot, addr)
@@ -181,7 +181,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(ca, b, 0o600))
 		if certs == oldCerts {
-			_, err = vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "", tls.VersionTLS12)
+			_, err = vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "")
 			require.NoError(t, err)
 		}
 	}
@@ -219,7 +219,7 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 		rotations++
 	}
 	rotate()
-	_, err := vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "", tls.VersionTLS12)
+	_, err := vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "")
 	require.NoError(t, err)
 	reload := func() {
 		rotate()

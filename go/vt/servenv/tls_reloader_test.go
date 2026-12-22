@@ -222,7 +222,7 @@ func TestTLSReloaderReloadsTheCRLAloneOnSignal(t *testing.T) {
 	reloader.Start(t.Context(), signals, false, 0)
 	t.Cleanup(reloader.Stop)
 	client := func(cert, key string) *tls.Config {
-		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
 		require.NoError(t, err)
 		return config
 	}
@@ -260,7 +260,7 @@ func TestTLSReloaderReloadCRLRefusesACRLTheCADoesNotValidate(t *testing.T) {
 	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
 	require.NoError(t, err)
 	client := func(cert, key string) *tls.Config {
-		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
 		require.NoError(t, err)
 		return config
 	}
@@ -304,7 +304,7 @@ func TestTLSReloaderReloadsAfterACRLOnlyReload(t *testing.T) {
 	var sink configSink
 	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
 	require.NoError(t, err)
-	revokedClient, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.RevokedClientCert, certs.RevokedClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+	revokedClient, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.RevokedClientCert, certs.RevokedClientKey, certs.ServerCA, "", certs.ServerName)
 	require.NoError(t, err)
 
 	copyFile(t, files.CRL, certs.ClientCRL)
@@ -342,7 +342,7 @@ func TestTLSReloaderReloadsTheCRLOfAReloadedConfig(t *testing.T) {
 	require.NoError(t, reloader.Reload(false))
 	require.Equal(t, 2, sink.count())
 	client := func(cert, key string) *tls.Config {
-		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, newCerts.ServerCA, "", newCerts.ServerName, tls.VersionTLS12)
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, newCerts.ServerCA, "", newCerts.ServerName)
 		require.NoError(t, err)
 		return config
 	}
@@ -448,7 +448,7 @@ func TestTLSReloaderDigestsConsistentlyDespiteRaceOnCAChange(t *testing.T) {
 	// previous CA, would have later reloads keep them for good.
 	require.Equal(t, 2, sink.count(), "the reload must hand over a config")
 	assert.Equal(t, caPEM, reloader.caPEM, "the CA kept for the CRL reloads must be the one that was loaded")
-	client, err := vttls.ClientConfig(vttls.VerifyIdentity, otherCerts.ClientCert, otherCerts.ClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+	client, err := vttls.ClientConfig(vttls.VerifyIdentity, otherCerts.ClientCert, otherCerts.ClientKey, certs.ServerCA, "", certs.ServerName)
 	require.NoError(t, err)
 	res := tryTLSHandshake(t, sink.current(), client)
 	require.NoError(t, res.serverErr, "the config handed over must trust the CA that was loaded")
@@ -474,7 +474,7 @@ func TestTLSReloaderServesTheChainOfTheServerCAFile(t *testing.T) {
 	// root CA under root alone.
 	requireChain := func(root string, certs tlstest.ClientServerKeyPairs) {
 		t.Helper()
-		client, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, path.Join(root, "ca-cert.pem"), "", certs.ServerName, tls.VersionTLS12)
+		client, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, path.Join(root, "ca-cert.pem"), "", certs.ServerName)
 		require.NoError(t, err)
 		res := tryTLSHandshake(t, sink.current(), client)
 		require.NoError(t, res.clientErr, "the server must present the chain from its certificate to the root")
@@ -552,8 +552,12 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 				}
 			}
 			newClient := func(t *testing.T, cert, key string) *tls.Config {
-				config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+				config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
 				require.NoError(t, err)
+				// The TLS 1.2 subtest pins the server to that version, so
+				// the client must lower its own floor to reach it, as the
+				// deprecated TLSv1.2 settings do.
+				config.MinVersion = tls.VersionTLS12
 				config.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 				return config
 			}

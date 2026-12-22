@@ -24,7 +24,6 @@ package reload
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -160,19 +159,11 @@ func certificateOf(t *testing.T, file string) []byte {
 // grpcServedCert makes a gRPC call to vtgate as a client of certs and
 // returns the certificate vtgate presented. It does not fail t, so
 // that it can run in assert.Eventually.
-//
-// The client speaks TLS 1.2 at most, so that vtgate refuses its
-// certificate with an alert that the client reads during its own
-// handshake. Over TLS 1.3, the client finishes its handshake before
-// vtgate checks its certificate, and the refusal can surface as a
-// write to a connection that vtgate closed.
 func grpcServedCert(t *testing.T, certs tlstest.ClientServerKeyPairs) ([]byte, error) {
-	config, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+	config, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName)
 	if err != nil {
 		return nil, err
 	}
-	config = config.Clone()
-	config.MaxVersion = tls.VersionTLS12
 	conn, err := grpc.NewClient(net.JoinHostPort(vtgateAddress, strconv.Itoa(clusterInstance.VtgateGrpcPort)), grpc.WithTransportCredentials(credentials.NewTLS(config)))
 	if err != nil {
 		return nil, err
@@ -219,6 +210,28 @@ func requireMySQLRefused(t *testing.T, err error) {
 		}
 	}
 	require.Failf(t, "vtgate's MySQL server must refuse the client's certificate", "the connection failed otherwise: %v", err)
+}
+
+// requireGRPCRefused fails t unless err shows that vtgate's gRPC server
+// refused the client's certificate. Over TLS 1.3 the client finishes its
+// handshake before vtgate checks the certificate it presents, so the
+// refusal reaches the client either as the TLS alert, or, once gRPC has
+// written the request and read the answer, as the connection that vtgate
+// closed. A vtgate that cannot be reached fails it, with "connection
+// refused".
+func requireGRPCRefused(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	for _, refusal := range []string{
+		"remote error: tls:", "authentication handshake failed",
+		"error reading server preface", "error reading from server",
+		"broken pipe", "connection reset by peer", "EOF",
+	} {
+		if strings.Contains(err.Error(), refusal) {
+			return
+		}
+	}
+	require.Failf(t, "vtgate's gRPC server must refuse the client's certificate", "the connection failed otherwise: %v", err)
 }
 
 // servesCerts returns whether vtgate serves the certificate of certs
@@ -332,7 +345,7 @@ func TestTLSReload(t *testing.T) {
 		staleClient := newCerts
 		staleClient.ClientCert, staleClient.ClientKey = oldCerts.ClientCert, oldCerts.ClientKey
 		_, err = grpcServedCert(t, staleClient)
-		require.ErrorContains(t, err, "remote error: tls:")
+		requireGRPCRefused(t, err)
 		staleConn, err := connectMySQL(t, staleClient)
 		if err == nil {
 			staleConn.Close()
@@ -383,7 +396,7 @@ func TestTLSReload(t *testing.T) {
 			}
 			return grpcErr != nil && mysqlErr != nil
 		}, reloadTimeout, 100*time.Millisecond, "vtgate must refuse a client that the reloaded CRL revokes")
-		require.ErrorContains(t, grpcErr, "remote error: tls:")
+		requireGRPCRefused(t, grpcErr)
 		requireMySQLRefused(t, mysqlErr)
 	})
 }

@@ -19,7 +19,6 @@ package servenv
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -359,7 +358,7 @@ func TestGRPCServerCredsReload(t *testing.T) {
 	// certificate the server presented.
 	servedCert := func(certs tlstest.ClientServerKeyPairs) []byte {
 		t.Helper()
-		config, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName, tls.VersionTLS12)
+		config, err := vttls.ClientConfig(vttls.VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName)
 		require.NoError(t, err)
 		conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(config)))
 		require.NoError(t, err)

@@ -965,6 +965,29 @@ func TestBackup(t *testing.T) {
 
 func TestBackupShard(t *testing.T) {
 	ctx := t.Context()
+	replicaPickedTMC := &testutil.TabletManagerClient{
+		Backups: map[string]struct {
+			Events        []*logutilpb.Event
+			EventInterval time.Duration
+			EventJitter   time.Duration
+			ErrorAfter    time.Duration
+		}{
+			"zone1-0000000101": {Events: []*logutilpb.Event{{}}},
+			"zone1-0000000200": {Events: []*logutilpb.Event{{}}},
+		},
+		PrimaryPositionResults: map[string]struct {
+			Position string
+			Error    error
+		}{
+			"zone1-0000000200": {Position: "some-position"},
+		},
+		ReplicationStatusResults: map[string]struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{
+			"zone1-0000000101": {Position: &replicationdatapb.Status{ReplicationLagSeconds: 5}},
+		},
+	}
 	includeBinlogsTMC := &testutil.TabletManagerClient{
 		Backups: map[string]struct {
 			Events        []*logutilpb.Event
@@ -1118,29 +1141,7 @@ func TestBackupShard(t *testing.T) {
 		{
 			name: "tablet types with allow primary, a listed type matches",
 			ts:   memorytopo.NewServer(ctx, "zone1"),
-			tmc: &testutil.TabletManagerClient{
-				Backups: map[string]struct {
-					Events        []*logutilpb.Event
-					EventInterval time.Duration
-					EventJitter   time.Duration
-					ErrorAfter    time.Duration
-				}{
-					"zone1-0000000101": {Events: []*logutilpb.Event{{}}},
-					"zone1-0000000200": {Events: []*logutilpb.Event{{}}},
-				},
-				PrimaryPositionResults: map[string]struct {
-					Position string
-					Error    error
-				}{
-					"zone1-0000000200": {Position: "some-position"},
-				},
-				ReplicationStatusResults: map[string]struct {
-					Position *replicationdatapb.Status
-					Error    error
-				}{
-					"zone1-0000000101": {Position: &replicationdatapb.Status{ReplicationLagSeconds: 5}},
-				},
-			},
+			tmc:  replicaPickedTMC,
 			tablets: []*topodatapb.Tablet{
 				{
 					Alias:    &topodatapb.TabletAlias{Cell: "zone1", Uid: 101},
@@ -1167,6 +1168,7 @@ func TestBackupShard(t *testing.T) {
 				for _, resp := range responses {
 					assert.Equal(t, 101, int(resp.TabletAlias.Uid), "expected the replica, not the primary")
 				}
+				assert.False(t, replicaPickedTMC.BackupRequests["zone1-0000000101"].GetAllowPrimary())
 			},
 		},
 		{

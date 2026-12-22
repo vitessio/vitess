@@ -227,17 +227,19 @@ func isGRPCEnabled() bool {
 
 // newGRPCServerCreds returns the transport credentials of a gRPC server
 // serving TLS from files, and the reloader that keeps them current.
-// credentials.NewTLS copies the config it is given, so a reloaded
-// config reaches handshakes through GetConfigForClient instead, to
-// which gRPC applies its own defaults, such as ALPN.
+// gRPC has no setting for the minimal TLS version, so the reloader keeps
+// the TLS 1.3 that vttls.ServerConfig requires. credentials.NewTLS copies
+// the config it is given, so a reloaded config reaches handshakes through
+// GetConfigForClient instead, to which gRPC applies its own defaults, such
+// as ALPN.
 func newGRPCServerCreds(files TLSServerFiles, optionalTLS bool) (credentials.TransportCredentials, *TLSReloader, error) {
 	var current atomic.Pointer[tls.Config]
-	reloader, err := NewTLSReloader("grpc", files, tls.VersionTLS12, current.Store)
+	reloader, err := NewTLSReloader("grpc", files, tls.VersionTLS13, current.Store)
 	if err != nil {
 		return nil, nil, err
 	}
 	creds := credentials.NewTLS(&tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			return current.Load(), nil
 		},

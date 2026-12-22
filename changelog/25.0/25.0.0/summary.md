@@ -8,6 +8,7 @@
     - **[Security](#security)**
         - [Legacy vtctld HTTP API removed](#vtctld-http-api-removed)
         - [VTAdmin VExplain modes that can run the statement require the `execute` action](#vtadmin-vexplain-execute-action)
+        - [TLS 1.3 required](#tls13-required)
     - **[New Support](#new-support)**
         - [VTOrc failover of an unreachable primary `vttablet` via replica quorum](#vtorc-quorum-unreachable-primary)
         - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
@@ -31,6 +32,7 @@
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
         - [`//` comments](#deprecated-double-slash-comments)
+        - [`TLSv1.2` as a minimal TLS version](#deprecated-tls12-min-version)
 - **[Minor Changes](#minor-changes)**
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
@@ -63,6 +65,7 @@
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
+        - [Consistent hash ring to partition shard monitoring across instances](#vtorc-consistent-hash-ring)
         - [Routine VTOrc `Discovered` poll logs moved to `DEBUG`](#vtorc-routine-discovered-debug)
         - [VTOrc keeps SQLite temporary storage in memory](#vtorc-sqlite-temp-store-memory)
     - **[VTTablet](#minor-changes-vttablet)**
@@ -79,10 +82,12 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Throttler rules can target VTGate VStreams separately from VReplication workflows](#vttablet-throttler-vtgate-vstream-app)
         - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
+        - [Warning for MySQL servers with `lower_case_table_names` other than 0](#vttablet-lower-case-table-names-warning)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -127,6 +132,43 @@ VTAdmin's VExplain API was authorized with the `get` action, but `VEXPLAIN QUERI
 **Migration**: grant the `execute` action on `VExplain` to the actors that should run `VEXPLAIN QUERIES`, `ALL`, `TRACE` or `MYSQLPLAN`. Rules that grant all actions (`*`) and `--no-rbac` already include it.
 
 **Impact**: an actor with only `get` on `VExplain` gets an `unauthorized` error from `VEXPLAIN QUERIES`, `ALL`, `TRACE` and `MYSQLPLAN`.
+
+#### <a id="tls13-required"/>TLS 1.3 required</a>
+
+Every TLS connection that Vitess configures now requires TLS 1.3 by default, and gRPC between Vitess components requires it without exception. In December 2026, after AI labs disclosed new cryptographic discoveries made with AI, the NSA [advised](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) owners, operators and vendors of U.S. national security systems to adopt post-quantum cryptography immediately and to move TLS services to TLS 1.3. Go, which Vitess is built with, offers hybrid post-quantum key exchange (`X25519MLKEM768`) by default, but only in TLS 1.3. The hybrid combines classical X25519 with ML-KEM, so its session keys stay secret unless both are broken. TLS 1.2 has only classical key exchange, so it can't follow that advice. This covers:
+
+- gRPC between Vitess components, and gRPC clients such as `vtctldclient`
+- VTGate's MySQL protocol listener
+- connections to MySQL
+- the LDAP authentication server
+- the etcd and ZooKeeper topo clients
+- the S3 backup storage client
+- VTAdmin's experimental passthrough to tablets' `/debug/vars`, whose `--http-tablet-url-tmpl` uses `https` by default
+- MySQL replication over TLS, which Vitess now configures with `SOURCE_TLS_VERSION = 'TLSv1.3'` (`MASTER_TLS_VERSION` before MySQL 8.0.26)
+- mysqld: the bundled my.cnf files for MySQL 8.0.26 and later set `tls_version = TLSv1.3`, which covers every TLS connection to mysqld over TCP, replicas' included. An existing tablet's mysqld gets it when the v25 `mysqlctld` starts, since `mysqlctld` regenerates my.cnf from its bundled template before it starts mysqld, unless `--mysqlctl-mycnf-template` or a `make_mycnf` hook supplies the template. `mysqlctl reinit_config` also regenerates my.cnf, with a new `server_id`, and the change takes effect when mysqld next restarts
+
+`--mysql-server-tls-min-version`, `--db-tls-min-version`, `tlsMinVersion` in VTTablet's config file (including each external connection's) and the LDAP configuration's `LdapTLSMinVersion` now default to `TLSv1.3`. `TLSv1.0` and `TLSv1.1` are errors: VTGate fails to start when its MySQL listener uses TLS or its LDAP configuration names one, and VTTablet, VTCombo, VTBackup, `mysqlctl` and `mysqlctld` fail to start when `--db-tls-min-version` names one and their MySQL connection settings enable TLS, or, for VTTablet, when `tlsMinVersion` names one for a connection that uses TLS. A clone over TLS (`--db-clone-use-ssl`, on by default) fails when the setting names one, checked before the clone touches the recipient's mysqld, since the donor connection can use TLS when no other connection does.
+
+**Deprecated TLS 1.2 opt-out**: for peers that can't use TLS 1.3 yet, those four settings still accept `TLSv1.2` in v25. It is [deprecated](#deprecated-tls12-min-version), and v26 removes it. It lowers the floor only for the connections that its setting covers: VTGate's MySQL listener, Vitess's MySQL connections, external connections included (for example a VReplication import from a MySQL 5.7 server built with OpenSSL, which Vitess still supports), and VTGate's connections to the LDAP server (for example Active Directory on Windows Server 2019, whose TLS stack lacks TLS 1.3). A peer that supports TLS 1.3 still negotiates TLS 1.3, and the post-quantum key exchange when it supports ML-KEM; only a peer without TLS 1.3 falls back to TLS 1.2 and its classical key exchange. Each process logs a deprecation warning at startup when a setting it uses with TLS asks for `TLSv1.2`, VTGate logs one when it loads the LDAP configuration, and VTTablet and VTBackup log one when they clone over TLS. When the repl user's connection uses TLS, each process that checks `--db-tls-min-version` at startup also warns that the setting doesn't apply to replication. The opt-out doesn't apply to gRPC, the topo clients, the S3 client, VTAdmin's passthrough or MySQL replication, whose `SOURCE_TLS_VERSION` stays `'TLSv1.3'`, and doesn't change the bundled my.cnf files' `tls_version`: operators control both ends of those connections.
+
+Not covered: the GCS, Azure Blob, Ceph and Consul clients, the Vault clients behind `--db-credentials-vault-*` and `--mysql-auth-vault-*`, the OpenTelemetry trace exporter and the OpenTSDB stats client keep their libraries' TLS settings, which allow TLS 1.2; MariaDB replication has no per-channel TLS version option; `CLONE INSTANCE ... REQUIRE SSL` uses whatever the donor's `tls_version` allows; and the bundled my.cnf files for MySQL 5.7, MySQL 8.0 before 8.0.26 and MariaDB leave `tls_version` unset, because those versions may lack TLS 1.3. A TLS 1.3 connection to a peer without ML-KEM, such as a mysqld linked against OpenSSL older than 3.5, uses classical key exchange.
+
+**Migration**: remove `TLSv1.0` and `TLSv1.1` from those settings, and check that every TLS peer supports TLS 1.3 and has it enabled. Where a MySQL or LDAP peer can't use TLS 1.3 yet, set the setting that covers its connections to `TLSv1.2` until the peer moves to TLS 1.3, which has to happen before upgrading to v26:
+
+- MySQL clients of VTGate. Before upgrading, watch the `MysqlServerConnCountByTLSVer` gauge (`vtgate_mysql_server_conn_count_by_tls_ver` in Prometheus), which v24 also exports, on every VTGate and over a period that covers periodic jobs. It counts open MySQL connections by TLS version, and VTGate supports TLS 1.3, so clients whose connections appear under `TLS10`, `TLS11` or `TLS12` don't use TLS 1.3. Those under `TLS10` or `TLS11` will fail to connect; those under `TLS12` need `--mysql-server-tls-min-version=TLSv1.2` until they move to TLS 1.3.
+- MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS. MySQL 5.7, MySQL 8.0 before 8.0.16 and any MySQL built against OpenSSL older than 1.1.1 lack TLS 1.3: Vitess connects to them over TLS only with `--db-tls-min-version=TLSv1.2`, or an external connection's `tlsMinVersion: TLSv1.2`, and replication over TLS fails when the source or the replica runs one of them, since the opt-out doesn't cover replication. VTTablet sets `SOURCE_TLS_VERSION` whenever it configures replication: at a reparent or a VTOrc repair, after a restore or clone, and each time a replica's VTTablet starts (unless `--disable-active-reparents` is set), even when the source hasn't changed (with `--restore-from-backup` or `--restore-with-clone`, a tablet that starts with its data and replication already configured leaves replication as it is). VTTablet starts normally; the replica's IO thread reports the handshake error. So where replication uses TLS and such a mysqld is involved, replicas can stop replicating as their VTTablets are upgraded, and with semi-sync, the primary's writes block once too few replicas are left to acknowledge them, since the bundled my.cnf files keep the primary waiting for acknowledgements with practically no timeout. Move those servers to TLS 1.3 before upgrading VTTablet.
+- Clients and replicas that connect directly to a mysqld that uses the bundled my.cnf over TCP, including ones that never configured TLS: mysqld enables TLS by default, and a client in its default `PREFERRED` mode doesn't fall back to an unencrypted connection when the handshake fails.
+- The LDAP server (or set `LdapTLSMinVersion` to `TLSv1.2`), S3-compatible object stores, and any HTTPS endpoint that VTAdmin's `--http-tablet-url-tmpl` points at.
+- The STS or SSO endpoint behind S3 web-identity, AssumeRole or SSO credentials: the AWS SDK reaches it through the S3 client's transport, so an endpoint without TLS 1.3 fails the credential fetch before S3 sees a request.
+- Proxies with an `https://` URL in `HTTPS_PROXY` or `HTTP_PROXY` that the S3 client or VTAdmin's passthrough use: the TLS connection to the proxy uses the same settings.
+- etcd: a server started with `--tls-max-version=TLS1.2` can't accept TLS 1.3.
+- ZooKeeper: before 3.9 it enables only TLS 1.2 by default, so set `ssl.protocol=TLSv1.3`, or add `TLSv1.3` to `ssl.enabledProtocols`, before upgrading Vitess.
+
+A MySQL 8.0.26 or later server built against OpenSSL older than 1.1.1 lacks TLS 1.3, so with the bundled `tls_version` it offers no TLS at all: MySQL clients other than Vitess in `preferred` mode connect unencrypted, but Vitess's own TCP connections in `preferred` mode still ask for TLS and fail, as do clients that require TLS. Set `tls_version` for it in a file named in `EXTRA_MY_CNF`.
+
+**Impact**: a peer that can't negotiate TLS 1.3 fails the TLS handshake, for example a MySQL driver whose TLS library lacks TLS 1.3, such as OpenSSL 1.0.x or the TLS stack of Windows Server 2019, unless the deprecated `TLSv1.2` opt-out covers the connection. The `preferred` SSL mode doesn't fall back to an unencrypted connection when that handshake fails, so a tablet that connects to such a MySQL server over TCP with `--db-ssl-mode=preferred` can no longer connect. A replica keeps `SOURCE_TLS_VERSION = 'TLSv1.3'` after a downgrade to v24, which doesn't set it. To clear it, stop the replica's IO thread, then run `CHANGE REPLICATION SOURCE TO SOURCE_TLS_VERSION = ''` (`CHANGE MASTER TO MASTER_TLS_VERSION = ''` before MySQL 8.0.23). For anyone who builds on the Go packages, `vttls.ClientConfig` and `vttls.ServerConfig` no longer take a minimum version and return configs that require TLS 1.3, `vttls.TLSVersionToNumber` returns TLS 1.3 for an empty value, and refuses `TLSv1.0` and `TLSv1.1`, returning TLS 1.3 rather than TLS 1.2 along with the error, `dbconfigs.DBConfigs.InitWithSocket` returns an error, `mysqlctl.CloneFromDonor` takes the minimal TLS version for the donor connection, and `tabletenv.TabletConfig.Verify` no longer tests an unmanaged tablet's connection: `TabletConfig.VerifyUnmanagedConnection` does, after `InitWithSocket`, with the settings that the tablet's config file can change.
+
+See [#22343](https://github.com/vitessio/vitess/issues/22343).
 
 ### <a id="new-support"/>New Support</a>
 
@@ -234,7 +276,7 @@ Vitess components can now reload their TLS certificate, key, CA and CRL files fr
 
 `--tls-reload-interval` (default `0`, disabled) checks the files for changes periodically, which suits deployments that update certificates without signaling the process, such as Kubernetes secrets. `--tls-reload-on-sighup` (default `false`) reloads them on every `SIGHUP`. Without it, `SIGHUP` reloads only the CRL of the MySQL server of `vtgate` and `vtcombo`, under the CA it loaded, as it did before, and leaves every other TLS file as it was loaded. `vttestserver` passes both flags on to the `vtcombo` process it starts, but not the signal: to reload the files of `vtcombo`'s gRPC and MySQL servers on `SIGHUP`, send it to the `vtcombo` process.
 
-New connections use the reloaded files as soon as a reload succeeds; established connections keep the session they negotiated until they close. A gRPC client connection, such as the one from `vtgate` to a `vttablet`, stays open for as long as it is healthy, and uses the reloaded files when it next reconnects. A reload that fails, for instance because a certificate was replaced before its key, is logged and leaves the previous files in use: the next reload tries again. The LDAP client still reads its CRL file for every new connection, and a gRPC client every time it dials, as `vtgate` dials a `vttablet` again once it restarts, so a new CRL takes effect for them without a reload, and a CRL file that cannot be read or parsed still fails them; a gRPC connection that is already dialed picks up a changed CRL with the next reload, as it does its other files, and keeps the one it loaded while the file cannot be used. A TLS session resumed after a reload is held against the reloaded files: it does not resume once the CA that issued the client's certificate is removed or the CRL revokes it.
+New connections use the reloaded files as soon as a reload succeeds; established connections keep the session they negotiated until they close. A reload keeps the minimal TLS version that the process started with, so `--mysql-server-tls-min-version` and its deprecated `TLSv1.2` still hold for the configs a reload builds. A gRPC client connection, such as the one from `vtgate` to a `vttablet`, stays open for as long as it is healthy, and uses the reloaded files when it next reconnects. A reload that fails, for instance because a certificate was replaced before its key, is logged and leaves the previous files in use: the next reload tries again. The LDAP client still reads its CRL file for every new connection, and a gRPC client every time it dials, as `vtgate` dials a `vttablet` again once it restarts, so a new CRL takes effect for them without a reload, and a CRL file that cannot be read or parsed still fails them; a gRPC connection that is already dialed picks up a changed CRL with the next reload, as it does its other files, and keeps the one it loaded while the file cannot be used. A TLS session resumed after a reload is held against the reloaded files: it does not resume once the CA that issued the client's certificate is removed or the CRL revokes it.
 
 Every component listed above already handled `SIGHUP` rather than terminating on it, so sending it to reload the TLS files does not stop any of them. **Note** that operators already send `SIGHUP` to `vttablet` and `vtgate` to reload the table ACLs, `--db-credentials-file` and the static authentication file. With `--tls-reload-on-sighup`, that signal also installs whatever TLS files are on disk. Do not stage new TLS files, such as a new CA ahead of a rolling restart, at the paths a running component uses; if a reload installs them early, restore the previous files and send `SIGHUP` again.
 
@@ -464,7 +506,15 @@ VTGate counts each executed statement that uses a `//` comment under the `Double
 
 **Impact**: Replace `//` comments in queries with `-- `, `#` or `/* */` comments. Use the `VtGateWarnings` metric, the VTGate log, and the warnings that clients receive to find the remaining uses.
 
+#### <a id="deprecated-tls12-min-version"/>`TLSv1.2` as a minimal TLS version</a>
+
+`TLSv1.2` in `--mysql-server-tls-min-version`, `--db-tls-min-version`, `tlsMinVersion` in VTTablet's config file and the LDAP configuration's `LdapTLSMinVersion` is deprecated: v25 still accepts it as an opt-out from [requiring TLS 1.3](#tls13-required) for MySQL and LDAP peers that can't use TLS 1.3 yet, and warns at startup when the setting is used with TLS (VTGate warns when it loads the LDAP configuration, and VTTablet and VTBackup when they clone over TLS). v26 removes it: those settings will then accept only `TLSv1.3`, and a process that still sets `TLSv1.2` for a connection that uses TLS will fail to start, or, for a clone over TLS, to clone, as one that sets `TLSv1.1` does in v25.
+
+**Impact**: move those peers to TLS 1.3, then set the settings to `TLSv1.3` or remove them, before upgrading to v26.
+
 ## <a id="minor-changes"/>Minor Changes</a>
+
+### <a id="minor-changes-vreplication"/>VReplication</a>
 
 #### <a id="vreplication-reverse-workflow-data-protection"/>Default data protection for `_reverse` workflow cancel/complete</a>
 
@@ -808,6 +858,30 @@ VTOrc can only require a position that it had observed on the primary before the
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
 
+#### <a id="vtorc-consistent-hash-ring"/>Consistent hash ring to partition shard monitoring across instances</a>
+
+VTOrc can now split shard-monitoring responsibility across a pool of instances using rendezvous (highest-random-weight) hashing, so each instance watches only a deterministic slice of the fleet instead of the entire topology. It is controlled by three new flags:
+
+- `--ring-size` (default `1`, disabled): total number of VTOrc instances in the ring.
+- `--ring-index`: this instance's 0-based position in the ring. It is required when `--ring-size` is greater than `1`, and VTOrc refuses to start without it.
+- `--ring-watchers-per-shard` (default `3`): number of instances that watch each shard.
+
+Each shard is watched by the `--ring-watchers-per-shard` highest-ranked instances under rendezvous hashing of `keyspace/shard`, giving that many watchers per shard for HA. Because rendezvous weights are independent of the ring membership, changing the ring by one instance moves a shard between at most one old and one new watcher, so the old and new watcher sets share at least `watchers-per-shard - 1` instances; a change of `m` instances shares at least `watchers-per-shard - m`, and the sets can become disjoint once `m` reaches `watchers-per-shard`. These bounds hold when the larger of the two rings has at least `watchers-per-shard` instances. If it has fewer, every instance watches every shard in both rings, so the sets share only as many watchers as the smaller ring has instances, which can be fewer than the bound says: with 3 watchers per shard, going from 2 instances to 1 shares one.
+
+Changing any ring flag requires restarting the instance, which is offline while it restarts and is not reported healthy by `/debug/health` until its first discovery cycle completes. Translating that set overlap into gap-free live coverage therefore depends on the rollout. All of the guidance below assumes that you restart one instance at a time and wait for `/debug/health` to return 200 before restarting the next. Restarting several instances together can leave shards with no live watcher: growing a ring of 10 to 11 with 3 watchers per shard leaves 8/11 of shards on the same watcher set, so restarting every incumbent at once leaves those shards unwatched until they are back. **With `--ring-watchers-per-shard` set to at least 2, staging the rollout so the instances that will watch a shard under the new size are live before the old watchers stop preserves coverage for any resize:** to grow, start all added indices on the new size before restarting the incumbents onto it (added instances can be started together; the one-at-a-time rule applies to restarting running instances); to shrink, restart every surviving instance onto the new size before removing any old index. If instances are instead restarted in arbitrary order (any one may be offline at a time), at least one watcher survives only when the old and new watcher sets share at least two instances. When the larger of the two rings has at least `watchers-per-shard` instances, that is a change of at most `watchers-per-shard - 2` instances per rollout. When it has fewer, the sets share as many watchers as the smaller ring has instances, so a resize to or from a single instance never qualifies: with 3 watchers per shard, removing index 1 before restarting index 0 in a 2 to 1 shrink leaves every shard unwatched. A StatefulSet cannot follow the shrink order above: its rolling update restarts the highest ordinal first, which is the instance being removed, and an instance restarted with a ring size at or below its index exits at startup. Shrink the ring by one instance per rollout instead: scale the StatefulSet down by one, then roll the remaining instances onto the new size, waiting for `/debug/health` between restarts. Each shard then briefly has up to two fewer watchers than it normally has (the removed instance and the survivor being restarted). A shard normally has `--ring-watchers-per-shard` watchers, or one per instance in a ring smaller than that. So with `--ring-watchers-per-shard=2` a shrink can leave some shards with no watcher, and shrinking a StatefulSet from 2 instances to 1 leaves every shard unwatched while the survivor restarts, whatever the watcher count.
+
+The ring does not fail over between instances. It picks a shard's watchers from the ring flags alone, never from which instances are running, so nothing takes over the shards of an instance that is down. Each of those shards is left with its other watchers, and a shard whose watchers are all down is not watched until one of them is back, whereas without the ring any surviving VTOrc watching the same clusters can recover any shard. Setting `--ring-watchers-per-shard=1` therefore provides no redundancy at all: any restart or failure of the single watcher leaves its shards unwatched until it is back, and a resize leaves the shards that change owner unwatched until their new watcher is running; VTOrc logs a warning at startup in that case. The ranking also ignores cells and zones, so a shard's watchers are not guaranteed to be in different zones. With 12 instances spread evenly over 3 zones and 3 watchers per shard, losing one zone leaves about 1.8% of shards with no watcher, and with 30 instances about 3%. Choose the ring size and `--ring-watchers-per-shard` for the failures you need to survive, such as the loss of a node or a zone.
+
+Ring sizes at or below `--ring-watchers-per-shard` are a no-op (every instance watches every shard); the default `--ring-size=1` preserves the existing behavior of watching the entire topology.
+
+The ring partitions only the per-shard MySQL polling and recovery work, **not topology reads**: every instance still lists all tablets and fetches every shard record from the topology server on each refresh, filtering by ring membership afterward. Topology-server load therefore grows with the ring size rather than shrinking, so size the ring against your topology server's capacity when running many instances. Reducing those reads is planned as a follow-up.
+
+Because each instance only reports its own ring configuration (via the `RingSize`, `RingIndex`, and `RingWatchersPerShard` vars), a misconfiguration — two instances sharing an index, an index that no instance runs, or one instance left on an old ring size — silently lowers the watcher count for some shards without any single instance detecting it. Alert on those vars disagreeing across the pool (every instance should report the same size and watcher count, and together cover each index in `[0, size)`) to catch such drift outside of a rollout.
+
+A shard that no instance watches does not appear in any instance's `TabletsWatchedByShard` var, and the ring vars above do not reveal it either. Each instance publishes in that var one `keyspace.shard` entry for every shard it watches that has at least one tablet: compare the union of those keys across the pool with the shards in your topology that have tablets, and check that each is listed by the expected number of instances. An instance also answers `/api/problems`, `/api/errant-gtids`, `/api/detection-analysis` and `/api/shard-tablet-health-quorum` from the shards it watches only, so a `200` with no entries from one instance does not mean that a shard is healthy; ask an instance that watches it. Every instance in a ring must run with the same `--clusters-to-watch`. The ring chooses a shard's watchers among all instances before that filter applies, so with 6 instances, 3 watchers per shard, and indices 0 to 2 watching only `ks1` while indices 3 to 5 watch only `ks2`, about 5% of the shards of `ks1` have no watcher.
+
+See [#21121](https://github.com/vitessio/vitess/pull/21121) for details.
+
 #### <a id="vtorc-routine-discovered-debug"/>Routine VTOrc `Discovered` poll logs moved to `DEBUG`</a>
 
 Routine `DiscoverInstance` polls (`force_discovery=false`) now log `"Discovered"` at `DEBUG` rather than `INFO`. Forced discoveries during recovery (`force_discovery=true`) remain at `INFO`, discovery failures (`"Failed to discover"`) remain at `ERROR`, and nil-instance warnings (`"DiscoverInstance: instance is nil"`) remain at `WARN`.
@@ -997,6 +1071,21 @@ Each tablet decides from its own `--throttle-tablet-types` whether the primary p
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
+#### <a id="vttablet-throttler-vtgate-vstream-app"/>Throttler rules can target VTGate VStreams separately from VReplication workflows</a>
+
+VTGate VStreams and VReplication workflows (MoveTables, Reshard, Materialize, Online DDL) used to check the source tablet's throttler under the same app names, `vstreamer` and `rowstreamer`, so a rule for those names applied to both. VTGate VStreams now check as `vstreamer:vtgate-vstream` and `rowstreamer:vtgate-vstream`, so a rule for the new `vtgate-vstream` app applies to them alone. For example, to exempt them while workflows stay throttled:
+
+```sh
+vtctldclient UpdateThrottlerConfig --throttle-app vtgate-vstream --throttle-app-exempt --throttle-app-duration 8760h <keyspace>
+```
+
+Existing rules for `vstreamer` and `rowstreamer` still apply to VTGate VStreams. Things to be aware of:
+
+- A fractional `--throttle-app-ratio` rule for `vstreamer` or `rowstreamer` now denies fewer VTGate VStream checks: about 50% instead of about 75% at ratio 0.5. The default ratio of 1 is unaffected.
+- VTGate VStreams exempted through `vtgate-vstream` no longer keep on-demand heartbeats running, and no longer appear in `GetThrottlerStatus`.
+- The new names are used only once both VTGate and the source VTTablet include this change.
+
+See [#21673](https://github.com/vitessio/vitess/issues/21673) and [#21872](https://github.com/vitessio/vitess/pull/21872) for details.
 
 #### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>
 
@@ -1028,6 +1117,23 @@ See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
 A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
 
 See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
+
+#### <a id="vttablet-lower-case-table-names-warning"/>Warning for MySQL servers with `lower_case_table_names` other than 0</a>
+
+Toward its clients, Vitess behaves like a MySQL server that runs with `lower_case_table_names=0`: it matches database names, table names and table aliases exactly. Toward its own MySQL servers, it assumes that they run with `0` as well. `0`, MySQL's default on Linux, is the only setting that Vitess supports in production, and every MySQL server in a production Vitess cluster has to use it.
+
+VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find those tablets; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups run with `1` or `2`, such as local clusters on macOS, where `2` is MySQL's default and MySQL refuses to initialize a data directory with `0` on a case-insensitive volume.
+
+If a MySQL server behind Vitess runs with `1` or `2` instead, Vitess's behavior is undefined, on any cluster. For example, DDL that spells a table name in a different case can alter the table when it should fail, and table ACLs and query rules written for a table may not apply to a query that spells its name in a different case. A cluster in that state may appear to work. It happens most often by accident on a development cluster, such as a local cluster on macOS. Make every change, whether to Vitess or to an application and its schema, for `0`, and don't rely on how a cluster with `1` or `2` behaves.
+
+To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
+
+**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this requires a dump and a reload into a new server. A server that runs with `1` stores database and table names in lowercase, and they stay lowercase after the reload. Before you start VTTablet on the new server:
+
+- Make sure that the database has the exact name that VTTablet expects: `vt_` followed by the keyspace name, or the value of `--init-db-name-override`. For a keyspace called `Commerce`, that is `vt_Commerce`, not `vt_commerce`. If VTTablet doesn't find its database, it can create an empty one and serve from it or, with `--restore-from-backup`, delete the reloaded data and restore the latest backup.
+- Use the lowercase table names in applications, the VSchema, routing rules, table ACLs and query rules.
+
+See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 

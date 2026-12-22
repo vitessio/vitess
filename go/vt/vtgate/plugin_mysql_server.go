@@ -106,7 +106,7 @@ func registerPluginFlags(fs *pflag.FlagSet) {
 	utils.SetFlagStringVar(fs, &mysqlSslKey, "mysql-server-ssl-key", mysqlSslKey, "Path to ssl key for mysql server plugin SSL")
 	utils.SetFlagStringVar(fs, &mysqlSslCa, "mysql-server-ssl-ca", mysqlSslCa, "Path to ssl CA for mysql server plugin SSL. If specified, server will require and validate client certs.")
 	utils.SetFlagStringVar(fs, &mysqlSslCrl, "mysql-server-ssl-crl", mysqlSslCrl, "Path to ssl CRL for mysql server plugin SSL")
-	utils.SetFlagStringVar(fs, &mysqlTLSMinVersion, "mysql-server-tls-min-version", mysqlTLSMinVersion, "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.2. Options: TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3.")
+	utils.SetFlagStringVar(fs, &mysqlTLSMinVersion, "mysql-server-tls-min-version", mysqlTLSMinVersion, "Configures the minimal TLS version negotiated when SSL is enabled. Defaults to TLSv1.3. Options: TLSv1.3, and TLSv1.2, which is deprecated and removed in v26.")
 	utils.SetFlagStringVar(fs, &mysqlSslServerCA, "mysql-server-ssl-server-ca", mysqlSslServerCA, "path to server CA in PEM format, which will be combine with server cert, return full certificate chain to clients")
 	utils.SetFlagDurationVar(fs, &mysqlSlowConnectWarnThreshold, "mysql-slow-connect-warn-threshold", mysqlSlowConnectWarnThreshold, "Warn if it takes more than the given threshold for a mysql connection to establish")
 	utils.SetFlagDurationVar(fs, &mysqlConnReadTimeout, "mysql-server-read-timeout", mysqlConnReadTimeout, "connection read timeout")
@@ -1833,17 +1833,32 @@ type mysqlServer struct {
 }
 
 // initTLSConfig inits tls config for the given mysql listener. A SIGHUP
-// reloads every TLS file when reloadAllOnSIGHUP is set, and the CRL
-// alone otherwise, as it did before the other files could be reloaded.
-func initTLSConfig(ctx context.Context, srv *mysqlServer, mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA string, mysqlServerRequireSecureTransport bool, mysqlMinTLSVersion uint16, reloadAllOnSIGHUP bool) error {
-	files := servenv.TLSServerFiles{Cert: mysqlSslCert, Key: mysqlSslKey, CA: mysqlSslCa, CRL: mysqlSslCrl, ServerCA: mysqlSslServerCA}
-	reloader, err := servenv.NewTLSReloader("mysql", files, mysqlMinTLSVersion, func(config *tls.Config) {
+// reloads every TLS file when reloadAllOnSIGHUP is set, and the CRL alone
+// otherwise, as it did before the other files could be reloaded. It
+// returns an error, and changes nothing, when the minimal TLS version is
+// not allowed or the TLS config can't be built.
+func initTLSConfig(
+	ctx context.Context, srv *mysqlServer,
+	mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA string,
+	mysqlServerRequireSecureTransport bool, mysqlTLSMinVersion string, reloadAllOnSIGHUP bool,
+) error {
+	tlsMinVersion, err := vttls.TLSVersionToNumber(mysqlTLSMinVersion)
+	if err != nil {
+		return err
+	}
+	// The deprecated TLSv1.2 setting lowers the floor for clients without
+	// TLS 1.3; one that has it still negotiates TLS 1.3. The reloader keeps
+	// that floor for every config it builds on a later reload.
+	reloader, err := servenv.NewTLSReloader("mysql", servenv.TLSServerFiles{
+		Cert: mysqlSslCert, Key: mysqlSslKey, CA: mysqlSslCa, CRL: mysqlSslCrl, ServerCA: mysqlSslServerCA,
+	}, tlsMinVersion, func(config *tls.Config) {
 		srv.tcpListener.TLSConfig.Store(config)
 	})
 	if err != nil {
-		log.Error("Failed to load the MySQL server's TLS config", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
-		os.Exit(1)
 		return err
+	}
+	if tlsMinVersion < tls.VersionTLS13 {
+		vttls.WarnDeprecatedTLSMinVersion("--mysql-server-tls-min-version")
 	}
 	srv.tcpListener.RequireSecureTransport = mysqlServerRequireSecureTransport
 	srv.sigChan = make(chan os.Signal, 1)
@@ -1928,13 +1943,14 @@ func initMySQLProtocol(vtgate *VTGate) *mysqlServer {
 			os.Exit(1)
 		}
 		if tlsEnabled {
-			tlsVersion, err := vttls.TLSVersionToNumber(mysqlTLSMinVersion)
+			err := initTLSConfig(context.Background(), srv, mysqlSslCert, mysqlSslKey,
+				mysqlSslCa, mysqlSslCrl, mysqlSslServerCA, mysqlServerRequireSecureTransport,
+				mysqlTLSMinVersion, servenv.TLSReloadOnSIGHUP())
 			if err != nil {
-				log.Error("vttls.TLSVersionToNumber failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+				log.Error("initTLSConfig failed", slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()))
 				os.Exit(1)
 			}
-
-			_ = initTLSConfig(context.Background(), srv, mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA, mysqlServerRequireSecureTransport, tlsVersion, servenv.TLSReloadOnSIGHUP())
 		}
 		srv.tcpListener.AllowClearTextWithoutTLS.Store(mysqlAllowClearTextWithoutTLS)
 		// Check for the connection threshold

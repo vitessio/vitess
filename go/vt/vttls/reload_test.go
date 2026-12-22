@@ -68,13 +68,13 @@ func (f liveClientFiles) install(certs tlstest.ClientServerKeyPairs) {
 }
 
 func (f liveClientFiles) clientConfig(serverName string) (*tls.Config, error) {
-	return ClientConfig(VerifyIdentity, f.cert, f.key, f.ca, f.crl, serverName, tls.VersionTLS12)
+	return ClientConfig(VerifyIdentity, f.cert, f.key, f.ca, f.crl, serverName)
 }
 
 // serverRequiringClientsOf returns the config of the server of certs,
 // requiring a client certificate that the client CA of certs issued.
 func serverRequiringClientsOf(t *testing.T, certs tlstest.ClientServerKeyPairs) *tls.Config {
-	config, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "", tls.VersionTLS12)
+	config, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "")
 	require.NoError(t, err)
 	return config
 }
@@ -208,7 +208,7 @@ func TestClientConfigRecoversFromAFailedFirstLoad(t *testing.T) {
 	requireNoErrorFor(t, err, path.Dir(files.cert))
 	config, err := files.clientConfig(certs.ServerName)
 	require.NoError(t, err)
-	server, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "", tls.VersionTLS12)
+	server, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "")
 	require.NoError(t, err)
 	res := handshake(t, server, config)
 	require.NoError(t, res.clientErr)

@@ -84,6 +84,13 @@ const maxReadAttempts = 5
 
 // NewTLSReloader loads the TLS config of the server that name
 // identifies in logs and metrics from files and hands it to sink.
+// minTLSVersion is the minimal TLS version that config and every config a
+// reload builds require; see vttls.TLSVersionToNumber for the versions a
+// setting may ask for. A caller whose setting asks for the deprecated
+// TLSv1.2 warns when that setting loads, with
+// vttls.WarnDeprecatedTLSMinVersion: only the caller knows the name of
+// the setting to name in that warning, and a caller that has no setting,
+// such as a gRPC server, has nothing to warn about.
 func NewTLSReloader(name string, files TLSServerFiles, minTLSVersion uint16, sink func(*tls.Config)) (*TLSReloader, error) {
 	r := &TLSReloader{
 		name:          name,
@@ -95,6 +102,20 @@ func NewTLSReloader(name string, files TLSServerFiles, minTLSVersion uint16, sin
 		return nil, err
 	}
 	return r, nil
+}
+
+// serverConfig builds a config from the files and gives it the minimal TLS
+// version the reloader was created with. vttls.ServerConfig requires TLS
+// 1.3 and only a setting that asks for the deprecated TLSv1.2 lowers that
+// floor, so the floor is applied here rather than passed in: every config
+// a reload builds keeps what the process started with.
+func (r *TLSReloader) serverConfig() (*tls.Config, error) {
+	config, err := vttls.ServerConfig(r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA)
+	if err != nil {
+		return nil, err
+	}
+	config.MinVersion = r.minTLSVersion
+	return config, nil
 }
 
 // Start reloads the config on every signal received on signals, and
@@ -189,7 +210,7 @@ func (r *TLSReloader) Reload(force bool) error {
 			r.testHook()
 		}
 
-		if config, err = vttls.ServerConfig(r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA, r.minTLSVersion); err != nil {
+		if config, err = r.serverConfig(); err != nil {
 			return r.failed(err)
 		}
 

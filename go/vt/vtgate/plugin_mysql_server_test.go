@@ -25,6 +25,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path"
@@ -34,6 +35,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -49,6 +51,7 @@ import (
 	"vitess.io/vitess/go/trace"
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/discovery"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/topo/topoproto"
@@ -389,8 +392,83 @@ func TestInitTLSConfigWithServerCA(t *testing.T) {
 	testInitTLSConfig(t, true, true)
 }
 
+// TestInitTLSConfigReloadsTheCRLAloneByDefault checks that without
+// --tls-reload-on-sighup the listener reloads its CRL alone.
 func TestInitTLSConfigReloadsTheCRLAloneByDefault(t *testing.T) {
 	testInitTLSConfig(t, false, false)
+}
+
+// TestInitTLSConfigFloorWithoutServerCA and TestInitTLSConfigFloorWithServerCA
+// check the floor of the listener's TLS config, on startup and after a
+// reload on SIGHUP: the deprecated TLSv1.2 lowers it, with a deprecation
+// warning at startup, and the other settings keep TLS 1.3.
+func TestInitTLSConfigFloorWithoutServerCA(t *testing.T) {
+	testInitTLSConfigFloor(t, false)
+}
+
+func TestInitTLSConfigFloorWithServerCA(t *testing.T) {
+	testInitTLSConfigFloor(t, true)
+}
+
+func testInitTLSConfigFloor(t *testing.T, serverCA bool) {
+	for version, wantMinVersion := range map[string]uint16{
+		"": tls.VersionTLS13, "TLSv1.3": tls.VersionTLS13, "TLSv1.2": tls.VersionTLS12,
+	} {
+		t.Run("version="+version, func(t *testing.T) {
+			testInitTLSConfigFloorVersion(t, serverCA, version, wantMinVersion)
+		})
+	}
+}
+
+func testInitTLSConfigFloorVersion(t *testing.T, serverCA bool, version string, wantMinVersion uint16) {
+	synctest.Test(t, func(t *testing.T) {
+		// Create the certs.
+		ctx := utils.LeakCheckContext(t)
+
+		root := t.TempDir()
+		tlstest.CreateCA(root)
+		tlstest.CreateCRL(root, tlstest.CA)
+		tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+		serverCACert := ""
+		if serverCA {
+			serverCACert = path.Join(root, "ca-cert.pem")
+		}
+
+		logs := logtest.Capture(t, slog.LevelWarn)
+		srv := &mysqlServer{tcpListener: &mysql.Listener{}}
+		err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
+			path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
+			path.Join(root, "ca-crl.pem"), serverCACert, true, version, true)
+		require.NoError(t, err)
+		t.Cleanup(srv.tlsReloader.Stop)
+
+		serverConfig := srv.tcpListener.TLSConfig.Load()
+		require.NotNil(t, serverConfig, "init tls config shouldn't create nil server config")
+		require.Equal(t, wantMinVersion, serverConfig.(*tls.Config).MinVersion)
+		var warnings []string
+		for _, record := range logs.Records(t) {
+			if strings.Contains(record["msg"].(string), "minimal TLS version is deprecated") {
+				warnings = append(warnings, record["setting"].(string))
+			}
+		}
+		if wantMinVersion == tls.VersionTLS12 {
+			require.Equal(t, []string{"--mysql-server-tls-min-version"}, warnings)
+		} else {
+			require.Empty(t, warnings)
+		}
+
+		srv.sigChan <- syscall.SIGHUP
+
+		// wait for signal handler
+		synctest.Wait()
+
+		reloaded := srv.tcpListener.TLSConfig.Load()
+		require.NotEqual(t, serverConfig, reloaded,
+			"init tls config should have been recreated after SIGHUP")
+		require.Equal(t, wantMinVersion, reloaded.(*tls.Config).MinVersion,
+			"the reload must keep the floor")
+	})
 }
 
 // TestInitTLSConfigWithoutACRLLeavesSIGHUPAlone checks that without
@@ -403,7 +481,9 @@ func TestInitTLSConfigWithoutACRLLeavesSIGHUPAlone(t *testing.T) {
 	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
 
 	srv := &mysqlServer{tcpListener: &mysql.Listener{}}
-	require.NoError(t, initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "", true, tls.VersionTLS12, false))
+	require.NoError(t, initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
+		path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "",
+		true, "TLSv1.3", false))
 	t.Cleanup(srv.tlsReloader.Stop)
 	loaded := srv.tcpListener.TLSConfig.Load().(*tls.Config)
 	reloadErrors := func() int64 {
@@ -461,7 +541,9 @@ func testInitTLSConfig(t *testing.T, serverCA, reloadAllOnSIGHUP bool) {
 
 	install(oldRoot, "server-cert.pem", "server-key.pem", "ca-cert.pem", "ca-crl.pem")
 	srv := &mysqlServer{tcpListener: &mysql.Listener{}}
-	require.NoError(t, initTLSConfig(ctx, srv, path.Join(live, "server-cert.pem"), path.Join(live, "server-key.pem"), path.Join(live, "ca-cert.pem"), path.Join(live, "ca-crl.pem"), serverCACert, true, tls.VersionTLS12, reloadAllOnSIGHUP))
+	require.NoError(t, initTLSConfig(ctx, srv, path.Join(live, "server-cert.pem"),
+		path.Join(live, "server-key.pem"), path.Join(live, "ca-cert.pem"),
+		path.Join(live, "ca-crl.pem"), serverCACert, true, "TLSv1.3", reloadAllOnSIGHUP))
 	t.Cleanup(srv.tlsReloader.Stop)
 	loaded := served(srv)
 	require.Equal(t, certOf(oldRoot), loaded.Certificates[0].Certificate[0])
@@ -482,6 +564,30 @@ func testInitTLSConfig(t *testing.T, serverCA, reloadAllOnSIGHUP bool) {
 	assert.Eventually(t, func() bool {
 		return bytes.Equal(certOf(newRoot), served(srv).Certificates[0].Certificate[0])
 	}, 30*time.Second, 10*time.Millisecond, "the listener must serve the new certificate after SIGHUP")
+}
+
+// TestInitTLSConfigRejectsOldTLSVersion checks that VTGate's MySQL
+// listener refuses a minimal TLS version older than 1.2, or an unknown one,
+// before it builds a TLS config. The certificates are valid, so without the
+// check the call would succeed.
+func TestInitTLSConfigRejectsOldTLSVersion(t *testing.T) {
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateCRL(root, tlstest.CA)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	for _, version := range []string{"TLSv1.0", "TLSv1.1", "TLSv1.4"} {
+		t.Run(version, func(t *testing.T) {
+			srv := &mysqlServer{tcpListener: &mysql.Listener{}}
+			err := initTLSConfig(t.Context(), srv, path.Join(root, "server-cert.pem"),
+				path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
+				path.Join(root, "ca-crl.pem"), "", true, version, false)
+			require.ErrorContains(t, err, "TLSv1.3")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			assert.Nil(t, srv.tcpListener.TLSConfig.Load(), "no TLS config may be stored")
+			assert.Nil(t, srv.sigChan, "no SIGHUP handler may be started")
+		})
+	}
 }
 
 // TestKillMethods test the mysql plugin for kill method calls.
