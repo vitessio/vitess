@@ -305,7 +305,10 @@ func (files ServerTLSFiles) Read() (ServerFileContents, error) {
 		}
 		body, err := os.ReadFile(file.file.Path)
 		if err != nil {
-			return ServerFileContents{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read %s file: %s", file.role, file.file.Path)
+			// What os.ReadFile says is the reason the file could not be read,
+			// that it is a directory, or is there and may not be read: the
+			// path alone leaves an operator looking for a file that is there.
+			return ServerFileContents{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read %s file: %s: %v", file.role, file.file.Path, err)
 		}
 		file.file.Contents = body
 	}

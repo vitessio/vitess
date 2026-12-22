@@ -138,6 +138,32 @@ func recordResumption(config *tls.Config) *bool {
 	return &resumed
 }
 
+// TestServerTLSFilesReadNamesTheCause checks that a file which cannot be read
+// is named with the reason it cannot be, and not by its path alone: an operator
+// told that the CRL file at some path could not be read has to hear that the
+// path is a directory, or that the file is there and may not be read.
+func TestServerTLSFilesReadNamesTheCause(t *testing.T) {
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	// A directory where the CRL file is expected: it is there, and reading it
+	// fails for a reason of its own. A file with no read permission would say
+	// nothing to the root user these tests may run as.
+	crl := filepath.Join(root, "ca-crl-dir")
+	require.NoError(t, os.Mkdir(crl, 0o755))
+
+	_, err := ServerTLSFiles{
+		Cert: filepath.Join(root, "server-cert.pem"),
+		Key:  filepath.Join(root, "server-key.pem"),
+		CA:   filepath.Join(root, "ca-cert.pem"),
+		CRL:  crl,
+	}.Read()
+	require.ErrorContains(t, err, "failed to read crl file")
+	require.ErrorContains(t, err, crl)
+	require.ErrorContains(t, err, "is a directory")
+}
+
 // TestServerConfigRereadsFiles checks that ServerConfig picks
 // up a server certificate, key, client CA and CRL that were replaced
 // on disk, under the same paths, by ones from an unrelated CA.

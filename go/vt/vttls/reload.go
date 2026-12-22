@@ -168,7 +168,9 @@ func (k clientFilesKey) read() (clientFileContents, error) {
 	}
 	if k.ca != "" {
 		if c.ca, err = readFile(k.ca); err != nil {
-			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s", k.ca)
+			// The cause, as for the certificate and the key above: the path
+			// alone leaves an operator looking for a file that is there.
+			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s: %v", k.ca, err)
 		}
 	}
 	return c, nil
