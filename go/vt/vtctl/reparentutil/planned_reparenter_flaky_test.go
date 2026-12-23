@@ -1995,6 +1995,41 @@ func TestPlannedReparenter_performInitialPromotion(t *testing.T) {
 			expectedErr: "has received transactions that it has not applied",
 		},
 		{
+			// A file-position replica reports the source's binlog file and offset that it has executed and
+			// the ones that it has read, so a lone primary-elect with a backlog reaches the same refusal.
+			// EmergencyReparentShard accepts --required-position only on MySQL GTID shards, so the error
+			// must not suggest it for this one.
+			name: "a lone file-position primary-elect with an unapplied backlog is rejected",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000001:100", RelayLogPosition: "FilePos/vt-bin.000001:200"}},
+				},
+				InitPrimaryResults: map[string]struct {
+					Result string
+					Error  error
+				}{
+					"zone1-0000000200": {Result: "should not be reached", Error: nil},
+				},
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{
+					Cell: "zone1",
+					Uid:  200,
+				},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000200": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}}},
+			},
+			shouldErr:   true,
+			expectedErr: "retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position",
+		},
+		{
 			// A uniform MariaDB shard. MariaDB reports its executed position in
 			// Position but leaves RelayLogPosition empty (ParseMariadbReplicationStatus),
 			// so keying the peer on RelayLogPosition alone would decode to a zero
@@ -3033,7 +3068,7 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
 			},
 			shouldErr:        true,
-			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions",
+			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions",
 		},
 		{
 			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion

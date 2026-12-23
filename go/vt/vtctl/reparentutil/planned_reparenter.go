@@ -516,7 +516,7 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	}
 
 	if electExecuted := positions[primaryElectAliasStr]; !electExecuted.AtLeast(electReceived) {
-		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
 	}
 
 	return nil
