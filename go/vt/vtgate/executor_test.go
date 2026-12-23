@@ -2721,6 +2721,38 @@ func TestExecutorSavepointSendsParsedStatement(t *testing.T) {
 	}, sbc2.StringQueries())
 }
 
+// TestExecutorSavepointKeepsNameBytes checks that VTGate sends savepoint names
+// that hold latin1 bytes as the client wrote them, both on an open transaction
+// and when it replays a stored savepoint, so that two names stay different.
+func TestExecutorSavepointKeepsNameBytes(t *testing.T) {
+	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: false, TargetString: "@primary"})
+	for _, query := range []string{
+		"savepoint `a\xe9`",
+		"select id from user where id = 1",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+		"select id from user where id = 3",
+	} {
+		_, err := exec(executor, session, query)
+		require.NoError(t, err, "%q", query)
+	}
+
+	assert.Equal(t, []string{
+		"savepoint `a\xe9`",
+		"select id from `user` where id = 1",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+	}, sbc1.StringQueries())
+	assert.Equal(t, []string{
+		"savepoint `a\xe9`",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+		"select id from `user` where id = 3",
+	}, sbc2.StringQueries())
+}
+
 func TestExecutorSavepointWithoutTx(t *testing.T) {
 	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
 
