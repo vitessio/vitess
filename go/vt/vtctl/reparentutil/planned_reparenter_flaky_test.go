@@ -3623,6 +3623,14 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			wantWaited: []string{applied},
 		},
 		{
+			// The primary-elect applied 11-12 after it was demoted and before PRS read its status, so there is
+			// nothing to wait for. The demotion reported 1-10, which is behind replica 101, so the position that
+			// the primary-elect has now has to replace it.
+			name:     "uses the position of a primary-elect that applied everything before the status read",
+			demoted:  map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": applied, "zone1-0000000102": restoreTestDemotePosition},
+			statuses: map[string]*replicationdatapb.Status{primaryElect: ahead, "zone1-0000000101": ahead, "zone1-0000000102": idle},
+		},
+		{
 			name:       "refuses when the primary-elect does not apply them in time",
 			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
 			statuses:   map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": idle, "zone1-0000000102": idle},

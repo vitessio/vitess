@@ -694,10 +694,11 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 }
 
 // waitForPrimaryElectToApplyReceivedTransactions waits, for at most waitReplicasTimeout, until the primary-elect has
-// applied every transaction that it has received, and returns its executed position afterwards. It returns false
-// when there is nothing to wait for and when the status or the wait fails: the comparisons that follow then use the
-// positions that the demotion reported, and checkPrimaryElectContainsAllPositions reports a status that cannot be
-// read and refuses a primary-elect that is still behind what it received.
+// applied every transaction that it has received, and returns its executed position once it has. When there is
+// nothing to wait for, that is the position that it has now, which can be ahead of the one that the demotion
+// reported. It returns false when the status or the wait fails: the comparisons that follow then use the positions
+// that the demotion reported, and checkPrimaryElectContainsAllPositions reports a status that cannot be read and
+// refuses a primary-elect that is still behind what it received.
 func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
@@ -727,7 +728,7 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 		return replication.Position{}, false
 	}
 	if executed.AtLeast(received) {
-		return replication.Position{}, false
+		return executed, true
 	}
 
 	pr.logger.Info("waiting for the primary-elect to apply the transactions that it has received",
@@ -856,9 +857,11 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// DemotePrimary reports executed positions, so a primary-elect that has received transactions and has not
 	// applied them yet looks behind a replica that has applied them. Replication is still running, so give the
 	// primary-elect time to apply them, as the graceful path gives it time to catch up to the primary. Nothing can
-	// write now, so its position after the wait replaces the one that the demotion reported.
+	// write now, so the position that it has afterwards replaces the one that the demotion reported when it
+	// contains that one. Only a MySQL GTID position is replaced, because a position of another flavor may not be
+	// comparable with the one that the demotion reported.
 	if executed, ok := pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout); ok {
-		if _, found := positionMap[primaryElectAliasStr]; found {
+		if demoted, found := positionMap[primaryElectAliasStr]; found && executed.MatchesFlavor(replication.Mysql56FlavorID) && executed.AtLeast(demoted) {
 			positionMap[primaryElectAliasStr] = executed
 		}
 	}
