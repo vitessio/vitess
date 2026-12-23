@@ -687,6 +687,11 @@
     "plan": "VT05006: unknown system variable '@@global.`version = 1 union select sleep(5) -- ` = 1'"
   },
   {
+    "comment": "quoted scope and name that cannot be a system variable are rejected",
+    "query": "set @@`global.version = 1 union select sleep(5) -- ` = 1",
+    "plan": "VT05006: unknown system variable '@@`global.version = 1 union select sleep(5) -- ` = 1'"
+  },
+  {
     "comment": "global variable name that cannot be a system variable is rejected with set global",
     "query": "set global `version = 1 union select sleep(5) -- ` = 1",
     "plan": "VT05006: unknown system variable '@@global.`version = 1 union select sleep(5) -- ` = 1'"
