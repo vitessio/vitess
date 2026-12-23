@@ -9,9 +9,9 @@ source ../common/env.sh
 
 PARALLEL_WORKERS=${PARALLEL_WORKERS:-1}
 SIDECAR_DB_NAME=${SIDECAR_DB_NAME:-"_vt"}
-# VReplication experimental flags: 1=OptimizeInserts, 4=VPlayerBatching, 8=AllowNoBlobBinlogRowImage
-# Default 13 (all enabled). Set DISABLE_BATCHING=1 to test without multi-statement batching.
-VREPL_FLAGS=${VREPL_FLAGS:-13}
+# VReplication experimental flags: 1=OptimizeInserts, 2=AllowNoBlobBinlogRowImage, 4=VPlayerBatching
+# Default 7 (all enabled). Set VREPL_FLAGS=3 to test without multi-statement batching.
+VREPL_FLAGS=${VREPL_FLAGS:-7}
 
 echo "=== Bench Setup (parallel_workers=$PARALLEL_WORKERS) ==="
 
