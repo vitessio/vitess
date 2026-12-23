@@ -59,7 +59,7 @@ func TestReaderReadHeartbeat(t *testing.T) {
 	readErrors.Reset()
 	reads.Reset()
 	replicationLagSeconds.Reset()
-	defer replicationLagSeconds.Reset()
+	t.Cleanup(replicationLagSeconds.Reset)
 
 	tr.readHeartbeat()
 	lag, err := tr.Status()
@@ -92,6 +92,9 @@ func TestReaderReadHeartbeat(t *testing.T) {
 func TestReaderInitialHeartbeatReadOnOpen(t *testing.T) {
 	db := fakesqldb.New(t)
 	t.Cleanup(db.Close)
+	// Register before tr.Close so LIFO cleanup resets the gauge after the reader closes.
+	replicationLagSeconds.Reset()
+	t.Cleanup(replicationLagSeconds.Reset)
 
 	now := time.Now()
 	tr := newReader(db, nil)
@@ -108,9 +111,6 @@ func TestReaderInitialHeartbeatReadOnOpen(t *testing.T) {
 			sqltypes.NewInt64(now.Add(-2 * time.Hour).UnixNano()),
 		}},
 	})
-
-	replicationLagSeconds.Reset()
-	t.Cleanup(replicationLagSeconds.Reset)
 
 	tr.Open()
 	lag, err := tr.Status()
@@ -158,7 +158,7 @@ func TestReaderCloseSetsCurrentLagToZero(t *testing.T) {
 
 	currentLagNs.Reset()
 	replicationLagSeconds.Reset()
-	defer replicationLagSeconds.Reset()
+	t.Cleanup(replicationLagSeconds.Reset)
 
 	tr.Open()
 	time.Sleep(2 * time.Second)
@@ -187,7 +187,7 @@ func TestReaderReadHeartbeatError(t *testing.T) {
 	cumulativeLagNs.Reset()
 	readErrors.Reset()
 	replicationLagSeconds.Set(42)
-	defer replicationLagSeconds.Reset()
+	t.Cleanup(replicationLagSeconds.Reset)
 
 	tr.readHeartbeat()
 	lag, err := tr.Status()

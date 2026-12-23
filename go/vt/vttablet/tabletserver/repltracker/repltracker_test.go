@@ -201,10 +201,10 @@ func TestReplTracker(t *testing.T) {
 	})
 	t.Run("heartbeat mode updates replicationLagSeconds", func(t *testing.T) {
 		replicationLagSeconds.Reset()
-		defer replicationLagSeconds.Reset()
+		t.Cleanup(replicationLagSeconds.Reset)
 
 		hbDB := fakesqldb.New(t)
-		defer hbDB.Close()
+		t.Cleanup(hbDB.Close)
 
 		hbCfg := tabletenv.NewDefaultConfig()
 		hbCfg.ReplicationTracker.Mode = tabletenv.Heartbeat
@@ -214,17 +214,19 @@ func TestReplTracker(t *testing.T) {
 		hbCfg.DB = dbconfigs.NewTestDBConfigs(hbCP, hbCP, "")
 		hbEnv := tabletenv.NewEnv(vtenv.NewTestEnv(), hbCfg, "ReplTrackerHeartbeatLagTest")
 
+		// Use a fractional-second lag (5.9s) to verify second-truncation behavior.
 		now := time.Now()
 		hbDB.AddQuery("SELECT ts FROM _vt.heartbeat WHERE keyspaceShard=':'", &sqltypes.Result{
 			Fields: []*querypb.Field{
 				{Name: "ts", Type: sqltypes.Int64},
 			},
 			Rows: [][]sqltypes.Value{{
-				sqltypes.NewInt64(now.Add(-5 * time.Second).UnixNano()),
+				sqltypes.NewInt64(now.Add(-(5*time.Second + 900*time.Millisecond)).UnixNano()),
 			}},
 		})
 
 		rt := NewReplTracker(hbEnv, alias)
+		t.Cleanup(rt.Close)
 		rt.InitDBConfig(target, mysqld)
 		rt.hr.now = func() time.Time { return now }
 
@@ -239,7 +241,5 @@ func TestReplTracker(t *testing.T) {
 		assert.True(t, rt.isPrimary)
 		assert.False(t, rt.hr.isOpen)
 		assert.Equal(t, int64(0), replicationLagSeconds.Get())
-
-		rt.Close()
 	})
 }
