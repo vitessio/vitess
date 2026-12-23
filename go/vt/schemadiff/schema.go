@@ -311,6 +311,7 @@ func (s *Schema) normalize(hints *DiffHints) error {
 			s.sorted = append(s.sorted, t)
 			dependencyLevels[t.Name()] = iterationLevel // all in same level
 		}
+		iterationLevel++
 	}
 
 	// We now iterate all views. We iterate "dependency levels":
