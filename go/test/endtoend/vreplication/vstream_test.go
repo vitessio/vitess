@@ -35,12 +35,8 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/vt/log"
-<<<<<<< HEAD
 	"vitess.io/vitess/go/vt/utils"
-||||||| parent of 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
-=======
 	"vitess.io/vitess/go/vt/vterrors"
->>>>>>> 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
 	_ "vitess.io/vitess/go/vt/vtgate/grpcvtgateconn"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
