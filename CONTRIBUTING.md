@@ -20,6 +20,18 @@ to let everyone know what you're planning to work on, and to track progress and 
 
 At this time, we will not be accepting contributions that only fix spelling, naming or grammatical errors in documentation, code, comments or elsewhere, from accounts created in the last 365 days. We appreciate your interest in contributing to Vitess, and we encourage you to contribute in other ways.
 
+## Who can open pull requests
+
+We only accept pull requests from people that a maintainer has vouched for. They are listed in
+[.github/VOUCHED.td](.github/VOUCHED.td). A scheduled job closes pull requests from anyone else. Anyone can open issues.
+
+To be added to the list, open an issue that describes the problem you ran into and how you use Vitess, and say that you would
+like to work on it. We look for people who find and report problems themselves or propose improvements. Offering
+to fix an issue that we already track is usually not enough.
+
+Maintainers vouch for someone by adding their GitHub username to the list. To accept a single pull request without vouching for
+its author, a maintainer can reopen it after it was closed, and it will stay open.
+
 ## Pull requests and maintainer review
 
 Maintainer review time is the scarce resource in this project. Using AI tools to write code is fine, but a pull request
