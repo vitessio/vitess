@@ -26,7 +26,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.vitess.client.Context;
+import io.vitess.client.RpcClient;
 import io.vitess.client.SQLFuture;
 import io.vitess.client.VTGateConnection;
 import io.vitess.client.VTSession;
@@ -34,6 +37,8 @@ import io.vitess.client.cursor.Cursor;
 import io.vitess.proto.Query;
 import io.vitess.proto.Query.ExecuteOptions.TransactionIsolation;
 import io.vitess.proto.Topodata;
+import io.vitess.proto.Vtgate;
+import io.vitess.proto.Vtrpc;
 import io.vitess.util.Constants;
 
 import java.lang.reflect.Field;
@@ -43,6 +48,7 @@ import java.sql.SQLException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
@@ -265,6 +271,31 @@ public class VitessConnectionTest extends BaseTest {
   }
 
   @Test
+  public void testRollbackClearsFailedTransaction() throws Exception {
+    List<String> queries = new ArrayList<>();
+    try (VitessConnection conn = connectToFailedTransaction(queries);
+        Statement statement = conn.createStatement()) {
+      conn.rollback();
+
+      statement.executeQuery("select 1").close();
+      assertEquals(Arrays.asList("begin", "insert", "insert", "rollback", "begin", "select 1"),
+          queries);
+    }
+  }
+
+  @Test
+  public void testCommitFailsAfterFailedTransaction() throws Exception {
+    try (VitessConnection conn = connectToFailedTransaction(new ArrayList<>())) {
+      try {
+        conn.commit();
+      } catch (SQLException expected) {
+        return;
+      }
+      fail("commit() reported success for a transaction that vtgate had rolled back");
+    }
+  }
+
+  @Test
   public void testRollbackClearsLatchedSessionWithoutImplicitBegin() throws Exception {
     FakeVtgate vtgate = new FakeVtgate();
     VitessConnection conn = latchedConnection(vtgate, false);
@@ -298,14 +329,30 @@ public class VitessConnectionTest extends BaseTest {
   }
 
   @Test
-  public void testSetAutoCommitClearsLatchedSessionWhenAutoCommitAlreadyOn() throws Exception {
+  public void testSetAutoCommitFalseClearsLatchedSessionWhenAutoCommitWasOn() throws Exception {
     FakeVtgate vtgate = new FakeVtgate();
     VitessConnection conn = latchedConnection(vtgate, true);
 
-    conn.setAutoCommit(true);
+    conn.setAutoCommit(false);
 
     assertEquals(Collections.singletonList("rollback"), vtgate.statements);
     assertFalse(conn.getVtSession().isErrorUntilRollback());
+  }
+
+  @Test
+  public void testSetAutoCommitFalseKeepsLatchWhenAlreadyInManualCommitMode() throws Exception {
+    FakeVtgate vtgate = new FakeVtgate();
+    VitessConnection conn = latchedConnection(vtgate, false);
+
+    conn.setAutoCommit(false);
+
+    assertEquals(Collections.emptyList(), vtgate.statements);
+    assertTrue(conn.getVtSession().isErrorUntilRollback());
+    try {
+      conn.commit();
+      fail("commit() must not report success for a transaction vtgate already aborted");
+    } catch (SQLTransactionRollbackException expected) {
+    }
   }
 
   @Test
@@ -395,14 +442,19 @@ public class VitessConnectionTest extends BaseTest {
   }
 
   @Test
-  public void testIsValidHealsLatchedSessionWithoutImplicitBegin() throws Exception {
+  public void testIsValidFalseAndKeepsLatchInManualCommitMode() throws Exception {
     FakeVtgate vtgate = new FakeVtgate();
     VitessConnection conn = latchedConnection(vtgate, false);
 
-    assertTrue(conn.isValid(0));
+    assertFalse(conn.isValid(0));
 
-    assertEquals(Collections.singletonList("rollback"), vtgate.statements);
-    assertFalse(conn.getVtSession().isErrorUntilRollback());
+    assertEquals(Collections.emptyList(), vtgate.statements);
+    assertTrue(conn.getVtSession().isErrorUntilRollback());
+    try {
+      conn.commit();
+      fail("commit() must not report success for a transaction vtgate already aborted");
+    } catch (SQLTransactionRollbackException expected) {
+    }
   }
 
   @Test
@@ -490,6 +542,67 @@ public class VitessConnectionTest extends BaseTest {
     conn.close();
 
     assertFalse(conn.isValid(0));
+  }
+
+  /**
+   * Returns a connection whose open transaction just failed with VT15001. Its vtgate then follows
+   * shouldBlockQueries in go/vt/vtgate/plan_execute.go: it answers every statement but ROLLBACK
+   * with VT09032 until it gets a ROLLBACK. Every statement it receives is added to queries.
+   */
+  private VitessConnection connectToFailedTransaction(List<String> queries) throws Exception {
+    RpcClient vtgate = mock(RpcClient.class);
+    when(vtgate.execute(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+      Vtgate.ExecuteRequest request = invocation.getArgument(1);
+      queries.add(request.getQuery().getSql().toLowerCase());
+      return executeOnVtgate(request);
+    });
+    VitessVTGateManager.VTGateConnections gates =
+        mock(VitessVTGateManager.VTGateConnections.class);
+    when(gates.getVtGateConnInstance()).thenReturn(new VTGateConnection(vtgate));
+
+    VitessConnection conn = getVitessConnection();
+    Field gatesField = VitessConnection.class.getDeclaredField("vtGateConnections");
+    gatesField.setAccessible(true);
+    gatesField.set(conn, gates);
+
+    conn.setAutoCommit(false);
+    try (Statement statement = conn.createStatement()) {
+      statement.executeUpdate("insert");
+      assertTrue(conn.isInTransaction());
+      try {
+        statement.executeUpdate("insert");
+        fail("expected VT15001");
+      } catch (SQLException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("VT15001"));
+      }
+    }
+    return conn;
+  }
+
+  private static ListenableFuture<Vtgate.ExecuteResponse> executeOnVtgate(
+      Vtgate.ExecuteRequest request) {
+    String sql = request.getQuery().getSql().toLowerCase();
+    Vtgate.Session.Builder session = request.getSession().toBuilder();
+    Vtgate.ExecuteResponse.Builder response = Vtgate.ExecuteResponse.newBuilder();
+    if (session.getErrorUntilRollback() && !sql.equals("rollback")) {
+      response.setError(Vtrpc.RPCError.newBuilder().setCode(Vtrpc.Code.FAILED_PRECONDITION)
+          .setMessage("VT09032: previous transaction failed. Issue a ROLLBACK to resolve the "
+              + "failure."));
+    } else if (sql.equals("begin")) {
+      session.setInTransaction(true);
+    } else if (sql.equals("rollback")) {
+      session.setInTransaction(false).clearShardSessions().setErrorUntilRollback(false);
+    } else if (sql.equals("insert") && session.getShardSessionsCount() == 0) {
+      session.addShardSessions(Vtgate.Session.ShardSession.newBuilder().setTransactionId(1));
+    } else if (sql.equals("insert")) {
+      session.setInTransaction(false).clearShardSessions().setErrorUntilRollback(true);
+      response.setError(Vtrpc.RPCError.newBuilder().setCode(Vtrpc.Code.NOT_FOUND)
+          .setMessage("VT15001: transaction error, issue ROLLBACK and retry the transaction"));
+    } else {
+      response.setResult(Query.QueryResult.newBuilder()
+          .addFields(Query.Field.newBuilder().setName("1").setType(Query.Type.INT64)));
+    }
+    return Futures.immediateFuture(response.setSession(session).build());
   }
 
   private static long remainingMillis(Context context) {

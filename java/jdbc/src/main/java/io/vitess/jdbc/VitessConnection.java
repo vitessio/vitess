@@ -147,8 +147,8 @@ public class VitessConnection extends ConnectionProperties implements Connection
    */
   public void setAutoCommit(boolean autoCommit) throws SQLException {
     checkOpen();
-    clearFailedTransactionIfNeeded();
     if (this.vtSession.isAutoCommit() != autoCommit) { //If same then no-op
+      clearFailedTransactionIfNeeded();
       //Old Transaction Needs to be committed as per JDBC 4.1 Spec.
       if (isInTransaction()) {
         this.commit();
@@ -459,6 +459,9 @@ public class VitessConnection extends ConnectionProperties implements Connection
     }
     if (this.closed) {
       return false;
+    }
+    if (!this.vtSession.isAutoCommit()) {
+      return !this.vtSession.isErrorUntilRollback();
     }
     try {
       clearFailedTransactionIfNeeded(timeout > 0 ? timeout * 1000L : getTimeout());
