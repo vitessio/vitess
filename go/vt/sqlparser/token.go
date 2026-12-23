@@ -133,18 +133,17 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		tkn.currStart = tkn.Pos
 		switch ch := tkn.cur(); {
 		case ch == '@':
-			tokenID := AT_ID
 			tkn.skip(1)
 			if tkn.cur() == '@' {
-				tokenID = AT_AT_ID
 				tkn.skip(1)
+				return tkn.scanSystemVariable()
 			}
 			var tID int
 			var tBytes string
 			if tkn.cur() == '`' {
 				tkn.skip(1)
 				tID, tBytes = tkn.scanLiteralIdentifier()
-			} else if tokenID == AT_ID && (tkn.cur() == '\'' || tkn.cur() == '"') && !tkn.quotedNameIsIdentifier() {
+			} else if (tkn.cur() == '\'' || tkn.cur() == '"') && !tkn.quotedNameIsIdentifier() {
 				// MySQL reads a quoted name after a single '@' to its closing
 				// quote, so nothing inside the quotes is a comment. Vitess
 				// reads the name as an identifier that includes the quotes,
@@ -159,7 +158,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 			if tID == LEX_ERROR {
 				return tID, ""
 			}
-			return tokenID, tBytes
+			return AT_ID, tBytes
 		case isLetter(ch):
 			if ch == 'X' || ch == 'x' {
 				if tkn.peek(1) == '\'' {
@@ -392,6 +391,54 @@ func (tkn *Tokenizer) scanIdentifier(isVariable bool) (int, string) {
 		return ID, "dual"
 	}
 	return ID, keywordName
+}
+
+// scanSystemVariable scans the scope and the name of a system variable; assumes that the
+// "@@" has been scanned. The token tells the scope, and its value is the name without
+// quotes.
+//
+// Only an unquoted word before a dot is a scope. As in MySQL, "@@`global.x`" is a variable
+// without a scope whose name contains a dot.
+func (tkn *Tokenizer) scanSystemVariable() (int, string) {
+	tokenID := AT_AT_ID
+	start := tkn.Pos
+	for isLetter(tkn.cur()) {
+		tkn.skip(1)
+	}
+	scope := tkn.buf[start:tkn.Pos]
+	switch {
+	case tkn.cur() != '.':
+	case strings.EqualFold(scope, "session"), strings.EqualFold(scope, "local"):
+		tokenID = AT_AT_SESSION_ID
+	case strings.EqualFold(scope, "global"):
+		tokenID = AT_AT_GLOBAL_ID
+	case strings.EqualFold(scope, "vitess_metadata"):
+		tokenID = AT_AT_VITESS_METADATA_ID
+	}
+	if tokenID == AT_AT_ID {
+		// There is no scope, so what was scanned is the start of the name.
+		tkn.Pos = start
+	} else {
+		tkn.skip(1)
+	}
+
+	if tkn.cur() == '`' {
+		tkn.skip(1)
+		id, name := tkn.scanLiteralIdentifier()
+		if id == LEX_ERROR {
+			return LEX_ERROR, ""
+		}
+		return tokenID, name
+	}
+
+	start = tkn.Pos
+	for ch := tkn.cur(); isLetter(ch) || isDigit(ch) || isCarat(ch); ch = tkn.cur() {
+		tkn.skip(1)
+	}
+	if tkn.Pos == start {
+		return LEX_ERROR, ""
+	}
+	return tokenID, tkn.buf[start:tkn.Pos]
 }
 
 // scanHex scans a hex numeral; assumes x' or X' has already been scanned

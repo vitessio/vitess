@@ -65,6 +65,54 @@ func TestLiteralID(t *testing.T) {
 		id:  AT_AT_ID,
 		out: "x",
 	}, {
+		in:  "@@session.x",
+		id:  AT_AT_SESSION_ID,
+		out: "x",
+	}, {
+		in:  "@@Local.`x y`",
+		id:  AT_AT_SESSION_ID,
+		out: "x y",
+	}, {
+		in:  "@@global.```x`",
+		id:  AT_AT_GLOBAL_ID,
+		out: "`x",
+	}, {
+		in:  "@@vitess_metadata.x",
+		id:  AT_AT_VITESS_METADATA_ID,
+		out: "x",
+	}, {
+		in:  "@@hot.x",
+		id:  AT_AT_ID,
+		out: "hot.x",
+	}, {
+		in:  "@@`global.x`",
+		id:  AT_AT_ID,
+		out: "global.x",
+	}, {
+		in:  "@@global",
+		id:  AT_AT_ID,
+		out: "global",
+	}, {
+		in:  "@@session.",
+		id:  LEX_ERROR,
+		out: "",
+	}, {
+		in:  "@@session.`",
+		id:  LEX_ERROR,
+		out: "",
+	}, {
+		in:  "@@session.``",
+		id:  LEX_ERROR,
+		out: "",
+	}, {
+		in:  "@@ x",
+		id:  LEX_ERROR,
+		out: "",
+	}, {
+		in:  "@x.",
+		id:  AT_ID,
+		out: "x.",
+	}, {
 		in:  "@@`x y`",
 		id:  AT_AT_ID,
 		out: "x y",
