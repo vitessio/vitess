@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/datetime"
 	"vitess.io/vitess/go/mysql/decimal"
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/log"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -1204,13 +1205,20 @@ func mysqlNeedsQuoting(s string) bool {
 // formatIDForMySQL writes a savepoint name or a part of a FLUSH TABLES name
 // as formatID does, and also quotes a name that mysqlNeedsQuoting reports.
 // Vitess sends these statements to MySQL as it formats them, so such a name
-// has to keep its backticks for MySQL to accept it.
+// has to keep its backticks for MySQL to accept it. A quoted name keeps its
+// bytes even where they aren't valid UTF-8, because replacing them could turn
+// two savepoint names into the same one.
 func formatIDForMySQL(buf *TrackedBuffer, name string) {
-	if buf.escape != escapeNoIdentifiers && mysqlNeedsQuoting(name) {
-		writeEscapedString(buf, name)
+	if buf.escape == escapeNoIdentifiers {
+		buf.WriteString(name)
 		return
 	}
-	formatID(buf, name, NoAt)
+	_, isKeyword := keywordLookupTable.LookupString(name)
+	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(name, NoAt) || mysqlNeedsQuoting(name) {
+		sqlescape.WriteEscapeID(buf.Builder, name)
+	} else {
+		buf.WriteString(name)
+	}
 }
 
 func formatID(buf *TrackedBuffer, original string, at AtCount) {

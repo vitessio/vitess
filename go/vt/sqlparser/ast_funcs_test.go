@@ -607,6 +607,29 @@ func TestVersionedCommentParsing(t *testing.T) {
 	}
 }
 
+// TestSavepointAndFlushKeepNameBytes checks that savepoint names and FLUSH
+// TABLES names keep bytes that aren't valid UTF-8, which a client that uses a
+// character set such as latin1 sends. Two names that differ only in such bytes
+// must stay different, or ROLLBACK TO goes back to the wrong savepoint.
+func TestSavepointAndFlushKeepNameBytes(t *testing.T) {
+	parser := NewTestParser()
+	for _, name := range []string{"`a\xe9`", "`a\xf1`", "`\xb0\xa1`", "`$\xe9`", "`\xe9``\xf1`", "`aé`"} {
+		for _, query := range []string{
+			"savepoint " + name,
+			"rollback to " + name,
+			"release savepoint " + name,
+			"flush tables " + name + ", " + name + "." + name,
+		} {
+			stmt, err := parser.Parse(query)
+			require.NoError(t, err, "%q", query)
+			assert.Equal(t, query, String(stmt))
+			buf := NewTrackedBuffer(nil)
+			stmt.Format(buf)
+			assert.Equal(t, query, buf.String())
+		}
+	}
+}
+
 // TestSavepointAndFlushQuoteMySQLReservedNames checks that savepoint names and
 // FLUSH TABLES names keep their backticks when MySQL needs them: every word
 // that MySQL reserves, and every name that starts with '$'. Vitess sends these
