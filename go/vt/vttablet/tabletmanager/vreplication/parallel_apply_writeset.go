@@ -352,33 +352,6 @@ func resolveParentFKRefsForTable(tableName string, refs map[string][]parentFKRef
 	return resolved
 }
 
-// buildResolvedFKRefTableSet returns the set of canonicalized table names
-// that participate in any FK edge, as either child or parent. The scheduler
-// uses this set to decide which tables' touched-row bookkeeping must follow
-// FK-induced conflicts across the txn graph.
-func buildResolvedFKRefTableSet(refs map[string][]fkConstraintRef, parentRefs map[string][]parentFKRef, canonical map[string]string) map[string]struct{} {
-	if len(refs) == 0 && len(parentRefs) == 0 {
-		return nil
-	}
-	resolved := make(map[string]struct{}, len(refs)+len(parentRefs))
-	for name, tableRefs := range refs {
-		if len(tableRefs) == 0 {
-			continue
-		}
-		resolved[canonicalTargetTableName(name, canonical)] = struct{}{}
-	}
-	for name, tableRefs := range parentRefs {
-		if len(tableRefs) == 0 {
-			continue
-		}
-		resolved[canonicalTargetTableName(name, canonical)] = struct{}{}
-	}
-	if len(resolved) == 0 {
-		return nil
-	}
-	return resolved
-}
-
 type txnWritesetCache struct {
 	fieldIdxCache        map[string]map[string]int
 	canonicalTargetNames map[string]string

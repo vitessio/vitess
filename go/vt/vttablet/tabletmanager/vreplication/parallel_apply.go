@@ -1159,6 +1159,20 @@ drainApplyErrs:
 	return nil
 }
 
+// maxBatchedCommitsPerWorker times the number of workers is how many source
+// transactions the parallel applier merges, at most, into one transaction on
+// the target. A batch also ends with the relay log fetch, which often holds
+// fewer transactions than the limit when their rows are large.
+//
+// The commitLoop commits one transaction at a time, so each commit costs the
+// whole stream its latency (a binlog sync, a semi-sync acknowledgement). With
+// a low limit the stream is then much slower than the serial applier, which
+// merges every transaction in a fetch. The price is parallelism: the larger
+// the batches, the likelier they conflict, above all on tables with foreign
+// keys, which makes the workers wait for each other. That can cost some speed
+// when rows are expensive to apply, but far less than many slow commits do.
+const maxBatchedCommitsPerWorker = 64
+
 // scheduleLoop reads event batches from the relay log and dispatches them
 // through scheduleItems. It also handles idle-timeout position saves and
 // throttle-lag estimation. Runs on the main goroutine of applyEventsParallel.
@@ -1168,36 +1182,13 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 	// when scheduleLoop returns. The rollback is deferred in applyEventsParallel
 	// after commitLoop has finished.
 	workerCount := vp.vr.workflowConfig.ParallelReplicationWorkers
-	// Compute the max number of source transactions to batch into one
-	// mega-transaction. With parallel workers, we need enough separate
-	// mega-transactions per relay fetch to keep all workers busy.
-	//
-	// The relay log size limit (default 250KB) often limits each fetch to
-	// far fewer transactions than maxItems (5000). With 1-2KB rows, a
-	// typical fetch may contain only ~150-250 source transactions. To
-	// ensure all workers get work, we limit each mega-transaction to a
-	// small multiple of the worker count. This produces enough independent
-	// mega-transactions for the scheduler to keep all workers busy.
-	maxBatched := 0 // 0 means unlimited (serial behavior)
-	if workerCount > 1 {
-		// Batch multiple source transactions into each mega-transaction.
-		// This amortizes per-commit overhead (position update, MySQL COMMIT,
-		// done-signal, scheduler dispatch) across multiple source txns.
-		// With workerCount*4, a single relay fetch produces enough
-		// mega-transactions to keep all workers busy while still reducing
-		// commit overhead by Nx. The writeset for the mega-txn is the
-		// union of all contained source txns, so conflict detection
-		// remains correct — if any source txn in mega-A conflicts with
-		// any source txn in mega-B, they serialize.
-		maxBatched = workerCount * 4
-	}
 	state := &parallelScheduleState{
 		// Like the serial applier, start from the stream's position. The
 		// first transactions can commit before any GTID event arrives: one
 		// that ends in a Query COMMIT, as on a MyISAM table, has none.
 		// Saving an empty position would restart the copy phase.
 		curPos:            vp.startPos,
-		maxBatchedCommits: maxBatched,
+		maxBatchedCommits: workerCount * maxBatchedCommitsPerWorker,
 	}
 	for {
 		if ctx.Err() != nil {
@@ -1341,16 +1332,12 @@ type parallelScheduleState struct {
 	// rowOnly-with-no-FIELDs case.
 	curHasFieldEvent bool
 	// batchedCommitCount tracks how many source transactions have been
-	// merged into the current mega-transaction via commit batching. When
-	// this exceeds maxBatchedCommits, the mega-transaction is flushed even
-	// if more consecutive commits follow. This ensures the parallel applier
-	// produces enough mega-transactions per relay fetch to keep all workers
-	// busy, rather than merging everything into one huge transaction that
-	// only a single worker can process.
+	// merged into the current mega-transaction via commit batching.
 	batchedCommitCount int
-	// maxBatchedCommits is the maximum number of source transactions to
-	// merge into one mega-transaction. Set once based on the relay log
-	// max items and worker count.
+	// maxBatchedCommits is the maximum number of source transactions to merge
+	// into one mega-transaction, which is flushed when it reaches it even if
+	// more commits follow (see maxBatchedCommitsPerWorker). Zero means no
+	// limit.
 	maxBatchedCommits int
 	// ddlSeen is set to true when a DDL event is seen in the current fetch.
 	// The scheduleLoop checks this after scheduleItems returns and waits
@@ -1660,21 +1647,9 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	}
 	state.ddlSeen = false
 	vp.logSerializedTables(state, cascadeUnsafeTables)
-	var fkBatchingResolvedTables map[string]struct{}
-	fkBatchingResolvedVersion := int64(-1)
 	var cascadeUnsafeResolved map[string]struct{}
 	cascadeUnsafeResolvedVersion := int64(-1)
 	writesetCache := &txnWritesetCache{fieldIdxCache: state.fieldIdxCache}
-	getFKBatchingSnapshot := func() (map[string]*TablePlan, map[string]struct{}) {
-		planSnapshot := snapshotTablePlans(vp.tablePlansMu, vp.tablePlans, vp.tablePlansVersion, &state.cachedPlanVersion, state.cachedPlanSnapshot)
-		state.cachedPlanSnapshot = planSnapshot
-		if fkBatchingResolvedVersion == state.cachedPlanVersion {
-			return planSnapshot, fkBatchingResolvedTables
-		}
-		fkBatchingResolvedTables = buildResolvedFKRefTableSet(fkRefs, parentFKRefs, buildCanonicalTargetTableNames(planSnapshot))
-		fkBatchingResolvedVersion = state.cachedPlanVersion
-		return planSnapshot, fkBatchingResolvedTables
-	}
 
 	// flush enqueues the accumulated events as one transaction. commit is the
 	// COMMIT event that ends it, if any: like the serial applier, the
@@ -1961,43 +1936,14 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				if !state.lastFlushTime.IsZero() && time.Since(state.lastFlushTime) > 500*time.Millisecond {
 					state.curMustSave = true
 				}
-				// When the current transaction touches FK-related tables,
-				// skip batching to keep writesets small. Merging parent/
-				// child operations into one mega-transaction would make
-				// nearly all batches conflict on FK ref keys, serializing
-				// the workload. Flushing each source transaction
-				// individually lets the scheduler detect truly independent
-				// transactions and run them in parallel. Transactions on
-				// unrelated tables can still batch normally.
-				hasFKRefs := false
-				if len(fkRefs) > 0 || len(parentFKRefs) > 0 {
-					planSnapshot, resolvedFKRefTables := getFKBatchingSnapshot()
-					for _, ev := range state.curEvents {
-						if ev.Type != binlogdatapb.VEventType_ROW || ev.RowEvent == nil {
-							continue
-						}
-						tableName := ev.RowEvent.TableName
-						if plan := planSnapshot[tableName]; plan != nil {
-							tableName = plan.TargetName
-						}
-						if _, ok := resolvedFKRefTables[tableName]; ok {
-							hasFKRefs = true
-							break
-						}
-					}
-				}
-				// With parallel workers, limit the mega-transaction size
-				// to ensure enough transactions for all workers. Without
-				// this limit, all consecutive commits in a relay fetch
-				// merge into one mega-transaction, leaving all but one
-				// worker idle.
+				// Bound the batch (see maxBatchedCommitsPerWorker).
 				if state.maxBatchedCommits > 0 {
 					state.batchedCommitCount++
 					if state.batchedCommitCount >= state.maxBatchedCommits {
 						state.curMustSave = true
 					}
 				}
-				if !state.curMustSave && !hasFKRefs && hasAnotherCommit(items, i, j+1) {
+				if !state.curMustSave && hasAnotherCommit(items, i, j+1) {
 					// Reset only metadata — keep accumulated events and
 					// rowOnly state. The next GTID will set new metadata.
 					state.curCommitParent = 0

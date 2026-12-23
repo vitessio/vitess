@@ -2156,60 +2156,53 @@ func TestScheduleLoopCanceledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// TestScheduleLoopProcessesItems tests that the scheduleLoop schedules the
+// transactions of a fetch merged up to its limit, 64 for each worker. With
+// fewer, a stream whose commits take time is much slower than with the serial
+// applier; with no limit, one worker gets all of a large fetch.
 func TestScheduleLoopProcessesItems(t *testing.T) {
-	vp, mockDB := testVPlayer(t)
+	for _, tc := range []struct{ workers, wantBatch int }{{2, 128}, {4, 256}} {
+		t.Run(fmt.Sprintf("%d workers", tc.workers), func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			vp.vr.workflowConfig.ParallelReplicationWorkers = tc.workers
+			vp.vr.vre.throttlerClient = throttle.NewBackgroundClient(
+				nil, throttlerapp.VReplicationName, base.UndefinedScope)
+			setIDValPlan(t, vp)
 
-	ctx, cancel := context.WithCancel(testCtx(t))
-	defer cancel()
+			ctx, cancel := context.WithTimeout(testCtx(t), 30*time.Second)
+			defer cancel()
+			scheduler := newApplyScheduler(ctx)
+			relay := newRelayLog(ctx, 10, 100, nil)
 
-	mockDB.AddInvariant("rollback", &sqltypes.Result{})
+			// One transaction more than the limit.
+			var fetch []*binlogdatapb.VEvent
+			for i := 1; i <= tc.wantBatch+1; i++ {
+				fetch = append(fetch,
+					&binlogdatapb.VEvent{
+						Type: binlogdatapb.VEventType_GTID,
+						Gtid: fmt.Sprintf("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-%d", i),
+					},
+					deleteRow(i%10),
+					&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT},
+				)
+			}
+			require.NoError(t, relay.Send(fetch))
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- vp.scheduleLoop(ctx, relay, scheduler)
+			}()
 
-	if vp.vr.vre == nil {
-		vp.vr.vre = &Engine{}
-	}
-	if vp.vr.vre.throttlerClient == nil {
-		vp.vr.vre.throttlerClient = throttle.NewBackgroundClient(nil, throttlerapp.VReplicationName, base.UndefinedScope)
-	}
+			for _, want := range []int{tc.wantBatch, 1} {
+				ready, err := scheduler.nextReady(ctx)
+				require.NoError(t, err)
+				require.Len(t, ready.payload.events, want)
+				require.NoError(t, scheduler.markCommitted(ready))
+			}
 
-	scheduler := newApplyScheduler(ctx)
-	relay := newRelayLog(ctx, 10, 100, nil)
-
-	vp.tablePlans["t1"] = &TablePlan{
-		TargetName: "t1",
-		Fields:     []*querypb.Field{{Name: "id", Type: querypb.Type_INT64}},
-		PKIndices:  []bool{true},
-	}
-	vp.tablePlansVersion.Store(1)
-
-	gtidEvent := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"}
-	rowEvent := &binlogdatapb.VEvent{
-		Type: binlogdatapb.VEventType_ROW,
-		RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "t1",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("1"), Lengths: []int64{1}}}},
-		},
-		Timestamp: 100,
-	}
-	commitEvent := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT}
-
-	require.NoError(t, relay.Send([]*binlogdatapb.VEvent{gtidEvent, rowEvent, commitEvent}))
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- vp.scheduleLoop(ctx, relay, scheduler)
-	}()
-
-	ready, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, ready)
-
-	cancel()
-
-	select {
-	case err := <-errCh:
-		require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.EOF))
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("timed out waiting for scheduleLoop")
+			cancel()
+			err := <-errCh
+			require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.EOF), "got %v", err)
+		})
 	}
 }
 
@@ -6353,211 +6346,84 @@ func TestScheduleItems_HeartbeatSetsMustSave(t *testing.T) {
 	assert.False(t, state.curMustSave)
 }
 
+// TestScheduleItems_BatchingSkipsFlushWhenAnotherCommitAhead tests that the
+// transactions of one relay log fetch are merged into one, also on the tables
+// of a foreign key: a commit for each of theirs would make the stream slower
+// than the serial applier. The merged transaction keeps the foreign key's
+// writeset keys, which order it against others on the parent or the child.
 func TestScheduleItems_BatchingSkipsFlushWhenAnotherCommitAhead(t *testing.T) {
-	vp, _ := testVPlayer(t)
-	ctx := testCtx(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-
-	vp.tablePlans["t1"] = &TablePlan{
-		TargetName: "t1",
-		Fields:     []*querypb.Field{{Name: "id", Type: querypb.Type_INT64}},
-		PKIndices:  []bool{true},
+	fkRefs := map[string][]fkConstraintRef{
+		"child": {{
+			ParentTable:           "parent",
+			ChildColumnNames:      []string{"ref"},
+			ReferencedColumnNames: []string{"id"},
+			DeleteRule:            "NO ACTION",
+			UpdateRule:            "NO ACTION",
+		}},
 	}
-	vp.tablePlansVersion.Store(1)
-
-	// Two transactions in same batch — first COMMIT should be skipped (batched)
-	// since another COMMIT follows
-	items := [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "t1",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("1"), Lengths: []int64{1}}}},
-		}, Timestamp: 100},
-		{Type: binlogdatapb.VEventType_COMMIT},
-		// Second transaction in same batch
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "t1",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("2"), Lengths: []int64{1}}}},
-		}, Timestamp: 200},
-		{Type: binlogdatapb.VEventType_COMMIT},
-	}}
-
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.NoError(t, err)
-
-	// With batching, both transactions merge into one — only one enqueue
-	got, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-
-	// The batched transaction should have both ROW events
-	assert.Len(t, got.payload.events, 2)
-	assert.Equal(t, int64(1), got.order)
-}
-
-func TestScheduleItems_FKRefsDisableBatching(t *testing.T) {
-	vp, _ := testVPlayer(t)
-	ctx := testCtx(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-
-	vp.tablePlans["t1"] = &TablePlan{
-		TargetName: "t1",
-		Fields: []*querypb.Field{
-			{Name: "id", Type: querypb.Type_INT64},
-			{Name: "parent_id", Type: querypb.Type_INT64},
-		},
-		PKIndices: []bool{true, false},
+	testCases := []struct {
+		name   string
+		table  string
+		fkRefs map[string][]fkConstraintRef
+		// wantKeys is the writeset size: one primary key value a row, and for
+		// each child row the parent value it references.
+		wantKeys int
+	}{
+		{name: "no foreign key", table: "child", wantKeys: 2},
+		{name: "child of a foreign key", table: "child", fkRefs: fkRefs, wantKeys: 4},
+		// The referenced column is the primary key, which hashes to one key.
+		{name: "parent of a foreign key", table: "parent", fkRefs: fkRefs, wantKeys: 2},
 	}
-	vp.tablePlansVersion.Store(1)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			ctx, cancel := context.WithTimeout(testCtx(t), 30*time.Second)
+			defer cancel()
+			scheduler := newApplyScheduler(ctx)
+			// No lastFlushTime: the 500ms bound must not split the batch.
+			state := &parallelScheduleState{lastHeartbeatRefresh: time.Now()}
+			vp.tablePlans[tc.table] = &TablePlan{
+				TargetName: tc.table,
+				Fields: []*querypb.Field{
+					{Name: "id", Type: querypb.Type_INT64},
+					{Name: "ref", Type: querypb.Type_INT64},
+				},
+				PKIndices: []bool{true, false},
+			}
+			vp.tablePlansVersion.Store(1)
+			vp.fkRefs = tc.fkRefs
+			vp.parentFKRefs = buildParentFKRefs(tc.fkRefs)
+			row := func(values string) *binlogdatapb.VEvent {
+				change := &binlogdatapb.RowChange{
+					After: &querypb.Row{Values: []byte(values), Lengths: []int64{1, 2}},
+				}
+				return &binlogdatapb.VEvent{
+					Type: binlogdatapb.VEventType_ROW,
+					RowEvent: &binlogdatapb.RowEvent{
+						TableName:  tc.table,
+						RowChanges: []*binlogdatapb.RowChange{change},
+					},
+					Timestamp: 100,
+				}
+			}
+			items := [][]*binlogdatapb.VEvent{{
+				{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
+				row("112"),
+				{Type: binlogdatapb.VEventType_COMMIT},
+				{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
+				row("223"),
+				{Type: binlogdatapb.VEventType_COMMIT},
+			}}
+			require.NoError(t, vp.scheduleItems(ctx, scheduler, state, items))
 
-	// Set FK refs — this should disable batching
-	vp.fkRefs = map[string][]fkConstraintRef{
-		"t1": {{ParentTable: "parent", ChildColumnNames: []string{"parent_id"}}},
+			got, err := scheduler.nextReady(ctx)
+			require.NoError(t, err)
+			assert.Len(t, got.payload.events, 2, "both transactions are merged")
+			assert.False(t, got.forceGlobal)
+			assert.Len(t, got.writeset, tc.wantKeys)
+			assert.Equal(t, int64(1), vp.parallelOrder.Load(), "one transaction is scheduled")
+		})
 	}
-
-	// Two transactions in same batch
-	items := [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "t1",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("112"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 100},
-		{Type: binlogdatapb.VEventType_COMMIT},
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "t1",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("223"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 200},
-		{Type: binlogdatapb.VEventType_COMMIT},
-	}}
-
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.NoError(t, err)
-
-	// With FK refs, batching is disabled — two separate transactions
-	got1, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	require.NoError(t, scheduler.markCommitted(got1))
-	got2, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-
-	assert.Len(t, got1.payload.events, 1)
-	assert.Len(t, got2.payload.events, 1)
-	assert.Equal(t, int64(1), got1.order)
-	assert.Equal(t, int64(2), got2.order)
-}
-
-func TestScheduleItems_FKRefsDisableBatchingForRenamedTable(t *testing.T) {
-	vp, _ := testVPlayer(t)
-	ctx := testCtx(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-
-	vp.tablePlans["child_src"] = &TablePlan{
-		TargetName: "child",
-		Fields: []*querypb.Field{
-			{Name: "id", Type: querypb.Type_INT64},
-			{Name: "parent_id", Type: querypb.Type_INT64},
-		},
-		PKIndices: []bool{true, false},
-	}
-	vp.tablePlansVersion.Store(1)
-
-	vp.fkRefs = map[string][]fkConstraintRef{
-		"child": {{ParentTable: "parent", ChildColumnNames: []string{"parent_id"}}},
-	}
-	vp.parentFKRefs = buildParentFKRefs(vp.fkRefs)
-
-	items := [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "child_src",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("112"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 100},
-		{Type: binlogdatapb.VEventType_COMMIT},
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "child_src",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("223"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 200},
-		{Type: binlogdatapb.VEventType_COMMIT},
-	}}
-
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.NoError(t, err)
-
-	got1, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	require.Len(t, got1.payload.events, 1)
-	require.Equal(t, int64(1), got1.order)
-	scheduler.mu.Lock()
-	pendingCount := scheduler.pendingCount
-	scheduler.mu.Unlock()
-	require.Equal(t, 1, pendingCount)
-	require.NoError(t, scheduler.markCommitted(got1))
-	got2, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-
-	assert.Len(t, got2.payload.events, 1)
-	assert.Equal(t, int64(2), got2.order)
-}
-
-func TestScheduleItems_FKRefsDisableBatchingForMixedCaseTargetTable(t *testing.T) {
-	vp, _ := testVPlayer(t)
-	ctx := testCtx(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-
-	vp.tablePlans["child_src"] = &TablePlan{
-		TargetName: "Child",
-		Fields: []*querypb.Field{
-			{Name: "id", Type: querypb.Type_INT64},
-			{Name: "parent_id", Type: querypb.Type_INT64},
-		},
-		PKIndices: []bool{true, false},
-	}
-	vp.tablePlansVersion.Store(1)
-
-	vp.fkRefs = map[string][]fkConstraintRef{
-		"child": {{ParentTable: "parent", ChildColumnNames: []string{"parent_id"}}},
-	}
-	vp.parentFKRefs = buildParentFKRefs(vp.fkRefs)
-
-	items := [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "child_src",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("112"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 100},
-		{Type: binlogdatapb.VEventType_COMMIT},
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName:  "child_src",
-			RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("223"), Lengths: []int64{1, 2}}}},
-		}, Timestamp: 200},
-		{Type: binlogdatapb.VEventType_COMMIT},
-	}}
-
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.NoError(t, err)
-
-	got1, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	require.Len(t, got1.payload.events, 1)
-	require.Equal(t, int64(1), got1.order)
-	scheduler.mu.Lock()
-	pendingCount := scheduler.pendingCount
-	scheduler.mu.Unlock()
-	require.Equal(t, 1, pendingCount)
-	require.NoError(t, scheduler.markCommitted(got1))
-	got2, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-
-	assert.Len(t, got2.payload.events, 1)
-	assert.Equal(t, int64(2), got2.order)
 }
 
 func TestScheduleItems_StopPosSetsMustSave(t *testing.T) {
@@ -6780,60 +6646,6 @@ func TestScheduleItems_ThrottledHeartbeatEstimatesLag(t *testing.T) {
 	// Lag should be estimated (non-zero)
 	lag := vp.vr.stats.ReplicationLagSeconds.Load()
 	assert.GreaterOrEqual(t, lag, int64(4))
-}
-
-func BenchmarkScheduleItems_FKBatchingCheckSkipsUnrelatedTables(b *testing.B) {
-	ctx := context.Background()
-	vp, _ := testVPlayer(&testing.T{})
-	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
-
-	vp.tablePlans["hot"] = &TablePlan{
-		TargetName: "hot",
-		Fields: []*querypb.Field{
-			{Name: "id", Type: querypb.Type_INT64},
-		},
-		PKIndices: []bool{true},
-	}
-	vp.tablePlans["child"] = &TablePlan{
-		TargetName: "child",
-		Fields: []*querypb.Field{
-			{Name: "id", Type: querypb.Type_INT64},
-			{Name: "parent_id", Type: querypb.Type_INT64},
-		},
-		PKIndices: []bool{true, false},
-	}
-	vp.tablePlansVersion.Store(1)
-	vp.fkRefs = map[string][]fkConstraintRef{
-		"child": {{ParentTable: "parent", ChildColumnNames: []string{"parent_id"}, ReferencedColumnNames: []string{"id"}}},
-	}
-	vp.parentFKRefs = buildParentFKRefs(vp.fkRefs)
-
-	items := make([][]*binlogdatapb.VEvent, 1)
-	batch := make([]*binlogdatapb.VEvent, 0, 96)
-	for range 32 {
-		batch = append(batch,
-			&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-			&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-				TableName: "hot",
-				RowChanges: []*binlogdatapb.RowChange{{
-					After: &querypb.Row{Values: []byte("1"), Lengths: []int64{1}},
-				}},
-			}},
-			&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT},
-		)
-	}
-	items[0] = batch
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		scheduler := newApplyScheduler(ctx)
-		state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-		if err := vp.scheduleItems(ctx, scheduler, state, items); err != nil {
-			b.Fatal(err)
-		}
-		_ = scheduler.close()
-	}
 }
 
 func BenchmarkScheduleItems_WritesetFKResolutionForRepeatedTable(b *testing.B) {
