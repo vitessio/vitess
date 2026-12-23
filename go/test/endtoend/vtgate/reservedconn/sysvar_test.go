@@ -762,6 +762,11 @@ func TestImplicitTxOnAutocommitOff(t *testing.T) {
 			query:    "show engine innodb status",
 			startsTx: false,
 		},
+		{
+			name:     "SHOW ENGINE ALL STATUS does not start tx",
+			query:    "show engine all status",
+			startsTx: false,
+		},
 		// Vitess-specific SHOW commands are handled internally by vtgate
 		// and should not start implicit transactions.
 		{
