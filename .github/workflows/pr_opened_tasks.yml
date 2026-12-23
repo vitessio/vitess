@@ -4,6 +4,9 @@
 # - Assigns the milestone
 # - Adds a review checklist comment
 # - Adds initial labels (NeedsWebsiteDocsUpdate, NeedsDescriptionUpdate, NeedsIssue, NeedsBackportReason)
+#
+# When started by hand for an existing PR, it only closes the PR if its author may
+# not open PRs, and does nothing otherwise.
 name: PR opened tasks
 
 permissions:
@@ -12,6 +15,12 @@ permissions:
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] only checks out the base ref, never PR code
     types: [opened, reopened]
+  workflow_dispatch:
+    inputs:
+      pull-request:
+        description: "Number of the PR to close if its author is not vouched"
+        required: true
+        type: number
 
 jobs:
   check_author:
@@ -21,7 +30,10 @@ jobs:
     # A PR that is reopened and has a milestone was accepted before.
     if: >-
       (github.repository_owner != 'vitessio' || github.repository == 'vitessio/vitess') &&
-      (github.event.action == 'opened' || !github.event.pull_request.milestone)
+      (github.event_name == 'workflow_dispatch' || github.event.action == 'opened' || !github.event.pull_request.milestone)
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -31,6 +43,7 @@ jobs:
       accepted: >-
         ${{ steps.check_author.outputs.vouched == 'true' ||
         (github.event.action == 'reopened' && github.event.sender.login != github.event.pull_request.user.login) }}
+      author: ${{ github.event.pull_request.user.login || steps.pull_request.outputs.author }}
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -46,11 +59,22 @@ jobs:
           sparse-checkout: .github
           persist-credentials: 'false'
 
+      - name: Look up the author of the PR
+        id: pull_request
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pull-request }}
+        run: |
+          gh api "repos/$REPO/pulls/$PR_NUMBER" \
+            --jq '"author=\(.user.login)", "author_type=\(.user.type)"' >> "$GITHUB_OUTPUT"
+
       - name: Check if the author is vouched
         id: check_author
         env:
-          AUTHOR: ${{ github.event.pull_request.user.login }}
-          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          AUTHOR: ${{ github.event.pull_request.user.login || steps.pull_request.outputs.author }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type || steps.pull_request.outputs.author_type }}
         run: |
           # Fail instead of closing every PR if the list is missing or has no entries.
           grep -q '^[[:alnum:]]' .github/VOUCHED.td
@@ -90,8 +114,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull-request }}
+          AUTHOR: ${{ needs.check_author.outputs.author }}
         run: |
           comment=$(sed "s/{author}/$AUTHOR/" .github/unvouched_pull_request.md)
           gh pr close "$PR_NUMBER" --repo "$REPO" --comment "$comment"
@@ -99,7 +123,7 @@ jobs:
   assign_milestone:
     name: Assign Milestone
     needs: check_author
-    if: needs.check_author.outputs.accepted == 'true'
+    if: github.event_name == 'pull_request_target' && needs.check_author.outputs.accepted == 'true'
     permissions:
       pull-requests: write
       contents: read
@@ -138,7 +162,7 @@ jobs:
   check_labels:
     name: Check for Backport or Forwardport labels
     needs: check_author
-    if: needs.check_author.outputs.accepted == 'true'
+    if: github.event_name == 'pull_request_target' && needs.check_author.outputs.accepted == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-app
