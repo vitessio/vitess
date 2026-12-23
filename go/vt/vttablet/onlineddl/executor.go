@@ -1672,13 +1672,17 @@ func (e *Executor) initConnectionSessionTimeout(ctx context.Context, conn *connp
 	deferFunc = func() {
 		if conn.IsClosed() {
 			// The connection was killed (e.g. the rename connection after a failed
-			// cut-over). There is no session left to restore, and Exec would
-			// reconnect and run the restore on a fresh session instead.
+			// cut-over). There is no session left to restore.
 			return
 		}
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn.Exec(restoreCtx, restoreQuery, 0, false)
+		// ExecOnce rather than Exec: Exec reconnects when the connection is lost and
+		// would run the restore on a fresh session, which has nothing to restore.
+		// And when restoreCtx expires, Exec only kills the query, and the connection
+		// could go back to the pool with the variable still changed. ExecOnce kills
+		// the connection, so that it is discarded.
+		conn.ExecOnce(restoreCtx, restoreQuery, 0, false)
 	}
 	return deferFunc, nil
 }

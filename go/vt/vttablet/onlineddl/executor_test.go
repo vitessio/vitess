@@ -356,6 +356,24 @@ func TestInitConnectionSessionTimeoutRestore(t *testing.T) {
 		restore()
 		assert.NotContains(t, db.QueryLog(), restoreQuery)
 	})
+
+	t.Run("lost connection is not reconnected to restore", func(t *testing.T) {
+		db.ResetQueryLog()
+		conn, err := connpool.NewConn(t.Context(), connector, nil, nil, env)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		restore, err := executor.initConnectionSessionTimeout(t.Context(), conn, "wait_timeout", 5*time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, db.QueryLog(), "set @@session.wait_timeout=5")
+
+		// The server drops the connection, and the client hasn't noticed yet. The session is gone, so there is
+		// nothing to restore: the restore must not reconnect and run on a new session.
+		db.CloseAllConnections()
+		require.False(t, conn.IsClosed())
+		restore()
+		assert.NotContains(t, db.QueryLog(), restoreQuery)
+	})
 }
 
 // TestInitMigrationSessionVariables verifies requested values are applied in

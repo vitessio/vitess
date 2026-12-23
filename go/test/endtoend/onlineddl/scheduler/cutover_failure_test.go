@@ -17,9 +17,11 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,19 +111,33 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 		return rs.Rows[0][0].ToString(), nil
 	}
 	// pollStage waits until the migration stage satisfies pred, and returns the
-	// matching stage and the local time it was first observed. It uses assert
-	// rather than require so that it is safe to call from a goroutine; callers
-	// on the test goroutine check ok.
-	pollStage := func(pred func(string) bool, timeout time.Duration) (stage string, seen time.Time, ok bool) {
-		ok = assert.Eventually(t, func() bool {
+	// matching stage and the local time it was first observed. It returns early,
+	// with ok false, once ctx is done. It uses assert rather than require so that
+	// it is safe to call from a goroutine; callers on the test goroutine check ok.
+	pollStage := func(ctx context.Context, pred func(string) bool, timeout time.Duration) (string, time.Time, bool) {
+		// assert.Eventually runs the condition on a goroutine of its own and doesn't
+		// wait for it on a timeout, so what the condition found is read under a lock.
+		var (
+			mu    sync.Mutex
+			stage string
+			seen  time.Time
+		)
+		ok := assert.Eventually(t, func() bool {
+			if ctx.Err() != nil {
+				return true
+			}
 			s, err := readStage()
 			if err != nil || !pred(s) {
 				return false
 			}
+			mu.Lock()
+			defer mu.Unlock()
 			stage, seen = s, time.Now()
 			return true
 		}, timeout, 5*time.Millisecond, "waiting for migration stage")
-		return stage, seen, ok
+		mu.Lock()
+		defer mu.Unlock()
+		return stage, seen, ok && ctx.Err() == nil
 	}
 	hasAnyPrefix := func(prefixes ...string) func(string) bool {
 		return func(stage string) bool {
@@ -149,8 +165,19 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 		err   error
 	}
 	stalled := make(chan stallResult, 1)
+	// The goroutine must not outlive the test, where it would keep polling and
+	// report through a finished testing.T while other tests run. So the test
+	// stops it and waits for it before it returns, whichever way it returns. The
+	// defer is registered after the connections' Close defers, so it runs first.
+	stallCtx, stallCancel := context.WithCancel(t.Context())
+	stallDone := make(chan struct{})
+	defer func() {
+		stallCancel()
+		<-stallDone
+	}()
 	go func() {
-		stage, _, ok := pollStage(hasAnyPrefix(
+		defer close(stallDone)
+		stage, _, ok := pollStage(stallCtx, hasAnyPrefix(
 			"post-sentry pos reached",
 			"buffering queries",
 			"graceful wait for buffering",
@@ -161,7 +188,7 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 		), extendedWaitTime)
 		var err error
 		if !ok {
-			err = errors.New("timed out waiting for the cut-over to pass the sentry wait")
+			err = errors.New("gave up waiting for the cut-over to pass the sentry wait")
 		}
 		if err == nil {
 			_, err = stallConn.ExecuteFetch("begin", 0, false)
@@ -189,7 +216,7 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 	// LOCK TABLES is held and the RENAME is in flight from "RENAME found" on.
 	// Probe the original table from a third connection: this read blocks until
 	// the cut-over's LOCK TABLES is released.
-	lockedStage, _, ok := pollStage(hasAnyPrefix("RENAME found", "reading post-lock pos", "waiting for post-lock pos"), extendedWaitTime)
+	lockedStage, _, ok := pollStage(t.Context(), hasAnyPrefix("RENAME found", "reading post-lock pos", "waiting for post-lock pos"), extendedWaitTime)
 	require.True(t, ok)
 	t.Logf("tables locked, stage %q", lockedStage)
 	type probeResult struct {
@@ -205,7 +232,7 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 
 	// The cut-over gives up here; this stage is written before the function
 	// returns and its deferred cleanup runs.
-	_, failedAt, ok := pollStage(hasAnyPrefix("timeout while waiting for post-lock pos"), extendedWaitTime)
+	_, failedAt, ok := pollStage(t.Context(), hasAnyPrefix("timeout while waiting for post-lock pos"), extendedWaitTime)
 	require.True(t, ok)
 	var probe probeResult
 	select {
