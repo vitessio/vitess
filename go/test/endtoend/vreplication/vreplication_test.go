@@ -2445,6 +2445,7 @@ func printSwitchWritesExtraDebug(t *testing.T, ksWorkflow, msg string) {
 // work, such as rolling it back directly or using the releaseInnoDBRowHistory call.
 func generateInnoDBRowHistory(t *testing.T, defaultSourceKs string, neededTrxHistory int64) *mysql.Conn {
 	dbConn1 := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+	defer dbConn1.Close()
 	dbConn2 := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
 	execQuery(t, dbConn1, fmt.Sprintf("use `%s`", defaultSourceKs))
 	execQuery(t, dbConn2, fmt.Sprintf("use `%s`", defaultSourceKs))
@@ -2487,7 +2488,7 @@ func waitForInnoDBHistoryLength(t *testing.T, tablet *cluster.VttabletProcess, e
 		require.Len(t, res.Rows, 1)
 		historyLen, err = res.Rows[0][0].ToInt64()
 		require.NoError(t, err)
-		if historyLen >= expectedLength {
+		if historyLen > expectedLength {
 			return
 		}
 		select {
