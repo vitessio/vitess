@@ -174,6 +174,13 @@ type diffOrderSearch struct {
 
 	// failures has, for each diff, the last reason for which it could not be applied with valid foreign keys.
 	failures []diffStatuses
+
+	// applied are the diffs that latest has, in the order in which they were applied.
+	applied []int
+
+	// latest is the schema that the search is at. The search only has this one, because a schema for each of the applied
+	// diffs takes up too much memory.
+	latest *Schema
 }
 
 // newDiffOrderSearch returns a search for the order in which to apply the given diffs to the given schema.
@@ -189,6 +196,7 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 		foreignKeys:      make([]foreignKeyRelaxation, len(diffs)),
 		ignoreSelectAll:  make([]bool, len(diffs)),
 		failures:         make([]diffStatuses, len(diffs)),
+		latest:           schema,
 	}
 	for i, diff := range diffs {
 		for _, name := range changedEntityNames(diff) {
@@ -208,7 +216,7 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 func (s *diffOrderSearch) run(ctx context.Context) (ordered []EntityDiff, conflicting []EntityDiff, err error) {
 	pending := slices.Repeat(diffStatuses{diffStatusPending}, len(s.diffs))
 	for {
-		result, err := s.search(ctx, s.schema, pending)
+		result, err := s.search(ctx, nil, pending)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -268,13 +276,13 @@ func (s *diffOrderSearch) relax(diffs []int) bool {
 	return true
 }
 
-// search looks for an order in which to apply the pending diffs to the given schema.
-func (s *diffOrderSearch) search(ctx context.Context, schema *Schema, current diffStatuses) (*diffOrderResult, error) {
+// search looks for an order in which to apply the pending diffs, once the others are applied in the given order.
+func (s *diffOrderSearch) search(ctx context.Context, order []int, current diffStatuses) (*diffOrderResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if !slices.Contains(current, diffStatusPending) {
-		return &diffOrderResult{}, nil
+		return &diffOrderResult{order: order}, nil
 	}
 	for _, conflict := range s.conflicts {
 		if conflict.appliesTo(current) {
@@ -283,26 +291,25 @@ func (s *diffOrderSearch) search(ctx context.Context, schema *Schema, current di
 	}
 
 	steps := s.steps(current)
-	reasons := make([]diffStatuses, len(steps))
-	for i, step := range steps {
-		result, reason, applicable, err := s.attempt(ctx, schema, current, step)
+	var reasons []diffStatuses
+	for len(reasons) < len(steps) {
+		step := steps[len(reasons)]
+		reason, err := s.apply(order, current, step)
+		if err != nil {
+			return nil, err
+		}
+		if reason != nil {
+			reasons = append(reasons, reason)
+			continue
+		}
+		result, conflict, err := s.proceed(ctx, order, current, step)
 		if err != nil || result != nil {
 			return result, err
 		}
-		reasons[i] = reason
-		if !applicable {
-			continue
-		}
-		// This step leads to a conflict that it is part of. So see if we can avoid that with another step.
-		conflict := reason
-		for j := nextStep(steps, reasons, conflict); j >= 0; j = nextStep(steps, reasons, conflict) {
-			if reasons[j] == nil {
-				result, reasons[j], _, err = s.attempt(ctx, schema, current, steps[j])
-				if err != nil || result != nil {
-					return result, err
-				}
-			}
-			conflict.merge(reasons[j])
+		steps = s.steps(current)
+		reasons = slices.Concat(reasons, []diffStatuses{conflict}, make([]diffStatuses, len(steps)-len(reasons)-1))
+		if result, err = s.avoid(ctx, order, current, steps, reasons, conflict); err != nil || result != nil {
+			return result, err
 		}
 		s.conflicts = append(s.conflicts, conflict)
 		return &diffOrderResult{conflicts: []diffStatuses{conflict}}, nil
@@ -313,31 +320,48 @@ func (s *diffOrderSearch) search(ctx context.Context, schema *Schema, current di
 	return &diffOrderResult{conflicts: conflicts}, nil
 }
 
-// attempt takes the given step, and then searches for the order of what remains. The result is nil if another step may still
-// lead to an order, in which case it returns the reason for which this one doesn't, and whether the step itself is applicable.
-func (s *diffOrderSearch) attempt(ctx context.Context, schema *Schema, current diffStatuses, step diffStep) (
-	result *diffOrderResult, reason diffStatuses, applicable bool, err error,
+// avoid looks for an order that avoids the given conflict, by taking one of the other steps that affect it. The result is nil
+// if there is none, in which case the reasons for that are added to the conflict.
+func (s *diffOrderSearch) avoid(
+	ctx context.Context, order []int, current diffStatuses, steps []diffStep, reasons []diffStatuses, conflict diffStatuses,
+) (*diffOrderResult, error) {
+	for i := nextStep(steps, reasons, conflict); i >= 0; i = nextStep(steps, reasons, conflict) {
+		if reasons[i] == nil {
+			reason, err := s.apply(order, current, steps[i])
+			if err != nil {
+				return nil, err
+			}
+			if reason == nil {
+				var result *diffOrderResult
+				result, reason, err = s.proceed(ctx, order, current, steps[i])
+				if err != nil || result != nil {
+					return result, err
+				}
+			}
+			reasons[i] = reason
+		}
+		conflict.merge(reasons[i])
+	}
+	return nil, nil
+}
+
+// proceed searches for the order of what remains after the given step. The result is nil if another step may still lead to
+// an order, in which case it returns the reason for which this one doesn't.
+func (s *diffOrderSearch) proceed(ctx context.Context, order []int, current diffStatuses, step diffStep) (
+	result *diffOrderResult, reason diffStatuses, err error,
 ) {
-	next, reason := s.apply(schema, current, step)
-	if reason != nil {
-		return nil, reason, false, nil
-	}
-	result, err = s.search(ctx, next, current.with(diffStatusApplied, step.diffs))
+	result, err = s.search(ctx, slices.Concat(order, step.diffs), current.with(diffStatusApplied, step.diffs))
 	if err != nil {
-		return nil, nil, true, err
+		return nil, nil, err
 	}
-	if len(result.conflicts) == 0 {
-		result.order = slices.Concat(step.diffs, result.order)
-		return result, nil, true, nil
-	}
-	if !result.conflicts[0].has(diffStatusApplied, step.diffs) {
-		return result, nil, true, nil
+	if len(result.conflicts) == 0 || !result.conflicts[0].has(diffStatusApplied, step.diffs) {
+		return result, nil, nil
 	}
 	reason = result.conflicts[0].with(diffStatusPending, step.diffs)
 	for _, i := range step.scope {
 		reason[i] = current[i]
 	}
-	return nil, reason, true, nil
+	return nil, reason, nil
 }
 
 // nextStep returns the first step that affects the conflict, but whose reason for not leading to an order is unknown or not
@@ -464,17 +488,22 @@ func (s *diffOrderSearch) invalidSteps(steps []diffStep) (invalid []diffStep) {
 	return invalid
 }
 
-// apply returns the schema that results from taking the given step, or else the reason for which that's impossible.
-func (s *diffOrderSearch) apply(schema *Schema, current diffStatuses, step diffStep) (*Schema, diffStatuses) {
+// apply sets latest to the schema that results from taking the given step after the diffs in the given order, or else returns
+// the reason for which that's impossible.
+func (s *diffOrderSearch) apply(order []int, current diffStatuses, step diffStep) (reason diffStatuses, err error) {
 	if step.conflict != nil {
-		return nil, step.conflict
+		return step.conflict, nil
 	}
 	isStrictSingle := len(step.diffs) == 1 && !step.invalid
 	if isStrictSingle {
 		if failure := s.failures[step.diffs[0]]; failure != nil && failure.appliesTo(current) {
-			return nil, failure
+			return failure, nil
 		}
 	}
+	if err := s.moveTo(order); err != nil {
+		return nil, err
+	}
+	schema := s.latest
 	for n, i := range step.diffs {
 		hints := *s.hints
 		hints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict
@@ -489,9 +518,23 @@ func (s *diffOrderSearch) apply(schema *Schema, current diffStatuses, step diffS
 		if isStrictSingle {
 			s.failures[i] = reason
 		}
-		return nil, reason
+		return reason, nil
 	}
-	return schema, nil
+	s.applied, s.latest = slices.Concat(order, step.diffs), schema
+	return nil, nil
+}
+
+// moveTo sets latest to the schema that results from applying the given diffs in order.
+func (s *diffOrderSearch) moveTo(order []int) error {
+	if slices.Equal(s.applied, order) {
+		return nil
+	}
+	schema := s.schema.copy()
+	if err := schema.applyDiffs(s.diffsAt(order)); err != nil {
+		return err
+	}
+	s.applied, s.latest = order, schema
+	return nil
 }
 
 // reason applies a diff that is part of the given step to the given schema, and returns why that's impossible, if it is. If
