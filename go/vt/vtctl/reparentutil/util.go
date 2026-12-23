@@ -69,6 +69,8 @@ const (
 // with transactions being executed on the current primary, so when all tablets
 // are at roughly the same position, then the choice of new primary-elect will
 // be somewhat unpredictable.
+// Candidates that are ignored because their replication status can't be read are
+// recorded in opts.ignoredCandidates.
 func ElectNewPrimary(
 	ctx context.Context,
 	tmc tmclient.TabletManagerClient,
@@ -141,6 +143,10 @@ func ElectNewPrimary(
 			// caught up before its promotion, so we have to know every candidate's position.
 			if err != nil && !noCurrentPrimary && opts.NewPrimaryAlias == nil && primaryCell != "" && tb.Alias.Cell != primaryCell {
 				fmt.Fprintf(&reasonsToInvalidate, "\n%v is not in the same cell as the previous primary and its replication status could not be read: %v", topoproto.TabletAliasString(tb.Alias), err)
+				if opts.ignoredCandidates == nil {
+					opts.ignoredCandidates = make(map[string]bool)
+				}
+				opts.ignoredCandidates[topoproto.TabletAliasString(tb.Alias)] = true
 				return nil
 			}
 			if err == nil && (opts.TolerableReplLag == 0 || opts.TolerableReplLag >= replLag) {

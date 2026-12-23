@@ -89,8 +89,9 @@ func TestElectNewPrimary(t *testing.T) {
 		// versionWarningContains is text that the version warning must contain.
 		versionWarningContains string
 		// durability is the durability policy to use. It defaults to policy.DurabilityNone.
-		durability  string
-		errContains []string
+		durability     string
+		errContains    []string
+		errNotContains string
 	}{
 		{
 			name: "found a replica",
@@ -1856,6 +1857,47 @@ func TestElectNewPrimary(t *testing.T) {
 			errContains:       []string{"assert.AnError"},
 		},
 		{
+			// The requested tablet is the only candidate, so its RPC error must be returned as is. The
+			// tolerable lag makes the election read its status.
+			name: "cross cell allowed: fails when the requested cross-cell replica's status can't be read",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			tolerableReplLag:        10 * time.Second,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			newPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102},
+			errContains:     []string{"assert.AnError"},
+			errNotContains:  "cannot find a tablet to reparent to",
+		},
+		{
+			// The shard record names no primary, so there is no preferred cell and no candidate is optional.
+			name: "cross cell allowed: fails when a replica's status can't be read and the primary's cell is unknown",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo:               topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			errContains:       []string{"assert.AnError"},
+		},
+		{
 			// Without a current primary to catch up from, the unreadable replica could be the most advanced.
 			name: "no clear primary: fails when a cross-cell replica's status can't be read",
 			tmc: &chooseNewPrimaryTestTMClient{
@@ -2147,6 +2189,9 @@ zone1-0000000100 is not a replica`,
 			if len(tt.errContains) > 0 {
 				for _, errC := range tt.errContains {
 					require.ErrorContains(t, err, errC)
+				}
+				if tt.errNotContains != "" {
+					assert.NotContains(t, err.Error(), tt.errNotContains)
 				}
 				return
 			}

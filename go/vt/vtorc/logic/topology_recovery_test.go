@@ -2793,10 +2793,20 @@ type crossCellTMClient struct {
 	// failAfterTopoUpdate makes PromoteReplica fail after it has updated the tablet record, like a
 	// vttablet that can't make its MySQL read-write.
 	failAfterTopoUpdate bool
+	// oldPrimaryRepointed, if set, makes the old primary change its tablet record to REPLICA when it is
+	// repointed, like a vttablet, and is then closed. PromoteReplica waits for that.
+	oldPrimaryRepointed chan struct{}
 	stopReplication     atomic.Int32
 }
 
 func (c *crossCellTMClient) PromoteReplica(ctx context.Context, tablet *topodatapb.Tablet, semiSync bool) (string, error) {
+	if c.oldPrimaryRepointed != nil {
+		select {
+		case <-c.oldPrimaryRepointed:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	pos, err := c.TabletManagerClient.PromoteReplica(ctx, tablet, semiSync)
 	if err == nil {
 		_, err = topotools.ChangeType(ctx, ts, tablet.Alias, topodatapb.TabletType_PRIMARY, &vttimepb.Time{Seconds: 2})
@@ -2808,6 +2818,16 @@ func (c *crossCellTMClient) PromoteReplica(ctx context.Context, tablet *topodata
 		return "", assert.AnError
 	}
 	return pos, err
+}
+
+func (c *crossCellTMClient) SetReplicationSource(ctx context.Context, tablet *topodatapb.Tablet, parent *topodatapb.TabletAlias, timeCreatedNS int64, waitPosition string, forceStartReplication bool, semiSync bool, heartbeatInterval float64) error {
+	if c.oldPrimaryRepointed != nil && tablet.Type == topodatapb.TabletType_PRIMARY {
+		if _, err := topotools.ChangeType(ctx, ts, tablet.Alias, topodatapb.TabletType_REPLICA, nil); err != nil {
+			return err
+		}
+		close(c.oldPrimaryRepointed)
+	}
+	return c.TabletManagerClient.SetReplicationSource(ctx, tablet, parent, timeCreatedNS, waitPosition, forceStartReplication, semiSync, heartbeatInterval)
 }
 
 func (c *crossCellTMClient) StopReplicationAndGetStatus(ctx context.Context, tablet *topodatapb.Tablet, mode replicationdatapb.StopReplicationMode) (*replicationdatapb.StopReplicationStatus, error) {
@@ -2882,7 +2902,7 @@ func setupCrossCellShard(t *testing.T, preventCrossCellFailover, ersEnabled bool
 	const primaryKey, replicaKey = "zone1-0000000100", "zone2-0000000101"
 	pos := replication.EncodePosition(replication.MustParsePosition("MySQL56", "16b1039f-22b6-11ed-b765-0a43f95f28a3:1"))
 	fakeTmc := &crossCellTMClient{factory: factory, TabletManagerClient: &testutil.TabletManagerClient{
-		PingResults: map[string]error{primaryKey: nil},
+		PingResults: map[string]error{primaryKey: nil, replicaKey: nil},
 		GetGlobalStatusVarsResults: map[string]struct {
 			Statuses map[string]string
 			Error    error
@@ -2981,8 +3001,8 @@ func TestRecoverIncapacitatedPrimaryCrossCell(t *testing.T) {
 }
 
 // TestRecoverIncapacitatedPrimaryERSFallback verifies that a failed planned reparent falls back to ERS
-// only if the analyzed tablet is known to still be the primary, so that ERS never demotes a primary that
-// the planned reparent has just promoted.
+// unless another tablet is the primary and answers, so that ERS never demotes a healthy primary that the
+// planned reparent has just promoted.
 func TestRecoverIncapacitatedPrimaryERSFallback(t *testing.T) {
 	const primaryKey, replicaKey = "zone1-0000000100", "zone2-0000000101"
 	tests := []struct {
@@ -2995,6 +3015,22 @@ func TestRecoverIncapacitatedPrimaryERSFallback(t *testing.T) {
 			name: "runs ERS when PRS fails before the promotion",
 			breakTMClient: func(c *crossCellTMClient) {
 				delete(c.PromoteReplicaResults, replicaKey)
+			},
+			wantERS: true,
+		},
+		{
+			name: "runs ERS when the failed promotion leaves no primary",
+			breakTMClient: func(c *crossCellTMClient) {
+				c.oldPrimaryRepointed = make(chan struct{})
+				delete(c.PromoteReplicaResults, replicaKey)
+			},
+			wantERS: true,
+		},
+		{
+			name: "runs ERS when the new primary doesn't answer",
+			breakTMClient: func(c *crossCellTMClient) {
+				c.failAfterTopoUpdate = true
+				c.PingResults[replicaKey] = assert.AnError
 			},
 			wantERS: true,
 		},

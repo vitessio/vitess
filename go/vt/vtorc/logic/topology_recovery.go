@@ -475,11 +475,12 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 
 	// PRS can fail after it has promoted the new primary, for example when the old primary can't be
 	// repointed. ERS would then demote that new primary, so only run it if no other tablet is the
-	// primary. If we can't tell, don't risk it: ERS needs the same full tablet map, and the next
-	// recovery attempt checks again.
+	// primary, or if that tablet doesn't answer. If we can't read the tablets, don't risk it: ERS needs
+	// the same full tablet map, and the next recovery attempt checks again.
 	//
 	// The new primary can still be read-only, because its tablet record is updated before its MySQL
-	// is made read-write. The PrimaryIsReadOnly recovery then completes the promotion.
+	// is made read-write. The PrimaryIsReadOnly recovery then completes the promotion, unless the new
+	// primary's cell is in --cells-no-recovery.
 	newPrimary, findErr := findOtherPrimary(ctx, analysisEntry, logger)
 	if findErr != nil {
 		logger.Warn("Skipping EmergencyReparentShard; could not check whether PlannedReparentShard promoted a new primary",
@@ -490,11 +491,22 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 		return recoveryAttempted, topologyRecovery, err
 	}
 	if newPrimary != nil {
-		logger.Warn("Skipping EmergencyReparentShard; the shard already has a new primary",
+		pingErr := pingTablet(ctx, newPrimary.Tablet)
+		if pingErr == nil {
+			logger.Warn("Skipping EmergencyReparentShard; the shard already has a new primary",
+				slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
+				slog.String("shard", analysisEntry.AnalyzedShard),
+				slog.String("tablet", topoproto.TabletAliasString(newPrimary.Alias)))
+			return recoveryAttempted, topologyRecovery, err
+		}
+		// If the new primary died before any tablet was repointed to it, it is analyzed as
+		// DeadPrimaryWithoutReplicas, which has no recovery. ERS has to run now.
+		logger.Warn("Running EmergencyReparentShard; the shard has a new primary but it is not reachable",
 			slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
 			slog.String("shard", analysisEntry.AnalyzedShard),
-			slog.String("tablet", topoproto.TabletAliasString(newPrimary.Alias)))
-		return recoveryAttempted, topologyRecovery, err
+			slog.String("tablet", topoproto.TabletAliasString(newPrimary.Alias)),
+			slog.Any("error", pingErr),
+			slog.String("error_code", vterrors.Code(pingErr).String()))
 	}
 	return runEmergencyReparentOp(ctx, analysisEntry, recoveryName, false, logger)
 }
@@ -543,14 +555,19 @@ func isPrimaryReachable(ctx context.Context, analysisEntry *inst.DetectionAnalys
 		return false, errors.New("tablet manager client is not initialized")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	if err := tmc.Ping(ctx, tablet); err != nil {
+	if err := pingTablet(ctx, tablet); err != nil {
 		return false, err
 	}
 
 	return true, nil
+}
+
+// pingTablet checks whether the tablet's tabletmanager answers a Ping within a short timeout.
+func pingTablet(ctx context.Context, tablet *topodatapb.Tablet) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	return tmc.Ping(ctx, tablet)
 }
 
 // recoverPrimaryTabletDeleted tries to run a recovery for the case where the primary tablet has been deleted.
