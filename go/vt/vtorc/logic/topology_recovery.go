@@ -474,9 +474,12 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 	}
 
 	// PRS can fail after it has promoted the new primary, for example when the old primary can't be
-	// repointed. ERS would then demote that healthy new primary, so only run it if the analyzed
-	// tablet is still the primary. If we can't tell, don't risk it: ERS needs the same full tablet
-	// map, and the next recovery attempt checks again.
+	// repointed. ERS would then demote that new primary, so only run it if no other tablet is the
+	// primary. If we can't tell, don't risk it: ERS needs the same full tablet map, and the next
+	// recovery attempt checks again.
+	//
+	// The new primary can still be read-only, because its tablet record is updated before its MySQL
+	// is made read-write. The PrimaryIsReadOnly recovery then completes the promotion.
 	newPrimary, findErr := findOtherPrimary(ctx, analysisEntry, logger)
 	if findErr != nil {
 		logger.Warn("Skipping EmergencyReparentShard; could not check whether PlannedReparentShard promoted a new primary",

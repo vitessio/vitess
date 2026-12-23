@@ -2790,7 +2790,10 @@ type crossCellTMClient struct {
 	factory *memorytopo.Factory
 	// failTopoOnPromote makes the topology server unavailable from the PromoteReplica call on.
 	failTopoOnPromote bool
-	stopReplication   atomic.Int32
+	// failAfterTopoUpdate makes PromoteReplica fail after it has updated the tablet record, like a
+	// vttablet that can't make its MySQL read-write.
+	failAfterTopoUpdate bool
+	stopReplication     atomic.Int32
 }
 
 func (c *crossCellTMClient) PromoteReplica(ctx context.Context, tablet *topodatapb.Tablet, semiSync bool) (string, error) {
@@ -2800,6 +2803,9 @@ func (c *crossCellTMClient) PromoteReplica(ctx context.Context, tablet *topodata
 	}
 	if c.failTopoOnPromote {
 		c.factory.SetError(assert.AnError)
+	}
+	if err == nil && c.failAfterTopoUpdate {
+		return "", assert.AnError
 	}
 	return pos, err
 }
@@ -2998,6 +3004,13 @@ func TestRecoverIncapacitatedPrimaryERSFallback(t *testing.T) {
 				c.SetReplicationSourceResults[primaryKey] = assert.AnError
 			},
 			wantErr: "some replicas failed to reparent",
+		},
+		{
+			name: "skips ERS when the promotion fails after the tablet record is updated",
+			breakTMClient: func(c *crossCellTMClient) {
+				c.failAfterTopoUpdate = true
+			},
+			wantErr: "failed PromoteReplica",
 		},
 		{
 			name: "skips ERS when the current primary can't be read",
