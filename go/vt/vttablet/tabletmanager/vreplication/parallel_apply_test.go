@@ -1809,27 +1809,7 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 			// wrongly takes the stream for caught up.
 			vp.numAccumulatedHeartbeats = 1000
 
-			testEnv := vtenv.NewTestEnv()
-			plan, err := (&vreplicator{workflowConfig: vp.vr.workflowConfig}).buildReplicatorPlan(
-				getSource(&binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "t1"}}}),
-				map[string][]*ColumnInfo{"t1": {{Name: "id", IsPK: true}, {Name: "val"}}},
-				nil,
-				vp.vr.stats,
-				testEnv.CollationEnv(),
-				testEnv.Parser(),
-			)
-			require.NoError(t, err)
-			vp.replicatorPlan = plan
-			tablePlan, err := plan.buildExecutionPlan(&binlogdatapb.FieldEvent{
-				TableName: "t1",
-				Fields: []*querypb.Field{
-					{Name: "id", Type: querypb.Type_INT64},
-					{Name: "val", Type: querypb.Type_VARBINARY},
-				},
-			})
-			require.NoError(t, err)
-			vp.tablePlans["t1"] = tablePlan
-			vp.tablePlansVersion.Store(1)
+			setIDValPlan(t, vp)
 
 			// Each deleted row has 9 bytes of row data, so the transaction
 			// passes the budget at its second row.
@@ -1840,16 +1820,6 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 				lastFlushTime:        time.Now(),
 				lastHeartbeatRefresh: time.Now(),
 				maxBatchedCommits:    8,
-			}
-			// The rows are decades old, so the lag they report is large.
-			deleteRow := func(id int) *binlogdatapb.VEvent {
-				value := strconv.Itoa(id) + "abcdefgh"
-				return &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-					TableName: "t1",
-					RowChanges: []*binlogdatapb.RowChange{{
-						Before: &querypb.Row{Values: []byte(value), Lengths: []int64{1, 8}},
-					}},
-				}, Timestamp: 100}
 			}
 			deletes := func() []string {
 				var got []string
@@ -1948,6 +1918,49 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 			assert.Len(t, got.payload.events, 1)
 			require.NoError(t, scheduler.markCommitted(got))
 		})
+	}
+}
+
+// setIDValPlan gives vp the replicator plan and the table plan of a table t1
+// with the columns id, its primary key, and val.
+func setIDValPlan(t *testing.T, vp *vplayer) {
+	t.Helper()
+	testEnv := vtenv.NewTestEnv()
+	plan, err := (&vreplicator{workflowConfig: vp.vr.workflowConfig}).buildReplicatorPlan(
+		getSource(&binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "t1"}}}),
+		map[string][]*ColumnInfo{"t1": {{Name: "id", IsPK: true}, {Name: "val"}}},
+		nil,
+		vp.vr.stats,
+		testEnv.CollationEnv(),
+		testEnv.Parser(),
+	)
+	require.NoError(t, err)
+	vp.replicatorPlan = plan
+	tablePlan, err := plan.buildExecutionPlan(&binlogdatapb.FieldEvent{
+		TableName: "t1",
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "val", Type: querypb.Type_VARBINARY},
+		},
+	})
+	require.NoError(t, err)
+	vp.tablePlans["t1"] = tablePlan
+	vp.tablePlansVersion.Store(1)
+}
+
+// deleteRow is the ROW event of the delete of a row of setIDValPlan's table,
+// with 9 bytes of row data. It is decades old, so the lag it reports is large.
+func deleteRow(id int) *binlogdatapb.VEvent {
+	value := strconv.Itoa(id) + "abcdefgh"
+	return &binlogdatapb.VEvent{
+		Type: binlogdatapb.VEventType_ROW,
+		RowEvent: &binlogdatapb.RowEvent{
+			TableName: "t1",
+			RowChanges: []*binlogdatapb.RowChange{{
+				Before: &querypb.Row{Values: []byte(value), Lengths: []int64{1, 8}},
+			}},
+		},
+		Timestamp: 100,
 	}
 }
 
@@ -2198,6 +2211,43 @@ func TestScheduleLoopProcessesItems(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("timed out waiting for scheduleLoop")
 	}
+}
+
+// TestScheduleLoopStartsFromStreamPosition tests that a transaction that
+// commits before the stream has received any GTID saves the position that the
+// stream started from. The vstreamer sends no GTID for a transaction that ends
+// in a Query COMMIT, such as one on a MyISAM table. An empty position would
+// make the stream copy its tables again when it restarts.
+func TestScheduleLoopStartsFromStreamPosition(t *testing.T) {
+	startPos, err := binlogplayer.DecodePosition("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5")
+	require.NoError(t, err)
+	vp, _ := testVPlayer(t)
+	vp.startPos = startPos
+	vp.vr.vre.throttlerClient = throttle.NewBackgroundClient(
+		nil, throttlerapp.VReplicationName, base.UndefinedScope)
+	setIDValPlan(t, vp)
+
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+	scheduler := newApplyScheduler(ctx)
+	relay := newRelayLog(ctx, 10, 100, nil)
+	require.NoError(t, relay.Send([]*binlogdatapb.VEvent{
+		{Type: binlogdatapb.VEventType_BEGIN},
+		deleteRow(1),
+		{Type: binlogdatapb.VEventType_COMMIT},
+	}))
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- vp.scheduleLoop(ctx, relay, scheduler)
+	}()
+
+	ready, err := scheduler.nextReady(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, startPos, ready.payload.pos)
+
+	cancel()
+	err = <-errCh
+	require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.EOF), "got %v", err)
 }
 
 func TestScheduleLoopThrottledUpdates(t *testing.T) {
@@ -8775,14 +8825,6 @@ func TestScheduleItems_EmptyTxnWithStopPos(t *testing.T) {
 // ---------- JOURNAL is ForceGlobal ----------
 
 func TestScheduleItems_JOURNALIsForceGlobal(t *testing.T) {
-	vp, _ := testVPlayer(t)
-	ctx := testCtx(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-	vp.replicatorPlan = &ReplicatorPlan{TablePlans: map[string]*TablePlan{
-		"t1": {TargetName: "t1"},
-	}}
-
 	gtidEvent := &binlogdatapb.VEvent{
 		Type: binlogdatapb.VEventType_GTID,
 		Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
@@ -8795,15 +8837,51 @@ func TestScheduleItems_JOURNALIsForceGlobal(t *testing.T) {
 			Tables:        []string{"t1"},
 		},
 	}
+	testCases := []struct {
+		name   string
+		events []*binlogdatapb.VEvent
+	}{
+		{
+			name:   "journal alone",
+			events: []*binlogdatapb.VEvent{gtidEvent, journalEvent},
+		},
+		{
+			// What the vstreamer sends when the source has
+			// binlog_rows_query_log_events enabled.
+			name: "journal after its rows query",
+			events: []*binlogdatapb.VEvent{
+				{Type: binlogdatapb.VEventType_BEGIN},
+				{
+					Type:      binlogdatapb.VEventType_ROWS_QUERY,
+					Statement: "insert into _vt.resharding_journal values (1)",
+				},
+				journalEvent,
+				gtidEvent,
+				{Type: binlogdatapb.VEventType_COMMIT},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			ctx := testCtx(t)
+			scheduler := newApplyScheduler(ctx)
+			state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
+			vp.replicatorPlan = &ReplicatorPlan{TablePlans: map[string]*TablePlan{
+				"t1": {TargetName: "t1"},
+			}}
 
-	items := [][]*binlogdatapb.VEvent{{gtidEvent, journalEvent}}
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.ErrorIs(t, err, io.EOF)
+			err := vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{tc.events})
+			require.ErrorIs(t, err, io.EOF)
 
-	got, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	assert.True(t, got.forceGlobal)
-	assert.True(t, got.payload.commitOnly)
+			got, err := scheduler.nextReady(ctx)
+			require.NoError(t, err)
+			assert.True(t, got.forceGlobal)
+			assert.True(t, got.payload.commitOnly)
+			assert.Equal(t, []*binlogdatapb.VEvent{journalEvent}, got.payload.events)
+			assert.Equal(t, int64(1), vp.parallelOrder.Load(), "only the journal is scheduled")
+		})
+	}
 }
 
 func TestScheduleItems_RelevantJournalStopsSchedulingLaterEventsInSameFetch(t *testing.T) {
@@ -8861,7 +8939,8 @@ func TestScheduleItems_TablesJournalLookupVindexDoesNotTerminate(t *testing.T) {
 	vp.vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_CreateLookupIndex)
 
 	items := [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
+		{Type: binlogdatapb.VEventType_BEGIN},
+		{Type: binlogdatapb.VEventType_ROWS_QUERY, Statement: "insert into _vt.resharding_journal values (1)"},
 		{
 			Type:      binlogdatapb.VEventType_JOURNAL,
 			Timestamp: 200,
@@ -8870,6 +8949,8 @@ func TestScheduleItems_TablesJournalLookupVindexDoesNotTerminate(t *testing.T) {
 				Tables:        []string{"t1"},
 			},
 		},
+		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
+		{Type: binlogdatapb.VEventType_COMMIT},
 		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"},
 		{Type: binlogdatapb.VEventType_OTHER, Timestamp: 201},
 	}}
@@ -8884,6 +8965,7 @@ func TestScheduleItems_TablesJournalLookupVindexDoesNotTerminate(t *testing.T) {
 	assert.Equal(t, 2, scheduler.pendingCount,
 		"the events after the journal must still be scheduled")
 	scheduler.mu.Unlock()
+	assert.Empty(t, state.curEvents, "the journal's rows query must not join the next transaction")
 
 	got, gerr := scheduler.nextReady(ctx)
 	require.NoError(t, gerr)

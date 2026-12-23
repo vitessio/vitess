@@ -1192,6 +1192,11 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 		maxBatched = workerCount * 4
 	}
 	state := &parallelScheduleState{
+		// Like the serial applier, start from the stream's position. The
+		// first transactions can commit before any GTID event arrives: one
+		// that ends in a Query COMMIT, as on a MyISAM table, has none.
+		// Saving an empty position would restart the copy phase.
+		curPos:            vp.startPos,
 		maxBatchedCommits: maxBatched,
 	}
 	for {
@@ -1283,8 +1288,9 @@ type parallelScheduleState struct {
 	// (set when stop position is reached, the time-based batch bound fires,
 	// or a heartbeat arrives while events are accumulated).
 	curMustSave bool
-	// curPos is the GTID position from the most recent GTID event,
-	// recorded in _vt.vreplication when the transaction is committed.
+	// curPos is the GTID position from the most recent GTID event, or the
+	// stream's start position before the first one, recorded in
+	// _vt.vreplication when the transaction is committed.
 	curPos replication.Position
 	// curCommitParent is the source MySQL commit parent from the GTID event.
 	curCommitParent int64
@@ -2037,8 +2043,12 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 						"parallel apply: %v event inside a transaction applied as it arrives",
 						event.Type)
 				}
-				if err := flush(false, nil); err != nil {
-					return err
+				// A ROWS_QUERY alone needs no worker. A journal follows one when
+				// the source has binlog_rows_query_log_events enabled.
+				if txnNeedsWorker(state.curEvents) {
+					if err := flush(false, nil); err != nil {
+						return err
+					}
 				}
 				posReached := stopPosReached(state.curPos)
 				order := vp.parallelOrder.Add(1)
