@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"strings"
 
 	"vitess.io/vitess/go/vt/sqlparser"
 )
@@ -695,7 +694,7 @@ func selectAllSourceNames(diff EntityDiff) (names []string) {
 			for _, source := range directSources(sel.From) {
 				name := source.Expr.(sqlparser.TableName).Name.String()
 				alias := cmp.Or(source.As.String(), name)
-				isSelected := star.TableName.IsEmpty() || strings.EqualFold(star.TableName.Name.String(), alias)
+				isSelected := star.TableName.IsEmpty() || star.TableName.Name.String() == alias
 				if isSelected && !slices.Contains(cteNames, name) && !slices.Contains(names, name) {
 					names = append(names, name)
 				}

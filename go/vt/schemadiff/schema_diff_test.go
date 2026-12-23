@@ -1559,7 +1559,7 @@ func TestSelectAllSourceNames(t *testing.T) {
 		{query: "select * from t as x", expect: []string{"t"}},
 		{query: "select * from t join (u join v)", expect: []string{"t", "u", "v"}},
 		{query: "select t.* from t join u", expect: []string{"t"}},
-		{query: "select X.* from t as x join u as y", expect: []string{"t"}},
+		{query: "select x.* from t as x join u as X", expect: []string{"t"}},
 		{query: "select id from t where exists (select * from u)", expect: []string{"u"}},
 		{query: "select * from (select id from t) as d"},
 		{query: "select id from (select * from t) as d", expect: []string{"t"}},
