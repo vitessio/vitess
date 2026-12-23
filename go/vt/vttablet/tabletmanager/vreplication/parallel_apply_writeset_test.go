@@ -768,6 +768,13 @@ func TestBuildCascadeUnsafeTableSet(t *testing.T) {
 			want: []string{"a"},
 		},
 		{
+			name: "cascade on update only marks the parent",
+			fkRefs: map[string][]fkConstraintRef{
+				"b": {edge("a", "NO ACTION", "CASCADE")},
+			},
+			want: []string{"a"},
+		},
+		{
 			// Unreadable rules fail closed.
 			name: "unknown rule is treated as cascading",
 			fkRefs: map[string][]fkConstraintRef{
