@@ -34,12 +34,8 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/vt/log"
-<<<<<<< HEAD
 	"vitess.io/vitess/go/vt/utils"
-||||||| parent of 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
-=======
 	"vitess.io/vitess/go/vt/vterrors"
->>>>>>> 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
 	_ "vitess.io/vitess/go/vt/vtgate/grpcvtgateconn"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
@@ -1331,29 +1327,13 @@ func doVStream(t *testing.T, ctx context.Context, vc *VitessCluster, flags *vtga
 				default:
 				}
 			}
-<<<<<<< HEAD
-		case io.EOF:
-			log.Infof("Stream Ended")
-			done = true
-||||||| parent of 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
-		case io.EOF:
-			log.Info("Stream Ended")
-			done = true
-=======
->>>>>>> 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
 		default:
-<<<<<<< HEAD
-			log.Infof("stream ended: %v", err)
-||||||| parent of 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
-			log.Info(fmt.Sprintf("stream ended: %v", err))
-=======
 			// The stream must run until ctx ends. Any other end, io.EOF
 			// included, would let a stream that stopped early pass as one
 			// that received no heartbeats.
 			if ctx.Err() == nil {
 				return nil, nil, vterrors.Wrapf(err, "the vstream ended before its context")
 			}
->>>>>>> 19ce315576 (test: wait for the vstream copy phase before the sentinel, fail early stream ends (#21628))
 			done = true
 		}
 	}
