@@ -656,6 +656,26 @@ func createMap(keys []string, values []any) map[string]*querypb.BindVariable {
 	return result
 }
 
+// TestUserVariableAndColumnWithItsBindName checks that a literal keeps its value
+// when it is compared with a column that has the bind name of a user variable.
+func TestUserVariableAndColumnWithItsBindName(t *testing.T) {
+	executor, _, _, sbclookup, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+	_, err := executorExecSession(ctx, executor, session, "set @a = 77", nil)
+	require.NoError(t, err)
+
+	sbclookup.Queries = nil
+	_, err = executorExecSession(ctx, executor, session, "select id from main1 where __vtudva = 5 and id = @a", nil)
+	require.NoError(t, err)
+	utils.MustMatch(t, []*querypb.BoundQuery{{
+		Sql: "select id from main1 where __vtudva = :___vtudva /* INT64 */ and id = :__vtudva",
+		BindVariables: map[string]*querypb.BindVariable{
+			"___vtudva": sqltypes.Int64BindVariable(5),
+			"__vtudva":  sqltypes.Int64BindVariable(77),
+		},
+	}}, sbclookup.Queries)
+}
+
 func TestSetVar(t *testing.T) {
 	executor, _, _, sbc, ctx := createCustomExecutor(t, "{}", "8.0.0")
 	executor.config.Normalize = true
