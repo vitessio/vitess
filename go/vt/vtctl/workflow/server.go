@@ -1518,7 +1518,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	}
 
 	if !state.WritesSwitched || len(state.ReplicaCellsNotSwitched) > 0 || len(state.RdonlyCellsNotSwitched) > 0 {
-		return nil, ErrWorkflowCompleteNotFullySwitched
+		// The deferred unlock reads err.
+		err = ErrWorkflowCompleteNotFullySwitched
+		return nil, err
 	}
 
 	var renameTable TableRemovalType

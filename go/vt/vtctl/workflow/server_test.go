@@ -238,6 +238,9 @@ func TestMoveTablesComplete(t *testing.T) {
 		},
 	}
 
+	// logs is set by the case that checks what is logged.
+	var logs *logtest.Logs
+
 	testcases := []struct {
 		name                            string
 		sourceKeyspace, targetKeyspace  *testKeyspace
@@ -246,6 +249,7 @@ func TestMoveTablesComplete(t *testing.T) {
 		expectedSourceQueries           []*queryResult
 		expectedTargetQueries           []*queryResult
 		readVReplicationWorkflowRequest *readVReplicationWorkflowRequestResponse
+		trafficNotSwitched              bool
 		want                            *vtctldatapb.MoveTablesCompleteResponse
 		wantErr                         string
 		postFunc                        func(t *testing.T, env *testEnv)
@@ -554,6 +558,32 @@ func TestMoveTablesComplete(t *testing.T) {
 			},
 			wantErr: fmt.Sprintf("failed to lock the %s workflow: deadline exceeded: internal/named_locks/%s", lockName, lockName),
 		},
+		{
+			name: "traffic not switched",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.MoveTablesCompleteRequest{
+				TargetKeyspace: targetKeyspaceName,
+				Workflow:       workflowName,
+			},
+			trafficNotSwitched: true,
+			preFunc: func(t *testing.T, env *testEnv) {
+				logs = logtest.Capture(t, slog.LevelInfo)
+			},
+			postFunc: func(t *testing.T, env *testEnv) {
+				// The workflow unlock sees that the complete was refused.
+				record := logs.Record(t, "Unlocking for action with error")
+				require.Equal(t, lockName, record["resource"])
+				require.Equal(t, ErrWorkflowCompleteNotFullySwitched.Error(), record["error"])
+			},
+			wantErr: ErrWorkflowCompleteNotFullySwitched.Error(),
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -586,9 +616,14 @@ func TestMoveTablesComplete(t *testing.T) {
 			if tc.preFunc != nil {
 				tc.preFunc(t, env)
 			}
-			// Setup the routing rules as they would be after having previously done SwitchTraffic.
+			// Setup the routing rules as they would be after having previously done SwitchTraffic,
+			// unless the traffic is not switched.
+			trafficKeyspaceName := tc.targetKeyspace.KeyspaceName
+			if tc.trafficNotSwitched {
+				trafficKeyspaceName = tc.sourceKeyspace.KeyspaceName
+			}
 			env.updateTableRoutingRules(t, ctx, nil, []string{table1Name, table2Name, table3Name},
-				tc.sourceKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName)
+				tc.sourceKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName, trafficKeyspaceName)
 			got, err := env.ws.MoveTablesComplete(ctx, tc.req)
 			if tc.wantErr != "" {
 				require.EqualError(t, err, tc.wantErr)
