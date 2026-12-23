@@ -19,7 +19,6 @@ package schemadiff
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 
 	"vitess.io/vitess/go/mathutil"
@@ -99,7 +98,6 @@ type SchemaDiff struct {
 	hints  *DiffHints
 	diffs  []EntityDiff
 
-	diffMap      map[string]EntityDiff // key is diff's CanonicalStatementString()
 	dependencies map[string]*DiffDependency
 
 	foreignKeyShadowConflicts []*ForeignKeyShadowConflictError
@@ -113,7 +111,6 @@ func NewSchemaDiff(schema *Schema, to *Schema, hints *DiffHints) *SchemaDiff {
 		from:         to,
 		hints:        hints,
 		dependencies: make(map[string]*DiffDependency),
-		diffMap:      make(map[string]EntityDiff),
 		r:            mathutil.NewEquivalenceRelation(),
 	}
 }
@@ -126,7 +123,6 @@ func (d *SchemaDiff) loadDiffs(diffs []EntityDiff) {
 		allSubsequent := AllSubsequent(diff)
 		for i, sdiff := range allSubsequent {
 			d.diffs = append(d.diffs, sdiff)
-			d.diffMap[sdiff.CanonicalStatementString()] = sdiff
 			if i > 0 {
 				// So this is a 2nd, 3rd etc. diff operating on same table
 				// Two migrations on same entity (table in our case) must run sequentially.
@@ -155,12 +151,6 @@ func (d *SchemaDiff) addDep(diff EntityDiff, dependentDiff EntityDiff, typ DiffD
 	// Either the dep wasn't found, or we've just introduced a dep with a more severe type
 	d.dependencies[diffDep.hashKey()] = diffDep
 	return diffDep
-}
-
-// diffByStatementString is a utility function that returns a diff by its canonical statement string
-func (d *SchemaDiff) diffByStatementString(s string) (EntityDiff, bool) {
-	diff, ok := d.diffMap[s]
-	return diff, ok
 }
 
 // diffsByEntityName returns all diffs that apply to a given entity (table/view)
@@ -284,25 +274,16 @@ func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 // relatedDiffs returns the diffs, such that those that directly or indirectly depend on each other are adjacent. The result
 // is otherwise, generally speaking, loyal to the order of the original diffs.
 func (d *SchemaDiff) relatedDiffs() ([]EntityDiff, error) {
-	position := make(map[string]int, len(d.diffs))
-	for i, diff := range d.diffs {
-		position[diff.CanonicalStatementString()] = i
-	}
-	members := d.r.Map()
-	diffs := make([]EntityDiff, 0, len(d.diffs))
-	for _, class := range d.r.OrderedClasses() {
-		statements := slices.Clone(members[class])
-		slices.SortStableFunc(statements, func(a, b string) int {
-			return cmp.Compare(position[a], position[b])
-		})
-		for _, statement := range statements {
-			diff, ok := d.diffByStatementString(statement)
-			if !ok {
-				return nil, fmt.Errorf("unexpected error: cannot find diff: %v", statement)
-			}
-			diffs = append(diffs, diff)
+	classes := make(map[EntityDiff]int, len(d.diffs))
+	for _, diff := range d.diffs {
+		class, err := d.r.ElementClass(diff.CanonicalStatementString())
+		if err != nil {
+			return nil, err
 		}
+		classes[diff] = class
 	}
+	diffs := slices.Clone(d.diffs)
+	slices.SortStableFunc(diffs, func(a, b EntityDiff) int { return cmp.Compare(classes[a], classes[b]) })
 	return diffs, nil
 }
 
