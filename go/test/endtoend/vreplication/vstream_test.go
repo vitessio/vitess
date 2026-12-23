@@ -1614,20 +1614,8 @@ func TestVStreamPushdownFilters(t *testing.T) {
 				return
 			default:
 				if id%10 == 0 {
-<<<<<<< HEAD
-					_, err := vtgateConn.ExecuteFetch(fmt.Sprintf("insert into %s.customer (name) values ('paÜl')", ks), 1, false)
-					require.NoError(t, err)
-||||||| parent of 0104ffd6d9 (ci: guard against e2e tests silently orphaned by `-run` regexes, and re-enable the orphaned vreplication tests (#20307))
-					_, err := vtgateConn.ExecuteFetch(fmt.Sprintf("insert into %s.customer (name) values ('paÜl')", ks), 1, false)
-					if !assert.NoError(t, err) {
-						return
-					}
-=======
 					_, err := vtgateConn.ExecuteFetch(fmt.Sprintf("insert into `%s`.customer (name) values ('paÜl')", ks), 1, false)
-					if !assert.NoError(t, err) {
-						return
-					}
->>>>>>> 0104ffd6d9 (ci: guard against e2e tests silently orphaned by `-run` regexes, and re-enable the orphaned vreplication tests (#20307))
+					require.NoError(t, err)
 					createdPauls++
 				} else {
 					insertRow(ks, "customer", id)
