@@ -3336,6 +3336,18 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 	startPostJournalCtx := func(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.WithoutCancel(ctx), postJournalTimeout)
 	}
+	confirmKeyspaceLocksHeld := func(ctx context.Context) error {
+		if req.DryRun { // We don't actually take locks
+			return nil
+		}
+		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
+			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
+		}
+		if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
+			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
+		}
+		return nil
+	}
 
 	if ts.frozen {
 		if ts.allFrozen {
@@ -3393,6 +3405,14 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		ctx, postJournalCancel := startPostJournalCtx(ctx)
 		defer postJournalCancel()
 
+		// Confirm the locks are still held right before the freeze: the reload
+		// above reads the workflow from every target primary, and a lock lost in
+		// that window would let a waiting reverse switch recreate the streams
+		// that this freeze would then mark frozen.
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
+			return handleError("locks were lost", err)
+		}
+
 		lockedTS.logger.Infof("Marking workflow frozen %s.%s", lockedTS.targetKeyspace, lockedTS.workflow)
 		if err := sw.freezeTargetVReplication(ctx); err != nil {
 			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", lockedTS.TargetKeyspaceName()), err)
@@ -3433,18 +3453,6 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		}
 		ctx = lockCtx
 		defer targetUnlock(&err)
-	}
-	confirmKeyspaceLocksHeld := func() error {
-		if req.DryRun { // We don't actually take locks
-			return nil
-		}
-		if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName())
-		}
-		if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
-			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
-		}
-		return nil
 	}
 
 	// Remove mirror rules for the primary tablet type.
@@ -3556,7 +3564,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to gather replication positions on migration sources", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Waiting for streams to catchup")
@@ -3567,7 +3575,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to sync up replication between the source and target", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Migrating streams")
@@ -3578,7 +3586,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to migrate the workflow streams", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Resetting sequences")
@@ -3589,7 +3597,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to reset the sequences", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		ts.Logger().Infof("Creating reverse streams")
@@ -3600,7 +3608,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return handleError("failed to create the reverse vreplication streams", err)
 		}
 
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		// Initialize any target sequences, if there are any, before allowing new writes.
@@ -3620,7 +3628,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 
 		// This is the point of no return. Once a journal is created,
 		// traffic can be redirected to target shards.
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 		postJournalCtx, postJournalCancel := startPostJournalCtx(ctx)
@@ -3638,7 +3646,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		if err := ts.gatherPositions(ctx); err != nil {
 			return handleError("failed to gather replication positions", err)
 		}
-		if err := confirmKeyspaceLocksHeld(); err != nil {
+		if err := confirmKeyspaceLocksHeld(ctx); err != nil {
 			return handleError("locks were lost", err)
 		}
 	}

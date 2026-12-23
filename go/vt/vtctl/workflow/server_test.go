@@ -3687,6 +3687,8 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		// streamIDsChanged simulates a concurrent reverse switch having
 		// replaced the workflow's streams with new IDs after ts was built.
 		streamIDsChanged bool
+		// dryRun makes the switch a dry run, which must not freeze anything.
+		dryRun bool
 		// wantAllFrozen is whether the streams of every target must end up frozen.
 		wantAllFrozen bool
 		wantErr       string
@@ -3720,6 +3722,10 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			name:             "refuses the retry when stream IDs changed",
 			streamIDsChanged: true,
 			wantErr:          "no longer the same partially frozen workflow",
+		},
+		{
+			name:   "dry run does not freeze",
+			dryRun: true,
 		},
 	}
 	for _, tc := range testcases {
@@ -3760,8 +3766,8 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 				freezeQR.err = errors.New(tc.freezeErr)
 			}
 			// The freeze only runs when the retry still finds the same partial
-			// freeze under the locks.
-			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged
+			// freeze under the locks, and a dry run never freezes.
+			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun
 			if freezeRuns {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
 			}
@@ -3785,6 +3791,7 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 				Keyspace: targetKeyspaceName,
 				Workflow: workflowName,
+				DryRun:   tc.dryRun,
 			}, ts, state, time.Second, tc.cancel)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
