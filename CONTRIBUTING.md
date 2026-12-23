@@ -22,25 +22,47 @@ At this time, we will not be accepting contributions that only fix spelling, nam
 
 ## Who can open pull requests
 
-We only accept pull requests from people that a maintainer has vouched for. They are listed in
+We welcome contributions from people who use Vitess and care about making it better, and we would like pull requests to be open
+to everyone. Recently, that has not worked out. We have received too many pull requests that clearly bring nothing of
+value, and reviewing them takes time away from the contributions that do, and from our own work on Vitess.
+
+So we now only accept pull requests from people that a maintainer has vouched for. They are listed in
 [.github/VOUCHED.td](.github/VOUCHED.td). A scheduled job closes pull requests from anyone else. Anyone can open issues.
 
-To be added to the list, open an issue that describes the problem you ran into and how you use Vitess, and say that you would
-like to work on it. We look for people who find and report problems themselves or propose improvements. Offering
-to fix an issue that we already track is usually not enough.
+**We are not interested in issue sniping:** picking an issue from our tracker and opening a pull request for it, when that is
+all you bring to it. Finding a problem, understanding it and deciding what to do about it is most of the work, and for
+an issue that we track, much of that is already done. Such a pull request costs us review time and adds nothing of value, even if
+the change is correct. We will close it, and it will not get you added to the list.
+
+What we do value:
+
+* Reports of problems that you ran into yourself, with a way to reproduce them, and fixes for those problems.
+* Improvements that you need for your own use of Vitess, discussed in an issue first.
+* New information on an existing issue, such as a reproduction, an analysis of the cause, or how it affects your deployment.
+
+To be added to the list, open an issue, or comment on an existing one that affects you. Describe the problem and how you use
+Vitess, and say that you would like to work on it.
 
 Maintainers vouch for someone by adding their GitHub username to the list. To accept a single pull request without vouching for
 its author, a maintainer can reopen it after it was closed, and it will stay open.
 
 ## Pull requests and maintainer review
 
-Maintainer review time is the scarce resource in this project. Using AI tools to write code is fine, but a pull request
-should represent real work and understanding on the author's side, not only a change that compiles.
+Maintainer review time is the scarce resource in this project. A pull request should represent real work and understanding on
+the author's side, not only a change that compiles.
 
-We are not looking for contributions where the author's only investment is running an issue through an AI tool and
-opening a pull request with the result. Picking issues off the tracker to open pull requests for them ("issue sniping")
-is discouraged: an open issue is not an invitation to submit a fix, and such pull requests may be closed without review.
-If you want to work on an issue, it should be because the problem affects you or you are invested in the project.
+**You are welcome to use AI tools to do valuable work**, whether that is investigating a problem, writing code and tests, or
+putting your thoughts into clear English. We use them too. What matters to us is what you bring: a problem worth solving,
+an understanding of the change, and the judgement that it is right.
+
+An open issue is not an invitation to submit a fix. If you want to work on one, it should be because the problem affects you
+or you are invested in the project. We close pull requests that are only [issue sniping](#who-can-open-pull-requests)
+without reviewing them.
+
+**Talk to us yourself.** We are not interested in playing a game of telephone with your agent or bot. When a maintainer asks a
+question or leaves a review comment, we want your answer: from someone who understands the change and can explain and
+defend it. Using AI to find or phrase that answer is fine, passing our questions to an agent and its replies back to us is not. We may
+close pull requests where that happens.
 
 When you open a pull request, please fill out the "Motivation" section of the pull request template: how you use Vitess,
 and whether you ran the change against a real Vitess deployment (in any environment, not only production).
