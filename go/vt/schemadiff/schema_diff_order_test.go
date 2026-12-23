@@ -275,6 +275,26 @@ func TestOrderedDiffs(t *testing.T) {
 			to:                "create view w as select * from v; create table v (id int primary key, x bigint);",
 			expectConflicting: []string{"DROP VIEW v", "CREATE TABLE v"},
 		},
+		{
+			name:   "check constraint name moves to another table",
+			from:   "create table a (id int primary key, b_id int, key b (b_id), constraint a_b foreign key (b_id) references b (id), constraint chk check (id > 0)); create table b (id int primary key);",
+			to:     "create table a (id int primary key, b_id int, key b (b_id), constraint a_b foreign key (b_id) references b (id)); create table b (id int primary key, constraint chk check (id > 0));",
+			expect: []string{"ALTER TABLE a", "ALTER TABLE b"},
+		},
+		{
+			name:       "diff that keeps foreign keys valid precedes those that can't",
+			from:       "create table child (id int primary key, constraint chk check (id > 0));",
+			to:         "create table child (id int primary key, a_id int, key a (a_id), constraint child_a foreign key (a_id) references a (id)); create table a (id int primary key, p_id int, key p (p_id), constraint a_p foreign key (p_id) references parent (id), constraint chk check (id > 0)); create table parent (id int primary key);",
+			fkStrategy: ForeignKeyCheckStrategyIgnore,
+			expect:     []string{"CREATE TABLE parent", "ALTER TABLE child", "CREATE TABLE a"},
+		},
+		{
+			name:       "referenced table is dropped only once it is no longer referenced",
+			from:       "create table child (id int primary key, p_id int, key p (p_id), constraint child_p foreign key (p_id) references a (id), constraint chk check (id > 0)); create table a (id int primary key);",
+			to:         "create table child (id int primary key, p_id int, key p (p_id), constraint child_p foreign key (p_id) references b (id)); create table b (id int primary key, x int, constraint chk check (id > 0));",
+			fkStrategy: ForeignKeyCheckStrategyIgnore,
+			expect:     []string{"ALTER TABLE child", "CREATE TABLE b", "DROP TABLE a"},
+		},
 	}
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
