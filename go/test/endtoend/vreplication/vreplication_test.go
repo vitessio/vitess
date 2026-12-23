@@ -241,20 +241,8 @@ func TestVreplicationCopyThrottling(t *testing.T) {
 	// with headroom for workflow creation and polling overhead on a slow runner.
 	sourceTrxTimeout := (defaultTimeout + workflowStateTimeout + defaultTimeout) * 2
 	extraVTTabletArgs = []string{
-<<<<<<< HEAD
-		// We rely on holding open transactions to generate innodb history so extend the timeout
-		// to avoid flakiness when the CI is very slow.
-		"--queryserver-config-transaction-timeout=" + (defaultTimeout * 3).String(),
-		fmt.Sprintf("%s=%d", vtutils.GetFlagVariantForTests("--vreplication-copy-phase-max-innodb-history-list-length"), maxSourceTrxHistory),
-||||||| parent of 8d4af4d2b6 (test: fix TestVreplicationCopyThrottling flakiness (#20635))
-		// We rely on holding open transactions to generate innodb history so extend the timeout
-		// to avoid flakiness when the CI is very slow.
-		"--queryserver-config-transaction-timeout=" + (defaultTimeout * 3).String(),
-		fmt.Sprintf("%s=%d", "--vreplication-copy-phase-max-innodb-history-list-length", maxSourceTrxHistory),
-=======
 		"--queryserver-config-transaction-timeout=" + sourceTrxTimeout.String(),
-		fmt.Sprintf("%s=%d", "--vreplication-copy-phase-max-innodb-history-list-length", maxSourceTrxHistory),
->>>>>>> 8d4af4d2b6 (test: fix TestVreplicationCopyThrottling flakiness (#20635))
+		fmt.Sprintf("%s=%d", vtutils.GetFlagVariantForTests("--vreplication-copy-phase-max-innodb-history-list-length"), maxSourceTrxHistory),
 		parallelInsertWorkers,
 	}
 
