@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,12 +43,22 @@ type vdbClient struct {
 	InTransaction                    bool
 	foreignKeyChecksEnabled          bool
 	foreignKeyChecksStateInitialized bool
+	trxForeignKeyChecks              trxForeignKeyChecks
 	startTime                        time.Time
 	queries                          []string
 	queriesPos                       int64
 	batchSize                        int64
 	maxBatchSize                     int64
 	relayLogMaxItems                 int
+}
+
+// trxForeignKeyChecks is the session's foreign_key_checks value when the
+// current transaction began, if known. The transaction can change it on the
+// way, and a rollback doesn't restore it. If it isn't known, the transaction's
+// first row event sets it.
+type trxForeignKeyChecks struct {
+	known   bool
+	enabled bool
 }
 
 func newVDBClient(dbclient binlogplayer.DBClient, stats *binlogplayer.Stats, relayLogMaxItems int) *vdbClient {
@@ -76,6 +87,10 @@ func (vc *vdbClient) Begin() error {
 		}
 	}
 	vc.queries = append(vc.queries, "begin")
+	vc.trxForeignKeyChecks = trxForeignKeyChecks{
+		known:   vc.foreignKeyChecksStateInitialized,
+		enabled: vc.foreignKeyChecksEnabled,
+	}
 	vc.InTransaction = true
 	vc.startTime = time.Now()
 	return nil
@@ -247,7 +262,8 @@ func (vc *vdbClient) ExecuteWithRetry(ctx context.Context, query string) (*sqlty
 
 // replayTrx applies the last transaction again after it was rolled back: it
 // begins a new transaction and executes the statements recorded since the
-// last BEGIN, in one batch when batching, leaving the transaction open. The
+// last BEGIN, in one batch when batching, leaving the transaction open. They
+// start with the foreign_key_checks value that they first ran with. The
 // parallel applier uses it to apply a transaction again after rolling it
 // back to resolve a commit-order deadlock.
 func (vc *vdbClient) replayTrx() (err error) {
@@ -260,6 +276,14 @@ func (vc *vdbClient) replayTrx() (err error) {
 	}
 	if begin < 0 {
 		return vterrors.Errorf(vtrpc.Code_INTERNAL, "no transaction to replay")
+	}
+	fkChecks := vc.trxForeignKeyChecks
+	if fkChecks.known {
+		query := "set @@session.foreign_key_checks=" + strconv.FormatBool(fkChecks.enabled)
+		// This goes around ExecuteFetch, which would record it.
+		if _, err := vc.DBClient.ExecuteFetch(query, 1); err != nil {
+			return err
+		}
 	}
 	statements := append([]string(nil), vc.queries[begin+1:]...)
 	// Executing the statements records them again, so a failure leaves only
@@ -277,6 +301,7 @@ func (vc *vdbClient) replayTrx() (err error) {
 	if err := vc.Begin(); err != nil {
 		return err
 	}
+	vc.trxForeignKeyChecks = fkChecks
 	if vc.maxBatchSize > 0 {
 		for _, statement := range statements {
 			if err := vc.AddQueryToTrxBatch(statement); err != nil {

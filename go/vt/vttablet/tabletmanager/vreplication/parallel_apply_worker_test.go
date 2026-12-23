@@ -811,6 +811,72 @@ func TestVDBClientReplayTrx(t *testing.T) {
 		require.Equal(t, []string{"commit"}, recording.queries)
 	})
 
+	// Merged source transactions can have different foreign_key_checks values.
+	// The session then no longer has the one that the first statements ran with.
+	t.Run("foreign key checks", func(t *testing.T) {
+		recording := &recordingDBClient{}
+		vc := newVDBClient(recording, stats, 100)
+		vc.foreignKeyChecksStateInitialized = true
+		vc.foreignKeyChecksEnabled = false
+		vp := &vplayer{vr: &vreplicator{}, dbClient: vc}
+		vp.vr.state.Store(int32(binlogdatapb.VReplicationWorkflowState_Running))
+		vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+			return vc.ExecuteFetch(sql, 1)
+		}
+
+		require.NoError(t, vc.Begin())
+		for _, trx := range []struct {
+			flags uint32
+			sql   string
+		}{
+			{flags: NoForeignKeyCheckFlagBitmask, sql: "insert into child values (1)"},
+			{flags: 0, sql: "insert into child values (2)"},
+		} {
+			require.NoError(t, vp.updateFKCheck(t.Context(), trx.flags))
+			_, err := vp.query(t.Context(), trx.sql)
+			require.NoError(t, err)
+		}
+		require.True(t, vc.foreignKeyChecksEnabled)
+
+		// A replay can be rolled back and replayed too.
+		for range 2 {
+			require.NoError(t, vc.Rollback())
+			recording.queries = nil
+			require.NoError(t, vc.replayTrx())
+			require.Equal(t, []string{
+				"set @@session.foreign_key_checks=false",
+				"insert into child values (1)",
+				"set @@session.foreign_key_checks=true",
+				"insert into child values (2)",
+			}, recording.queries)
+		}
+	})
+
+	t.Run("foreign key checks not restored", func(t *testing.T) {
+		recording := &recordingDBClient{}
+		vc := newVDBClient(recording, stats, 100)
+		vc.foreignKeyChecksStateInitialized = true
+		require.NoError(t, vc.Begin())
+		_, err := vc.ExecuteFetch("insert into child values (1)", 1)
+		require.NoError(t, err)
+		require.NoError(t, vc.Rollback())
+
+		vc.DBClient = &failingDBClient{failOnQuery: map[string]error{
+			"set @@session.foreign_key_checks": errors.New("set failed"),
+		}}
+		require.ErrorContains(t, vc.replayTrx(), "set failed")
+		require.False(t, vc.InTransaction)
+
+		// The next replay still applies the whole transaction.
+		vc.DBClient = recording
+		recording.queries = nil
+		require.NoError(t, vc.replayTrx())
+		require.Equal(t, []string{
+			"set @@session.foreign_key_checks=false",
+			"insert into child values (1)",
+		}, recording.queries)
+	})
+
 	t.Run("no recorded transaction", func(t *testing.T) {
 		vc := newVDBClient(&recordingDBClient{}, stats, 100)
 		require.ErrorContains(t, vc.replayTrx(), "no transaction to replay")
