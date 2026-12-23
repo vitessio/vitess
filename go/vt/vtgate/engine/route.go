@@ -599,6 +599,9 @@ func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCurs
 			replicaWarmingReadsErrors.Add([]string{route.Keyspace.Name, vterrors.Code(err).String()}, 1)
 			return
 		}
+		if len(rss) == 0 {
+			return
+		}
 
 		_, errs := replicaVCursor.ExecuteMultiShard(warmingCtx, route, rss, warmingQueries, false /*rollbackOnError*/, false /*canAutocommit*/, route.FetchLastInsertID)
 		var firstErr error

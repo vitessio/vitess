@@ -88,10 +88,13 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 	}{
 		{"reference-first", "select id from ref union all select id from music where id = 1", true},
 		{"reference-last", "select id from music where id = 1 union all select id from ref", true},
+		// A reference table reached through a copy in another keyspace must keep its rows on lookup miss.
+		{"reference-through-copy", "select id from main.source_of_ref union all select id from music where id = 1", true},
 		{"join", "select d.id from (select id from ref union all select id from music where id = 1) as d cross join ref r", true},
 		// A join must also retain a replicated UNION input from its right side.
 		{"join-right", "select d.id from ref r cross join (select id from ref union all select id from music where id = 1) as d", true},
 		{"lookup-only", "select id from music where id = 1", false},
+		{"lookup-only-union", "select id from music where id = 1 union all select id from music where id = 1", false},
 		{"non-planable-equal", "select user_id from ref union all select user_id from user_metadata where non_planable = 'foo'", true},
 		{"non-planable-in", "select user_id from ref union all select user_id from user_metadata where non_planable in ('foo', 'bar')", true},
 		{"non-planable-only", "select user_id from user_metadata where non_planable = 'foo'", false},

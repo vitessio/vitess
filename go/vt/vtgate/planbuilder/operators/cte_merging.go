@@ -102,7 +102,6 @@ func mergeCTE(ctx *plancontext.PlanningContext, seed, term *Route, r Routing, in
 		MergedWith:    append([]*Route{term}, seed.MergedWith...),
 		Conditions:    conditions,
 	}
-	inheritSpecialUnionInput(route, seed, term)
 	// The recursive seed can be a reference or dual route even when it has
 	// not passed through UNION merging yet. Preserve the same fallback marker
 	// that a direct UNION merge would set on the resulting lookup route.
