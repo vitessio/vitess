@@ -87,6 +87,26 @@
     }
   },
   {
+    "comment": "Drop view if exists strips the keyspace qualifier",
+    "query": "drop view if exists main.a",
+    "plan": {
+      "Type": "DirectDDL",
+      "QueryType": "DDL",
+      "Original": "drop view if exists main.a",
+      "Instructions": {
+        "OperatorType": "DDL",
+        "Keyspace": {
+          "Name": "main",
+          "Sharded": false
+        },
+        "Query": "drop view if exists a"
+      },
+      "TablesUsed": [
+        "main.a"
+      ]
+    }
+  },
+  {
     "comment": "Drop mixed keyspace view",
     "query": "drop view main.a, user.b",
     "plan": "VT12001: unsupported: Tables or Views specified in the query do not belong to the same destination"
