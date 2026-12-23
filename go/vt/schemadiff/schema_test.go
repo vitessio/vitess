@@ -208,6 +208,17 @@ func TestCopy(t *testing.T) {
 	assert.False(t, schema == schemaClone)
 }
 
+func TestNewSchemaFromQueriesViewOverForeignKeyLoop(t *testing.T) {
+	schema, err := NewSchemaFromQueries(NewTestEnv(), []string{
+		"create table t1 (id int primary key)",
+		"create table t2 (id int primary key, i int, key i_idx (i), constraint f2 foreign key (i) references t3 (id))",
+		"create table t3 (id int primary key, i int, key i_idx (i), constraint f3 foreign key (i) references t2 (id))",
+		"create view v1 as select id from t2",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t1", "t2", "t3", "v1"}, schema.EntityNames())
+}
+
 func TestGetViewDependentTableNames(t *testing.T) {
 	tt := []struct {
 		name   string
