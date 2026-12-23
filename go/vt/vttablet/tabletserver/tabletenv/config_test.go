@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/dbconfigs"
@@ -223,6 +224,7 @@ func TestFlags(t *testing.T) {
 	want.Healthcheck.UnhealthyThreshold = 2 * time.Hour
 	want.ReplicationTracker.HeartbeatInterval = time.Second
 	want.ReplicationTracker.Mode = Disable
+	want.QueryThrottlerCacheUpdateInterval = 10 * time.Second
 	assert.Equal(t, want.DB, currentConfig.DB)
 	assert.Equal(t, want, currentConfig)
 
@@ -498,6 +500,9 @@ func TestVerifyUnmanagedTabletConfig(t *testing.T) {
 	config.DB.App.Password = "testPassword"
 	err = config.verifyUnmanagedTabletConfig()
 	require.NoError(t, err)
+	// The connection test runs once InitWithSocket resolves the settings.
+	require.NoError(t, config.DB.InitWithSocket("", collations.MySQL8()))
+	require.NoError(t, config.VerifyUnmanagedConnection(t.Context()))
 
 	// creates a temporary credentials file.
 	tmpFile, err := os.CreateTemp("", "db_credentials.json")

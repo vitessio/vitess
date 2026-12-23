@@ -142,6 +142,11 @@ type LocalProcessCluster struct {
 
 	VtctldExtraArgs []string
 
+	// Extra arguments for every vtctldclient command that VtctldClientProcess
+	// runs, including the --server internal bootstrap in StartTopo. Set them
+	// before StartTopo.
+	VtctldClientExtraArgs []string
+
 	// Extra arguments for vtorc
 	VTOrcExtraArgs []string
 
@@ -1367,6 +1372,7 @@ func (cluster *LocalProcessCluster) NewVtctldClientProcessInstance(hostname stri
 		VtProcess:     base,
 		Server:        fmt.Sprintf("%s:%d", hostname, grpcPort),
 		TempDirectory: tmpDirectory,
+		ExtraArgs:     cluster.VtctldClientExtraArgs,
 	}
 }
 

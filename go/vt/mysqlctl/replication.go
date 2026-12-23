@@ -173,7 +173,7 @@ func (mysqld *Mysqld) StartReplication(ctx context.Context, hookExtraEnv map[str
 
 	h := hook.NewSimpleHook("postflight_start_slave")
 	h.ExtraEnv = hookExtraEnv
-	return h.ExecuteOptional()
+	return h.ExecuteOptionalContext(ctx)
 }
 
 // StartReplicationUntilAfter starts replication until replication has come to `targetPos`, then it stops replication
@@ -206,7 +206,7 @@ func (mysqld *Mysqld) StartSQLThreadUntilAfter(ctx context.Context, targetPos re
 func (mysqld *Mysqld) StopReplication(ctx context.Context, hookExtraEnv map[string]string) error {
 	h := hook.NewSimpleHook("preflight_stop_slave")
 	h.ExtraEnv = hookExtraEnv
-	if err := h.ExecuteOptional(); err != nil {
+	if err := h.ExecuteOptionalContext(ctx); err != nil {
 		return err
 	}
 	conn, err := getPoolReconnect(ctx, mysqld.dbaPool)
@@ -239,7 +239,7 @@ func (mysqld *Mysqld) RestartReplicationReceiver(ctx context.Context, hookExtraE
 
 	h := hook.NewSimpleHook("preflight_stop_slave")
 	h.ExtraEnv = hookExtraEnv
-	if err := h.ExecuteOptional(); err != nil {
+	if err := h.ExecuteOptionalContext(ctx); err != nil {
 		return err
 	}
 	if err := mysqld.executeSuperQueryListConn(ctx, conn, []string{stop, start}); err != nil {
@@ -247,7 +247,7 @@ func (mysqld *Mysqld) RestartReplicationReceiver(ctx context.Context, hookExtraE
 	}
 	h = hook.NewSimpleHook("postflight_start_slave")
 	h.ExtraEnv = hookExtraEnv
-	return h.ExecuteOptional()
+	return h.ExecuteOptionalContext(ctx)
 }
 
 // StopIOThread stops a replica's IO thread only.
@@ -490,9 +490,9 @@ func (mysqld *Mysqld) showReplicationStatusDirectContext(ctx context.Context, co
 		// The context expired or was canceled.
 		// Try to kill the connection to effectively cancel the status read.
 		connID := conn.ID()
-		log.Info(fmt.Sprintf("Mysqld.showReplicationStatusDirectContext(): killing connID %v due to timeout", connID))
+		log.Info("Mysqld.showReplicationStatusDirectContext(): killing connection due to timeout", slog.Int64("connection_id", connID))
 		if killErr := mysqld.killConnection(connID); killErr != nil {
-			log.Warn(fmt.Sprintf("Mysqld.showReplicationStatusDirectContext(): failed to kill connID %v: %v", connID, killErr))
+			log.Warn("Mysqld.showReplicationStatusDirectContext(): failed to kill connection", slog.Int64("connection_id", connID), slog.Any("error", killErr))
 		}
 		// Close the connection before waiting: if the server cannot service
 		// the KILL (it is wedged), closing the socket is what unblocks the
@@ -753,7 +753,7 @@ func (mysqld *Mysqld) StopSQLThread(ctx context.Context) error {
 func (mysqld *Mysqld) RestartReplication(ctx context.Context, hookExtraEnv map[string]string) error {
 	h := hook.NewSimpleHook("preflight_stop_slave")
 	h.ExtraEnv = hookExtraEnv
-	if err := h.ExecuteOptional(); err != nil {
+	if err := h.ExecuteOptionalContext(ctx); err != nil {
 		return err
 	}
 	conn, err := getPoolReconnect(ctx, mysqld.dbaPool)
@@ -768,7 +768,7 @@ func (mysqld *Mysqld) RestartReplication(ctx context.Context, hookExtraEnv map[s
 
 	h = hook.NewSimpleHook("postflight_start_slave")
 	h.ExtraEnv = hookExtraEnv
-	return h.ExecuteOptional()
+	return h.ExecuteOptionalContext(ctx)
 }
 
 // GetMysqlPort returns mysql port
@@ -1109,7 +1109,7 @@ func (mysqld *Mysqld) SetReplicationPosition(ctx context.Context, pos replicatio
 	defer recycle(ctx, conn)
 
 	cmds := conn.Conn.SetReplicationPositionCommands(pos)
-	log.Info(fmt.Sprintf("Executing commands to set replication position: %v", cmds))
+	log.Info("Executing commands to set replication position", slog.Any("queries", cmds))
 	return mysqld.executeSuperQueryListConn(ctx, conn, cmds)
 }
 
@@ -1298,7 +1298,7 @@ func (mysqld *Mysqld) semiSyncReplicationStatusQuery(ctx context.Context) (strin
 // SetSemiSyncEnabled enables or disables semi-sync replication for
 // primary and/or replica mode.
 func (mysqld *Mysqld) SetSemiSyncEnabled(ctx context.Context, primary, replica bool) error {
-	log.Info(fmt.Sprintf("Setting semi-sync mode: primary=%v, replica=%v", primary, replica))
+	log.Info("Setting semi-sync mode", slog.Bool("semi_sync_primary", primary), slog.Bool("semi_sync_replica", replica))
 
 	// Convert bool to int.
 	var p, s int
@@ -1336,6 +1336,18 @@ func (mysqld *Mysqld) SemiSyncEnabled(ctx context.Context) (primary, replica boo
 		replica = vars["rpl_semi_sync_slave_enabled"] == "ON"
 	}
 	return primary, replica
+}
+
+// ReadSemiSyncEnabled is SemiSyncEnabled, but returns an error when the
+// variables cannot be read. Without a semi-sync plugin, both are false.
+func (mysqld *Mysqld) ReadSemiSyncEnabled(ctx context.Context) (source, replica bool, err error) {
+	vars, err := mysqld.fetchVariables(ctx, "rpl_semi_sync_%_enabled")
+	if err != nil {
+		return false, false, err
+	}
+	source = vars["rpl_semi_sync_source_enabled"] == "ON" || vars["rpl_semi_sync_master_enabled"] == "ON"
+	replica = vars["rpl_semi_sync_replica_enabled"] == "ON" || vars["rpl_semi_sync_slave_enabled"] == "ON"
+	return source, replica, nil
 }
 
 // SemiSyncStatus returns the current status of semi-sync for primary and replica.

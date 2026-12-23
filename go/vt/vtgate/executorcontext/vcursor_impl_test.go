@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +191,111 @@ func TestDestinationKeyspace(t *testing.T) {
 	}
 }
 
+func TestFindViewTarget(t *testing.T) {
+	ks1 := &vindexes.Keyspace{
+		Name:    "ks1",
+		Sharded: false,
+	}
+	ks1Schema := &vindexes.KeyspaceSchema{
+		Keyspace: ks1,
+		Tables:   nil,
+		Vindexes: nil,
+		Error:    nil,
+	}
+	vschemaWith1KS := &vindexes.VSchema{
+		Keyspaces: map[string]*vindexes.KeyspaceSchema{
+			ks1.Name: ks1Schema,
+		},
+	}
+
+	tests := []struct {
+		name             string
+		tableName        sqlparser.TableName
+		expectedDest     key.ShardDestination
+		expectedKeyspace string
+		expectedNilKS    bool
+		expectedError    string
+	}{
+		{
+			name: "shard destination",
+			tableName: sqlparser.TableName{
+				Qualifier: sqlparser.NewIdentifierCS("ks1:-80"),
+				Name:      sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedDest:     key.DestinationShard("-80"),
+			expectedKeyspace: "ks1",
+		},
+		{
+			name: "key range destination",
+			tableName: sqlparser.TableName{
+				Qualifier: sqlparser.NewIdentifierCS("ks1[-80]"),
+				Name:      sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedDest:     key.DestinationExactKeyRange{KeyRange: &topodatapb.KeyRange{End: []byte{0x80}}},
+			expectedKeyspace: "ks1",
+		},
+		{
+			name: "keyspace id destination",
+			tableName: sqlparser.TableName{
+				Qualifier: sqlparser.NewIdentifierCS("ks1[80]"),
+				Name:      sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedDest:     key.DestinationKeyspaceID([]byte{0x80}),
+			expectedKeyspace: "ks1",
+		},
+		{
+			name: "keyspace only",
+			tableName: sqlparser.TableName{
+				Qualifier: sqlparser.NewIdentifierCS("ks1"),
+				Name:      sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedDest:     nil,
+			expectedKeyspace: "ks1",
+		},
+		{
+			name: "unqualified name",
+			tableName: sqlparser.TableName{
+				Name: sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedDest:     nil,
+			expectedKeyspace: "ks1",
+		},
+		{
+			name: "unknown keyspace",
+			tableName: sqlparser.TableName{
+				Qualifier: sqlparser.NewIdentifierCS("unknown_ks"),
+				Name:      sqlparser.NewIdentifierCS("v1"),
+			},
+			expectedNilKS: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			session := NewSafeSession(&vtgatepb.Session{})
+			impl, _ := NewVCursorImpl(session, sqlparser.MarginComments{}, nil, nil,
+				&fakeVSchemaOperator{vschema: vschemaWith1KS}, vschemaWith1KS, nil, nil,
+				fakeObserver{}, VCursorConfig{
+					DefaultTabletType: topodatapb.TabletType_PRIMARY,
+				}, nil)
+			impl.vschema = vschemaWith1KS
+			dest, ks, err := impl.FindViewTarget(tc.tableName)
+			if tc.expectedError != "" {
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedDest, dest)
+			if tc.expectedNilKS {
+				require.Nil(t, ks)
+			} else {
+				require.NotNil(t, ks)
+				require.Equal(t, tc.expectedKeyspace, ks.Name)
+			}
+		})
+	}
+}
+
 var (
 	ks1       = &vindexes.Keyspace{Name: "ks1"}
 	ks1Schema = &vindexes.KeyspaceSchema{Keyspace: ks1}
@@ -264,8 +371,11 @@ func TestFirstSortedKeyspace(t *testing.T) {
 	require.Equal(t, ks3Schema.Keyspace, ks)
 }
 
-// TestSetExecQueryTimeout tests the SetExecQueryTimeout method.
-// Validates the timeout value is set based on override rule.
+// TestSetExecQueryTimeout checks that the statement's timeout is the
+// QUERY_TIMEOUT_MS directive, otherwise the session's or the default query
+// timeout, and that the calls to vttablet send it without the session keeping
+// it. A statement that VTGate runs on another statement's behalf takes the
+// other statement's timeout, or none, instead.
 func TestSetExecQueryTimeout(t *testing.T) {
 	safeSession := NewSafeSession(nil)
 	vc, err := NewVCursorImpl(safeSession, sqlparser.MarginComments{}, nil, nil, nil, &vindexes.VSchema{}, nil, nil, fakeObserver{}, VCursorConfig{
@@ -274,39 +384,70 @@ func TestSetExecQueryTimeout(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	vc.SetExecQueryTimeout(nil)
+	// sentTimeout applies the directive to the statement and returns the
+	// timeout that its calls to vttablet send.
+	sentTimeout := func(timeout *int) *querypb.ExecuteOptions_AuthoritativeTimeout {
+		t.Helper()
+		vc.SetExecQueryTimeout(timeout)
+		vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Timeout: timeout})
+		require.Nil(t, safeSession.GetOptions().GetTimeout(), "the session kept the timeout")
+		options := ExecuteOptions(WithStatementOptions(t.Context(), vc.StatementOptions()), safeSession)
+		if options.GetTimeout() == nil {
+			return nil
+		}
+		return options.Timeout.(*querypb.ExecuteOptions_AuthoritativeTimeout)
+	}
+
+	timeout := sentTimeout(nil)
 	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 20, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 20, timeout.AuthoritativeTimeout)
 
 	// session timeout
 	safeSession.SetQueryTimeout(40)
-	vc.SetExecQueryTimeout(nil)
+	timeout = sentTimeout(nil)
 	require.Equal(t, 40*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 40, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 40, timeout.AuthoritativeTimeout)
 
 	// query hint timeout
 	timeoutQueryHint := 60
-	vc.SetExecQueryTimeout(&timeoutQueryHint)
+	timeout = sentTimeout(&timeoutQueryHint)
 	require.Equal(t, 60*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 60, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 60, timeout.AuthoritativeTimeout)
 
 	// query hint timeout - infinite
 	timeoutQueryHint = 0
-	vc.SetExecQueryTimeout(&timeoutQueryHint)
+	timeout = sentTimeout(&timeoutQueryHint)
 	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 0, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 0, timeout.AuthoritativeTimeout)
 
 	// reset flag timeout
 	vc.config.QueryTimeout = 0
 	safeSession.SetQueryTimeout(0)
-	vc.SetExecQueryTimeout(nil)
+	timeout = sentTimeout(nil)
 	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
-	// this should be reset.
-	require.Nil(t, safeSession.Options.Timeout)
+	require.Nil(t, timeout)
+
+	// A statement that VTGate runs on another statement's behalf, such as a
+	// lookup vindex query, runs with the other statement's timeout rather
+	// than a shorter default.
+	vc.config.QueryTimeout = 20
+	outerTimeout := int64(1000)
+	outer := &StatementOptions{timeout: &outerTimeout}
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer), sqlparser.QueryHints{})
+	require.Equal(t, time.Second, vc.queryTimeout)
+
+	// The revert of a statement whose context is done runs without the
+	// statement's timeout, and without the default.
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer.WithoutTimeout()), sqlparser.QueryHints{})
+	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
 }
 
 func TestRecordMirrorStats(t *testing.T) {
@@ -503,7 +644,9 @@ func TestAllowCrossKeyspaceReads(t *testing.T) {
 	}
 }
 
-func TestSetPriority(t *testing.T) {
+// TestSetStatementOptionsPriority checks that the statement's priority is
+// clamped to the valid range, and that the session doesn't keep it.
+func TestSetStatementOptionsPriority(t *testing.T) {
 	tests := []struct {
 		name         string
 		priority     string
@@ -551,24 +694,19 @@ func TestSetPriority(t *testing.T) {
 			vc := &VCursorImpl{
 				SafeSession: NewSafeSession(&vtgatepb.Session{}),
 			}
-			vc.SetPriority(tc.priority)
-			if tc.wantPriority == "" {
-				if vc.SafeSession.Options != nil {
-					require.Empty(t, vc.SafeSession.Options.Priority)
-				}
-			} else {
-				require.Equal(t, tc.wantPriority, vc.SafeSession.Options.Priority)
-			}
+			vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Priority: tc.priority})
+			require.Equal(t, tc.wantPriority, vc.StatementOptions().Priority)
+			require.Nil(t, vc.SafeSession.Options)
 		})
 	}
 }
 
 func TestGetQueryPriority(t *testing.T) {
 	tests := []struct {
-		name       string
-		options    *querypb.ExecuteOptions
-		wantResult int
-		wantErr    string
+		name              string
+		options           *querypb.ExecuteOptions
+		statementPriority string
+		wantResult        int
 	}{
 		{
 			name:       "nil options",
@@ -606,9 +744,26 @@ func TestGetQueryPriority(t *testing.T) {
 			wantResult: 100,
 		},
 		{
-			name:    "invalid priority",
-			options: &querypb.ExecuteOptions{Priority: "not_a_number"},
-			wantErr: "invalid query priority",
+			name:       "invalid priority is ignored",
+			options:    &querypb.ExecuteOptions{Priority: "not_a_number"},
+			wantResult: 0,
+		},
+		{
+			name:              "statement priority replaces an invalid session priority",
+			options:           &querypb.ExecuteOptions{Priority: "not_a_number"},
+			statementPriority: "30",
+			wantResult:        30,
+		},
+		{
+			name:              "statement priority without session options",
+			statementPriority: "30",
+			wantResult:        30,
+		},
+		{
+			name:              "statement priority replaces the session's",
+			options:           &querypb.ExecuteOptions{Priority: "50"},
+			statementPriority: "30",
+			wantResult:        30,
 		},
 	}
 
@@ -619,13 +774,38 @@ func TestGetQueryPriority(t *testing.T) {
 					Options: tc.options,
 				}),
 			}
+			vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Priority: tc.statementPriority})
 			result, err := vc.GetQueryPriority()
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, tc.wantResult, result)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantResult, result)
+		})
+	}
+}
+
+// TestClonesKeepStatementPriority checks that the vcursors that VTGate clones
+// for a statement's mirrored queries, warming reads and standalone primitives
+// keep the statement's priority, which their own warming reads are weighed by.
+func TestClonesKeepStatementPriority(t *testing.T) {
+	vc := &VCursorImpl{
+		SafeSession: NewSafeSession(&vtgatepb.Session{
+			Options: &querypb.ExecuteOptions{Priority: "50"},
+		}),
+	}
+	vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Priority: "30"})
+
+	clones := []struct {
+		name string
+		vc   engine.VCursor
+	}{
+		{name: "mirroring", vc: vc.CloneForMirroring(t.Context())},
+		{name: "replica warming", vc: vc.CloneForReplicaWarming(t.Context())},
+		{name: "autocommit", vc: vc.cloneWithAutocommitSession()},
+	}
+	for _, clone := range clones {
+		t.Run(clone.name, func(t *testing.T) {
+			priority, err := clone.vc.GetQueryPriority()
+			require.NoError(t, err)
+			require.Equal(t, 30, priority)
 		})
 	}
 }
@@ -689,4 +869,81 @@ func TestPrepareSetVarComment(t *testing.T) {
 			require.Equal(t, tc.wantReservedConn, session.InReservedConn())
 		})
 	}
+}
+
+// TestWrapCallbackLastInsertIDConcurrent hammers the wrapped stream callback
+// from many goroutines against one session. A single streamed scatter route
+// already produces that shape: StreamExecuteMulti runs one goroutine per shard
+// and does not serialize the callback. A parallel streamed union does the same
+// by driving each source through its own stream. With a direct field write
+// this fails under -race; through the locked setter it passes.
+func TestWrapCallbackLastInsertIDConcurrent(t *testing.T) {
+	for _, withStats := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interOpStats=%t", withStats), func(t *testing.T) {
+			vc := &VCursorImpl{SafeSession: NewSafeSession(&vtgatepb.Session{})}
+			if withStats {
+				vc.interOpStats = make(map[engine.Primitive]engine.RowsReceived)
+			}
+			cb := vc.wrapCallback(func(*sqltypes.Result) error { return nil }, nil)
+
+			const goroutines = 32
+			var wg sync.WaitGroup
+			wg.Add(goroutines)
+			for i := range goroutines {
+				go func(id uint64) {
+					defer wg.Done()
+					_ = cb(&sqltypes.Result{InsertID: id, InsertIDChanged: true})
+				}(uint64(i + 1))
+			}
+			wg.Wait()
+
+			// any writer may win; the guarantee under test is no data race,
+			// not which id lands last
+			require.NotZero(t, vc.SafeSession.GetLastInsertId())
+		})
+	}
+}
+
+// insertIDExecutor answers every ExecuteMultiShard with a fresh result
+// carrying an InsertID, the way an autocommit insert reports it.
+type insertIDExecutor struct {
+	fakeExecutor
+	nextID atomic.Uint64
+}
+
+func (e *insertIDExecutor) ExecuteMultiShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, ignoreMaxMemoryRows bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (*sqltypes.Result, []error) {
+	return &sqltypes.Result{InsertID: e.nextID.Add(1), InsertIDChanged: true}, make([]error, len(rss))
+}
+
+// TestExecuteMultiShardLastInsertIDConcurrent drives ExecuteMultiShard from
+// many goroutines against one session, the way a buffered UNION ALL outside a
+// transaction runs each source concurrently through Concatenate.parallelExec.
+// With a direct field write this fails under -race; through the locked setter
+// it passes.
+func TestExecuteMultiShardLastInsertIDConcurrent(t *testing.T) {
+	vc := &VCursorImpl{
+		SafeSession: NewSafeSession(&vtgatepb.Session{}),
+		executor:    &insertIDExecutor{},
+		logStats:    logstats.NewLogStats(t.Context(), t.Name(), "", "", nil, streamlog.NewQueryLogConfigForTest()),
+	}
+	rss := []*srvtopo.ResolvedShard{{}}
+	queries := []*querypb.BoundQuery{{}}
+
+	const goroutines = 32
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			qr, errs := vc.ExecuteMultiShard(t.Context(), nil, rss, queries, false, true, true)
+			if qr == nil || len(errs) != len(rss) {
+				t.Errorf("ExecuteMultiShard returned qr=%v errs=%v", qr, errs)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// any writer may win; the guarantee under test is no data race,
+	// not which id lands last
+	require.NotZero(t, vc.SafeSession.GetLastInsertId())
 }

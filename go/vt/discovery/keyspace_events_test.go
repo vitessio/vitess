@@ -19,7 +19,7 @@ package discovery
 import (
 	"context"
 	"encoding/hex"
-	"slices"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/test/utils"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/faketopo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
@@ -48,7 +49,7 @@ func TestSrvKeyspaceWithNilNewKeyspace(t *testing.T) {
 	ts2 := &fakeTopoServer{}
 	hc := NewHealthCheck(ctx, 1*time.Millisecond, time.Hour, ts, cell, "", nil)
 	defer hc.Close()
-	kew := NewKeyspaceEventWatcher(ctx, ts2, hc, cell)
+	kew := NewKeyspaceEventWatcher(ctx, ts2, hc, cell, false)
 	kss := &keyspaceState{
 		kew:      kew,
 		keyspace: keyspace,
@@ -145,7 +146,7 @@ func TestKeyspaceEventTypes(t *testing.T) {
 	ts2 := &fakeTopoServer{}
 	hc := NewHealthCheck(ctx, 1*time.Millisecond, time.Hour, ts, cell, "", nil)
 	defer hc.Close()
-	kew := NewKeyspaceEventWatcher(ctx, ts2, hc, cell)
+	kew := NewKeyspaceEventWatcher(ctx, ts2, hc, cell, false)
 
 	type testCase struct {
 		name               string
@@ -474,6 +475,34 @@ func TestOnHealthCheck(t *testing.T) {
 			wantExternallyReparented: 20,
 			wantUID:                  2,
 		}, {
+			name: "Serving former primary with an older term seen in non-serving shard",
+			ss: &shardState{
+				serving:              false,
+				waitForReparent:      false,
+				externallyReparented: 20,
+				currentPrimary: &topodatapb.TabletAlias{
+					Cell: testCell,
+					Uid:  2,
+				},
+			},
+			th: &TabletHealth{
+				Target: &querypb.Target{
+					TabletType: topodatapb.TabletType_PRIMARY,
+				},
+				Serving:              true,
+				PrimaryTermStartTime: 10,
+				Tablet: &topodatapb.Tablet{
+					Alias: &topodatapb.TabletAlias{
+						Cell: testCell,
+						Uid:  1,
+					},
+				},
+			},
+			wantServing:              false,
+			wantWaitForReparent:      false,
+			wantExternallyReparented: 20,
+			wantUID:                  2,
+		}, {
 			name: "New serving primary seen while waiting for reparent",
 			ss: &shardState{
 				serving:              false,
@@ -557,6 +586,34 @@ func TestOnHealthCheck(t *testing.T) {
 			wantWaitForReparent:      false,
 			wantExternallyReparented: 10,
 			wantUID:                  1,
+		}, {
+			name: "Non-serving former primary with an older term seen while waiting for reparent",
+			ss: &shardState{
+				serving:              false,
+				waitForReparent:      true,
+				externallyReparented: 20,
+				currentPrimary: &topodatapb.TabletAlias{
+					Cell: testCell,
+					Uid:  2,
+				},
+			},
+			th: &TabletHealth{
+				Target: &querypb.Target{
+					TabletType: topodatapb.TabletType_PRIMARY,
+				},
+				Serving:              false,
+				PrimaryTermStartTime: 10,
+				Tablet: &topodatapb.Tablet{
+					Alias: &topodatapb.TabletAlias{
+						Cell: testCell,
+						Uid:  1,
+					},
+				},
+			},
+			wantServing:              false,
+			wantWaitForReparent:      true,
+			wantExternallyReparented: 20,
+			wantUID:                  2,
 		}, {
 			name: "New serving primary while already serving",
 			ss: &shardState{
@@ -642,6 +699,113 @@ func TestOnHealthCheck(t *testing.T) {
 	}
 }
 
+// TestPrimaryRecoveryWithoutReparentResolvesKeyspaceEvent verifies that a
+// primary recovering without a reparent or after a graceful restart resolves
+// the keyspace event, and that a reparent still waits for a primary with a
+// newer term, even after a former primary reports not serving.
+func TestPrimaryRecoveryWithoutReparentResolvesKeyspaceEvent(t *testing.T) {
+	ctx := t.Context()
+
+	kss := &keyspaceState{
+		keyspace: "ks",
+		shards:   make(map[string]*shardState),
+		lastKeyspace: &topodatapb.SrvKeyspace{
+			Partitions: []*topodatapb.SrvKeyspace_KeyspacePartition{{
+				ServedType:      topodatapb.TabletType_PRIMARY,
+				ShardReferences: []*topodatapb.ShardReference{{Name: "0"}},
+			}},
+		},
+	}
+
+	kew := &KeyspaceEventWatcher{
+		ts:               &fakeTopoServer{},
+		localCell:        "cell",
+		keyspaces:        map[string]*keyspaceState{"ks": kss},
+		missingKeyspaces: make(map[string]time.Time),
+		subs:             make(map[chan *KeyspaceEvent]struct{}),
+	}
+	kss.kew = kew
+
+	events := kew.Subscribe()
+
+	target := &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: topodatapb.TabletType_PRIMARY}
+
+	// primaryHealth builds a PRIMARY healthcheck for tablet uid.
+	primaryHealth := func(uid uint32, serving bool, termStart int64) *TabletHealth {
+		return &TabletHealth{
+			Tablet:               &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "cell", Uid: uid}},
+			Target:               target,
+			Serving:              serving,
+			PrimaryTermStartTime: termStart,
+		}
+	}
+
+	// requireResolved checks without blocking whether a keyspace event was
+	// broadcast. It relies on onHealthCheck broadcasting before it returns.
+	requireResolved := func(want bool, msg string) {
+		t.Helper()
+
+		got := false
+		select {
+		case <-events:
+			got = true
+		default:
+		}
+
+		require.Equal(t, want, got, "keyspace event broadcast after %s", msg)
+	}
+
+	kss.onHealthCheck(primaryHealth(100, true, 10))
+	requireResolved(true, "initial healthy primary")
+
+	// Fail the primary healthcheck and start buffering.
+	kss.onHealthCheck(primaryHealth(100, false, 10))
+	_, shouldBuffer := kew.ShouldStartBufferingForTarget(ctx, target)
+	require.True(t, shouldBuffer)
+	require.True(t, kew.MarkShardNotServing(ctx, "ks", "0", true /* isReparentErr */))
+
+	// Recover the same primary with the same term.
+	kss.onHealthCheck(primaryHealth(100, true, 10))
+	requireResolved(true, "same primary recovered without a reparent")
+
+	// Stop the primary gracefully and start buffering. A stopping primary
+	// reports a negative term.
+	kss.onHealthCheck(primaryHealth(100, false, time.Time{}.Unix()))
+	require.True(t, kew.MarkShardNotServing(ctx, "ks", "0", true /* isReparentErr */))
+
+	kss.onHealthCheck(primaryHealth(100, true, 10))
+	requireResolved(true, "same primary restarted gracefully")
+
+	// Start a reparent while the old primary still reports serving.
+	require.True(t, kew.MarkShardNotServing(ctx, "ks", "0", true /* isReparentErr */))
+	kss.onHealthCheck(primaryHealth(100, true, 10))
+	requireResolved(false, "stale serving healthcheck from the demoted primary")
+
+	kss.onHealthCheck(primaryHealth(101, true, 20))
+	requireResolved(true, "new primary with a newer term")
+
+	// Fail a healthcheck retry to a dead former primary this vtgate never
+	// reached, then start another reparent while the current primary still
+	// reports serving. An unreached tablet reports no term.
+	kss.onHealthCheck(primaryHealth(99, false, 0))
+	require.True(t, kew.MarkShardNotServing(ctx, "ks", "0", true /* isReparentErr */))
+	kss.onHealthCheck(primaryHealth(101, true, 20))
+	requireResolved(false, "stale serving healthcheck from the demoted primary after a former primary failed")
+
+	kss.onHealthCheck(primaryHealth(102, true, 30))
+	requireResolved(true, "new primary with a newer term after a former primary failed")
+
+	// Fail the current primary and fail over to a new one, then start a
+	// reparent while the new primary still reports serving.
+	kss.onHealthCheck(primaryHealth(102, false, 30))
+	kss.onHealthCheck(primaryHealth(103, true, 40))
+	requireResolved(true, "new primary after the current primary failed")
+
+	require.True(t, kew.MarkShardNotServing(ctx, "ks", "0", true /* isReparentErr */))
+	kss.onHealthCheck(primaryHealth(103, true, 40))
+	requireResolved(false, "stale serving healthcheck from the demoted primary after a failover")
+}
+
 // realTopoBackedServer is a fakeTopoServer whose GetTopoServer returns a real
 // (memorytopo) *topo.Server, so code under test can read global topo records
 // such as the Shard records getMoveTablesStatus fetches.
@@ -675,17 +839,17 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 		require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
 	}
 
-	// setDeniedTables marks table t1 as denied on the PRIMARY of the given
-	// shards, and clears the denial on all others.
-	setDeniedTables := func(t *testing.T, deniedShards ...string) {
+	// setDeniedTables sets the PRIMARY denied tables of each shard to the
+	// given list, in order, and clears the denial on all others.
+	setDeniedTables := func(t *testing.T, deniedTables map[string][]string) {
 		t.Helper()
 		for _, shard := range shards {
 			_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
 				si.TabletControls = nil
-				if slices.Contains(deniedShards, shard) {
+				if tables := deniedTables[shard]; len(tables) > 0 {
 					si.TabletControls = []*topodatapb.Shard_TabletControl{{
 						TabletType:   topodatapb.TabletType_PRIMARY,
-						DeniedTables: []string{"t1"},
+						DeniedTables: tables,
 					}}
 				}
 				return nil
@@ -695,7 +859,7 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 	}
 
 	kss := &keyspaceState{
-		kew:      &KeyspaceEventWatcher{ts: &realTopoBackedServer{ts: ts}},
+		kew:      &KeyspaceEventWatcher{ts: &realTopoBackedServer{ts: ts}, shardRouting: true},
 		keyspace: keyspace,
 		shards:   make(map[string]*shardState),
 	}
@@ -722,14 +886,24 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 	testCases := []struct {
 		name string
 		vs   *vschemapb.SrvVSchema
-		// deniedShards is which of the keyspace's shards have denied tables
-		// set when getMoveTablesStatus runs.
+		// deniedShards is which of the keyspace's shards deny table t1 when
+		// getMoveTablesStatus runs.
 		deniedShards []string
-		wantType     MoveTablesType
-		wantState    MoveTablesStatus
+		// deniedTables, when set, replaces deniedShards: each shard's PRIMARY
+		// denied tables, in the order the shard record lists them.
+		deniedTables map[string][]string
+		// noShardRouting runs the case as a vtgate that doesn't follow shard
+		// routing rules (no --enable-partial-keyspace-migration).
+		noShardRouting bool
+		wantType       MoveTablesType
+		wantState      MoveTablesStatus
 		// wantNoScan marks a case that must exit the gate before reading any
 		// shard record.
 		wantNoScan bool
+		// wantLog, if set, is the msg of an INFO record that must be logged
+		// with wantLogAttrs.
+		wantLog      string
+		wantLogAttrs map[string]any
 	}{
 		{
 			// Also the shape of a --no-routing-rules workflow between Create
@@ -790,6 +964,8 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			deniedShards: shards,
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitching,
+			wantLog:      "getMoveTablesStatus: declaring regular move tables",
+			wantLogAttrs: map[string]any{"keyspace": "source", "switching_table": "t1"},
 		},
 		{
 			// After SwitchWrites the rules point at the target keyspace; the
@@ -810,6 +986,8 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			deniedShards: shards,
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitched,
+			wantLog:      "getMoveTablesStatus: writes have been switched for table",
+			wantLogAttrs: map[string]any{"keyspace": "source", "table": "t1", "routed_to": "target.t1"},
 		},
 		{
 			// The switched rule set again, with a primary keyspace routing rule
@@ -837,9 +1015,13 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantState:    MoveTablesSwitched,
 		},
 		{
-			// A shard routing rule keyed by this keyspace exists for a denied
-			// shard (-80), so the keyspace is referenced, the scan runs, and
-			// getMoveTablesStatus reports Switching for that combination.
+			// SwitchWrites for a shard-by-shard migration of -80 writes the
+			// source.-80 -> target shard rule (changeWriteRoute), so writes to
+			// the tables denied on -80 go to the target: that shard has
+			// switched. 80- has no rule that routes its denied table anywhere,
+			// which is also what a shard-by-shard switch of 80- created with
+			// --no-routing-rules looks like, so the keyspace is still
+			// switching.
 			name: "shard-by-shard MoveTables with a rule for a denied shard",
 			vs: &vschemapb.SrvVSchema{
 				ShardRoutingRules: &vschemapb.ShardRoutingRules{
@@ -853,11 +1035,11 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantState:    MoveTablesSwitching,
 		},
 		{
-			// The only denied shard (-80) has no rule keyed by this keyspace —
-			// the remaining rule is for 80-, which is not denied — so
-			// getMoveTablesStatus reports Switched. That 80- rule is also what
-			// keeps the keyspace referenced: the gate sees any rule naming the
-			// keyspace, not just rules for its denied shards.
+			// The only denied shard (-80) has no rule that routes its denied
+			// table -- the remaining rule is for 80-, which is not denied -- so
+			// the shard-by-shard check reports it switched. That 80- rule is
+			// still what keeps the keyspace referenced: the gate sees any rule
+			// naming the keyspace, not just rules for its denied shards.
 			name: "shard-by-shard MoveTables with no rule for the denied shard",
 			vs: &vschemapb.SrvVSchema{
 				ShardRoutingRules: &vschemapb.ShardRoutingRules{
@@ -875,8 +1057,9 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			// (createDefaultShardRoutingRules): rules are keyed by the target
 			// keyspace and route back to the source, and setupInitialDeniedTables
 			// is skipped for a partial migration, so the source has no denied
-			// tables for a scan to find. It is referenced only as a rule's
-			// to-keyspace and must exit the gate without reading its shards.
+			// tables for a scan to find. With no table rules, it is referenced
+			// only as a rule's to-keyspace and must exit the gate without
+			// reading its shards.
 			name: "shard-by-shard MoveTables create-time reverse rules",
 			vs: &vschemapb.SrvVSchema{
 				ShardRoutingRules: &vschemapb.ShardRoutingRules{
@@ -911,6 +1094,8 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			deniedShards: shards,
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitched,
+			wantLog:      "getMoveTablesStatus: MoveTables writes switched by a keyspace routing rule",
+			wantLogAttrs: map[string]any{"keyspace": "source", "routed_to": "target"},
 		},
 		{
 			// What setupInitialRoutingRules actually writes at Create: a self
@@ -1061,17 +1246,716 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitched,
 		},
+		{
+			// A switch leaves the denied tables sorted (allowTargetWrites
+			// re-adds them), so a table no workflow owns -- left by an earlier
+			// operation, or set with SetShardTabletControl -- can come first.
+			// No rule names it, so it must not decide the state: the
+			// workflow's table has switched (#22416).
+			name: "regular MoveTables after switching writes with an unowned denied table listed first",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}, "80-": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// The same with another keyspace's shard rule for -80, which
+			// sends nothing to this keyspace (#22416).
+			name: "regular MoveTables after switching writes with an unowned table and another keyspace's shard rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "othertarget", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// Only a table no workflow owns is denied, while a MoveTables of
+			// another table is created. Nothing routes the denied table, as
+			// for a table a --no-routing-rules workflow is switching, so the
+			// keyspace is switching, as it always has been.
+			name: "only an unowned denied table while another table's MoveTables is created",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "target.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Workflow A has switched writes for a1 but is not complete, so
+			// a1 is still denied, ahead of t1, which workflow B is switching.
+			// The classification judges by a1 and reports switched. Holding
+			// the keyspace for t1 would hold it for longer than it always
+			// has, so the switched verdict stands.
+			name: "a switched workflow's table listed before a table still switching",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "a1", ToTables: []string{"targeta.a1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}, "80-": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// The classification reads the unqualified rule, which here belongs
+			// to a same-named table of another keyspace, and reports switched.
+			// That stands, although the keyspace-qualified rule still routes
+			// the writes here.
+			name: "unqualified table rule of another keyspace's table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"other.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// ReverseTraffic with this keyspace as the forward target: it
+			// denies t1 here before changeWriteRoute runs, and the forward
+			// switch deleted this keyspace's own qualified rule, so the
+			// rules that name this keyspace's table as their target decide,
+			// even next to another workflow's switched table.
+			name: "regular MoveTables while reversing writes",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "other.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}, "80-": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// The same reverse window when another keyspace's workflow of a
+			// same-named table owns the unqualified rule. The classification
+			// reads that rule and reports switched, which stands although the
+			// forward source's other.t1 -> source.t1 rule still sends writes
+			// here.
+			name: "regular MoveTables while reversing writes with another workflow's unqualified rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"elsewhere.t1"}},
+						{FromTable: "other.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// The reverse window with only the forward source's qualified
+			// rule naming this keyspace's table as its target, next to another
+			// workflow's switched table.
+			name: "regular MoveTables while reversing writes with only the forward source's rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "other.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}, "80-": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// A keyspace route away reports the writes switched, although a
+			// shard rule of the keyspace it routes to still applies after it,
+			// as in vtgate, and here sends -80's writes back.
+			name: "keyspace route away with a shard rule routing a shard back",
+			vs: &vschemapb.SrvVSchema{
+				KeyspaceRoutingRules: &vschemapb.KeyspaceRoutingRules{
+					Rules: []*vschemapb.KeyspaceRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target"},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedShards: []string{"-80"},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+			wantLog:      "getMoveTablesStatus: MoveTables writes switched by a keyspace routing rule",
+			wantLogAttrs: map[string]any{"keyspace": "source", "routed_to": "target"},
+		},
+		{
+			// Shard-by-shard with one workflow per shard: completing an
+			// earlier shard's workflow deleted the table rules all of them
+			// share (deleteRoutingRules), -80 has switched and 80- is inside
+			// SwitchWrites. The create-time target.80- -> source rule still
+			// sends 80-'s writes here, even next to another workflow's
+			// switched table.
+			name: "shard-by-shard MoveTables switching a shard after a sibling workflow completed",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"t1"}, "80-": {"a1", "t1"}},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// The same rules with 80- denying only a table no workflow owns.
+			// The shard-by-shard check finds no rule keyed by 80- and reports
+			// switched. That stands: holding the keyspace for the create-time
+			// rule would hold its events through the whole copy phase.
+			name: "shard-by-shard MoveTables with an unowned table denied on an unswitched shard",
+			vs: &vschemapb.SrvVSchema{
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"80-": {"junk"}},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// A MoveTables into this keyspace created with --no-routing-rules
+			// denies t1 here, and SwitchTraffic for replica and rdonly then
+			// writes only read rules. No write rule routes t1, but the read
+			// rules show a workflow owns it, so the keyspace is switching, as
+			// it always has been, even next to another workflow's switched
+			// table.
+			name: "only read routing rules for a denied table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "other.t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}, "80-": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Each name a read rule carries counts on its own: the
+			// unqualified one here, and the qualified one in the next case.
+			name: "only an unqualified read rule names a denied table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			name: "only a qualified read rule names a denied table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// After a full switch to target, the reverse workflow has
+			// switched only reads back. Its read rules route t1 here, but
+			// writes go to target, so the unowned table listed first doesn't
+			// hold the keyspace (#22416).
+			name: "regular after reversing only reads with an unowned table denied",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1@replica", ToTables: []string{"source.t1"}},
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}, "80-": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// vtgate looks up the @primary rule before the untyped one, so
+			// writes still land here.
+			name: "an @primary rule routes a denied table here over its untyped rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1@primary", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Writes follow the @primary rule to target, whatever its place
+			// in the list, not the untyped rule to other, whose shard rule
+			// would send them back here.
+			name: "an @primary rule routes a denied table away over its untyped rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+						{FromTable: "source.t1@primary", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"other.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// The same, with the untyped rule listed first.
+			name: "an @primary rule listed second routes a denied table away over its untyped rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+						{FromTable: "source.t1", ToTables: []string{"other.t1"}},
+						{FromTable: "source.t1@primary", ToTables: []string{"target.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// Writes to other.t1 follow its @primary rule here.
+			name: "another name's @primary rule routes a denied table here",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "other.t1@primary", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Writes to t1 land here through the unqualified rule, and so do
+			// writes to source.t1, through other's shard rule for -80, while
+			// this keyspace's own shard rule sends -80 to target.
+			name: "a denied table's own rule routes it back here through another keyspace's shard rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"other.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"t1"}},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Writes that name t1 without a keyspace still land here.
+			name: "an unqualified rule routes a denied table here over its qualified rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// t1's table rule sends it to other, whose shard rule sends -80
+			// back here.
+			name: "another keyspace's shard rule routes a denied table back here",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"targeta.a1"}},
+						{FromTable: "source.t1", ToTables: []string{"other.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// A keyspace routing rule rules out a shard-by-shard migration of
+			// the keyspace, so its own shard rules under a self route are
+			// stale ones, which vtgate only follows with
+			// --enable-partial-keyspace-migration. They don't end the switch.
+			name: "multi-tenant MoveTables while switching writes with this keyspace's shard rules",
+			vs: &vschemapb.SrvVSchema{
+				KeyspaceRoutingRules: &vschemapb.KeyspaceRoutingRules{
+					Rules: []*vschemapb.KeyspaceRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "source"},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "other", Shard: "-80"},
+						{FromKeyspace: "source", ToKeyspace: "other", Shard: "80-"},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// A rule whose target names no keyspace says nothing about
+			// where the write lands, so the keyspace is switching, as it
+			// always has been.
+			name: "table rule without a keyspace-qualified target",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"t1"}},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Only an unqualified rule routes t2, and it can belong to a
+			// same-named table of another keyspace, so t2 doesn't count as
+			// switched next to a table no workflow owns. The t3 rule of
+			// another workflow references the keyspace.
+			name: "only an unqualified table rule routes a denied table away",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t2", ToTables: []string{"target.t2"}},
+						{FromTable: "t3", ToTables: []string{"source.t3"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t2"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Known limit: under a keyspace self route a multi-tenant
+			// migration's tables have no table rule, so a denied table no
+			// workflow owns can't be told apart from them and keeps the
+			// keyspace switching, as on main.
+			name: "multi-tenant MoveTables at create with an unowned denied table",
+			vs: &vschemapb.SrvVSchema{
+				KeyspaceRoutingRules: &vschemapb.KeyspaceRoutingRules{
+					Rules: []*vschemapb.KeyspaceRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "source"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// A manual self route on the source of an ordinary MoveTables
+			// that has switched t1, with a table no workflow owns listed
+			// first. Under a self route a table without a rule can be a
+			// multi-tenant migration's, so it holds the shard.
+			name: "regular MoveTables after switching writes with a manual self route and an unowned denied table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+				KeyspaceRoutingRules: &vschemapb.KeyspaceRoutingRules{
+					Rules: []*vschemapb.KeyspaceRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "source"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"junk", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Shard-by-shard SwitchWrites for -80 has denied t1 there, but
+			// changeWriteRoute has not replaced the create-time
+			// target.-80 -> source rule yet, and the table rules Create
+			// wrote route to the source.
+			name: "shard-by-shard MoveTables while switching writes",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "target.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedShards: []string{"-80"},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// After shard-by-shard SwitchWrites for -80: the source.-80 ->
+			// target rule sends writes for -80 to the target although the
+			// table rules still route to the source (#22417).
+			name: "shard-by-shard MoveTables after switching writes",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "target.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedShards: []string{"-80"},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// The same rules on a vtgate that doesn't follow shard routing
+			// rules: the table rules send the writes here.
+			name: "shard-by-shard MoveTables after switching writes without shard routing",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "target.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedShards:   []string{"-80"},
+			noShardRouting: true,
+			wantType:       MoveTablesShardByShard,
+			wantState:      MoveTablesSwitching,
+		},
+		{
+			// After shard-by-shard SwitchWrites for -80, when a sibling
+			// workflow's Complete has deleted the table rules they shared:
+			// only the source.-80 -> target rule routes t1 (#22417).
+			name: "shard-by-shard MoveTables after switching writes without table rules",
+			vs: &vschemapb.SrvVSchema{
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+					},
+				},
+			},
+			deniedShards: []string{"-80"},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// -80 has switched, and SwitchWrites for 80- has denied t1 there
+			// but not yet replaced its target.80- -> source rule.
+			name: "shard-by-shard MoveTables switching a second shard",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "target", Shard: "-80"},
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "80-"},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// ReverseTraffic of a shard-by-shard migration into this keyspace
+			// (as the forward target) has denied t1 on -80 here. The table
+			// rules route to the forward source, so the classification
+			// reports switched, which stands although the source's
+			// other.-80 -> source rule still sends the writes back here.
+			name: "shard-by-shard MoveTables while reversing writes",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"other.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"other.t1"}},
+						{FromTable: "other.t1", ToTables: []string{"other.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedShards: []string{"-80"},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
+		{
+			// A completed shard-by-shard migration into this keyspace left
+			// its other.-80 -> source rule behind. A later regular MoveTables
+			// out of this keyspace has switched t1: the table rule sends its
+			// writes to the new target, and no shard rule of that keyspace
+			// sends them back.
+			name: "regular MoveTables after switching writes with a stale shard rule into this keyspace",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "other", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedShards: shards,
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitched,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			setDeniedTables(t, tc.deniedShards...)
+			deniedTables := tc.deniedTables
+			if deniedTables == nil {
+				deniedTables = make(map[string][]string, len(tc.deniedShards))
+				for _, shard := range tc.deniedShards {
+					deniedTables[shard] = []string{"t1"}
+				}
+			}
+			setDeniedTables(t, deniedTables)
+			kss.kew.shardRouting = !tc.noShardRouting
 
+			logs := logtest.Capture(t, slog.LevelInfo)
 			state, err := kss.getMoveTablesStatus(tc.vs)
 			require.NoError(t, err)
 			require.NotNil(t, state)
 			require.Equal(t, tc.wantType, state.Typ, "unexpected MoveTables type %s", state)
 			require.Equal(t, tc.wantState, state.State, "unexpected MoveTables state %s", state)
+			if tc.wantLog != "" {
+				record := logs.Record(t, tc.wantLog)
+				assert.Equal(t, "INFO", record["level"])
+				for key, want := range tc.wantLogAttrs {
+					assert.Equal(t, want, record[key], key)
+				}
+			}
 
 			if tc.wantNoScan {
 				// Reading a shard record here fails, so this only succeeds if
@@ -1165,7 +2049,9 @@ func TestRulesReferenceKeyspace(t *testing.T) {
 		{
 			// The keyspace a shard rule routes to never holds denied tables:
 			// at Create the partial migration has none, and after a switch
-			// they sit on the rule's source. Admitting it would only scan.
+			// they sit on the rule's source. While a reverse switch denies
+			// them on it, the table rules Create wrote still name it.
+			// Admitting it would only scan.
 			name: "keyspace is the target of a shard routing rule",
 			vs: &vschemapb.SrvVSchema{
 				ShardRoutingRules: &vschemapb.ShardRoutingRules{
