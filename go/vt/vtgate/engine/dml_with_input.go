@@ -22,11 +22,12 @@ import (
 
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 var _ Primitive = (*DMLWithInput)(nil)
 
-const DmlVals = "dml_vals"
+const DmlVals = sqlparser.DMLValsName
 
 // DMLWithInput represents the instructions to perform a DML operation based on the input result.
 type DMLWithInput struct {

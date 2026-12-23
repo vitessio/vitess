@@ -51,7 +51,7 @@ type Limit struct {
 	Input Primitive
 }
 
-var UpperLimitStr = "__upper_limit"
+const UpperLimitStr = sqlparser.UpperLimitName
 
 // TryExecute satisfies the Primitive interface.
 func (l *Limit) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {

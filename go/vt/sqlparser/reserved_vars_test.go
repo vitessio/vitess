@@ -55,6 +55,31 @@ func TestNormalizeColumnWithInternalBindName(t *testing.T) {
 		in:      "select id from t where __vtautocommit = 5 and id = @@autocommit",
 		out:     "select id from t where __vtautocommit = :___vtautocommit /* INT64 */ and id = :__vtautocommit",
 		literal: "___vtautocommit",
+	}, {
+		in:      "select id from t where __upper_limit = 5",
+		out:     "select id from t where __upper_limit = :___upper_limit /* INT64 */",
+		literal: "___upper_limit",
+	}, {
+		in:      "select id from t where __vals = 5",
+		out:     "select id from t where __vals = :___vals /* INT64 */",
+		literal: "___vals",
+	}, {
+		in:      "select id from t where __vals1 = 5",
+		out:     "select id from t where __vals1 = :___vals1 /* INT64 */",
+		literal: "___vals1",
+	}, {
+		in:      "select id from t where __seq0 = 5",
+		out:     "select id from t where __seq0 = :___seq0 /* INT64 */",
+		literal: "___seq0",
+	}, {
+		in:      "select id from t where dml_vals = 5",
+		out:     "select id from t where dml_vals = :_dml_vals /* INT64 */",
+		literal: "_dml_vals",
+	}, {
+		// Only the names that VTGate uses change.
+		in:      "select id from t where __values = 5",
+		out:     "select id from t where __values = :__values /* INT64 */",
+		literal: "__values",
 	}}
 	parser := NewTestParser()
 	for _, tc := range tests {

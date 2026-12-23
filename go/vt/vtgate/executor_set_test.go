@@ -676,6 +676,38 @@ func TestUserVariableAndColumnWithItsBindName(t *testing.T) {
 	}}, sbclookup.Queries)
 }
 
+// TestColumnWithEngineBindName checks that a literal keeps its value when it is
+// used with a column that has the name of a bind variable that the engine sets.
+func TestColumnWithEngineBindName(t *testing.T) {
+	tests := []struct{ name, query, literal string }{{
+		name:    "limit",
+		query:   "select id from user where __upper_limit = 5 order by id limit 3",
+		literal: "___upper_limit",
+	}, {
+		name:    "list",
+		query:   "select id from user where __vals = 5 and id in (1, 3)",
+		literal: "___vals",
+	}, {
+		name:    "sequence",
+		query:   "insert into user(id, v, name) values (null, 2, 'x') on duplicate key update __seq0 = 5",
+		literal: "___seq0",
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, sbc1, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+			_, err := executorExecSession(ctx, executor, session, tc.query, nil)
+			require.NoError(t, err)
+
+			require.NotEmpty(t, sbc1.Queries)
+			query := sbc1.Queries[len(sbc1.Queries)-1]
+			assert.Contains(t, query.Sql, "= :"+tc.literal+" ")
+			require.Contains(t, query.BindVariables, tc.literal)
+			assert.Equal(t, "5", string(query.BindVariables[tc.literal].Value))
+		})
+	}
+}
+
 func TestSetVar(t *testing.T) {
 	executor, _, _, sbc, ctx := createCustomExecutor(t, "{}", "8.0.0")
 	executor.config.Normalize = true
