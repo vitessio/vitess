@@ -417,12 +417,21 @@ func (s *diffOrderSearch) loopSteps(current diffStatuses) (steps []diffStep) {
 				steps = append(steps, diffStep{diffs: slices.DeleteFunc(slices.Clone(s.loops[i]), isApplied), scope: s.loops[i]})
 			}
 		case ForeignKeyCheckStrategyCreateTableFirst:
-			if _, ok := s.diffs[i].(*CreateTableEntityDiff); !ok || isApplied(i) {
+			create, ok := s.diffs[i].(*CreateTableEntityDiff)
+			if !ok || isApplied(i) {
 				continue
 			}
-			for _, j := range relaxed {
-				if i != j && !isApplied(j) {
-					steps = append(steps, diffStep{diffs: []int{i, j}, scope: relaxed})
+			var parents []int
+			for _, name := range getForeignKeyParentTableNames(create.CreateTable()) {
+				for _, j := range s.changes[name] {
+					if i != j && slices.Contains(relaxed, j) && !slices.Contains(parents, j) {
+						parents = append(parents, j)
+					}
+				}
+			}
+			for _, j := range parents {
+				if !isApplied(j) {
+					steps = append(steps, diffStep{diffs: []int{i, j}, scope: parents})
 				}
 			}
 			if s.invalidSource {

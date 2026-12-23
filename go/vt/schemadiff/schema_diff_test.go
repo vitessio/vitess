@@ -1667,6 +1667,32 @@ func TestOrderedDiffsManyRelatedTables(t *testing.T) {
 	}
 }
 
+// TestOrderedDiffsManyForeignKeyLoops validates that loops that can be created don't affect how long it takes to find that
+// another loop can't be.
+func TestOrderedDiffsManyForeignKeyLoops(t *testing.T) {
+	const loops = 15
+	createTable := func(name, parent string) string {
+		return fmt.Sprintf("create table %s (id int primary key, i int, key i (i), constraint %s_fk foreign key (i) references %s (id));", name, name, parent)
+	}
+	var tables strings.Builder
+	for i := range loops {
+		left, right := fmt.Sprintf("left%d", i), fmt.Sprintf("right%d", i)
+		tables.WriteString(createTable(left, right) + createTable(right, left))
+	}
+	tables.WriteString(createTable("a", "b") + createTable("b", "c") + createTable("c", "a"))
+	env := NewTestEnv()
+	to, err := NewSchemaFromSQL(env, tables.String())
+	require.NoError(t, err)
+	schemaDiff, err := newEmptySchema(env).SchemaDiff(to, &DiffHints{ForeignKeyCheckStrategy: ForeignKeyCheckStrategyCreateTableFirst})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err = schemaDiff.OrderedDiffs(ctx)
+	var impossibleOrderErr *ImpossibleApplyDiffOrderError
+	require.ErrorAs(t, err, &impossibleOrderErr)
+	assert.ElementsMatch(t, []string{"CREATE TABLE a", "CREATE TABLE b", "CREATE TABLE c"}, describeDiffs(impossibleOrderErr.ConflictingDiffs))
+}
+
 func TestOrderedDiffsContext(t *testing.T) {
 	env := NewTestEnv()
 	to, err := NewSchemaFromSQL(env, "create table a (id int primary key);")
