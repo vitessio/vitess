@@ -487,13 +487,12 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 			}
 		}
 		if !redactedExecutedGtidSet.Empty() {
-			redactedPrimaryExecutedGtidSet, _ := replication.ParseMysql56GTIDSet(instance.primaryExecutedGtidSet)
-			if sourceSID, err := replication.ParseSID(instance.SourceUUID); err == nil {
-				redactedPrimaryExecutedGtidSet = redactedPrimaryExecutedGtidSet.RemoveUUID(sourceSID)
-			}
+			// Keep the primary's full GTID set: the source UUID may be missing from
+			// AncestryUUID even when the replica still has GTIDs from that source.
+			primaryExecutedGtidSet, _ := replication.ParseMysql56GTIDSet(instance.primaryExecutedGtidSet)
 
 			// find errant gtid positions
-			errantGtidSet := redactedExecutedGtidSet.Difference(redactedPrimaryExecutedGtidSet)
+			errantGtidSet := redactedExecutedGtidSet.Difference(primaryExecutedGtidSet)
 			if !errantGtidSet.Empty() {
 				instance.GtidErrant = errantGtidSet.String()
 				errantGtidCount = errantGtidSet.Count()
