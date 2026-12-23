@@ -115,6 +115,17 @@ func (r Request) ParseQueryParamAsInt64(name string, defaultVal int64) (int64, e
 	return defaultVal, nil
 }
 
+// RequiredQueryParam returns the value of the query parameter of the given name.
+// It returns a MissingParams error if the parameter is missing or empty.
+func (r Request) RequiredQueryParam(name string) (string, error) {
+	param := r.URL.Query().Get(name)
+	if param == "" {
+		return "", &errors.MissingParams{Params: []string{name}}
+	}
+
+	return param, nil
+}
+
 // Vars is a mapping of the route variable values in a given request.
 //
 // See (gorilla/mux).Vars for details. We define a type here to add some
