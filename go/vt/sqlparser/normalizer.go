@@ -18,12 +18,8 @@ package sqlparser
 
 import (
 	"bytes"
-<<<<<<< HEAD
-	"fmt"
-||||||| parent of 2d156aef64 (sqlparser, vtgate: read the names of variables as MySQL does (#22594))
-=======
 	"encoding/hex"
->>>>>>> 2d156aef64 (sqlparser, vtgate: read the names of variables as MySQL does (#22594))
+	"fmt"
 	"strconv"
 	"strings"
 
