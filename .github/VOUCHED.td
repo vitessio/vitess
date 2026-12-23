@@ -1,6 +1,6 @@
 # People who may open pull requests against vitessio/vitess without having write
-# access to it. The "Close unvouched pull requests" workflow closes pull requests
-# from anyone else. See "Who can open pull requests" in CONTRIBUTING.md.
+# access to it. The "PR opened tasks" workflow closes pull requests from anyone
+# else. See "Who can open pull requests" in CONTRIBUTING.md.
 #
 # One GitHub username per line, without the @, sorted alphabetically. People with
 # write access and bots do not need an entry.

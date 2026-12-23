@@ -6,9 +6,6 @@ workflows:
     '.github/workflows/arewefastyet_comment.yml':
         - 'actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
         - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
-    '.github/workflows/assign_milestone.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
     '.github/workflows/backport.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
@@ -33,11 +30,6 @@ workflows:
         - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
     '.github/workflows/close_stale_pull_requests.yml':
         - 'actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93'
-        - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
-    '.github/workflows/close_unvouched_pull_requests.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'hustcer/setup-nu@920172d92eb04671776f3ba69d605d3b09351c30'
-        - 'mitchellh/vouch@d66fa29a64600490892131ad87597c30c91fcac4'
         - 'step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a'
     '.github/workflows/cluster_endtoend.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
@@ -421,18 +413,6 @@ dependencies:
         commit: 'sha1-9b3254085494b55a0f7c4c2b3d2d52cc712ce370'
         owner_id: 9919
         repo_id: 259445878
-    'hustcer/setup-nu@920172d92eb04671776f3ba69d605d3b09351c30':
-        ref: 'v3.22'
-        commit: 'sha1-920172d92eb04671776f3ba69d605d3b09351c30'
-        owner_id: 1161607
-        repo_id: 486109928
-    'mitchellh/vouch@d66fa29a64600490892131ad87597c30c91fcac4':
-        ref: 'v1.5.0'
-        commit: 'sha1-d66fa29a64600490892131ad87597c30c91fcac4'
-        owner_id: 1299
-        repo_id: 1150912706
-        uses:
-            - 'hustcer/setup-nu@920172d92eb04671776f3ba69d605d3b09351c30'
     'ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e':
         ref: 'v2.5.0'
         commit: 'sha1-fa7117db83c52d787ae5a89f350999701505d78e'

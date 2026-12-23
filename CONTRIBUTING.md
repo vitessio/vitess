@@ -27,7 +27,7 @@ to everyone. Recently, that has not worked out. We have received too many pull r
 value, and reviewing them takes time away from the contributions that do, and from our own work on Vitess.
 
 So we now only accept pull requests from people that a maintainer has vouched for. They are listed in
-[.github/VOUCHED.td](.github/VOUCHED.td). A scheduled job closes pull requests from anyone else. Anyone can open issues.
+[.github/VOUCHED.td](.github/VOUCHED.td). Pull requests from anyone else are closed automatically. Anyone can open issues.
 
 **We are not interested in issue sniping:** picking an issue from our tracker and opening a pull request for it, when that is
 all you bring to it. Finding a problem, understanding it and deciding what to do about it is most of the work, and for
