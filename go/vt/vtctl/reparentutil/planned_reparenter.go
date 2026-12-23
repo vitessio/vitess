@@ -516,7 +516,7 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	}
 
 	if electExecuted := positions[primaryElectAliasStr]; !electExecuted.AtLeast(electReceived) {
-		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v)", primaryElectAliasStr, electExecuted, electReceived)
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard", primaryElectAliasStr, electExecuted, electReceived)
 	}
 
 	return nil
@@ -591,7 +591,7 @@ func verifyPrimaryElectDominates(primaryElectAliasStr string, positions map[stri
 		// elect must still contain every peer's transactions (the design doc forbids
 		// NewPrimaryAlias from bypassing this data-loss safeguard).
 		if !electPos.AtLeast(pos) {
-			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v)", alias, pos, primaryElectAliasStr, electPos)
+			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v); the primary-elect is compared by its executed position, so if it has received those transactions without applying them, retry PlannedReparentShard once it has applied them; EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election, so to recover the shard with it on a MySQL GTID shard, pass --required-position with the position of tablet %v", alias, pos, primaryElectAliasStr, electPos, alias)
 		}
 	}
 
@@ -793,7 +793,7 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// itself, so compare the received positions of the other tablets as well. If the primary-elect has received
 	// transactions that it has not applied, the check refuses too, and the error says how to proceed.
 	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
-		return vterrors.Wrapf(err, "primary-elect %v is compared by its executed position with the received position of every other tablet; if it has received transactions that it has not applied yet, retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard", primaryElectAliasStr)
+		return err
 	}
 
 	// Check that we still have the topology lock.

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
 
 	"vitess.io/vitess/go/test/utils"
@@ -2681,8 +2682,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		tabletMap            map[string]*topo.TabletInfo
 		primaryElectExplicit bool
 
-		shouldErr        bool
-		errShouldContain string
+		shouldErr           bool
+		errShouldContain    string
+		errShouldNotContain string
 	}{
 		{
 			name: "success",
@@ -3031,7 +3033,64 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
 			},
 			shouldErr:        true,
-			errShouldContain: "primary-elect zone1-0000000100 has received transactions that it has not applied",
+			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard",
+		},
+		{
+			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion
+			// reports executed positions, so the primary-elect shows 1-10). The comparison of the demoted positions
+			// refuses first, and a retry works once the primary-elect has applied its relay log, so the error says so.
+			name: "refuses with the retry advice: another replica has applied what the primary-elect has not",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "retry PlannedReparentShard once it has applied them",
+		},
+		{
+			// A replication status read that fails says nothing about unapplied transactions, so the error carries no
+			// advice to retry once they are applied.
+			name: "a failed replication status read is not given the retry advice",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+					"zone1-0000000101": {Error: assert.AnError},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:           true,
+			errShouldContain:    "cannot get replication status of tablet zone1-0000000101",
+			errShouldNotContain: "retry PlannedReparentShard",
 		},
 		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
@@ -3332,6 +3391,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				if tt.errShouldContain != "" {
 					require.ErrorContains(t, err, tt.errShouldContain)
 				}
+				if tt.errShouldNotContain != "" && err != nil {
+					assert.NotContains(t, err.Error(), tt.errShouldNotContain)
+				}
 
 				return
 			}
@@ -3339,6 +3401,33 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+// TestVerifyPrimaryElectDominates_errorGuidance checks what the error tells an operator to do when a tablet
+// holds transactions that the primary-elect lacks. EmergencyReparentShard leaves BACKUP and DRAINED tablets out
+// of the election, so it can promote a tablet that lacks their transactions unless it is given the position that
+// the new primary must have.
+func TestVerifyPrimaryElectDominates_errorGuidance(t *testing.T) {
+	t.Parallel()
+
+	const (
+		primaryElect = "zone1-0000000100"
+		peer         = "zone1-0000000101"
+	)
+
+	electPosition, err := replication.DecodePosition(restoreTestDemotePosition)
+	require.NoError(t, err)
+	peerPosition, err := replication.DecodePosition("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12")
+	require.NoError(t, err)
+
+	err = verifyPrimaryElectDominates(primaryElect, map[string]replication.Position{
+		primaryElect: electPosition,
+		peer:         peerPosition,
+	}, false)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "contains transactions not found in primary-elect")
+	require.ErrorContains(t, err, "retry PlannedReparentShard once it has applied them")
+	assert.ErrorContains(t, err, "--required-position with the position of tablet "+peer)
 }
 
 // callRecordingTMC records the DemotePrimary and PromoteReplica calls, so that a test can assert that
