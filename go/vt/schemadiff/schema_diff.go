@@ -123,12 +123,12 @@ func (d *SchemaDiff) loadDiffs(diffs []EntityDiff) {
 		allSubsequent := AllSubsequent(diff)
 		for i, sdiff := range allSubsequent {
 			d.diffs = append(d.diffs, sdiff)
+			d.r.Add(sdiff.CanonicalStatementString())
 			if i > 0 {
 				// So this is a 2nd, 3rd etc. diff operating on same table
 				// Two migrations on same entity (table in our case) must run sequentially.
 				d.addDep(sdiff, allSubsequent[0], DiffDependencySequentialExecution)
 			}
-			d.r.Add(sdiff.CanonicalStatementString())
 			// since we've exploded the subsequent diffs, we now clear any subsequent diffs
 			// so that they do not auto-Apply() when we compute a valid path.
 			sdiff.SetSubsequentDiff(nil)

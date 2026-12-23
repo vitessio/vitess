@@ -1529,6 +1529,24 @@ func describeDiffs(diffs []EntityDiff) []string {
 	return descriptions
 }
 
+// TestOrderedDiffsSubsequentDiffs validates that multiple diffs of the same table remain in sequence, also if the first one
+// has to wait for another diff.
+func TestOrderedDiffsSubsequentDiffs(t *testing.T) {
+	env := NewTestEnv()
+	from, err := NewSchemaFromSQL(env, "create table child (id int primary key, a_id int, x text, y text, key a (a_id));")
+	require.NoError(t, err)
+	to, err := NewSchemaFromSQL(env, "create table child (id int primary key, a_id int, x text, y text, key a (a_id), fulltext key x (x), fulltext key y (y), constraint child_a foreign key (a_id) references a (id));"+
+		"create table a (id int primary key, b_id int, key b (b_id), constraint a_b foreign key (b_id) references b (id));"+loopB)
+	require.NoError(t, err)
+	schemaDiff, err := from.SchemaDiff(to, &DiffHints{ForeignKeyCheckStrategy: ForeignKeyCheckStrategyIgnore})
+	require.NoError(t, err)
+	orderedDiffs, err := schemaDiff.OrderedDiffs(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE child", "ALTER TABLE child"}, describeDiffs(orderedDiffs))
+	assert.Contains(t, orderedDiffs[2].CanonicalStatementString(), "ADD FULLTEXT KEY `x`")
+	assert.Contains(t, orderedDiffs[3].CanonicalStatementString(), "ADD FULLTEXT KEY `y`")
+}
+
 // TestSelectAllSourceNames validates that we find the entities from which a view selects all columns.
 func TestSelectAllSourceNames(t *testing.T) {
 	tt := []struct {

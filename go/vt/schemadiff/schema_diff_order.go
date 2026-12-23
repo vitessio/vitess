@@ -154,6 +154,9 @@ type diffOrderSearch struct {
 	// changes has the diffs that change, create or drop the entity with the given name.
 	changes map[string][]int
 
+	// previous has, for each diff, the ALTER TABLE diff of the same table that it has to come after, or -1 if there's none.
+	previous []int
+
 	// selectAllSources has, for each diff, the other diffs that change an entity from which it selects all columns.
 	selectAllSources [][]int
 
@@ -190,6 +193,7 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 		hints:            hints,
 		diffs:            diffs,
 		changes:          make(map[string][]int),
+		previous:         slices.Repeat([]int{-1}, len(diffs)),
 		selectAllSources: make([][]int, len(diffs)),
 		loops:            foreignKeyLoops(diffs),
 		invalidSource:    !schema.isStrictlyValidAfter(nil, hints),
@@ -198,9 +202,16 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 		failures:         make([]diffStatuses, len(diffs)),
 		latest:           schema,
 	}
+	altered := make(map[string]int)
 	for i, diff := range diffs {
 		for _, name := range changedEntityNames(diff) {
 			s.changes[name] = append(s.changes[name], i)
+		}
+		if _, ok := diff.(*AlterTableEntityDiff); ok {
+			if previous, ok := altered[diff.EntityName()]; ok {
+				s.previous[i] = previous
+			}
+			altered[diff.EntityName()] = i
 		}
 	}
 	for i, diff := range diffs {
@@ -404,7 +415,7 @@ func deadEndConflicts(steps []diffStep, reasons []diffStatuses) (conflicts []dif
 
 // steps returns the steps to consider given the current statuses, by order of preference: first those that keep foreign keys
 // valid, then loops of foreign keys, then those that ignore selectAllSources, and finally those that may leave foreign keys
-// invalid. It includes the steps that have to wait for their selectAllSources, along with that as the conflict.
+// invalid. It includes the steps that have to wait for their previous diff or selectAllSources, along with that as the conflict.
 func (s *diffOrderSearch) steps(current diffStatuses) (steps []diffStep) {
 	var early, late, blocked []diffStep
 	for _, i := range current.all(diffStatusPending) {
@@ -412,7 +423,11 @@ func (s *diffOrderSearch) steps(current diffStatuses) (steps []diffStep) {
 		source := slices.IndexFunc(s.selectAllSources[i], func(source int) bool {
 			return source != i && current[source] == diffStatusPending
 		})
+		previous := s.previous[i]
 		switch {
+		case previous >= 0 && current[previous] == diffStatusPending:
+			step.conflict = make(diffStatuses, len(current)).with(diffStatusPending, []int{i, previous})
+			blocked = append(blocked, step)
 		case source < 0:
 			early = append(early, step)
 		case s.ignoreSelectAll[i]:
