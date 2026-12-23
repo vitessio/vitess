@@ -48,3 +48,26 @@ func TestUnzipArgs(t *testing.T) {
 		})
 	}
 }
+
+// TestZkPathForEntry checks where unzip restores an archive entry: at its
+// original path when no destination is given or the destination is "/", and
+// under the destination when a prefix is given.
+func TestZkPathForEntry(t *testing.T) {
+	tests := []struct {
+		name      string
+		dstPath   string
+		entryName string
+		want      string
+	}{
+		{name: "no destination", dstPath: "", entryName: "/vt/keyspaces", want: "/vt/keyspaces"},
+		{name: "root destination", dstPath: "/", entryName: "/vt/keyspaces", want: "/vt/keyspaces"},
+		{name: "prefix destination", dstPath: "/zk/prefix", entryName: "/vt/keyspaces", want: "/zk/prefix/vt/keyspaces"},
+		{name: "prefix with trailing slash", dstPath: "/zk/prefix/", entryName: "/vt/keyspaces", want: "/zk/prefix/vt/keyspaces"},
+		{name: "nested entry", dstPath: "/restored", entryName: "/vt/keyspaces/ks/shards", want: "/restored/vt/keyspaces/ks/shards"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, zkPathForEntry(tt.dstPath, tt.entryName))
+		})
+	}
+}

@@ -61,10 +61,7 @@ func commandUnzip(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("unzip: failed reading archive: %v", err)
 		}
-		zkPath := zf.Name
-		if dstPath != "/" {
-			zkPath = path.Join(dstPath, zkPath)
-		}
+		zkPath := zkPathForEntry(dstPath, zf.Name)
 		_, err = zk2topo.CreateRecursive(cmd.Context(), fs.Conn, zkPath, data, 0, zk2topo.ACL(zk.PermAll), 10)
 		if err != nil && err != zk.ErrNodeExists {
 			return fmt.Errorf("unzip: zk create failed: %v", err)
@@ -76,6 +73,16 @@ func commandUnzip(cmd *cobra.Command, args []string) error {
 		rc.Close()
 	}
 	return nil
+}
+
+// zkPathForEntry maps an archive entry name to the ZooKeeper path it is
+// restored to. With no destination, or with "/", the entry keeps its original
+// path. With any other destination, the entry is restored under that path.
+func zkPathForEntry(dstPath, entryName string) string {
+	if dstPath == "/" {
+		return entryName
+	}
+	return path.Join(dstPath, entryName)
 }
 
 func init() {
