@@ -3481,7 +3481,7 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				ctx = _ctx
 			}
 
-			err := pr.performPotentialPromotion(ctx, tt.keyspace, tt.shard, tt.primaryElect, tt.tabletMap, tt.primaryElectExplicit)
+			err := pr.performPotentialPromotion(ctx, tt.keyspace, tt.shard, tt.primaryElect, tt.tabletMap, tt.primaryElectExplicit, PlannedReparentOptions{WaitReplicasTimeout: 30 * time.Second})
 			if tt.shouldErr {
 				assert.Error(t, err)
 				if tt.errShouldContain != "" {
@@ -3527,6 +3527,179 @@ func TestVerifyPrimaryElectDominates_errorGuidance(t *testing.T) {
 	require.ErrorContains(t, err, "EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election")
 	require.ErrorContains(t, err, "--required-position with a GTID set that contains the executed and received transactions of every tablet")
 	assert.NotContains(t, err.Error(), "the position of tablet")
+}
+
+// relayLogApplyingTMC wraps a fake whose replication statuses are static. Once WaitForPosition succeeds on the
+// primary-elect, it reports the status that the primary-elect has after it applied its relay log. It records the
+// positions that were waited on for the primary-elect.
+type relayLogApplyingTMC struct {
+	tmclient.TabletManagerClient
+
+	primaryElect  string
+	appliedStatus *replicationdatapb.Status
+
+	mu      sync.Mutex
+	waited  []string
+	applied bool
+}
+
+func (c *relayLogApplyingTMC) WaitForPosition(ctx context.Context, tablet *topodatapb.Tablet, position string) error {
+	isPrimaryElect := topoproto.TabletAliasString(tablet.Alias) == c.primaryElect
+	if isPrimaryElect {
+		c.mu.Lock()
+		c.waited = append(c.waited, position)
+		c.mu.Unlock()
+	}
+
+	err := c.TabletManagerClient.WaitForPosition(ctx, tablet, position)
+	if err == nil && isPrimaryElect {
+		c.mu.Lock()
+		c.applied = true
+		c.mu.Unlock()
+	}
+
+	return err
+}
+
+func (c *relayLogApplyingTMC) ReplicationStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.Status, error) {
+	c.mu.Lock()
+	applied := c.applied
+	c.mu.Unlock()
+
+	if applied && topoproto.TabletAliasString(tablet.Alias) == c.primaryElect {
+		return c.appliedStatus, nil
+	}
+
+	return c.TabletManagerClient.ReplicationStatus(ctx, tablet)
+}
+
+func (c *relayLogApplyingTMC) waitedPositions() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]string(nil), c.waited...)
+}
+
+// TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect checks that PRS gives the primary-elect time
+// to apply the transactions that it has received before it compares positions. The shard has no primary while
+// PRS waits, and a retry would only give the primary-elect the same time again.
+func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *testing.T) {
+	t.Parallel()
+
+	const (
+		primaryElect = "zone1-0000000100"
+		applied      = "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"
+	)
+
+	received := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: applied}
+	idle := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}
+	ahead := &replicationdatapb.Status{Position: applied, RelayLogPosition: applied}
+
+	tests := []struct {
+		name string
+		// demoted is the executed position that each tablet reports when it is demoted.
+		demoted map[string]string
+		// statuses is what each tablet reports before the primary-elect applies its relay log.
+		statuses map[string]*replicationdatapb.Status
+		waitErr  error
+
+		wantWaited []string
+		wantErr    string
+	}{
+		{
+			// Only the primary-elect has received transactions 11-12. They are in no other tablet, so the
+			// primary-elect cannot be refused for them if it applies them.
+			name:       "promotes once the primary-elect has applied what only it received",
+			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
+			statuses:   map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": idle, "zone1-0000000102": idle},
+			wantWaited: []string{applied},
+		},
+		{
+			// Replica 101 has already applied 11-12 and reported 1-12 when it was demoted, while the primary-elect
+			// reported 1-10. The demoted positions only agree once the primary-elect has applied its relay log.
+			name:       "compares the demoted positions again after the wait",
+			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": applied, "zone1-0000000102": restoreTestDemotePosition},
+			statuses:   map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": ahead, "zone1-0000000102": idle},
+			wantWaited: []string{applied},
+		},
+		{
+			name:       "refuses when the primary-elect does not apply them in time",
+			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
+			statuses:   map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": idle, "zone1-0000000102": idle},
+			waitErr:    context.DeadlineExceeded,
+			wantWaited: []string{applied},
+			wantErr:    "retry PlannedReparentShard once it has applied them",
+		},
+		{
+			name:     "does not wait when the primary-elect has applied everything it received",
+			demoted:  map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
+			statuses: map[string]*replicationdatapb.Status{primaryElect: idle, "zone1-0000000101": idle, "zone1-0000000102": idle},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			demoteResults := make(map[string]struct {
+				Status *replicationdatapb.PrimaryStatus
+				Error  error
+			}, len(tt.demoted))
+			for alias, position := range tt.demoted {
+				demoteResults[alias] = struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{Status: &replicationdatapb.PrimaryStatus{Position: position}}
+			}
+
+			statusResults := make(map[string]struct {
+				Position *replicationdatapb.Status
+				Error    error
+			}, len(tt.statuses))
+			tabletMap := make(map[string]*topo.TabletInfo, len(tt.statuses))
+			for alias, status := range tt.statuses {
+				statusResults[alias] = struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{Position: status}
+
+				uid, err := topoproto.ParseUID(alias[len("zone1-"):])
+				require.NoError(t, err)
+				tabletMap[alias] = &topo.TabletInfo{Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: uid}}}
+			}
+
+			tmc := &relayLogApplyingTMC{
+				TabletManagerClient: &testutil.TabletManagerClient{
+					DemotePrimaryResults:     demoteResults,
+					ReplicationStatusResults: statusResults,
+					WaitForPositionResults:   map[string]map[string]error{primaryElect: {applied: tt.waitErr}},
+				},
+				primaryElect:  primaryElect,
+				appliedStatus: ahead,
+			}
+
+			ctx := t.Context()
+			ts := memorytopo.NewServer(ctx, "zone1")
+			defer ts.Close()
+
+			testutil.AddShards(ctx, t, ts, &vtctldatapb.Shard{Keyspace: "testkeyspace", Name: "-"})
+
+			lockCtx, unlock, lockErr := ts.LockShard(ctx, "testkeyspace", "-", "test lock")
+			require.NoError(t, lockErr)
+			defer unlock(&lockErr)
+
+			pr := NewPlannedReparenter(nil, tmc, logutil.NewMemoryLogger())
+			err := pr.performPotentialPromotion(lockCtx, "testkeyspace", "-", tabletMap[primaryElect].Tablet, tabletMap, false, PlannedReparentOptions{WaitReplicasTimeout: 30 * time.Second})
+
+			assert.Equal(t, tt.wantWaited, tmc.waitedPositions())
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
 }
 
 // callRecordingTMC records the DemotePrimary and PromoteReplica calls, so that a test can assert that

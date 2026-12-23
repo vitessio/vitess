@@ -33,6 +33,7 @@ import (
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/logutil"
 	logutilpb "vitess.io/vitess/go/vt/proto/logutil"
+	replicationdatapb "vitess.io/vitess/go/vt/proto/replicationdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
@@ -692,6 +693,64 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 	return nil
 }
 
+// waitForPrimaryElectToApplyReceivedTransactions waits, for at most waitReplicasTimeout, until the primary-elect has
+// applied every transaction that it has received, and returns its executed position afterwards. It returns false
+// when there is nothing to wait for and when the status or the wait fails: the comparisons that follow then use the
+// positions that the demotion reported, and checkPrimaryElectContainsAllPositions reports a status that cannot be
+// read and refuses a primary-elect that is still behind what it received.
+func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
+	ctx context.Context,
+	primaryElect *topodatapb.Tablet,
+	waitReplicasTimeout time.Duration,
+) (replication.Position, bool) {
+	primaryElectAliasStr := topoproto.TabletAliasString(primaryElect.Alias)
+
+	readPositions := func() (status *replicationdatapb.Status, executed, received replication.Position, err error) {
+		statusCtx, statusCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+		defer statusCancel()
+
+		status, err = pr.tmc.ReplicationStatus(statusCtx, primaryElect)
+		if err != nil {
+			return nil, executed, received, err
+		}
+		if executed, err = replication.DecodePosition(status.Position); err != nil {
+			return nil, executed, received, err
+		}
+		received, err = replication.DecodePosition(status.RelayLogPosition)
+
+		return status, executed, received, err
+	}
+
+	status, executed, received, err := readPositions()
+	if err != nil {
+		pr.logger.Warn("cannot read the replication position of the primary-elect", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
+		return replication.Position{}, false
+	}
+	if executed.AtLeast(received) {
+		return replication.Position{}, false
+	}
+
+	pr.logger.Info("waiting for the primary-elect to apply the transactions that it has received",
+		slog.String("tablet", primaryElectAliasStr),
+		slog.String("executed_position", replication.EncodePosition(executed)),
+		slog.String("received_position", replication.EncodePosition(received)))
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, waitReplicasTimeout)
+	defer waitCancel()
+
+	if err := pr.tmc.WaitForPosition(waitCtx, primaryElect, status.RelayLogPosition); err != nil {
+		pr.logger.Warn("the primary-elect did not apply the transactions that it has received", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
+		return replication.Position{}, false
+	}
+
+	if _, executed, _, err = readPositions(); err != nil {
+		pr.logger.Warn("cannot read the replication position of the primary-elect after it applied what it received", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
+		return replication.Position{}, false
+	}
+
+	return executed, true
+}
+
 func (pr *PlannedReparenter) performPotentialPromotion(
 	ctx context.Context,
 	keyspace string,
@@ -699,6 +758,7 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	primaryElect *topodatapb.Tablet,
 	tabletMap map[string]*topo.TabletInfo,
 	primaryElectExplicit bool,
+	opts PlannedReparentOptions,
 ) error {
 	primaryElectAliasStr := topoproto.TabletAliasString(primaryElect.Alias)
 
@@ -791,6 +851,16 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	positionMap := make(map[string]replication.Position, len(tabletMap))
 	for tp := range positions {
 		positionMap[tp.alias] = tp.pos
+	}
+
+	// DemotePrimary reports executed positions, so a primary-elect that has received transactions and has not
+	// applied them yet looks behind a replica that has applied them. Replication is still running, so give the
+	// primary-elect time to apply them, as the graceful path gives it time to catch up to the primary. Nothing can
+	// write now, so its position after the wait replaces the one that the demotion reported.
+	if executed, ok := pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout); ok {
+		if _, found := positionMap[primaryElectAliasStr]; found {
+			positionMap[primaryElectAliasStr] = executed
+		}
 	}
 
 	// Make sure no tablet has a more advanced position than the candidate
@@ -943,7 +1013,7 @@ func (pr *PlannedReparenter) reparentShardLocked(
 		// candidate, and promote to it.
 		err = checkShardPrimaryNotRestoring(&ev.ShardInfo, tabletMap)
 		if err == nil {
-			err = pr.performPotentialPromotion(ctx, keyspace, shard, ev.NewPrimary, tabletMap, primaryElectExplicit)
+			err = pr.performPotentialPromotion(ctx, keyspace, shard, ev.NewPrimary, tabletMap, primaryElectExplicit, opts)
 		}
 		// We need to call `PromoteReplica` when we reparent the tablets.
 		promoteReplicaRequired = true
