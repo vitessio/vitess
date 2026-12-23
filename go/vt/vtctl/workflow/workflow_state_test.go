@@ -19,6 +19,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -293,46 +294,77 @@ func TestGetCellsWithShardReadsSwitched(t *testing.T) {
 	}
 }
 
-// TestWorkflowDeleteReshardIgnoringSourceKeyspace verifies that deleting a
-// Reshard workflow with --ignore-source-keyspace, which is only supported for
-// MoveTables, fails with INVALID_ARGUMENT.
-func TestWorkflowDeleteReshardIgnoringSourceKeyspace(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+// TestReshardIgnoringSourceKeyspace verifies that deleting or completing a
+// Reshard workflow or its reverse with --ignore-source-keyspace, which is only
+// supported for MoveTables, fails with INVALID_ARGUMENT.
+func TestReshardIgnoringSourceKeyspace(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflow     string
+		sourceShards []string
+		targetShards []string
+	}{
+		{
+			name:         "forward",
+			workflow:     "reshard_wf",
+			sourceShards: []string{"0"},
+			targetShards: []string{"-80", "80-"},
+		},
+		{
+			name:         "reverse",
+			workflow:     "reshard_wf_reverse",
+			sourceShards: []string{"-80", "80-"},
+			targetShards: []string{"0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
 
-	workflowName := "reshard_wf"
-	sourceKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}}
-	targetKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}}
-	env := newTestEnv(t, ctx, defaultCellName, sourceKs, targetKs)
-	t.Cleanup(env.close)
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}},
+				&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}})
+			t.Cleanup(env.close)
 
-	env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID, &readVReplicationWorkflowRequestResponse{
-		req: &tabletmanagerdata.ReadVReplicationWorkflowRequest{Workflow: workflowName},
-		res: &tabletmanagerdata.ReadVReplicationWorkflowResponse{Workflow: workflowName},
-	})
-	for _, uid := range []uint32{startingTargetTabletUID, startingTargetTabletUID + tabletUIDStep} {
-		env.tmc.expectReadVReplicationWorkflowRequest(uid, &readVReplicationWorkflowRequestResponse{
-			req: &tabletmanagerdata.ReadVReplicationWorkflowRequest{Workflow: workflowName},
-			res: &tabletmanagerdata.ReadVReplicationWorkflowResponse{
-				Workflow:     workflowName,
-				WorkflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
-				Streams: []*tabletmanagerdata.ReadVReplicationWorkflowResponse_Stream{{
-					Id: 1,
-					Bls: &binlogdatapb.BinlogSource{
-						Keyspace: "ks",
-						Shard:    "0",
-						Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*"}}},
-					},
-				}},
-			},
+			for _, tablet := range env.tablets["ks"] {
+				res := &tabletmanagerdata.ReadVReplicationWorkflowResponse{Workflow: tt.workflow}
+				if slices.Contains(tt.targetShards, tablet.Shard) {
+					res.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
+					for i, shard := range tt.sourceShards {
+						res.Streams = append(res.Streams, &tabletmanagerdata.ReadVReplicationWorkflowResponse_Stream{
+							Id: int32(i + 1),
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: "ks",
+								Shard:    shard,
+								Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*"}}},
+							},
+						})
+					}
+				}
+				env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdata.ReadVReplicationWorkflowRequest{Workflow: tt.workflow},
+					res: res,
+				})
+			}
+
+			_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:             "ks",
+				Workflow:             tt.workflow,
+				KeepData:             new(false),
+				IgnoreSourceKeyspace: true,
+			})
+			require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+				TargetKeyspace:       "ks",
+				Workflow:             tt.workflow,
+				KeepData:             new(false),
+				IgnoreSourceKeyspace: true,
+			})
+			require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 		})
 	}
-
-	_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
-		Keyspace:             "ks",
-		Workflow:             workflowName,
-		IgnoreSourceKeyspace: true,
-	})
-	require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
-	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 }
