@@ -90,8 +90,8 @@ func FuzzSplitMarginComments(f *testing.F) {
 		// It applies whether or not the parser accepts the whole input. The
 		// callers never parse the whole input, only the query, so an input the
 		// parser rejects can still hide text from them.
-		stmt, err, panicked := parseNoPanic(parser, query)
-		if err != nil || panicked {
+		stmt, err := parser.Parse(query)
+		if err != nil {
 			return
 		}
 		// The AST of a CommentOnly statement is the text of the comments.
@@ -107,24 +107,6 @@ func FuzzSplitMarginComments(f *testing.F) {
 		require.Equal(t, want, got,
 			"re-attaching margin comments changed the statement: %q (from %q)", recombined, sql)
 	})
-}
-
-// parseNoPanic parses sql. It also reports whether the parser had a panic.
-//
-// The parser has a panic for some inputs that have no relation to the margin
-// comments. One example is "set ````", which has an empty quoted identifier.
-// This input goes to createIdentifierCI, and that function reads str[0] without
-// a length check. Such an input stops the fuzzer before it can test the margin
-// comments. Therefore this test ignores such an input. No other code ignores
-// these panics.
-func parseNoPanic(parser *Parser, sql string) (stmt Statement, err error, panicked bool) {
-	defer func() {
-		if recover() != nil {
-			panicked = true
-		}
-	}()
-	stmt, err = parser.Parse(sql)
-	return stmt, err, false
 }
 
 // statementTokens returns the tokens the tokenizer reads in sql, without its

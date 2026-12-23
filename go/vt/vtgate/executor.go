@@ -659,7 +659,7 @@ func (e *Executor) addNeededBindVars(vcursor *econtext.VCursorImpl, bindVarNeeds
 		if err := sqltypes.ValidateBindVariable(val); err != nil {
 			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "user-defined variable @%s: %v", udv, err)
 		}
-		bindVars[sqlparser.UserDefinedVariableName+udv] = val
+		bindVars[sqlparser.UserDefinedVariableBindName(udv)] = val
 	}
 
 	return nil
