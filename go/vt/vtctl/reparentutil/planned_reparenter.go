@@ -516,7 +516,7 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	}
 
 	if electExecuted := positions[primaryElectAliasStr]; !electExecuted.AtLeast(electReceived) {
-		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard", primaryElectAliasStr, electExecuted, electReceived)
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
 	}
 
 	return nil
@@ -591,7 +591,7 @@ func verifyPrimaryElectDominates(primaryElectAliasStr string, positions map[stri
 		// elect must still contain every peer's transactions (the design doc forbids
 		// NewPrimaryAlias from bypassing this data-loss safeguard).
 		if !electPos.AtLeast(pos) {
-			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v); the primary-elect is compared by its executed position, so if it has received those transactions without applying them, retry PlannedReparentShard once it has applied them; EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election, so to recover the shard with it on a MySQL GTID shard, pass --required-position with the position of tablet %v", alias, pos, primaryElectAliasStr, electPos, alias)
+			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v); the primary-elect is compared by its executed position, so if it has received those transactions without applying them, retry PlannedReparentShard once it has applied them; EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election and can promote a tablet that lacks their transactions, so to recover the shard with it on a MySQL GTID shard, pass --required-position with a GTID set that contains the executed and received transactions of every tablet", alias, pos, primaryElectAliasStr, electPos)
 		}
 	}
 

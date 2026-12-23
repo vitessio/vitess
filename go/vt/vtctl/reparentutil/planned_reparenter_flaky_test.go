@@ -3033,7 +3033,7 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
 			},
 			shouldErr:        true,
-			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard",
+			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions",
 		},
 		{
 			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion
@@ -3405,29 +3405,32 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 
 // TestVerifyPrimaryElectDominates_errorGuidance checks what the error tells an operator to do when a tablet
 // holds transactions that the primary-elect lacks. EmergencyReparentShard leaves BACKUP and DRAINED tablets out
-// of the election, so it can promote a tablet that lacks their transactions unless it is given the position that
-// the new primary must have.
+// of the election, so it can promote a tablet that lacks their transactions unless it is given a position that
+// the new primary must contain. The error names only one of the tablets that are ahead, and any other tablet may
+// hold more, so the advice cannot be the position of the tablet that the error names.
 func TestVerifyPrimaryElectDominates_errorGuidance(t *testing.T) {
 	t.Parallel()
 
-	const (
-		primaryElect = "zone1-0000000100"
-		peer         = "zone1-0000000101"
-	)
+	const primaryElect = "zone1-0000000100"
 
 	electPosition, err := replication.DecodePosition(restoreTestDemotePosition)
 	require.NoError(t, err)
-	peerPosition, err := replication.DecodePosition("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12")
+	replicaPosition, err := replication.DecodePosition("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12")
+	require.NoError(t, err)
+	drainedPosition, err := replication.DecodePosition("MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-14")
 	require.NoError(t, err)
 
 	err = verifyPrimaryElectDominates(primaryElect, map[string]replication.Position{
-		primaryElect: electPosition,
-		peer:         peerPosition,
+		primaryElect:       electPosition,
+		"zone1-0000000101": replicaPosition,
+		"zone1-0000000102": drainedPosition,
 	}, false)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "contains transactions not found in primary-elect")
 	require.ErrorContains(t, err, "retry PlannedReparentShard once it has applied them")
-	assert.ErrorContains(t, err, "--required-position with the position of tablet "+peer)
+	require.ErrorContains(t, err, "EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election")
+	require.ErrorContains(t, err, "--required-position with a GTID set that contains the executed and received transactions of every tablet")
+	assert.NotContains(t, err.Error(), "the position of tablet")
 }
 
 // callRecordingTMC records the DemotePrimary and PromoteReplica calls, so that a test can assert that
