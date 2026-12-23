@@ -18,6 +18,7 @@ package vreplication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -615,19 +616,33 @@ const vschemaSharded = `
 }
 `
 
-func insertRow(keyspace, table string, id int) {
+// insertRow inserts a row into the table in the keyspace. Callers that insert
+// while a reshard switches traffic have to expect errors.
+func insertRow(keyspace, table string, id int) error {
 	vtgateConn := getConnectionNoError(vc.t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
-	// Due to race conditions this call is sometimes made after vtgates have shutdown. In that case just return.
 	if vtgateConn == nil {
-		return
+		return errors.New("cannot connect to vtgate")
 	}
-	vtgateConn.ExecuteFetch("use "+keyspace, 1000, false)
-	vtgateConn.ExecuteFetch("begin", 1000, false)
-	_, err := vtgateConn.ExecuteFetch(fmt.Sprintf("insert into %s (name) values ('%s%d')", table, table, id), 1000, false)
-	if err != nil {
-		log.Error(fmt.Sprintf("error inserting row %d: %v", id, err))
+	defer vtgateConn.Close()
+	for _, query := range []string{
+		fmt.Sprintf("use `%s`", keyspace),
+		"begin",
+		fmt.Sprintf("insert into %s (name) values ('%s%d')", table, table, id),
+		"commit",
+	} {
+		if _, err := vtgateConn.ExecuteFetch(query, 1000, false); err != nil {
+			return fmt.Errorf("inserting row %d: %q failed: %w", id, query, err)
+		}
 	}
-	vtgateConn.ExecuteFetch("commit", 1000, false)
+	return nil
+}
+
+// tryInsertRow is insertRow for goroutines that keep inserting while vtgate may
+// reject writes or be shut down: it only logs errors.
+func tryInsertRow(keyspace, table string, id int) {
+	if err := insertRow(keyspace, table, id); err != nil {
+		log.Error(err.Error())
+	}
 }
 
 // sentinelCID is the cid of the customer row that a test inserts after its
@@ -695,12 +710,13 @@ func testVStreamStopOnReshardFlag(t *testing.T, stopOnReshard bool, baseTabletID
 
 	verifyClusterHealth(t, vc)
 
+	_, err := vc.AddKeyspace(t, []*Cell{defaultCell}, "sharded", "-80,80-", vschemaSharded, schemaSharded, defaultReplicas, defaultRdonly, baseTabletID+200, nil)
+	require.NoError(t, err)
+
 	// some initial data
 	for i := range 10 {
-		insertRow("sharded", "customer", i)
+		require.NoError(t, insertRow("sharded", "customer", i))
 	}
-
-	vc.AddKeyspace(t, []*Cell{defaultCell}, "sharded", "-80,80-", vschemaSharded, schemaSharded, defaultReplicas, defaultRdonly, baseTabletID+200, nil)
 
 	ctx := t.Context()
 	vstreamConn, err := vtgateconn.Dial(ctx, fmt.Sprintf("%s:%d", vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateGrpcPort))
@@ -736,7 +752,7 @@ func testVStreamStopOnReshardFlag(t *testing.T, stopOnReshard bool, baseTabletID
 	inserts.Go(func() {
 		for id := 1001; !stopInserts.Load(); id++ {
 			time.Sleep(250 * time.Millisecond)
-			insertRow("sharded", "customer", id)
+			tryInsertRow("sharded", "customer", id)
 		}
 	})
 	stopInserting := func() {
@@ -900,7 +916,7 @@ func testVStreamCopyMultiKeyspaceReshard(t *testing.T, baseTabletID int) numEven
 	inserts.Go(func() {
 		for id := 1001; !stopInserts.Load(); id++ {
 			time.Sleep(250 * time.Millisecond)
-			insertRow("sharded", "customer", id)
+			tryInsertRow("sharded", "customer", id)
 		}
 	})
 	stopInserting := func() {
@@ -1079,7 +1095,7 @@ func TestMultiVStreamsKeyspaceReshard(t *testing.T) {
 			case <-stopInserts:
 				return
 			default:
-				insertRow(ks, "customer", id)
+				tryInsertRow(ks, "customer", id)
 				time.Sleep(250 * time.Millisecond)
 			}
 		}
@@ -1304,7 +1320,7 @@ func TestMultiVStreamsKeyspaceStopOnReshard(t *testing.T) {
 				close(done)
 				return
 			default:
-				insertRow(ks, "customer", id)
+				tryInsertRow(ks, "customer", id)
 				time.Sleep(250 * time.Millisecond)
 				id++
 			}
@@ -1738,7 +1754,9 @@ func TestVStreamPushdownFilters(t *testing.T) {
 					}
 					createdPauls++
 				} else {
-					insertRow(ks, "customer", id)
+					if !assert.NoError(t, insertRow(ks, "customer", id)) {
+						return
+					}
 					createdNonPauls++
 				}
 				time.Sleep(10 * time.Millisecond)
