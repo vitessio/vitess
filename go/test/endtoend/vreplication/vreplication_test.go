@@ -91,8 +91,6 @@ func init() {
 
 // TestVReplicationDDLHandling tests the DDL handling in
 // VReplication for the values of IGNORE, STOP, and EXEC.
-// NOTE: this is a manual test. It is not executed in the
-// CI.
 func TestVReplicationDDLHandling(t *testing.T) {
 	var err error
 	workflow := "onddl_test"
@@ -218,7 +216,6 @@ func TestVReplicationDDLHandling(t *testing.T) {
 // and/or InnoDB MVCC history to be below a certain threshold
 // before starting the next copy phase. This test focuses on
 // the innodb history list length check.
-// NOTE: this is a manual test. It is not executed in the CI.
 func TestVreplicationCopyThrottling(t *testing.T) {
 	workflow := "copy-throttling"
 	cell := "zone1"
