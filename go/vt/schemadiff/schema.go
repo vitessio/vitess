@@ -309,6 +309,7 @@ func (s *Schema) normalize(hints *DiffHints) error {
 			s.sorted = append(s.sorted, t)
 			dependencyLevels[t.Name()] = iterationLevel // all in same level
 		}
+		iterationLevel++
 	}
 
 	// We now iterate all views. We iterate "dependency levels":
@@ -778,6 +779,14 @@ func (s *Schema) copy() *Schema {
 // apply attempts to apply given list of diffs to this object.
 // These diffs are CREATE/DROP/ALTER TABLE/VIEW.
 func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
+	if err := s.applyDiffs(diffs); err != nil {
+		return err
+	}
+	return s.normalize(hints)
+}
+
+// applyDiffs applies the given list of diffs to this object, without validating or normalizing the resulting schema.
+func (s *Schema) applyDiffs(diffs []EntityDiff) error {
 	for _, diff := range diffs {
 		switch diff := diff.(type) {
 		case *CreateTableEntityDiff:
@@ -887,9 +896,6 @@ func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
 			return &UnsupportedApplyOperationError{Statement: diff.CanonicalStatementString()}
 		}
 	}
-	if err := s.normalize(hints); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -902,6 +908,24 @@ func (s *Schema) Apply(diffs []EntityDiff) (*Schema, error) {
 		return nil, err
 	}
 	return dup, nil
+}
+
+// applyWithStrategy returns the schema that results from applying the given diffs, with foreign keys checked by the given
+// strategy rather than by the one in the hints. The operation does not modify this object.
+func (s *Schema) applyWithStrategy(diffs []EntityDiff, hints *DiffHints, fkStrategy int) (*Schema, error) {
+	strategyHints := *hints
+	strategyHints.ForeignKeyCheckStrategy = fkStrategy
+	dup := s.copy()
+	if err := dup.apply(diffs, &strategyHints); err != nil {
+		return nil, err
+	}
+	return dup, nil
+}
+
+// hasValidForeignKeys reports whether the schema is valid when foreign keys are strictly checked.
+func (s *Schema) hasValidForeignKeys(hints *DiffHints) bool {
+	_, err := s.applyWithStrategy(nil, hints, ForeignKeyCheckStrategyStrict)
+	return err == nil
 }
 
 // SchemaDiff calculates a rich diff between this schema and the given schema. It builds on top of diff():

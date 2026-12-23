@@ -17,9 +17,10 @@ limitations under the License.
 package schemadiff
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 
 	"vitess.io/vitess/go/mathutil"
 )
@@ -85,112 +86,6 @@ func (d *DiffDependency) IsSequential() bool {
 // cannot be safely applied together in the same batch under any ordering.
 func (d *DiffDependency) IsImpossible() bool {
 	return d.typ >= DiffDependencyImpossibleExecution
-}
-
-/*
-The below is adapted from https://yourbasic.org/golang/generate-permutation-slice-string/
-Licensed under https://creativecommons.org/licenses/by/3.0/
-Modified to have an early break
-*/
-
-// permutateDiffs calls `callback` with each permutation of a. If the function returns `true`, that means
-// the callback has returned `true` for an early break, thus possibly not all permutations have been evaluated.
-// callback's `errorIndex` indicates the first index at which the permutation has error, or -1 if there's no such error.
-// When `errorIndex` is non negative, then the algorithm skips any further recursive dives following `i`.
-func permutateDiffs(
-	ctx context.Context,
-	diffs []EntityDiff,
-	hints *DiffHints,
-	callback func([]EntityDiff, *DiffHints) (earlyBreak bool, errorIndex int),
-) (earlyBreak bool, err error) {
-	if len(diffs) == 0 {
-		return false, nil
-	}
-	// Sort by a heuristic (DROPs first, ALTERs next, CREATEs last). This ordering is then used first in the permutation
-	// search and serves as seed for the rest of permutations.
-
-	earlyBreak, _, err = permDiff(ctx, diffs, hints, callback, 0)
-	return earlyBreak, err
-}
-
-// permDiff is a recursive function to permutate given `a` and call `callback` for each permutation.
-// If `callback` returns `true`, then so does this function, and this indicates a request for an early
-// break, in which case this function will not be called again.
-func permDiff(
-	ctx context.Context,
-	a []EntityDiff,
-	hints *DiffHints,
-	callback func([]EntityDiff, *DiffHints) (earlyBreak bool, errorIndex int),
-	i int,
-) (earlyBreak bool, errorIndex int, err error) {
-	if err := ctx.Err(); err != nil {
-		return true, -1, err // early break (due to context)
-	}
-	if i > len(a) {
-		earlyBreak, errorIndex := callback(a, hints)
-		return earlyBreak, errorIndex, nil
-	}
-	earlyBreak, errorIndex, err = permDiff(ctx, a, hints, callback, i+1)
-	if errorIndex >= 0 && i > errorIndex {
-		// Means the current permutation failed at `errorIndex`, and we're beyond that point. There's no
-		// point in continuing to permutate the rest of the array.
-		return false, errorIndex, err
-	}
-	if earlyBreak {
-		// Found a valid permutation, no need to continue
-		return true, -1, err
-	}
-	for j := i + 1; j < len(a); j++ {
-		// An optimization: we don't really need all possible permutations. We can skip some of the recursive search.
-		// We know we begin with a heuristic order where DROP VIEW comes first, then DROP TABLE, then ALTER TABLE & VIEW,
-		// then CREATE TABLE, then CREATE VIEW. And the entities in that initial order are sorted by dependency. That's
-		// thank's to Schema's UnorderedDiffs() existing heuristic.
-		// Now, some pairs of statements should be permutated, but some others will have absolutely no advantage to permutate.
-		// For example, a DROP VIEW and CREATE VIEW: there's no advantage to permutate the two. If the initial order is
-		// inapplicable, then so will be the permutated order.
-		// The next section identifies some no-brainers conditions for skipping swapping of elements.
-		// There could be even more fine grained scenarios, which we can deal with in the future.
-		iIsCreateDropView := false
-		iIsTable := false
-		switch a[i].(type) {
-		case *DropViewEntityDiff, *CreateViewEntityDiff:
-			iIsCreateDropView = true
-		case *DropTableEntityDiff, *AlterTableEntityDiff, *CreateTableEntityDiff:
-			iIsTable = true
-		}
-
-		jIsCreateDropView := false
-		jIsTable := false
-		switch a[j].(type) {
-		case *DropViewEntityDiff, *CreateViewEntityDiff:
-			jIsCreateDropView = true
-		case *DropTableEntityDiff, *AlterTableEntityDiff, *CreateTableEntityDiff:
-			jIsTable = true
-		}
-
-		if iIsCreateDropView && jIsCreateDropView {
-			continue
-		}
-		if iIsCreateDropView && jIsTable {
-			continue
-		}
-		if iIsTable && jIsCreateDropView {
-			continue
-		}
-		// End of optimization
-		a[i], a[j] = a[j], a[i]
-		earlyBreak, errorIndex, err = permDiff(ctx, a, hints, callback, i+1)
-		if errorIndex >= 0 && i > errorIndex {
-			// Means the current permutation failed at `errorIndex`, and we're beyond that point. There's no
-			// point in continuing to permutate the rest of the array.
-			return false, errorIndex, err
-		}
-		if earlyBreak {
-			return true, -1, err
-		}
-		a[i], a[j] = a[j], a[i]
-	}
-	return false, -1, nil
 }
 
 // SchemaDiff is a rich diff between two schemas. It includes the following:
@@ -348,10 +243,12 @@ func (d *SchemaDiff) HasImpossibleExecutionDependencies() bool {
 }
 
 // OrderedDiffs returns the list of diff in applicable order, if possible. This is a linearized representation
-// where diffs may be applied in-order one after another, keeping the schema in valid state at all times.
+// where diffs may be applied in-order one after another, keeping the schema in valid state at all times. The
+// exception is foreign keys that can't be valid at all times no matter the order, e.g. in case of a loop. Depending on
+// ForeignKeyCheckStrategy these may be invalid along the way, though never in the resulting schema.
 func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 	// An impossible-execution dependency cannot be resolved by any ordering of the diffs, so we
-	// reject the batch up front with a precise error rather than failing the permutation search.
+	// reject the batch up front with a precise error rather than searching for an order.
 	if d.HasImpossibleExecutionDependencies() {
 		if len(d.foreignKeyShadowConflicts) > 0 {
 			return nil, d.foreignKeyShadowConflicts[0]
@@ -361,116 +258,52 @@ func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 			ConflictingDiffs: d.UnorderedDiffs(),
 		}
 	}
-	lastGoodSchema := d.schema.copy()
-	var orderedDiffs []EntityDiff
-	m := d.r.Map()
-
-	unorderedDiffsMap := map[string]int{}
-	for i, diff := range d.UnorderedDiffs() {
-		unorderedDiffsMap[diff.CanonicalStatementString()] = i
+	diffs, err := d.relatedDiffs()
+	if err != nil {
+		return nil, err
 	}
-	// The order of classes in the equivalence relation is, generally speaking, loyal to the order of original diffs.
+	ordered, conflicting, err := newDiffOrderSearch(d.schema, diffs, d.hints).run(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(conflicting) == 0 && d.hints.ForeignKeyCheckStrategy != ForeignKeyCheckStrategyStrict {
+		// We may have allowed invalid foreign keys along the way, but not in the resulting schema.
+		if result, err := d.schema.applyWithStrategy(ordered, d.hints, ForeignKeyCheckStrategyIgnore); err != nil || !result.hasValidForeignKeys(d.hints) {
+			conflicting = d.UnorderedDiffs()
+		}
+	}
+	if len(conflicting) > 0 {
+		return nil, &ImpossibleApplyDiffOrderError{
+			UnorderedDiffs:   d.UnorderedDiffs(),
+			ConflictingDiffs: conflicting,
+		}
+	}
+	return ordered, nil
+}
+
+// relatedDiffs returns the diffs, such that those that directly or indirectly depend on each other are adjacent. The result
+// is otherwise, generally speaking, loyal to the order of the original diffs.
+func (d *SchemaDiff) relatedDiffs() ([]EntityDiff, error) {
+	position := make(map[string]int, len(d.diffs))
+	for i, diff := range d.diffs {
+		position[diff.CanonicalStatementString()] = i
+	}
+	members := d.r.Map()
+	diffs := make([]EntityDiff, 0, len(d.diffs))
 	for _, class := range d.r.OrderedClasses() {
-		classDiffs := []EntityDiff{}
-		// Which diffs are in this equivalence class?
-		for _, statementString := range m[class] {
-			diff, ok := d.diffByStatementString(statementString)
-			if !ok {
-				return nil, fmt.Errorf("unexpected error: cannot find diff: %v", statementString)
-			}
-			classDiffs = append(classDiffs, diff)
-		}
-		sort.SliceStable(classDiffs, func(i, j int) bool {
-			return unorderedDiffsMap[classDiffs[i].CanonicalStatementString()] < unorderedDiffsMap[classDiffs[j].CanonicalStatementString()]
+		statements := slices.Clone(members[class])
+		slices.SortStableFunc(statements, func(a, b string) int {
+			return cmp.Compare(position[a], position[b])
 		})
-
-		// We will now permutate the diffs in this equivalence class, and hopefully find
-		// a valid permutation (one where if we apply the diffs in-order, the schema remains valid throughout the process)
-		tryPermutateDiffs := func(hints *DiffHints) (bool, error) {
-			return permutateDiffs(ctx, classDiffs, hints, func(permutatedDiffs []EntityDiff, hints *DiffHints) (bool, int) {
-				permutationSchema := lastGoodSchema.copy()
-				// We want to apply the changes one by one, and validate the schema after each change
-				for i := range permutatedDiffs {
-					// apply inline
-					applyHints := hints
-					if hints.ForeignKeyCheckStrategy == ForeignKeyCheckStrategyCreateTableFirst {
-						// This is a strategy that handles foreign key loops in a heuristic way.
-						// It means: we allow for the very first change to be a CREATE TABLE, and ignore
-						// any dependencies that CREATE TABLE may have. But then, we require the rest of
-						// changes to have a strict order.
-						overrideHints := *hints
-						overrideHints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict
-						if i == 0 {
-							if _, ok := permutatedDiffs[i].(*CreateTableEntityDiff); ok {
-								overrideHints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyIgnore
-							}
-						}
-						applyHints = &overrideHints
-					}
-					if err := permutationSchema.apply(permutatedDiffs[i:i+1], applyHints); err != nil {
-						// permutation is invalid
-						return false, i // let the algorithm know there's no point in pursuing any path after `i`
-					}
-				}
-
-				// Good news, we managed to apply all of the permutations!
-				orderedDiffs = append(orderedDiffs, permutatedDiffs...)
-				lastGoodSchema = permutationSchema
-				return true, -1 // early break! No need to keep searching
-			})
-		}
-		// We prefer stricter strategy, because that gives best chance of finding a valid path.
-		// So on best effort basis, we try to find a valid path starting with the strictest strategy, easing
-		// to more relaxed ones, but never below the preconfigured.
-		// For example, if the preconfigured strategy is "strict", we will try "strict" and then stop.
-		// If the preconfigured strategy is "create-table-first", we will try "strict", then "create-table-first", then stop.
-		tryPermutateDiffsAcrossStrategies := func() (found bool, err error) {
-			for _, fkStrategy := range []int{ForeignKeyCheckStrategyStrict, ForeignKeyCheckStrategyCreateTableFirst, ForeignKeyCheckStrategyIgnore} {
-				hints := *d.hints
-				hints.ForeignKeyCheckStrategy = fkStrategy
-				found, err = tryPermutateDiffs(&hints)
-				if fkStrategy == d.hints.ForeignKeyCheckStrategy {
-					// end of the line.
-					return found, err
-				}
-				if err != nil {
-					// No luck with this strategy, let's try the next one.
-					continue
-				}
-				if found {
-					// Good news!
-					return true, nil
-				}
+		for _, statement := range statements {
+			diff, ok := d.diffByStatementString(statement)
+			if !ok {
+				return nil, fmt.Errorf("unexpected error: cannot find diff: %v", statement)
 			}
-			return found, err
-		}
-		foundValidPathForClass, err := tryPermutateDiffsAcrossStrategies()
-		if err != nil {
-			return nil, err
-		}
-		if !foundValidPathForClass {
-			// In this equivalence class, there is no valid permutation. We cannot linearize the diffs.
-			return nil, &ImpossibleApplyDiffOrderError{
-				UnorderedDiffs:   d.UnorderedDiffs(),
-				ConflictingDiffs: classDiffs,
-			}
-		}
-
-		// Done taking care of this equivalence class.
-	}
-	if d.hints.ForeignKeyCheckStrategy != ForeignKeyCheckStrategyStrict {
-		// We may have allowed invalid foreign key dependencies along the way. But we must then validate the final schema
-		// to ensure that all foreign keys are valid.
-		hints := *d.hints
-		hints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict
-		if err := lastGoodSchema.normalize(&hints); err != nil {
-			return nil, &ImpossibleApplyDiffOrderError{
-				UnorderedDiffs:   d.UnorderedDiffs(),
-				ConflictingDiffs: d.UnorderedDiffs(),
-			}
+			diffs = append(diffs, diff)
 		}
 	}
-	return orderedDiffs, nil
+	return diffs, nil
 }
 
 // InstantDDLCapability returns an overall summary of the ability of the diffs to run with ALGORITHM=INSTANT.
