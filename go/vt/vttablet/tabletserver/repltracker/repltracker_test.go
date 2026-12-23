@@ -199,4 +199,47 @@ func TestReplTracker(t *testing.T) {
 
 		rt.Close()
 	})
+	t.Run("heartbeat mode updates replicationLagSeconds", func(t *testing.T) {
+		replicationLagSeconds.Reset()
+		defer replicationLagSeconds.Reset()
+
+		hbDB := fakesqldb.New(t)
+		defer hbDB.Close()
+
+		hbCfg := tabletenv.NewDefaultConfig()
+		hbCfg.ReplicationTracker.Mode = tabletenv.Heartbeat
+		hbCfg.ReplicationTracker.HeartbeatInterval = 30 * time.Second
+		hbParams := hbDB.ConnParams()
+		hbCP := *hbParams
+		hbCfg.DB = dbconfigs.NewTestDBConfigs(hbCP, hbCP, "")
+		hbEnv := tabletenv.NewEnv(vtenv.NewTestEnv(), hbCfg, "ReplTrackerHeartbeatLagTest")
+
+		now := time.Now()
+		hbDB.AddQuery("SELECT ts FROM _vt.heartbeat WHERE keyspaceShard=':'", &sqltypes.Result{
+			Fields: []*querypb.Field{
+				{Name: "ts", Type: sqltypes.Int64},
+			},
+			Rows: [][]sqltypes.Value{{
+				sqltypes.NewInt64(now.Add(-5 * time.Second).UnixNano()),
+			}},
+		})
+
+		rt := NewReplTracker(hbEnv, alias)
+		rt.InitDBConfig(target, mysqld)
+		rt.hr.now = func() time.Time { return now }
+
+		// Going non-primary opens the heartbeat reader and performs an initial read.
+		rt.MakeNonPrimary()
+		assert.False(t, rt.isPrimary)
+		assert.True(t, rt.hr.isOpen)
+		assert.Equal(t, int64(5), replicationLagSeconds.Get())
+
+		// Promoting to primary closes the heartbeat reader and resets the metric.
+		rt.MakePrimary()
+		assert.True(t, rt.isPrimary)
+		assert.False(t, rt.hr.isOpen)
+		assert.Equal(t, int64(0), replicationLagSeconds.Get())
+
+		rt.Close()
+	})
 }

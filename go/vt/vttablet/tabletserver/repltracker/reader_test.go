@@ -58,6 +58,8 @@ func TestReaderReadHeartbeat(t *testing.T) {
 	cumulativeLagNs.Reset()
 	readErrors.Reset()
 	reads.Reset()
+	replicationLagSeconds.Reset()
+	defer replicationLagSeconds.Reset()
 
 	tr.readHeartbeat()
 	lag, err := tr.Status()
@@ -67,6 +69,7 @@ func TestReaderReadHeartbeat(t *testing.T) {
 	assert.Equal(t, expectedLag, lag, "wrong latest lag")
 	expectedCumLag := 10 * time.Second.Nanoseconds()
 	assert.Equal(t, expectedCumLag, cumulativeLagNs.Get(), "wrong cumulative lag")
+	assert.Equal(t, int64(10), replicationLagSeconds.Get(), "wrong replication lag seconds")
 	assert.Equal(t, int64(1), reads.Get(), "wrong read count")
 	assert.Equal(t, int64(0), readErrors.Get(), "wrong read error count")
 	expectedHisto := map[string]int64{
@@ -106,12 +109,16 @@ func TestReaderInitialHeartbeatReadOnOpen(t *testing.T) {
 		}},
 	})
 
+	replicationLagSeconds.Reset()
+	t.Cleanup(replicationLagSeconds.Reset)
+
 	tr.Open()
 	lag, err := tr.Status()
 
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, lag, 2*time.Hour, "expected at least the seeded 2h lag immediately after Open")
 	assert.Less(t, lag, 2*time.Hour+5*time.Minute, "lag should be within a few minutes of the seeded 2h")
+	assert.GreaterOrEqual(t, replicationLagSeconds.Get(), int64((2 * time.Hour).Seconds()), "expected replicationLagSeconds to reflect the seeded 2h lag immediately after Open")
 }
 
 // TestReaderInitialHeartbeatReadFailsClosed tests that when the initial
@@ -150,15 +157,19 @@ func TestReaderCloseSetsCurrentLagToZero(t *testing.T) {
 	})
 
 	currentLagNs.Reset()
+	replicationLagSeconds.Reset()
+	defer replicationLagSeconds.Reset()
 
 	tr.Open()
 	time.Sleep(2 * time.Second)
 
 	assert.Positive(t, currentLagNs.Get(), "lag should be greater than zero")
+	assert.Positive(t, replicationLagSeconds.Get(), "replication lag seconds should be greater than zero")
 
 	tr.Close()
 
 	assert.Equal(t, int64(0), currentLagNs.Get(), "lag should be be zero after closing the reader.")
+	assert.Equal(t, int64(0), replicationLagSeconds.Get(), "replication lag seconds should be zero after closing the reader.")
 }
 
 // TestReaderReadHeartbeatError tests that we properly account for errors
@@ -175,6 +186,8 @@ func TestReaderReadHeartbeatError(t *testing.T) {
 
 	cumulativeLagNs.Reset()
 	readErrors.Reset()
+	replicationLagSeconds.Reset()
+	defer replicationLagSeconds.Reset()
 
 	tr.readHeartbeat()
 	lag, err := tr.Status()
@@ -183,6 +196,7 @@ func TestReaderReadHeartbeatError(t *testing.T) {
 	require.EqualError(t, err, tr.lastKnownError.Error(), "expected error")
 	assert.Equal(t, 0*time.Second, lag, "wrong lastKnownLag")
 	assert.Equal(t, int64(0), cumulativeLagNs.Get(), "wrong cumulative lag")
+	assert.Equal(t, int64(0), replicationLagSeconds.Get(), "wrong replication lag seconds")
 	assert.Equal(t, int64(1), readErrors.Get(), "wrong read error count")
 }
 
