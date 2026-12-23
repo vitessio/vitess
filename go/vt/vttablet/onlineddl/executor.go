@@ -1679,9 +1679,10 @@ func (e *Executor) initConnectionSessionTimeout(ctx context.Context, conn *connp
 		defer cancel()
 		// ExecOnce rather than Exec: Exec reconnects when the connection is lost and
 		// would run the restore on a fresh session, which has nothing to restore.
-		// And when restoreCtx expires, Exec only kills the query, and the connection
-		// could go back to the pool with the variable still changed. ExecOnce kills
-		// the connection, so that it is discarded.
+		// And when restoreCtx expires, Exec kills the query first and the connection
+		// only if that doesn't work, so the connection could go back to the pool
+		// with the variable still changed. ExecOnce kills the connection, so that it
+		// is discarded.
 		conn.ExecOnce(restoreCtx, restoreQuery, 0, false)
 	}
 	return deferFunc, nil

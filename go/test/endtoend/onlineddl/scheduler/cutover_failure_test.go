@@ -167,12 +167,17 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 	stalled := make(chan stallResult, 1)
 	// The goroutine must not outlive the test, where it would keep polling and
 	// report through a finished testing.T while other tests run. So the test
-	// stops it and waits for it before it returns, whichever way it returns. The
-	// defer is registered after the connections' Close defers, so it runs first.
+	// stops it and waits for it before it returns, whichever way it returns.
+	// Canceling the context ends its polling. Its queries don't take a context,
+	// so closing the two connections that it uses ends a query that is still
+	// waiting, on a lock say, rather than letting it wait out its lock timeout
+	// (innodb_lock_wait_timeout, 20s in the test config).
 	stallCtx, stallCancel := context.WithCancel(t.Context())
 	stallDone := make(chan struct{})
 	defer func() {
 		stallCancel()
+		stallConn.Close()
+		barrierConn.Close()
 		<-stallDone
 	}()
 	go func() {

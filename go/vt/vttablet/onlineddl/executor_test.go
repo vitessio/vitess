@@ -311,7 +311,8 @@ func TestInitDBConnectionLockWaitTimeout(t *testing.T) {
 // returned by initConnectionSessionTimeout restores the session variable on an
 // open connection, and skips the restore on a closed one. The latter matters
 // for the rename connection of a failed cut-over: it has been killed, and a
-// restore would otherwise reconnect and run on a fresh session.
+// restore would otherwise reconnect and run on a fresh session. The same goes
+// for a connection that the server dropped, which the client still holds open.
 func TestInitConnectionSessionTimeoutRestore(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()
@@ -370,6 +371,7 @@ func TestInitConnectionSessionTimeoutRestore(t *testing.T) {
 		// The server drops the connection, and the client hasn't noticed yet. The session is gone, so there is
 		// nothing to restore: the restore must not reconnect and run on a new session.
 		db.CloseAllConnections()
+		require.NoError(t, db.WaitForClose(30*time.Second))
 		require.False(t, conn.IsClosed())
 		restore()
 		assert.NotContains(t, db.QueryLog(), restoreQuery)
