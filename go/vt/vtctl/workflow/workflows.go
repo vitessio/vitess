@@ -333,11 +333,9 @@ func (wf *workflowFetcher) buildWorkflows(
 
 		for name, workflow := range workflowsMap {
 			// Fetch logs for all streams associated with this workflow in the background.
-			fetchLogsWG.Add(1)
-			go func(ctx context.Context, workflow *vtctldatapb.Workflow) {
-				defer fetchLogsWG.Done()
+			fetchLogsWG.Go(func() {
 				wf.fetchStreamLogs(ctx, req.Keyspace, workflowMetadataMap[name].primaries, workflow)
-			}(ctx, workflow)
+			})
 		}
 
 		// Wait for all the log fetchers to finish.
