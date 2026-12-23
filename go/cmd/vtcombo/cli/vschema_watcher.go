@@ -23,8 +23,6 @@ import (
 	"log/slog"
 	"os"
 	"path"
-	"sync"
-	"time"
 
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/servenv"
@@ -33,21 +31,6 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
-)
-
-type (
-	// vschemaPersister writes keyspace vschemas to disk. All writes go through
-	// it so that the final flush at shutdown cannot be undone by an older
-	// update that the watcher goroutine had not processed yet.
-	vschemaPersister struct {
-		dir string
-
-		mu sync.Mutex
-		// sealed is set once flush has read the authoritative topo state.
-		// Watcher updates arriving after that point are dropped, because they
-		// can only be equal to or older than what flush read.
-		sealed bool
-	}
 )
 
 func startVschemaWatcher(ctx context.Context, vschemaPersistenceDir string, ts *topo.Server) {
@@ -66,24 +49,16 @@ func startVschemaWatcher(ctx context.Context, vschemaPersistenceDir string, ts *
 		os.Exit(1)
 	}
 
-	persister := &vschemaPersister{dir: vschemaPersistenceDir}
-
-	// Persisting a vschema change is asynchronous: an `alter vschema` statement
-	// returns as soon as the change is in the topo, and the watcher below only
-	// writes it to disk once the topo notifies it. Without a flush at shutdown,
-	// a change made shortly before the process exits is lost, and the next
-	// startup silently comes back with a stale vschema.
+	// Watch for changes in the SrvVSchema object and persist them to disk. This
+	// happens asynchronously: an `alter vschema` statement returns as soon as the
+	// change is in the topo, so without a flush at shutdown, a change made shortly
+	// before the process exits is lost, and the next startup silently comes back
+	// with a stale vschema.
 	//
 	// OnClose runs after the OnTermSync hooks that stop the gRPC and MySQL
-	// servers (servenv proceeds even if those time out, but then the change was
-	// racing process exit anyway), and both ctx and ts stay valid until after
-	// all hooks have fired.
-	servenv.OnClose(func() {
-		persister.flush(ctx, ts, tpb.Cells[0])
-	})
-
-	// Now watch for changes in the SrvVSchema object and persist them to disk.
-	go watchSrvVSchema(ctx, persister, ts, tpb.Cells[0])
+	// servers. servenv proceeds even if those time out, so a change that arrives
+	// during the flush can still be lost.
+	servenv.OnClose(persistSrvVSchemaChanges(ctx, vschemaPersistenceDir, ts, tpb.Cells[0]))
 }
 
 func loadKeyspacesFromDir(ctx context.Context, dir string, ts *topo.Server) {
@@ -120,8 +95,14 @@ func loadKeyspacesFromDir(ctx context.Context, dir string, ts *topo.Server) {
 	}
 }
 
-func watchSrvVSchema(ctx context.Context, persister *vschemaPersister, ts *topo.Server, cell string) {
-	data, ch, err := ts.WatchSrvVSchema(ctx, cell)
+// persistSrvVSchemaChanges writes the vschema to dir, now and after each change,
+// until the returned flush function is called. flush stops the watcher and then
+// writes the vschema that is in the topo at that point.
+func persistSrvVSchemaChanges(ctx context.Context, dir string, ts *topo.Server, cell string) (flush func()) {
+	watchCtx, stopWatching := context.WithCancel(ctx)
+
+	// Set up the watch before returning, so that flush cannot cancel the setup.
+	data, updates, err := ts.WatchSrvVSchema(watchCtx, cell)
 	if err != nil {
 		log.Error("WatchSrvVSchema failed", slog.Any("error", err))
 		os.Exit(1)
@@ -131,72 +112,46 @@ func watchSrvVSchema(ctx context.Context, persister *vschemaPersister, ts *topo.
 		log.Error("WatchSrvVSchema could not retrieve initial vschema", slog.Any("error", data.Err))
 		os.Exit(1)
 	}
-	persister.persistNewSrvVSchema(data.Value)
 
-	for update := range ch {
-		if update.Err != nil {
-			log.Error("WatchSrvVSchema returned an error", slog.Any("error", update.Err))
-		} else {
-			persister.persistNewSrvVSchema(update.Value)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+
+		persistSrvVSchema(dir, data.Value)
+		for update := range updates {
+			switch {
+			case update.Err == nil:
+				persistSrvVSchema(dir, update.Value)
+			case watchCtx.Err() == nil:
+				// Once flush has cancelled the watch, an error is expected.
+				log.Error("WatchSrvVSchema returned an error", slog.Any("error", update.Err))
+			}
 		}
+	}()
+
+	return func() {
+		// Read the topo only after the watcher has finished. That way, there is
+		// only ever one writer, and what the watcher wrote is never newer than
+		// what is written here.
+		stopWatching()
+		<-watcherDone
+
+		srvVSchema, err := ts.GetSrvVSchema(ctx, cell)
+		if err != nil {
+			log.Error("Unable to read SrvVSchema to persist it on shutdown", slog.String("cell", cell), slog.Any("error", err))
+			return
+		}
+		persistSrvVSchema(dir, srvVSchema)
 	}
 }
 
-// flush writes the vschema currently in the topo to disk and seals the
-// persister, so that a watcher update the goroutine had not consumed yet cannot
-// replace it with an older vschema afterwards.
-//
-// Reading the topo state is what seals, not writing it out: keyspaces are
-// written a file at a time, and an update the watcher is still holding is older
-// than this snapshot whether or not those writes succeed. Letting one through
-// could only replace a keyspace this flush did write with older content, while a
-// keyspace this flush could not write keeps whatever is already on disk.
-//
-// A failed topo read seals nothing, since without an authoritative snapshot
-// there is nothing to order the watcher's updates against.
-func (p *vschemaPersister) flush(ctx context.Context, ts *topo.Server, cell string) {
-	// Bound the topo read so a hung read cannot eat the whole OnClose budget
-	// (--onclose-timeout, 10s by default) and exit without flushing anything.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	srvVSchema, err := ts.GetSrvVSchema(ctx, cell)
-	if err != nil {
-		log.Error("Unable to read SrvVSchema to persist it on shutdown",
-			slog.String("cell", cell),
-			slog.Any("error", err),
-		)
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.sealed {
-		return
-	}
-	p.sealed = true
-	p.persistNewSrvVSchemaLocked(srvVSchema)
-}
-
-func (p *vschemaPersister) persistNewSrvVSchema(srvVSchema *vschemapb.SrvVSchema) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.sealed {
-		return
-	}
-	p.persistNewSrvVSchemaLocked(srvVSchema)
-}
-
-func (p *vschemaPersister) persistNewSrvVSchemaLocked(srvVSchema *vschemapb.SrvVSchema) {
+func persistSrvVSchema(dir string, srvVSchema *vschemapb.SrvVSchema) {
 	for ksName, ks := range srvVSchema.Keyspaces {
-		if err := persistKeyspace(p.dir, ksName, ks); err != nil {
-			log.Error("Unable to persist keyspace",
-				slog.String("keyspace", ksName),
-				slog.Any("error", err),
-			)
+		if err := persistKeyspace(dir, ksName, ks); err != nil {
+			log.Error("Unable to persist keyspace", slog.String("keyspace", ksName), slog.Any("error", err))
 			continue
 		}
-		log.Info("Persisted keyspace to dir", slog.String("keyspace", ksName), slog.String("dir", p.dir))
+		log.Info("Persisted keyspace to dir", slog.String("keyspace", ksName), slog.String("dir", dir))
 	}
 }
 
@@ -208,8 +163,8 @@ func (p *vschemaPersister) persistNewSrvVSchemaLocked(srvVSchema *vschemapb.SrvV
 // temp file and renaming over the destination keeps the existing file intact
 // until the new contents are fully on disk.
 //
-// The temp name is deterministic rather than random: every caller is
-// serialized by vschemaPersister.mu, so there is nothing to collide with, and
+// The temp name is deterministic rather than random: there is only one writer at
+// a time (see persistSrvVSchemaChanges), so there is nothing to collide with, and
 // a leftover from a kill between create and rename is simply replaced by the
 // next write instead of accumulating.
 //

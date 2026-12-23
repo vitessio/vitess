@@ -19,17 +19,23 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 )
 
@@ -98,7 +104,16 @@ func TestPersistKeyspace_ReplacesExistingFile(t *testing.T) {
 	final := filepath.Join(dir, "ks1.json")
 
 	require.NoError(t, os.WriteFile(final, []byte(`{"sharded": false}`), 0o644))
+	before, err := os.Stat(final)
+	require.NoError(t, err)
+
 	require.NoError(t, persistKeyspace(dir, "ks1", &vschemapb.Keyspace{Sharded: true}))
+
+	// A write in place would leave a truncated file behind if the process is
+	// killed halfway through, so the file has to be a different one.
+	after, err := os.Stat(final)
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(before, after), "the file should have been replaced, not written in place")
 
 	data, err := os.ReadFile(final)
 	require.NoError(t, err)
@@ -157,103 +172,96 @@ func TestPersistKeyspace_ReplacesStaleTempLeftover(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "the leftover temp file should be gone")
 }
 
-// TestVschemaPersisterFlush_WritesCurrentTopoState covers the shutdown path:
-// persisting a vschema change is asynchronous, so a change that reached the
-// topo shortly before shutdown may never have been handed to the watcher. The
-// flush at shutdown has to write it from the topo, otherwise the next startup
-// comes back with a stale vschema.
-func TestVschemaPersisterFlush_WritesCurrentTopoState(t *testing.T) {
-	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(func() { ts.Close() })
+// TestStartVschemaWatcher_FlushesOnShutdown checks that a vschema change that the
+// watcher never persisted is written to disk when the process shuts down. The
+// watcher is stopped before the change is made, so only the hook that
+// startVschemaWatcher registers with servenv can write it.
+//
+// servenv.Run works only once per process and waits for a signal, so the test
+// runs its body in a child process.
+func TestStartVschemaWatcher_FlushesOnShutdown(t *testing.T) {
+	const dirEnv = "VTCOMBO_TEST_VSCHEMA_PERSISTENCE_DIR"
 
-	saveVSchema(t, ctx, ts, "cell1", "ks1", true)
+	if dir := os.Getenv(dirEnv); dir != "" {
+		runVschemaWatcherUntilShutdown(t, dir)
+		return
+	}
 
 	dir := t.TempDir()
-	p := &vschemaPersister{dir: dir}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), dirEnv+"="+dir)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
 
-	// No watcher is running here: flush alone has to get the vschema on disk.
-	p.flush(ctx, ts, "cell1")
+	assert.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded, "the change should have been written at shutdown")
+}
+
+func runVschemaWatcherUntilShutdown(t *testing.T, dir string) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "cell1")
+	tpb.Cells = []string{"cell1"}
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks1", &topodatapb.Keyspace{}))
+
+	startVschemaWatcher(ctx, dir, ts)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(dir, "ks1.json"))
+		return err == nil
+	}, 30*time.Second, time.Millisecond)
+
+	// An error ends the watch, and with it the watcher.
+	factory.SetError(errors.New("stop the watcher"))
+	factory.SetError(nil)
+	saveVSchema(t, ctx, ts, "cell1", "ks1", true)
+	require.False(t, readPersistedKeyspace(t, dir, "ks1").Sharded, "the watcher should not have written the change")
+
+	// Handle SIGTERM here too, so that a signal sent before servenv.Run listens
+	// for it does not kill the process.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	go func() {
+		for ctx.Err() == nil {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	servenv.Run("127.0.0.1", 0)
+}
+
+// TestPersistSrvVSchemaChanges_FlushAfterPendingUpdates checks that flush leaves
+// the latest vschema on disk while the watcher still has older updates to write.
+func TestPersistSrvVSchemaChanges_FlushAfterPendingUpdates(t *testing.T) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	t.Cleanup(ts.Close)
+	saveVSchema(t, ctx, ts, "cell1", "ks1", false)
+
+	dir := t.TempDir()
+	flush := persistSrvVSchemaChanges(ctx, dir, ts, "cell1")
+	for range 100 {
+		saveVSchema(t, ctx, ts, "cell1", "ks1", false)
+	}
+	saveVSchema(t, ctx, ts, "cell1", "ks1", true)
+
+	flush()
 
 	assert.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded)
 }
 
-// TestVschemaPersisterFlush_SealsLaterUpdates guards the ordering between the
-// shutdown flush and the watcher goroutine. The watcher can still be holding
-// updates it has not consumed yet, and those are necessarily no newer than what
-// the flush read from the topo, so they must not replace it on disk.
-func TestVschemaPersisterFlush_SealsLaterUpdates(t *testing.T) {
+// TestPersistSrvVSchemaChanges_FlushLeavesFileOnTopoError checks that a flush that
+// cannot read the topo leaves the previously persisted vschema alone.
+func TestPersistSrvVSchemaChanges_FlushLeavesFileOnTopoError(t *testing.T) {
 	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(func() { ts.Close() })
-
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "cell1")
+	t.Cleanup(ts.Close)
 	saveVSchema(t, ctx, ts, "cell1", "ks1", true)
 
 	dir := t.TempDir()
-	p := &vschemaPersister{dir: dir}
-	p.flush(ctx, ts, "cell1")
+	flush := persistSrvVSchemaChanges(ctx, dir, ts, "cell1")
+	factory.AddOperationError(memorytopo.Get, topo.SrvVSchemaFile, errors.New("topo is unavailable"))
 
-	p.persistNewSrvVSchema(&vschemapb.SrvVSchema{
-		Keyspaces: map[string]*vschemapb.Keyspace{"ks1": {Sharded: false}},
-	})
+	flush()
 
-	assert.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded, "an update delivered after the shutdown flush should have been dropped")
-}
-
-// TestVschemaPersisterFlush_SealsWhenSomeKeyspacesFail covers a flush that got
-// the authoritative vschema out of the topo but could only write part of it.
-// Keyspaces are written one file at a time, and the ordering the seal enforces
-// holds per file: an update the watcher is still holding is older than the
-// snapshot either way, so it must not replace a keyspace the flush did write.
-func TestVschemaPersisterFlush_SealsWhenSomeKeyspacesFail(t *testing.T) {
-	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(func() { ts.Close() })
-
-	require.NoError(t, ts.UpdateSrvVSchema(ctx, "cell1", &vschemapb.SrvVSchema{
-		Keyspaces: map[string]*vschemapb.Keyspace{
-			"ks1": {Sharded: true},
-			"ks2": {Sharded: true},
-		},
-	}))
-
-	dir := t.TempDir()
-	// A directory where ks2's file belongs fails the rename, and only that one.
-	require.NoError(t, os.Mkdir(filepath.Join(dir, "ks2.json"), 0o755))
-
-	p := &vschemaPersister{dir: dir}
-	p.flush(ctx, ts, "cell1")
-
-	require.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded, "ks1 should have been written")
-	assert.True(t, p.sealed)
-
-	p.persistNewSrvVSchema(&vschemapb.SrvVSchema{
-		Keyspaces: map[string]*vschemapb.Keyspace{"ks1": {Sharded: false}},
-	})
-
-	assert.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded, "an update delivered after the shutdown flush should have been dropped")
-}
-
-// TestVschemaPersisterFlush_LeavesFileOnTopoError checks that a failed flush
-// leaves the previously persisted vschema alone, so an unreadable topo at
-// shutdown cannot cost us the file we already had.
-func TestVschemaPersisterFlush_LeavesFileOnTopoError(t *testing.T) {
-	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	t.Cleanup(func() { ts.Close() })
-
-	dir := t.TempDir()
-	final := filepath.Join(dir, "ks1.json")
-	original := []byte(`{"sharded": true}`)
-	require.NoError(t, os.WriteFile(final, original, 0o644))
-
-	p := &vschemaPersister{dir: dir}
-	p.flush(ctx, ts, "nosuchcell")
-
-	got, err := os.ReadFile(final)
-	require.NoError(t, err)
-	assert.Equal(t, original, got)
-	assert.False(t, p.sealed, "a failed flush must not seal the persister")
+	assert.True(t, readPersistedKeyspace(t, dir, "ks1").Sharded)
 }
 
 func saveVSchema(t *testing.T, ctx context.Context, ts *topo.Server, cell, ksName string, sharded bool) {
@@ -273,10 +281,8 @@ func readPersistedKeyspace(t *testing.T, dir, ksName string) *vschemapb.Keyspace
 	return ks
 }
 
-// TestPersistKeyspace_ExistingFilePreservedOnFailure is the core property:
-// if the write fails, the previous file content is still intact. Without
-// the atomic rename, os.WriteFile would truncate the destination first and
-// leave an empty file behind on a kill between truncate and write.
+// TestPersistKeyspace_ExistingFilePreservedOnFailure checks that the previous
+// file content is still intact if the temp file cannot be created.
 //
 // We force a failure by making the directory non-writable so creating the
 // temp file fails. Skipped when running as root since root ignores 0o555.
