@@ -678,16 +678,20 @@ func (vs *vstream) startOneStream(ctx context.Context, sgtid *binlogdatapb.Shard
 // streamEndedByClient reports whether err ended a stream because the stream's context ended: Go's own
 // context.Canceled or context.DeadlineExceeded, or the topo error that a topo read in the stream, such as the reshard
 // check, returns for a done context. The topo backends return topo.Interrupted for a cancelled context and
-// topo.Timeout for an expired one, but also topo.Timeout for their own server-side timeouts, which are errors in the
-// stream, so topo.Timeout counts as the client's only when ctx is done.
+// topo.Timeout for an expired one. They return the same errors when the backend itself gives up on a request:
+// topo.Timeout for a server-side timeout, topo.Interrupted when the server or a proxy cancels the request. Those are
+// errors in the stream. So a topo error counts as the client's only when ctx ended the same way: topo.Interrupted
+// when it was cancelled, topo.Timeout when it expired.
 func streamEndedByClient(ctx context.Context, err error) bool {
 	// Get the original/base error.
 	uerr := vterrors.UnwrapAll(err)
 	switch {
-	case errors.Is(uerr, context.Canceled), errors.Is(uerr, context.DeadlineExceeded), topo.IsErrType(uerr, topo.Interrupted):
+	case errors.Is(uerr, context.Canceled), errors.Is(uerr, context.DeadlineExceeded):
 		return true
+	case topo.IsErrType(uerr, topo.Interrupted):
+		return errors.Is(ctx.Err(), context.Canceled)
 	case topo.IsErrType(uerr, topo.Timeout):
-		return ctx.Err() != nil
+		return errors.Is(ctx.Err(), context.DeadlineExceeded)
 	default:
 		return false
 	}
