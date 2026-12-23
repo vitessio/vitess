@@ -186,7 +186,7 @@ func TestReaderReadHeartbeatError(t *testing.T) {
 
 	cumulativeLagNs.Reset()
 	readErrors.Reset()
-	replicationLagSeconds.Reset()
+	replicationLagSeconds.Set(42)
 	defer replicationLagSeconds.Reset()
 
 	tr.readHeartbeat()
@@ -196,7 +196,7 @@ func TestReaderReadHeartbeatError(t *testing.T) {
 	require.EqualError(t, err, tr.lastKnownError.Error(), "expected error")
 	assert.Equal(t, 0*time.Second, lag, "wrong lastKnownLag")
 	assert.Equal(t, int64(0), cumulativeLagNs.Get(), "wrong cumulative lag")
-	assert.Equal(t, int64(0), replicationLagSeconds.Get(), "wrong replication lag seconds")
+	assert.Equal(t, int64(42), replicationLagSeconds.Get(), "wrong replication lag seconds")
 	assert.Equal(t, int64(1), readErrors.Get(), "wrong read error count")
 }
 
