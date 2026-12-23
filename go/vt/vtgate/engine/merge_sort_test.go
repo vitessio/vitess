@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
@@ -438,12 +439,14 @@ func (s *slowStream) StreamExecute(ctx context.Context, _ VCursor, _ map[string]
 // TestMergeSortWaitsForStreams tests that a failed merge sort does not return
 // while the streams of the other shards are still running.
 func TestMergeSortWaitsForStreams(t *testing.T) {
-	slow := &slowStream{}
-	ms := MergeSort{
-		Primitives: []StreamExecutor{&shardResult{sendErr: errors.New("shard failed")}, slow},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		slow := &slowStream{}
+		ms := MergeSort{
+			Primitives: []StreamExecutor{&shardResult{sendErr: errors.New("shard failed")}, slow},
+		}
 
-	err := ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(*sqltypes.Result) error { return nil })
-	require.EqualError(t, err, "shard failed")
-	require.True(t, slow.finished)
+		err := ms.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(*sqltypes.Result) error { return nil })
+		require.EqualError(t, err, "shard failed")
+		require.True(t, slow.finished)
+	})
 }
