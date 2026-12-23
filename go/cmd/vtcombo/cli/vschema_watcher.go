@@ -19,13 +19,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
-<<<<<<< HEAD
-||||||| parent of 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
-	"log/slog"
-=======
 	"fmt"
-	"log/slog"
->>>>>>> 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
 	"os"
 	"path"
 
@@ -107,19 +101,6 @@ func persistSrvVSchemaChanges(ctx context.Context, dir string, ts *topo.Server, 
 		log.Fatalf("WatchSrvVSchema could not retrieve initial vschema: %v", data.Err)
 	}
 
-<<<<<<< HEAD
-	for update := range ch {
-		if update.Err != nil {
-			log.Errorf("WatchSrvVSchema returned an error: %v", update.Err)
-		} else {
-			persistNewSrvVSchema(update.Value)
-||||||| parent of 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
-	for update := range ch {
-		if update.Err != nil {
-			log.Error("WatchSrvVSchema returned an error", slog.Any("error", update.Err))
-		} else {
-			persistNewSrvVSchema(update.Value)
-=======
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
@@ -131,9 +112,8 @@ func persistSrvVSchemaChanges(ctx context.Context, dir string, ts *topo.Server, 
 				persistSrvVSchema(dir, update.Value)
 			case watchCtx.Err() == nil:
 				// Once flush has cancelled the watch, an error is expected.
-				log.Error("WatchSrvVSchema returned an error", slog.Any("error", update.Err))
+				log.Errorf("WatchSrvVSchema returned an error: %v", update.Err)
 			}
->>>>>>> 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
 		}
 	}()
 
@@ -146,7 +126,7 @@ func persistSrvVSchemaChanges(ctx context.Context, dir string, ts *topo.Server, 
 
 		srvVSchema, err := ts.GetSrvVSchema(ctx, cell)
 		if err != nil {
-			log.Error("Unable to read SrvVSchema to persist it on shutdown", slog.String("cell", cell), slog.Any("error", err))
+			log.Errorf("Unable to read SrvVSchema for cell %v to persist it on shutdown: %v", cell, err)
 			return
 		}
 		persistSrvVSchema(dir, srvVSchema)
@@ -155,38 +135,11 @@ func persistSrvVSchemaChanges(ctx context.Context, dir string, ts *topo.Server, 
 
 func persistSrvVSchema(dir string, srvVSchema *vschemapb.SrvVSchema) {
 	for ksName, ks := range srvVSchema.Keyspaces {
-<<<<<<< HEAD
-		jsonBytes, err := json.MarshalIndent(ks, "", "  ")
-		if err != nil {
-			log.Errorf("Error marshaling keyspace: %v", err)
-||||||| parent of 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
-		jsonBytes, err := json.MarshalIndent(ks, "", "  ")
-		if err != nil {
-			log.Error("Error marshaling keyspace", slog.String("keyspace", ksName), slog.Any("error", err))
-=======
 		if err := persistKeyspace(dir, ksName, ks); err != nil {
-			log.Error("Unable to persist keyspace", slog.String("keyspace", ksName), slog.Any("error", err))
->>>>>>> 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
+			log.Errorf("Unable to persist keyspace %v: %v", ksName, err)
 			continue
 		}
-<<<<<<< HEAD
-
-		err = os.WriteFile(path.Join(vschemaPersistenceDir, ksName+".json"), jsonBytes, 0644)
-		if err != nil {
-			log.Errorf("Error writing keyspace file: %v", err)
-		}
-		log.Infof("Persisted keyspace %v to %v", ksName, vschemaPersistenceDir)
-||||||| parent of 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
-
-		ksFile := path.Join(vschemaPersistenceDir, ksName+".json")
-		err = os.WriteFile(ksFile, jsonBytes, 0o644)
-		if err != nil {
-			log.Error("Error writing keyspace file", slog.String("keyspace", ksName), slog.String("path", ksFile), slog.Any("error", err))
-		}
-		log.Info("Persisted keyspace to dir", slog.String("keyspace", ksName), slog.String("dir", vschemaPersistenceDir))
-=======
-		log.Info("Persisted keyspace to dir", slog.String("keyspace", ksName), slog.String("dir", dir))
->>>>>>> 28f8ceca5a (vtcombo: stop losing persisted vschema changes on shutdown (#19994))
+		log.Infof("Persisted keyspace %v to %v", ksName, dir)
 	}
 }
 
