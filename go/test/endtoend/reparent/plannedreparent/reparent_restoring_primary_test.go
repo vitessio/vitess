@@ -153,7 +153,9 @@ func waitForTabletType(t *testing.T, clusterInstance *cluster.LocalProcessCluste
 // old primary, tablets[0], which every one of them has been acknowledged by a replica. The replicas keep receiving
 // but stop applying, which is what a replica that lags behind its primary looks like. Unless primaryElectReceives,
 // the receiver of the primary-elect, tablets[1], stops too, so that only the other two replicas receive the
-// transactions. It returns the number of rows before the transactions.
+// transactions. A replica acknowledges a transaction before the others have received it, so it waits until every
+// receiving replica has received everything that the old primary committed, and none of them can be behind another
+// when the old primary is wiped. It returns the number of rows before the transactions.
 func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablets []*cluster.Vttablet, primaryElectReceives bool) int {
 	oldPrimary, primaryElect := tablets[0], tablets[1]
 	replicas := tablets[1:]
@@ -177,7 +179,39 @@ func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *
 	require.Equal(t, acknowledgedRows, semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)-ackedBefore,
 		"the old primary should have committed every transaction after a replica acknowledged it")
 
+	receivers := replicas
+	if !primaryElectReceives {
+		receivers = replicas[1:]
+	}
+	committed := scalar(ctx, t, oldPrimary, "select @@global.gtid_executed")
+	for _, tablet := range receivers {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			received, err := hasReceived(ctx, tablet, committed)
+			require.NoError(c, err)
+			assert.True(c, received, "%s has not received the transactions that the old primary committed yet", tablet.Alias)
+		}, 60*time.Second, 200*time.Millisecond)
+	}
+
 	return rowsBefore
+}
+
+// hasReceived reports whether the tablet has received or executed every transaction in the GTID set, which is how
+// a replica that receives without applying holds a transaction.
+func hasReceived(ctx context.Context, tablet *cluster.Vttablet, gtidSet string) (bool, error) {
+	conn, err := utils.GetMySQLConn(ctx, tablet)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	query := fmt.Sprintf("select gtid_subset('%s', concat_ws(',', nullif(received_transaction_set, ''), nullif(@@global.gtid_executed, ''))) from performance_schema.replication_connection_status", gtidSet)
+	qr, err := conn.ExecuteFetch(query, 1, false)
+	if err != nil {
+		return false, err
+	}
+	if len(qr.Rows) != 1 {
+		return false, fmt.Errorf("expected one replication connection, got %d rows", len(qr.Rows))
+	}
+	return qr.Rows[0][0].ToString() == "1", nil
 }
 
 // recoverWithERS lets the appliers of the replicas, tablets[1:], run again, as they would, and recovers the way the
