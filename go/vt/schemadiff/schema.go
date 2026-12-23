@@ -1234,7 +1234,7 @@ func (s *Schema) ValidateViewReferences() error {
 				// we don't want to return errors for these.
 				return nil
 			}
-			return err
+			return &viewQueryError{view: view.Name(), err: err}
 		}
 		errs = errors.Join(errs, formalizeErr(err))
 	}

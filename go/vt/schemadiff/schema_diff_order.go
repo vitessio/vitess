@@ -559,6 +559,8 @@ func invalidEntityNames(schema *Schema, err error) (names []string, ok bool) {
 		return viewSourceNames(schema, err.View), true
 	case *InvalidStarExprInViewError:
 		return viewSourceNames(schema, err.View), true
+	case *viewQueryError:
+		return viewSourceNames(schema, err.view), true
 	}
 	return nil, false
 }

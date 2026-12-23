@@ -1591,6 +1591,17 @@ func TestOrderedDiffsManyRelatedViews(t *testing.T) {
 			to:                s + "create table t (id int primary key); create table u (id int primary key, x int); create view v as select x from t join u;" + views.String(),
 			expectConflicting: []string{"ALTER TABLE t", "ALTER TABLE u"},
 		},
+		{
+			name:              "column moves between joined tables of a derived table",
+			from:              s + "create table t (id int primary key, x int); create table u (uid int primary key); create view v as select x from (select * from t join u) as d;",
+			to:                s + "create table t (id int primary key); create table u (uid int primary key, x int); create view v as select x from (select * from t join u) as d;" + views.String(),
+			expectConflicting: []string{"ALTER TABLE t", "ALTER TABLE u"},
+		},
+		{
+			name: "view groups by a column that another view starts to select",
+			from: s + "create table t (id int primary key, x int); create table u (id int primary key, x int); create view v as select * from t; create view w as select count(*) from v group by id;",
+			to:   s + "create table t (id int primary key); create table u (id int primary key, x int); create view v as select x from u; create view w as select count(*) from v group by x;" + views.String(),
+		},
 	}
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
