@@ -18,16 +18,19 @@ jobs:
     name: Check if the author is vouched
     # Skip the other vitessio repositories, such as vitess-security.
     #
-    # A PR without a milestone was not accepted when it was opened. If someone
-    # other than its author reopens it, a maintainer has accepted it.
+    # A PR that is reopened and has a milestone was accepted before.
     if: >-
       (github.repository_owner != 'vitessio' || github.repository == 'vitessio/vitess') &&
-      (github.event.action == 'opened' ||
-        (github.event.sender.login != github.event.pull_request.user.login && !github.event.pull_request.milestone))
+      (github.event.action == 'opened' || !github.event.pull_request.milestone)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      accepted: ${{ github.event.action == 'reopened' || steps.check_author.outputs.vouched == 'true' }}
+      # Reopening the PR of someone else takes write access, so then a maintainer
+      # has accepted it. Authors can reopen a PR that they closed themselves, so
+      # that does not count.
+      accepted: >-
+        ${{ steps.check_author.outputs.vouched == 'true' ||
+        (github.event.action == 'reopened' && github.event.sender.login != github.event.pull_request.user.login) }}
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -45,13 +48,12 @@ jobs:
 
       - name: Check if the author is vouched
         id: check_author
-        if: github.event.action == 'opened'
         env:
           AUTHOR: ${{ github.event.pull_request.user.login }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
         run: |
-          # Fail instead of closing every PR if the list is missing or empty.
-          test -s .github/VOUCHED.td
+          # Fail instead of closing every PR if the list is missing or has no entries.
+          grep -q '^[[:alnum:]]' .github/VOUCHED.td
 
           if [[ $AUTHOR_TYPE == "Bot" ]] || grep -qixF -- "$AUTHOR" .github/VOUCHED.td; then
             vouched=true
