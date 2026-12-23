@@ -124,8 +124,8 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 	db.ClearVTOrcDatabase()
 
 	// The forgotten tablet's cell contains a dot, so its escaped alias in the
-	// gauge key ("zone_1-0000000901") differs from the raw alias stored in
-	// vitess_tablet ("zone.1-0000000901").
+	// gauge key ("zone_1-0000009001") differs from the raw alias stored in
+	// vitess_tablet ("zone.1-0000009001").
 	forgottenTablet := &topodatapb.Tablet{
 		Alias:         &topodatapb.TabletAlias{Cell: "zone.1", Uid: 9001},
 		Hostname:      hostname,
