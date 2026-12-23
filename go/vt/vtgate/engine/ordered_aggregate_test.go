@@ -1080,7 +1080,7 @@ func TestGroupConcatWithAggrOnEngine(t *testing.T) {
 		t.Run(tcase.name, func(t *testing.T) {
 			fp := &fakePrimitive{results: []*sqltypes.Result{tcase.inputResult}}
 			agp := NewAggregateParam(AggregateGroupConcat, 1, nil, "group_concat(c2)", collations.MySQL8())
-			agp.Func = &sqlparser.GroupConcatExpr{Separator: ","}
+			agp.Func = &sqlparser.GroupConcatExpr{Separator: "','"}
 			oa := &OrderedAggregate{
 				Aggregates:  []*AggregateParams{agp},
 				GroupByKeys: []*GroupByParams{{KeyCol: 0}},
@@ -1110,6 +1110,36 @@ func TestGroupConcatWithAggrOnEngine(t *testing.T) {
 }
 
 // TestGroupConcat tests group_concat with partial aggregation on engine.
+func TestGroupConcatSeparator(t *testing.T) {
+	fields := sqltypes.MakeTestFields("c1|c2", "int64|varchar")
+	parser := sqlparser.NewTestParser()
+	tcases := []struct {
+		expr string
+		want string
+	}{
+		{expr: "group_concat(c2 separator '-')", want: "a-b"},
+		{expr: "group_concat(c2 separator '')", want: "ab"},
+		{expr: "group_concat(c2 separator 'it''s')", want: "ait'sb"},
+	}
+	for _, tcase := range tcases {
+		t.Run(tcase.expr, func(t *testing.T) {
+			expr, err := parser.ParseExpr(tcase.expr)
+			require.NoError(t, err)
+			agp := NewAggregateParam(AggregateGroupConcat, 1, nil, "group_concat(c2)", collations.MySQL8())
+			agp.Func = expr.(*sqlparser.GroupConcatExpr)
+			oa := &OrderedAggregate{
+				Aggregates:  []*AggregateParams{agp},
+				GroupByKeys: []*GroupByParams{{KeyCol: 0}},
+				Input:       &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, "1|a", "1|b")}},
+			}
+			qr, err := oa.TryExecute(t.Context(), &noopVCursor{}, nil, false)
+			require.NoError(t, err)
+			require.Len(t, qr.Rows, 1)
+			require.Equal(t, tcase.want, qr.Rows[0][1].ToString())
+		})
+	}
+}
+
 func TestGroupConcat(t *testing.T) {
 	fields := sqltypes.MakeTestFields(
 		"c1|group_concat(c2)",
@@ -1161,7 +1191,7 @@ func TestGroupConcat(t *testing.T) {
 		t.Run(tcase.name, func(t *testing.T) {
 			fp := &fakePrimitive{results: []*sqltypes.Result{tcase.inputResult}}
 			agp := NewAggregateParam(AggregateGroupConcat, 1, nil, "", collations.MySQL8())
-			agp.Func = &sqlparser.GroupConcatExpr{Separator: ","}
+			agp.Func = &sqlparser.GroupConcatExpr{Separator: "','"}
 			oa := &OrderedAggregate{
 				Aggregates:  []*AggregateParams{agp},
 				GroupByKeys: []*GroupByParams{{KeyCol: 0}},

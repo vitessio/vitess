@@ -497,11 +497,15 @@ func newAggregation(fields []*querypb.Field, aggregates []*AggregateParams, env 
 
 		case opcode.AggregateGroupConcat:
 			gcFunc := aggr.Func.(*sqlparser.GroupConcatExpr)
-			separator := []byte(gcFunc.Separator)
+			// The separator is kept as an encoded SQL string literal (for example ',').
+			separator, err := sqltypes.DecodeStringSQL(gcFunc.Separator)
+			if err != nil {
+				return nil, nil, err
+			}
 			ag = &aggregatorGroupConcat{
 				from:      aggr.Col,
 				type_:     targetType,
-				separator: separator,
+				separator: []byte(separator),
 			}
 
 		case opcode.AggregateConstant:
