@@ -2229,7 +2229,7 @@ func (s *Server) dropTargets(
 		}
 		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropTargets")
+			ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "DropTargets", dryRun)
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()),
 					lockErr)
@@ -2239,8 +2239,7 @@ func (s *Server) dropTargets(
 	}
 
 	if !dryRun {
-		// Waiting for the second lock, and dropping the tables, can each take
-		// longer than the locks' lease.
+		// Dropping the tables can take longer than the locks' lease.
 		var stopKeepAlive func()
 		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
 		if err != nil {
@@ -2541,7 +2540,7 @@ func (s *Server) dropSources(
 		}
 		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropSources")
+			ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "DropSources", dryRun)
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 			}
@@ -2550,8 +2549,7 @@ func (s *Server) dropSources(
 	}
 
 	if !dryRun {
-		// Waiting for the second lock, and dropping the tables, can each take
-		// longer than the locks' lease.
+		// Dropping the tables can take longer than the locks' lease.
 		var stopKeepAlive func()
 		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
 		if err != nil {
@@ -3158,6 +3156,14 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		return nil
 	}
 
+	// With the etcd topo, the wait for the target keyspace lock can outlast the
+	// source keyspace lock's TTL. Another action, such as Complete, may then
+	// have taken that lock and dropped the tables that we would route traffic
+	// to.
+	if err := confirmKeyspaceLocksHeld(); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
+	}
+
 	// Remove mirror rules for the specified tablet types.
 	if state.ReadsMirrored {
 		if err := sw.mirrorTableTraffic(ctx, roTabletTypes, 0); err != nil {
@@ -3283,6 +3289,13 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
 		}
 		return nil
+	}
+
+	// As in switchReads, the source keyspace lock can expire during the wait for
+	// the target keyspace lock. Stop before we change anything, as there is then
+	// nothing to cancel.
+	if err := confirmKeyspaceLocksHeld(); err != nil {
+		return handleError("locks were lost", err)
 	}
 
 	// Remove mirror rules for the primary tablet type.

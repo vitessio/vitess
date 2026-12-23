@@ -153,11 +153,12 @@ func (l *leaseLock) expired() bool {
 // routing rules behind. The Migrate cancel checks no lock after its drops, so
 // it would lose its lock silently, which the test topo counts.
 //
-// It also checks that MoveTablesComplete and MoveTablesCancel change nothing
-// when the source keyspace lock expires while they wait for the target
-// keyspace lock, which another action holds, and that MoveTablesComplete,
-// MoveTablesCancel, and a Migrate's complete and cancel, finish and return a
-// warning when their locks expire because the keep-alive's checks stall.
+// It also checks that MoveTablesComplete and MoveTablesCancel keep the source
+// keyspace lock while they wait for the target keyspace lock, which another
+// action holds for longer than the lease. If the keep-alive's checks stall, so
+// that a lock expires, they change nothing when that happens during this wait.
+// When it happens later, they, and a Migrate's complete and cancel, finish and
+// return a warning.
 //
 // It also checks that a multi-tenant MoveTablesCancel keeps its locks while it
 // waits for the routing rules lock, which another action holds for longer than
@@ -327,8 +328,8 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// routingRulesLockHeld is whether another action holds the routing
 		// rules lock for lockHold when the run starts.
 		routingRulesLockHeld bool
-		// keepAliveStalled is whether the keep-alive checks the locks only
-		// once, at the start, as when the topo doesn't answer the checks that
+		// keepAliveStalled is whether each keep-alive checks its locks only
+		// once, when it starts, as when the topo doesn't answer the checks that
 		// follow.
 		keepAliveStalled bool
 		// leasesLost is how many keyspace locks lose their lease while held.
@@ -444,10 +445,56 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			},
 		},
 		{
-			name:           "MoveTablesComplete stops when the source lock expires",
+			name: "MoveTablesComplete waits for the target lock",
+			sourceQueries: []*queryResult{
+				drop(sourceKeyspaceName),
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+			},
 			frozen:         true,
 			targetLockHeld: true,
-			leasesLost:     1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				require.NoError(t, err)
+				require.Equal(t, completeResponse(), got)
+				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			name: "MoveTablesCancel waits for the target lock",
+			sourceQueries: []*queryResult{
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				drop(targetKeyspaceName),
+			},
+			targetLockHeld: true,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				got, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				require.NoError(t, err)
+				require.Equal(t, cancelResponse(), got)
+				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			name:             "MoveTablesComplete stops when the source lock expires",
+			frozen:           true,
+			targetLockHeld:   true,
+			keepAliveStalled: true,
+			leasesLost:       1,
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
 				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
 					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
@@ -466,9 +513,10 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 			},
 		},
 		{
-			name:           "MoveTablesCancel stops when the source lock expires",
-			targetLockHeld: true,
-			leasesLost:     1,
+			name:             "MoveTablesCancel stops when the source lock expires",
+			targetLockHeld:   true,
+			keepAliveStalled: true,
+			leasesLost:       1,
 			run: func(t *testing.T, ctx context.Context, env *testEnv) {
 				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
 					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)

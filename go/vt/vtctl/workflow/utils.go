@@ -1108,6 +1108,23 @@ func unlockKeyspace(
 // so that tests can shorten it.
 var keyspaceLockKeepAliveInterval = time.Second
 
+// lockTargetKeyspace locks the target keyspace for dropSources and dropTargets,
+// which already hold the source keyspace lock. The wait for another action to
+// release the target keyspace lock can outlast the source keyspace lock's
+// lease, so it keeps that lock alive while it waits. A dry run holds no locks.
+func lockTargetKeyspace(
+	ctx context.Context, sw iswitcher, ts *trafficSwitcher, action string, dryRun bool,
+) (context.Context, func(*error), error) {
+	if !dryRun {
+		stopKeepAlive, err := keepKeyspaceLocksAlive(ctx, ts.SourceKeyspaceName())
+		if err != nil {
+			return nil, nil, err
+		}
+		defer stopKeepAlive()
+	}
+	return sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), action)
+}
+
 // keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
 // dropTargets take, on the target keyspace and, unless ignoreSourceKeyspace is
 // set, the source keyspace, until the returned stop function is called. See
@@ -1131,9 +1148,10 @@ func keepWorkflowLocksAlive(
 //
 // It first checks each lock once, and returns the first failure without
 // starting the checks that follow, so that the caller can stop before it
-// changes anything. A lock can be lost before then: taking a lock renews none
-// of the locks already held, and the wait for it can outlast their lease. With
-// the etcd topo, this first check also renews the leases that are still alive.
+// changes anything. A lock can be lost before then, such as the source keyspace
+// lock when the checks fail for about a lease TTL while lockTargetKeyspace
+// waits. With the etcd topo, this first check also renews the leases that are
+// still alive.
 //
 // A failed check after that is logged but, on purpose, not acted on. With the
 // etcd topo, the checks continue, so a check that fails only because etcd is
@@ -1151,8 +1169,9 @@ func keepWorkflowLocksAlive(
 // at the end.
 //
 // The checks go on while the action waits for another topo lock, such as the
-// routing rules lock, which can also outlast the lease. That needs
-// topo.KeyspaceLockChecker: topo.CheckKeyspaceLocked would wait for that lock.
+// target keyspace lock or the routing rules lock, which can also outlast the
+// lease. That needs topo.KeyspaceLockChecker: topo.CheckKeyspaceLocked would
+// wait for that lock.
 //
 // The caller must call stop before it releases the locks. stop cancels an
 // in-flight check rather than wait for it, so that a topo that doesn't answer

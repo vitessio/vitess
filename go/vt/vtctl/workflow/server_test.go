@@ -1705,6 +1705,39 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
 	}
 
+	// loseKeyspaceLock makes the lock on keyspace, which the switch takes first,
+	// fail its checks, as when it expired during the wait for the other lock.
+	loseKeyspaceLock := func(keyspace string) func(t *testing.T, env *testEnv) {
+		return func(t *testing.T, env *testEnv) {
+			env.topoFactory.AddOperationError(memorytopo.CheckLock,
+				"^keyspaces/"+keyspace+"$", topo.NewError(topo.NoNode, "lease"))
+		}
+	}
+	// checkLostLockChangedNothing checks that a ReverseTraffic stopped because
+	// the lock on keyspace was lost, and that it changed no routing rules and
+	// no denied tables.
+	checkLostLockChangedNothing := func(
+		keyspace string,
+	) func(t *testing.T, env *testEnv, err error) {
+		return func(t *testing.T, env *testEnv, err error) {
+			require.ErrorContains(t, err, keyspace+" keyspace lock was lost")
+			rr, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, rr.Rules)
+			for _, rule := range rr.Rules {
+				require.Equal(t, []string{targetKeyspaceName + "." + tableName}, rule.ToTables)
+			}
+			for _, ks := range []*testKeyspace{env.sourceKeyspace, env.targetKeyspace} {
+				for _, shardName := range ks.ShardNames {
+					si, err := env.ts.GetShard(ctx, ks.KeyspaceName, shardName)
+					require.NoError(t, err)
+					require.False(t, hasDeniedTableEntry(si),
+						"denied tables in %s/%s", ks.KeyspaceName, shardName)
+				}
+			}
+		}
+	}
+
 	testcases := []struct {
 		name                           string
 		sourceKeyspace, targetKeyspace *testKeyspace
@@ -2026,6 +2059,70 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				StartState:   "All Reads Switched. Writes Not Switched",
 				CurrentState: "Reads Not Switched. Writes Not Switched",
 			},
+		},
+		{
+			// Writes are not switched, so the source keyspace is locked first.
+			name: "backward for read-only tablets with a lost keyspace lock",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: roTabletTypes,
+			},
+			setUp:   loseKeyspaceLock(sourceKeyspaceName),
+			check:   checkLostLockChangedNothing(sourceKeyspaceName),
+			wantErr: true,
+		},
+		{
+			// Writes are switched, so the reverse workflow is switched, and its
+			// source, the target keyspace, is locked first.
+			name: "backward with a lost keyspace lock",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: allTabletTypes,
+			},
+			setUp:   loseKeyspaceLock(targetKeyspaceName),
+			check:   checkLostLockChangedNothing(targetKeyspaceName),
+			wantErr: true,
+		},
+		{
+			// As above, but only the write switch runs.
+			name: "backward for primary tablets with a lost keyspace lock",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+			},
+			setUp:   loseKeyspaceLock(targetKeyspaceName),
+			check:   checkLostLockChangedNothing(targetKeyspaceName),
+			wantErr: true,
 		},
 		{
 			name: "backward for multi-tenant workflow and read-only tablets",
