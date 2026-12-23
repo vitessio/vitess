@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 #
 # Validate that the current version of ast_format_fast matches what gets generated.
