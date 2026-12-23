@@ -2464,6 +2464,12 @@ func generateInnoDBRowHistory(t *testing.T, defaultSourceKs string, neededTrxHis
 	execQuery(t, dbConn2, "rollback")
 	execQuery(t, dbConn2, "start transaction")
 	execQuery(t, dbConn2, "select count(*) from product")
+	// Each committed update adds a history entry that InnoDB cannot purge while
+	// dbConn2's transaction is open. Older entries, such as those from the cluster
+	// setup, can still be purged at any time, so they cannot be relied on here.
+	for i := range neededTrxHistory * 2 {
+		execQuery(t, dbConn1, fmt.Sprintf("update product set description = 'history' where pid = %d", offset+i))
+	}
 	execQuery(t, dbConn1, fmt.Sprintf("delete from product where pid >= %d and pid <= %d", offset, offset+limit))
 	return dbConn2
 }
