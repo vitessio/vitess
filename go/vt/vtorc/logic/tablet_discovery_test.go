@@ -204,6 +204,32 @@ func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
 		"the sibling tablet's errant-GTID series must survive the reconcile step")
 }
 
+func TestReconcileGaugeSeriesKeepsSeriesOnReadError(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+	defer func() {
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+
+	alias := "zone1-0000009101"
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), alias, keyspace, shard}, 1)
+	inst.SetErrantGTIDCountForTest(alias, 1)
+
+	// A failed read of vitess_tablet must not be mistaken for "no tablet
+	// exists": reconcileGaugeSeries returns before deleting anything.
+	_, err := db.ExecVTOrc("DROP TABLE vitess_tablet")
+	require.NoError(t, err)
+
+	reconcileGaugeSeries()
+
+	key := detectedProblems.GetLabelName(string(inst.ReplicationStopped), alias, keyspace, shard)
+	_, ok := detectedProblems.Counts()[key]
+	assert.True(t, ok, "a failed backend read must keep the detected-problems series")
+	_, ok = inst.ErrantGTIDGaugeCounts()[alias]
+	assert.True(t, ok, "a failed backend read must keep the errant-GTID series")
+}
+
 func TestShouldWatchTablet(t *testing.T) {
 	oldClustersToWatch := clustersToWatch
 	defer func() {

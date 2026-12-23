@@ -346,9 +346,8 @@ func (g *GaugesWithSingleLabel) Set(name string, value int64) {
 // backends (statsd, opentsdb) only stop sending updates, so a statsd server
 // can keep reporting the gauge's last value.
 func (g *GaugesWithSingleLabel) Delete(name string) {
-	if g.labelCombined {
-		name = StatsAllStr
-	}
+	// NewGaugesWithSingleLabel never sets labelCombined and Set does not map a
+	// name to "all", so deleting the name as given is the only case that exists.
 	g.delete(name)
 }
 
