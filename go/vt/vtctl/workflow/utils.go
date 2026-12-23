@@ -1162,11 +1162,17 @@ func keepWorkflowLocksAlive(
 // first topo update that checks the lock, such as the denied tables update,
 // which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
 // such update, and their unlock fails instead, which unlockKeyspace reports as
-// a warning. Cancelling the action once the lease is gone would stop its
-// remaining steps sooner, but not the DROPs in flight. Those steps touch only
-// the workflow's own tables, shards and streams, and the vschema update is
-// version checked, so they are left to finish, and the lost lock is reported
-// at the end.
+// a warning.
+//
+// Carrying on isn't always safe. Complete and ReverseTraffic for the same
+// workflow lock different workflow names (<target>/<workflow> and
+// <source>/<workflow>_reverse), so only the keyspace locks keep them apart.
+// Once those are lost, ReverseTraffic can route traffic back to the source
+// while Complete is still dropping the tables there. Cancelling the action
+// once the lease is gone would make that less likely, but wouldn't stop the
+// DROPs in flight, and a Reshard's or a Migrate's cleanup can't be rerun once
+// it has deleted the source shards or the streams, so the action is left to
+// finish.
 //
 // The checks go on while the action waits for another topo lock, such as the
 // target keyspace lock or the routing rules lock, which can also outlast the
