@@ -54,6 +54,10 @@ type leaseFactory struct {
 	release    chan struct{}
 	checksHung atomic.Int64
 
+	// failNextCheck makes the next lock check fail without renewing the lease,
+	// as when etcd doesn't answer it in time. That check resets it.
+	failNextCheck atomic.Bool
+
 	// leasesLost counts the locks whose lease expired while they were held,
 	// as a failed check or unlock shows.
 	leasesLost atomic.Int64
@@ -97,6 +101,9 @@ func (l *leaseLock) Check(ctx context.Context) error {
 		<-ctx.Done()
 		<-l.factory.release
 		return ctx.Err()
+	}
+	if l.factory.failNextCheck.CompareAndSwap(true, false) {
+		return topo.NewError(topo.Timeout, "lease")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -154,7 +161,9 @@ func (l *leaseLock) expired() bool {
 //
 // It also checks that a multi-tenant MoveTablesCancel keeps its locks while it
 // waits for the routing rules lock, which another action holds for longer than
-// the lease.
+// the lease, that MoveTablesComplete keeps its locks when one of the
+// keep-alive's checks fails, and that the dry run of a complete, which takes no
+// keyspace locks, does not try to keep any.
 func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	const (
 		workflowName       = "wf1"
@@ -174,6 +183,9 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	keyspaceLockKeepAliveInterval = keepAliveInterval
 	t.Cleanup(func() { keyspaceLockKeepAliveInterval = defaultInterval })
 
+	// factory is the running test case's topo factory.
+	var factory *leaseFactory
+
 	// slowDrop is a DROP TABLE of the table in keyspace that outlasts the
 	// locks' lease.
 	slowDrop := func(keyspace string) *queryResult {
@@ -187,6 +199,19 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				}
 			},
 		}
+	}
+	// slowDropFailedCheck is a slowDrop that makes the first lock check after
+	// it starts fail.
+	slowDropFailedCheck := func(keyspace string) *queryResult {
+		query := slowDrop(keyspace)
+		wait := query.beforeReturnHook
+		query.beforeReturnHook = func(
+			ctx context.Context, tablet *topodatapb.Tablet, sql string,
+		) {
+			factory.failNextCheck.Store(true)
+			wait(ctx, tablet, sql)
+		}
+		return query
 	}
 	// deleteStreams deletes the workflow's streams in keyspace.
 	deleteStreams := func(keyspace, workflow string) *queryResult {
@@ -332,6 +357,68 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, completeResponse(), got)
 				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			name: "MoveTablesComplete keeps the locks when one check fails",
+			sourceQueries: []*queryResult{
+				slowDropFailedCheck(sourceKeyspaceName),
+				deleteStreams(sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+			},
+			targetQueries: []*queryResult{
+				deleteStreams(targetKeyspaceName, workflowName),
+			},
+			frozen: true,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				require.NoError(t, err)
+				require.Equal(t, completeResponse(), got)
+				require.False(t, factory.failNextCheck.Load(), "no lock check failed")
+				requireNoRoutingRules(t, ctx, env)
+			},
+		},
+		{
+			// No query is expected, as a dry run drops nothing.
+			name:   "MoveTablesComplete dry run keeps no locks",
+			frozen: true,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+						DryRun:         true,
+					})
+				require.NoError(t, err)
+				require.Contains(t, got.DryRunResults, "Lock keyspace "+sourceKeyspaceName)
+				require.Contains(t, got.DryRunResults, "Lock keyspace "+targetKeyspaceName)
+				require.Empty(t, got.Warnings)
+				rr, err := env.ts.GetRoutingRules(ctx)
+				require.NoError(t, err)
+				require.NotEmpty(t, rr.Rules)
+			},
+		},
+		{
+			// No query is expected, as a dry run drops nothing.
+			name: "Migrate complete dry run keeps no locks",
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				expectWorkflow(env, binlogdatapb.VReplicationWorkflowType_Migrate, "")
+				got, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+						DryRun:         true,
+					})
+				require.NoError(t, err)
+				require.Contains(t, got.DryRunResults, "Lock keyspace "+targetKeyspaceName)
+				require.Empty(t, got.Warnings)
 			},
 		},
 		{
@@ -603,7 +690,7 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 
 			// Run the workflow server on a topo server whose locks expire,
 			// over the same data as the test environment's.
-			factory := &leaseFactory{Factory: env.topoFactory, ttl: leaseTTL}
+			factory = &leaseFactory{Factory: env.topoFactory, ttl: leaseTTL}
 			leaseTS, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
 			require.NoError(t, err)
 			t.Cleanup(leaseTS.Close)
