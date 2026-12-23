@@ -391,7 +391,7 @@ func (pr *PlannedReparenter) performInitialPromotion(
 // transactions that it has not applied, whether or not another tablet holds them.
 //
 // performInitialPromotion calls it because no primary has ever existed, and performPotentialPromotion calls it
-// after it has demoted every tablet, because DemotePrimary reports only executed positions.
+// after it has demoted every tablet of a MySQL GTID shard, because DemotePrimary reports only executed positions.
 func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
@@ -520,6 +520,18 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	}
 
 	return nil
+}
+
+// allMySQLGTIDPositions reports whether every position in positions is a MySQL GTID position. The empty set of a
+// MySQL tablet that has executed nothing is one, because the tablet encodes it with its flavor.
+func allMySQLGTIDPositions(positions map[string]replication.Position) bool {
+	for _, pos := range positions {
+		if !pos.MatchesFlavor(replication.Mysql56FlavorID) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // verifyPrimaryElectDominates returns an error unless the primary-elect's
@@ -792,8 +804,16 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// received but not applied. Promoting the primary-elect discards the ones that it has not received
 	// itself, so compare the received positions of the other tablets as well. If the primary-elect has received
 	// transactions that it has not applied, the check refuses too, and the error says how to proceed.
-	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
-		return err
+	//
+	// The check compares the executed position of the primary-elect with the received positions of the other tablets,
+	// which only holds for MySQL GTIDs. MariaDB reports gtid_slave_pos as the executed position, which leaves out the
+	// transactions that the tablet wrote to its own binlog, such as those of a former primary, while the tablets that
+	// replicated from it include them. The check would refuse a primary-elect that holds everything. The tablets of
+	// any other flavor keep the comparison of the demoted positions above.
+	if allMySQLGTIDPositions(positionMap) {
+		if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
+			return err
+		}
 	}
 
 	// Check that we still have the topology lock.

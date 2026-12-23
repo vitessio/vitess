@@ -3128,6 +3128,67 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			errShouldNotContain: "retry PlannedReparentShard",
 		},
 		{
+			// MariaDB reports gtid_binlog_pos from DemotePrimary, which includes the transactions that the primary-elect
+			// wrote to its own binlog (it was a primary before). Its replication status reports gtid_slave_pos, which
+			// leaves those out, while the replicas that replicated from it include them. The primary-elect holds
+			// everything that every other tablet holds, so PRS must not refuse it because its slave position is behind.
+			name: "MariaDB primary-elect with transactions in its own binlog is promoted",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: "MariaDB/0-1-100"}},
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MariaDB/0-1-100"}},
+					"zone1-0000000102": {Status: &replicationdatapb.PrimaryStatus{Position: "MariaDB/0-1-100"}},
+				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MariaDB/0-1-90"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MariaDB/0-1-100"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: "MariaDB/0-1-100"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr: false,
+		},
+		{
+			// The comparison of the demoted positions still applies on a MariaDB shard: a replica that is ahead of the
+			// primary-elect refuses the promotion.
+			name: "MariaDB replica ahead of the primary-elect on the demoted position is refused",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: "MariaDB/0-1-90"}},
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MariaDB/0-1-100"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
+		},
+		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
 			// coordinates, which are not comparable across tablets. The elect's
 			// coordinates (higher file/offset) would make AtLeast falsely report it as
