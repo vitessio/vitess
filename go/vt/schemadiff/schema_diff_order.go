@@ -185,7 +185,7 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 		changes:          make(map[string][]int),
 		selectAllSources: make([][]int, len(diffs)),
 		loops:            foreignKeyLoops(diffs),
-		invalidSource:    !schema.hasValidForeignKeys(hints),
+		invalidSource:    !schema.isStrictlyValidAfter(nil, hints),
 		foreignKeys:      make([]foreignKeyRelaxation, len(diffs)),
 		ignoreSelectAll:  make([]bool, len(diffs)),
 		failures:         make([]diffStatuses, len(diffs)),

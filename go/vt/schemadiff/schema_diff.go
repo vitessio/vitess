@@ -268,7 +268,7 @@ func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 	}
 	if len(conflicting) == 0 && d.hints.ForeignKeyCheckStrategy != ForeignKeyCheckStrategyStrict {
 		// We may have allowed invalid foreign keys along the way, but not in the resulting schema.
-		if result, err := d.schema.applyWithStrategy(ordered, d.hints, ForeignKeyCheckStrategyIgnore); err != nil || !result.hasValidForeignKeys(d.hints) {
+		if !d.schema.isStrictlyValidAfter(ordered, d.hints) {
 			conflicting = d.UnorderedDiffs()
 		}
 	}

@@ -910,22 +910,11 @@ func (s *Schema) Apply(diffs []EntityDiff) (*Schema, error) {
 	return dup, nil
 }
 
-// applyWithStrategy returns the schema that results from applying the given diffs, with foreign keys checked by the given
-// strategy rather than by the one in the hints. The operation does not modify this object.
-func (s *Schema) applyWithStrategy(diffs []EntityDiff, hints *DiffHints, fkStrategy int) (*Schema, error) {
-	strategyHints := *hints
-	strategyHints.ForeignKeyCheckStrategy = fkStrategy
-	dup := s.copy()
-	if err := dup.apply(diffs, &strategyHints); err != nil {
-		return nil, err
-	}
-	return dup, nil
-}
-
-// hasValidForeignKeys reports whether the schema is valid when foreign keys are strictly checked.
-func (s *Schema) hasValidForeignKeys(hints *DiffHints) bool {
-	_, err := s.applyWithStrategy(nil, hints, ForeignKeyCheckStrategyStrict)
-	return err == nil
+// isStrictlyValidAfter reports whether applying the given diffs results in a valid schema, including its foreign keys.
+func (s *Schema) isStrictlyValidAfter(diffs []EntityDiff, hints *DiffHints) bool {
+	strictHints := *hints
+	strictHints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict
+	return s.copy().apply(diffs, &strictHints) == nil
 }
 
 // SchemaDiff calculates a rich diff between this schema and the given schema. It builds on top of diff():
