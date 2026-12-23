@@ -3427,7 +3427,10 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 					if tabletType != topodatapb.TabletType_PRIMARY {
 						suffix = "@" + strings.ToLower(tabletType.String())
 					}
-					// The mocked stream reads from the source keyspace in both directions.
+					// The source keyspace's rules always point at the target keyspace,
+					// so ReverseTraffic does not restore the read rules. The backward
+					// expectation should change when that is fixed, see
+					// https://github.com/vitessio/vitess/issues/22509.
 					expectedKrrs.Rules = append(expectedKrrs.Rules, &vschemapb.KeyspaceRoutingRule{
 						FromKeyspace: tc.sourceKeyspace.KeyspaceName + suffix,
 						ToKeyspace:   tc.targetKeyspace.KeyspaceName,
