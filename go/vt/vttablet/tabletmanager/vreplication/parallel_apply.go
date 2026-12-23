@@ -1203,8 +1203,13 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Don't schedule a save while a transaction is applied as it arrives:
+		// the commitLoop would write it on the main connection, which this
+		// goroutine is using without serialMu. The transaction's own COMMIT
+		// saves a later position.
 		vp.serialMu.Lock()
-		if time.Since(vp.timeLastSaved) >= idleTimeout && vp.unsavedEvent != nil {
+		if !state.streaming && vp.unsavedEvent != nil &&
+			time.Since(vp.timeLastSaved) >= idleTimeout {
 			event := vp.unsavedEvent
 			vp.unsavedEvent = nil
 			vp.timeLastSaved = time.Now()
@@ -2261,7 +2266,8 @@ func (vp *vplayer) applyOverBudgetEvents(
 	if !state.streaming {
 		// Nothing else uses the main connection while the scheduler is idle:
 		// the commitLoop only uses it for scheduled transactions, and only
-		// this goroutine schedules them.
+		// this goroutine schedules them, which it doesn't do while streaming
+		// is set.
 		if err := scheduler.waitForIdle(ctx); err != nil {
 			return err
 		}

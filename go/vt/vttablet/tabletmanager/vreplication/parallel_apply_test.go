@@ -2250,6 +2250,114 @@ func TestScheduleLoopStartsFromStreamPosition(t *testing.T) {
 	require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.EOF), "got %v", err)
 }
 
+// TestScheduleLoopHoldsIdleSaveWhileStreaming tests that the scheduleLoop does
+// not schedule the idle save of an earlier empty transaction's position while
+// it applies a transaction as it arrives. The commitLoop would write that
+// position on the main connection, which the scheduleLoop is using for the
+// transaction's rows. The empty transaction stays unsaved that long because
+// the GTID that supersedes it only arrives at the end of the large one. Once
+// that one has committed, the loop saves an idle stream's position again.
+func TestScheduleLoopHoldsIdleSaveWhileStreaming(t *testing.T) {
+	const gtidPrefix = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:"
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+
+	vp, _ := testVPlayer(t)
+	vp.vr.vre.throttlerClient = throttle.NewBackgroundClient(
+		nil, throttlerapp.VReplicationName, base.UndefinedScope)
+	recording := &recordingDBClient{}
+	vp.vr.dbClient = newVDBClient(recording, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
+	vp.dbClient = vp.vr.dbClient
+	applied := make(chan string, 10)
+	vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+		applied <- sql
+		return &sqltypes.Result{}, nil
+	}
+	vp.commit = func() error {
+		applied <- "commit"
+		return vp.vr.dbClient.Commit()
+	}
+	setIDValPlan(t, vp)
+	// setIdleSaveDue makes the save of an empty transaction's position due, or
+	// keeps it from becoming due however slowly the test runs. It returns the
+	// unsaved empty transaction, if any.
+	setIdleSaveDue := func(due bool) *binlogdatapb.VEvent {
+		vp.serialMu.Lock()
+		defer vp.serialMu.Unlock()
+		vp.timeLastSaved = time.Now().Add(time.Hour)
+		if due {
+			vp.timeLastSaved = time.Time{}
+		}
+		return vp.unsavedEvent
+	}
+	setIdleSaveDue(false)
+	scheduler := newApplyScheduler(ctx)
+	scheduler.maxOutstandingBytes = 1
+	relay := newRelayLog(ctx, 10, 1000, nil)
+	send := func(events ...*binlogdatapb.VEvent) {
+		t.Helper()
+		require.NoError(t, relay.Send(events))
+	}
+	sendGTID := func(gtidSet string) {
+		t.Helper()
+		send(
+			&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + gtidSet},
+			&binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT, Timestamp: 100},
+		)
+	}
+	waitApplied := func(prefix string) {
+		t.Helper()
+		select {
+		case sql := <-applied:
+			require.True(t, strings.HasPrefix(sql, prefix), "got %s", sql)
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "timed out waiting for a statement", prefix)
+		}
+	}
+
+	sendGTID("1-5")
+	send(deleteRow(1))
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- vp.scheduleLoop(ctx, relay, scheduler)
+	}()
+	waitApplied("delete from t1")
+
+	// The empty transaction's position is now due to be saved. Applying the
+	// second of two more fetches shows that the loop has been through its idle
+	// check since.
+	require.NotNil(t, setIdleSaveDue(true))
+	send(deleteRow(2))
+	waitApplied("delete from t1")
+	send(deleteRow(3))
+	waitApplied("delete from t1")
+	assert.Zero(t, vp.parallelOrder.Load(), "no save is scheduled while the transaction is open")
+
+	sendGTID("1-6")
+	waitApplied("update _vt.vreplication set pos='" + gtidPrefix + "1-6'")
+	waitApplied("commit")
+	assert.Zero(t, vp.parallelOrder.Load(), "the transaction's own commit saves the position")
+
+	// The next empty transaction's position is saved as usual when it is due.
+	setIdleSaveDue(false)
+	sendGTID("1-7")
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NotNil(c, setIdleSaveDue(false))
+	}, 30*time.Second, 5*time.Millisecond)
+	setIdleSaveDue(true)
+	saveCtx, cancelSave := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelSave()
+	defer context.AfterFunc(saveCtx, func() { _ = scheduler.close() })()
+	save, err := scheduler.nextReady(saveCtx)
+	require.NoError(t, err)
+	assert.True(t, save.payload.updatePosOnly)
+	assert.Contains(t, save.payload.pos.String(), "1-7")
+
+	cancel()
+	err = <-errCh
+	require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, io.EOF), "got %v", err)
+}
+
 func TestScheduleLoopThrottledUpdates(t *testing.T) {
 	vp, mockDB := testVPlayer(t)
 
