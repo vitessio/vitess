@@ -119,10 +119,10 @@ func testPlayerApplyErrorLogs(t *testing.T, batching bool) {
 	}
 }
 
-// TestNewVPlayerLogsFilterOnlyAtV2 checks that the player's filter is only
-// logged at verbosity 2. The filter has a rule per table, and a player starts
+// TestNewVPlayerLogsFilterOnlyAtDebug checks that the player's filter is only
+// logged at debug level. The filter has a rule per table, and a player starts
 // on every retry and twice per table during the copy phase.
-func TestNewVPlayerLogsFilterOnlyAtV2(t *testing.T) {
+func TestNewVPlayerLogsFilterOnlyAtDebug(t *testing.T) {
 	const value = "zq7filtervalue"
 	vr := &vreplicator{
 		id:           7,
@@ -159,22 +159,15 @@ func TestNewVPlayerLogsFilterOnlyAtV2(t *testing.T) {
 		return records
 	}
 
-	t.Run("v1", func(t *testing.T) {
-		// log.V(1) is enabled at slog level -1.
-		logs := logtest.Capture(t, slog.Level(-1))
-		newVPlayer(vr, binlogplayer.VRSettings{}, copyState, replication.Position{}, "")
-
-		require.Len(t, startRecords(logs), 1)
-		assert.NotContains(t, logs.String(), value)
-	})
-
-	t.Run("v2", func(t *testing.T) {
-		logs := logtest.Capture(t, slog.Level(-2))
+	t.Run("debug", func(t *testing.T) {
+		logs := logtest.Capture(t, slog.LevelDebug)
 		newVPlayer(vr, binlogplayer.VRSettings{}, copyState, replication.Position{}, "")
 
 		records := startRecords(logs)
 		require.Len(t, records, 2)
+		assert.Equal(t, "INFO", records[0]["level"])
 		assert.NotContains(t, records[0], "filter")
+		assert.Equal(t, "DEBUG", records[1]["level"])
 		assert.Equal(t, "wf", records[1]["workflow"])
 		assert.EqualValues(t, 7, records[1]["stream_id"])
 		assert.Contains(t, records[1]["filter"], value)

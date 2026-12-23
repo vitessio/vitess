@@ -132,6 +132,16 @@ const (
 	ColKey
 )
 
+// withInlineKey returns the key option after next follows k. A UNIQUE after
+// PRIMARY KEY or KEY keeps k. A column holds one key option, so the separate
+// unique key MySQL also creates is still dropped.
+func (k ColumnKeyOption) withInlineKey(next ColumnKeyOption) ColumnKeyOption {
+	if (k == ColKeyPrimary || k == ColKey) && (next == ColKeyUnique || next == ColKeyUniqueKey) {
+		return k
+	}
+	return next
+}
+
 // ReferenceAction indicates the action takes by a referential constraint e.g.
 // the `CASCADE` in a `FOREIGN KEY .. ON DELETE CASCADE` table definition.
 type ReferenceAction int
@@ -193,7 +203,38 @@ const queryOptimizerPrefix = "/*+"
 
 // AddColumn appends the given column to the list in the spec
 func (ts *TableSpec) AddColumn(cd *ColumnDefinition) {
+	// keys are appended in order, so only the ones since the last column have none
+	for _, idx := range slices.Backward(ts.Indexes) {
+		if idx._beforeColumn != "" {
+			break
+		}
+		idx._beforeColumn = cd.Name.Lowered()
+	}
+	for _, c := range slices.Backward(ts.Constraints) {
+		if c._beforeColumn != "" {
+			break
+		}
+		c._beforeColumn = cd.Name.Lowered()
+	}
 	ts.Columns = append(ts.Columns, cd)
+}
+
+// keysBefore maps each column's lowered name to how many indexes and constraints
+// Format writes before it: every one up to the last one written before it, so that
+// they keep their order. Only a foreign key moves among the constraints, since it adds a key.
+func (ts *TableSpec) keysBefore() (indexes, constraints map[string]int) {
+	indexes, constraints = map[string]int{}, map[string]int{}
+	for i, idx := range ts.Indexes {
+		if idx._beforeColumn != "" {
+			indexes[idx._beforeColumn] = i + 1
+		}
+	}
+	for i, c := range ts.Constraints {
+		if _, isForeignKey := c.Details.(*ForeignKeyDefinition); isForeignKey && c._beforeColumn != "" {
+			constraints[c._beforeColumn] = i + 1
+		}
+	}
+	return indexes, constraints
 }
 
 // AddIndex appends the given index to the list in the spec
@@ -974,9 +1015,9 @@ func UpdateSetExprsScope(setExprs SetExprs, scope Scope) SetExprs {
 	return setExprs
 }
 
-// NewSetVariable returns a variable that can be used with SET.
+// NewSetVariable returns a variable that can be used with SET. The name has no quotes.
 func NewSetVariable(str string, scope Scope) *Variable {
-	return &Variable{Name: createIdentifierCI(str), Scope: scope}
+	return &Variable{Name: NewIdentifierCI(str), Scope: scope}
 }
 
 // NewSetStatement returns a Set struct
@@ -984,32 +1025,16 @@ func NewSetStatement(comments *ParsedComments, exprs SetExprs) *Set {
 	return &Set{Exprs: exprs, Comments: comments}
 }
 
-// NewVariableExpression returns an expression the evaluates to a variable at runtime.
-// The AtCount and the prefix of the name of the variable will decide how it's evaluated
-func NewVariableExpression(str string, at AtCount) *Variable {
-	l := strings.ToLower(str)
-	v := &Variable{
-		Name: createIdentifierCI(str),
-	}
+// NewVariableExpression returns the variable @name (SingleAt) or @@name (DoubleAt). The name
+// has no quotes and no scope.
+func NewVariableExpression(name string, at AtCount) *Variable {
+	v := &Variable{Name: NewIdentifierCI(name)}
 
 	switch at {
 	case DoubleAt:
-		switch {
-		case strings.HasPrefix(l, "local."):
-			v.Name = createIdentifierCI(str[6:])
-			v.Scope = SessionScope
-		case strings.HasPrefix(l, "session."):
-			v.Name = createIdentifierCI(str[8:])
-			v.Scope = SessionScope
-		case strings.HasPrefix(l, "global."):
-			v.Name = createIdentifierCI(str[7:])
-			v.Scope = GlobalScope
-		case strings.HasPrefix(l, "vitess_metadata."):
-			v.Name = createIdentifierCI(str[16:])
-			v.Scope = VitessMetadataScope
-		case strings.HasSuffix(l, TransactionIsolationStr) || strings.HasSuffix(l, TransactionReadOnlyStr):
+		if v.Name.EqualString(TransactionIsolationStr) || v.Name.EqualString(TransactionReadOnlyStr) {
 			v.Scope = NextTxScope
-		default:
+		} else {
 			v.Scope = SessionScope
 		}
 	case SingleAt:
@@ -1019,14 +1044,6 @@ func NewVariableExpression(str string, at AtCount) *Variable {
 	}
 
 	return v
-}
-
-func createIdentifierCI(str string) IdentifierCI {
-	size := len(str)
-	if str[0] == '`' && str[size-1] == '`' {
-		str = str[1 : size-1]
-	}
-	return NewIdentifierCI(str)
 }
 
 // NewOffset creates an offset and returns it

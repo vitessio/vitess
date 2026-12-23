@@ -820,8 +820,10 @@ func (asm *assembler) Convert_TB(offset int) {
 
 func (asm *assembler) Convert_jB(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-offset].(*evalJSON)
-		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.ToBoolean())
+		arg := env.vm.stack[env.vm.sp-offset]
+		if arg != nil {
+			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.(*evalJSON).ToBoolean())
+		}
 		return 1
 	}, "CONV JSON(SP-%d), BOOL", offset)
 }
@@ -2701,6 +2703,14 @@ func (asm *assembler) Fn_LUCASE(upcase bool) {
 			return 1
 		}, "FN LOWER VARCHAR(SP-1)")
 	}
+}
+
+func (asm *assembler) Fn_LUCASE_j(upcase bool) {
+	asm.emit(func(env *ExpressionEnv) int {
+		arg := env.vm.stack[env.vm.sp-1].(*evalJSON)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalText(changeCaseJSON(arg, upcase), collationJSON)
+		return 1
+	}, "FN LUCASE JSON(SP-1)")
 }
 
 func (asm *assembler) Fn_MULTICMP_b(args int, lessThan bool) {

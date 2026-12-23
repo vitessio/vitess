@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -29,11 +31,11 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
-	"vitess.io/vitess/go/vt/vtctl/workflow/common"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -114,6 +116,17 @@ func NewVExec(keyspace string, workflow string, ts *topo.Server, tmc tmclient.Ta
 		keyspace: keyspace,
 		workflow: workflow,
 		parser:   parser,
+	}
+}
+
+// NewVExecForPrimaries returns a new instance that makes vexec queries to the
+// given primary tablets (at least one is required) without reading the topo.
+func NewVExecForPrimaries(workflow string, primaries []*topo.TabletInfo, tmc tmclient.TabletManagerClient, parser *sqlparser.Parser) *VExec {
+	return &VExec{
+		tmc:       tmc,
+		workflow:  workflow,
+		primaries: primaries,
+		parser:    parser,
 	}
 }
 
@@ -215,47 +228,62 @@ func (vx *VExec) execCallback(ctx context.Context, callback func(context.Context
 	return results, allErrors.AggrError(vterrors.Aggregate)
 }
 
+// initialize resolves the primary tablet of every targeted shard. It returns an
+// error, and leaves the instance without targets, if any of them cannot be
+// resolved.
 func (vx *VExec) initialize(ctx context.Context) error {
 	vx.primaries = nil
 
-	getShardsCtx, getShardsCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-	defer getShardsCancel()
+	ctx, cancel := context.WithTimeout(ctx, 2*topo.RemoteOperationTimeout)
+	defer cancel()
 
-	shards, err := common.GetShards(getShardsCtx, vx.ts, vx.keyspace, vx.shardSubset)
+	shards, err := vx.getTargetShards(ctx)
 	if err != nil {
 		return err
 	}
 
-	primaries := make([]*topo.TabletInfo, 0, len(shards))
-
 	for _, shard := range shards {
-		ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-		defer cancel()
-
-		si, err := vx.ts.GetShard(ctx, vx.keyspace, shard)
-		if err != nil {
-			return err
+		if !shard.HasPrimary() {
+			return fmt.Errorf("%w %s/%s", ErrNoShardPrimary, vx.keyspace, shard.ShardName())
 		}
+	}
 
-		if si.PrimaryAlias == nil {
-			return fmt.Errorf("%w %s/%s", ErrNoShardPrimary, vx.keyspace, shard)
-		}
-
-		primary, err := vx.ts.GetTablet(ctx, si.PrimaryAlias)
-		if err != nil {
-			return err
-		}
-
-		if primary == nil {
-			return fmt.Errorf("%w %s/%s: tablet %v not found", ErrNoShardPrimary, vx.keyspace, shard, topoproto.TabletAliasString(si.PrimaryAlias))
-		}
-
-		primaries = append(primaries, primary)
+	primaries, err := vx.ts.GetPrimaryTablets(ctx, shards)
+	if err != nil {
+		return err
 	}
 
 	vx.primaries = primaries
 
 	return nil
+}
+
+// getTargetShards returns the records of the shards in the shard subset, or of
+// every shard in the keyspace if there is no subset, in order of their names. If
+// the keyspace does not exist, it returns a NoNode topo error.
+func (vx *VExec) getTargetShards(ctx context.Context) ([]*topo.ShardInfo, error) {
+	records, err := vx.ts.FindAllShardsInKeyspace(ctx, vx.keyspace, &topo.FindAllShardsInKeyspaceOptions{Shards: vx.shardSubset})
+	if err != nil {
+		if cause := vterrors.RootCause(err); topo.IsErrType(cause, topo.NoNode) {
+			return nil, cause
+		}
+		return nil, err
+	}
+
+	for _, name := range vx.shardSubset {
+		if _, ok := records[name]; !ok {
+			return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "shard %s not found in keyspace %s", name, vx.keyspace)
+		}
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("%w %s", ErrNoShardsForKeyspace, vx.keyspace)
+	}
+
+	shards := make([]*topo.ShardInfo, 0, len(records))
+	for _, name := range slices.Sorted(maps.Keys(records)) {
+		shards = append(shards, records[name])
+	}
+	return shards, nil
 }
 
 // getPlanner returns an appropriate implementation of a QueryPlanner, depending

@@ -34,7 +34,7 @@ var Teardown = &cobra.Command{
 		"This is a destructive operation.\n" +
 		"{{</ warning >}}\n\n" +
 		"Shuts down a `mysqld` instance and removes its data directory.",
-	Example: `mysqlctl --tablet-uid 101 --alsologtostderr teardown`,
+	Example: `mysqlctl --tablet-uid 101 teardown`,
 	Args:    cobra.NoArgs,
 	RunE:    commandTeardown,
 }
@@ -50,7 +50,7 @@ func commandTeardown(cmd *cobra.Command, args []string) error {
 	// There ought to be an existing my.cnf, so use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to find mysql config: %v", err)
+		return fmt.Errorf("failed to load mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 

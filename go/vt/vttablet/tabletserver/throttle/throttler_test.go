@@ -32,9 +32,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/stats"
+	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -207,13 +211,21 @@ func (ts *FakeTopoServer) GetShard(ctx context.Context, keyspace, shard string) 
 	}, nil), nil
 }
 
-func (ts *FakeTopoServer) FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error) {
+func (ts *FakeTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
 	aliases := []*topodatapb.TabletAlias{
 		{Cell: "fakezone0", Uid: 100},
 		{Cell: "fakezone1", Uid: 101},
 		{Cell: "fakezone2", Uid: 102},
 	}
-	return aliases, nil
+	tablets := make([]*topo.TabletInfo, 0, len(aliases))
+	for _, alias := range aliases {
+		tablet, err := ts.GetTablet(ctx, alias)
+		if err != nil {
+			return nil, err
+		}
+		tablets = append(tablets, tablet)
+	}
+	return tablets, nil
 }
 
 func (ts *FakeTopoServer) GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
@@ -296,7 +308,7 @@ func newTestThrottler() *Throttler {
 	throttler.initConfig()
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
+	throttler.throttlerConfigChan = make(chan throttlerConfigChange)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -314,6 +326,7 @@ func newTestThrottler() *Throttler {
 	throttler.activeCollectInterval = 10 * time.Millisecond
 	throttler.dormantCollectInterval = 10 * time.Millisecond
 	throttler.inventoryRefreshInterval = 10 * time.Millisecond
+	throttler.dormantInventoryRefreshInterval = 10 * time.Millisecond // same as active: existing tests expect the fast pace while dormant
 	throttler.metricsAggregateInterval = 10 * time.Millisecond
 	throttler.throttledAppsSnapshotInterval = 10 * time.Millisecond
 	throttler.dormantPeriod = 5 * time.Second
@@ -428,9 +441,11 @@ func TestApplyThrottlerConfig(t *testing.T) {
 	})
 	t.Run("metric thresholds", func(t *testing.T) {
 		{
+			// The legacy threshold applies to the default metric as soon as the config is applied, without
+			// waiting for an inventory refresh (the throttler was disabled by this config, so none ran).
 			val, ok := throttler.metricThresholds.Get("lag")
 			require.True(t, ok)
-			assert.Equal(t, float64(0.75), val)
+			assert.Equal(t, float64(14), val)
 		}
 		{
 			val, ok := throttler.metricThresholds.Get("threads_running")
@@ -1277,6 +1292,71 @@ func TestIsAppExempted(t *testing.T) {
 	})
 }
 
+// TestVTGateVStreamAppRules checks how throttler rules apply to the app names that a source tablet checks
+// its throttler with: vstreamer and rowstreamer for VReplication workflows, vstreamer:vtgate-vstream and
+// rowstreamer:vtgate-vstream for VTGate VStreams. A rule for vtgate-vstream applies to VTGate VStreams only,
+// and a rule for vstreamer or rowstreamer applies to both kinds of stream, so existing rules keep working.
+func TestVTGateVStreamAppRules(t *testing.T) {
+	vtgateBinlog := throttlerapp.VStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
+	vtgateCopy := throttlerapp.RowStreamerName.Concatenate(throttlerapp.VTGateVStreamName)
+	require.Equal(t, "vstreamer:vtgate-vstream", vtgateBinlog.String())
+	require.Equal(t, "rowstreamer:vtgate-vstream", vtgateCopy.String())
+	// The target side of an Online DDL migration, which also streams from the source tablet as vstreamer.
+	onlineDDLApplier := throttlerapp.VPlayerName.ConcatenateString(
+		throttlerapp.Concatenate("wf", throttlerapp.VReplicationName.String(), throttlerapp.OnlineDDLName.String()))
+
+	newThrottler := func() *Throttler {
+		return &Throttler{
+			throttledApps:   cache.New(cache.NoExpiration, 0),
+			heartbeatWriter: &FakeHeartbeatWriter{},
+		}
+	}
+	plusOneHour := time.Now().Add(time.Hour)
+
+	t.Run("exempting vtgate-vstream exempts only VTGate VStreams", func(t *testing.T) {
+		throttler := newThrottler()
+		throttler.ThrottleApp(throttlerapp.VTGateVStreamName.String(), plusOneHour, DefaultThrottleRatio, true)
+		for _, app := range []throttlerapp.Name{vtgateBinlog, vtgateCopy} {
+			exempted, matched := throttler.IsAppExempted(app.String())
+			assert.True(t, exempted, app)
+			assert.Equal(t, throttlerapp.VTGateVStreamName.String(), matched, app)
+		}
+		for _, app := range []string{throttlerapp.VStreamerName.String(), throttlerapp.RowStreamerName.String(), onlineDDLApplier} {
+			exempted, _ := throttler.IsAppExempted(app)
+			assert.False(t, exempted, app)
+		}
+	})
+	t.Run("throttling vtgate-vstream throttles only VTGate VStreams", func(t *testing.T) {
+		throttler := newThrottler()
+		throttler.ThrottleApp(throttlerapp.VTGateVStreamName.String(), plusOneHour, DefaultThrottleRatio, false)
+		for _, app := range []throttlerapp.Name{vtgateBinlog, vtgateCopy} {
+			throttled, matched := throttler.IsAppThrottled(app.String())
+			assert.True(t, throttled, app)
+			assert.Equal(t, throttlerapp.VTGateVStreamName.String(), matched, app)
+		}
+		for _, app := range []string{throttlerapp.VStreamerName.String(), throttlerapp.RowStreamerName.String(), onlineDDLApplier} {
+			throttled, _ := throttler.IsAppThrottled(app)
+			assert.False(t, throttled, app)
+		}
+	})
+	t.Run("a vstreamer rule still applies to VTGate VStreams", func(t *testing.T) {
+		throttler := newThrottler()
+		throttler.ThrottleApp(throttlerapp.VStreamerName.String(), plusOneHour, DefaultThrottleRatio, true)
+		for _, app := range []throttlerapp.Name{throttlerapp.VStreamerName, vtgateBinlog} {
+			exempted, _ := throttler.IsAppExempted(app.String())
+			assert.True(t, exempted, app)
+		}
+		exempted, _ := throttler.IsAppExempted(vtgateCopy.String())
+		assert.False(t, exempted, "a vstreamer rule does not apply to the copy phase")
+
+		throttler.ThrottleApp(throttlerapp.VStreamerName.String(), plusOneHour, DefaultThrottleRatio, false)
+		for _, app := range []throttlerapp.Name{throttlerapp.VStreamerName, vtgateBinlog} {
+			throttled, _ := throttler.IsAppThrottled(app.String())
+			assert.True(t, throttled, app)
+		}
+	})
+}
+
 // TestRefreshInventory tests the behavior of the throttler's RefreshInventory() function, which
 // is called periodically in actual throttler. For a given cluster name, it generates a list of probes
 // the throttler will use to check metrics.
@@ -1410,6 +1490,317 @@ func TestRace(t *testing.T) {
 
 	throttler := newTestThrottler()
 	runThrottler(t, ctx, throttler, 5*time.Second, nil)
+}
+
+// TestEnableClosedThrottler checks that Enable does nothing while the throttler isn't open.
+func TestEnableClosedThrottler(t *testing.T) {
+	throttler := newTestThrottler()
+	wg := throttler.Enable()
+	t.Cleanup(func() {
+		if throttler.Disable() {
+			wg.Wait()
+		}
+	})
+	assert.Nil(t, wg)
+	assert.False(t, throttler.IsEnabled())
+}
+
+// newMemoryTopoThrottler returns a throttler of tablet cell1-100, in shard ks/0, that reads its config from the
+// memory topo server that it also returns. The throttler is closed when the test ends.
+func newMemoryTopoThrottler(t *testing.T) (*Throttler, *topo.Server) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	t.Cleanup(ts.Close)
+	tabletAlias := &topodatapb.TabletAlias{Cell: "cell1", Uid: 100}
+	require.NoError(t, ts.CreateTablet(ctx, &topodatapb.Tablet{Alias: tabletAlias, Keyspace: "ks", Shard: "0"}))
+
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.DB = dbconfigs.NewTestDBConfigs(mysql.ConnParams{}, mysql.ConnParams{}, "")
+	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
+	srvTopoServer := srvtopo.NewResilientServer(ctx, ts, stats.NewCountersWithSingleLabel("", "", "Operation"))
+	tabletTypeFunc := func() topodatapb.TabletType { return topodatapb.TabletType_REPLICA }
+	throttler := NewThrottler(env, srvTopoServer, ts, tabletAlias, &FakeHeartbeatWriter{}, tabletTypeFunc, DefaultTabletThrottler)
+	throttler.InitDBConfig("ks", "0")
+	t.Cleanup(throttler.Close)
+	return throttler, ts
+}
+
+// srvKeyspaceListener is a SrvKeyspace listener that an Open started, and the context that it started it with.
+type srvKeyspaceListener struct {
+	ctx      context.Context
+	callback func(*topodatapb.SrvKeyspace, error) bool
+}
+
+// listenerRecorder is an srvtopo.Server that sends each SrvKeyspace listener to listeners before it starts it. With a
+// nil Server, it doesn't start them.
+type listenerRecorder struct {
+	srvtopo.Server
+	listeners chan srvKeyspaceListener
+}
+
+func (s *listenerRecorder) WatchSrvKeyspace(ctx context.Context, cell, keyspace string, callback func(*topodatapb.SrvKeyspace, error) bool) {
+	s.listeners <- srvKeyspaceListener{ctx: ctx, callback: callback}
+	if s.Server != nil {
+		s.Server.WatchSrvKeyspace(ctx, cell, keyspace, callback)
+	}
+}
+
+// TestSrvKeyspaceListenerOfClosedThrottler checks that once the throttler is closed, the SrvKeyspace listener that an
+// Open started doesn't apply a change, and asks srvtopo to drop it, also when the listener waited for Close, and after
+// the throttler is opened again, and that the next Open applies the config and starts a listener that applies
+// changes. It also checks that the Operate loop doesn't apply a change that the listener of an earlier Open passed
+// on, that Close marks a change that the listener passed on as stale, and that Close drops a change that the Operate
+// loop didn't receive.
+func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
+	throttler, ts := newMemoryTopoThrottler(t)
+	listeners := make(chan srvKeyspaceListener, 2)
+	throttler.srvTopoServer = &listenerRecorder{Server: throttler.srvTopoServer, listeners: listeners}
+	srvKeyspace := func(threshold float64) *topodatapb.SrvKeyspace {
+		return &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: threshold}}
+	}
+	updateThreshold := func(threshold float64) {
+		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", srvKeyspace(threshold)))
+	}
+	enableWithThreshold := func(threshold float64) {
+		srvks := srvKeyspace(threshold)
+		srvks.ThrottlerConfig.Enabled = true
+		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", srvks))
+	}
+	thresholdIs := func(threshold float64) func() bool {
+		return func() bool { return throttler.GetMetricsThreshold() == threshold }
+	}
+	nextListener := func() (listener srvKeyspaceListener) {
+		require.Eventually(t, func() bool {
+			select {
+			case listener = <-listeners:
+				return true
+			default:
+				return false
+			}
+		}, 30*time.Second, 10*time.Millisecond, "the throttler didn't start a SrvKeyspace listener")
+		return listener
+	}
+
+	updateThreshold(2)
+	require.NoError(t, throttler.Open())
+	firstListener := nextListener()
+	listener := firstListener.callback
+	require.Eventually(t, thresholdIs(2), 30*time.Second, 10*time.Millisecond)
+	updateThreshold(3)
+	require.Eventually(t, thresholdIs(3), 30*time.Second, 10*time.Millisecond)
+
+	// A listener call that waits for initMutex while Close holds it doesn't apply its change. Close holds initMutex
+	// while it waits for enableMutex to disable the throttler.
+	throttler.enableMutex.Lock()
+	unlockEnableMutex := sync.OnceFunc(throttler.enableMutex.Unlock)
+	t.Cleanup(unlockEnableMutex)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		throttler.Close()
+	}()
+	require.Eventually(t, func() bool { return !throttler.IsOpen() }, 30*time.Second, 10*time.Millisecond)
+	listenerResult := make(chan bool, 1)
+	go func() { listenerResult <- listener(srvKeyspace(9), nil) }()
+	assert.Never(t, func() bool { return len(listenerResult) > 0 }, time.Second, 10*time.Millisecond, "the listener didn't wait for Close")
+	unlockEnableMutex()
+	require.Eventually(t, func() bool {
+		select {
+		case <-closed:
+			return len(listenerResult) > 0
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "Close or the listener didn't return")
+	assert.False(t, <-listenerResult, "the listener that waited for Close didn't ask srvtopo to drop it")
+	assert.Equal(t, 3.0, throttler.GetMetricsThreshold(), "the listener that waited for Close applied the change")
+	// srvtopo calls a listener with an error and no SrvKeyspace when, for example, the SrvKeyspace is deleted.
+	assert.False(t, listener(nil, topo.NewError(topo.NoNode, "ks")), "the listener of the closed throttler didn't ask srvtopo to drop it")
+	assert.False(t, listener(srvKeyspace(9), nil), "the listener of the closed throttler didn't ask srvtopo to drop it")
+	assert.Equal(t, 3.0, throttler.GetMetricsThreshold(), "the listener of the closed throttler applied the change")
+
+	// From here on, the config enables the throttler. The test doesn't enable it itself, since a Disable that the
+	// apply of an earlier config started in a goroutine could land after that Enable.
+	enableWithThreshold(4)
+	// srvtopo first calls the listener that the next Open starts with the SrvKeyspace that it has cached. It must have
+	// this one, or the listener would disable the throttler again.
+	require.Eventually(t, func() bool {
+		srvks, err := throttler.srvTopoServer.GetSrvKeyspace(t.Context(), "cell1", "ks")
+		return err == nil && srvks.GetThrottlerConfig().GetEnabled()
+	}, 30*time.Second, 10*time.Millisecond)
+	require.NoError(t, throttler.Open())
+	reopenedListener := nextListener().callback
+	require.Eventually(t, thresholdIs(4), 30*time.Second, 10*time.Millisecond)
+	assert.False(t, listener(srvKeyspace(9), nil), "the listener of the earlier Open didn't ask srvtopo to drop it")
+	assert.Equal(t, 4.0, throttler.GetMetricsThreshold(), "the listener of the earlier Open applied the change")
+	enableWithThreshold(6)
+	require.Eventually(t, thresholdIs(6), 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, throttler.IsEnabled, 30*time.Second, 10*time.Millisecond)
+
+	// The Operate loop doesn't apply a change that the listener of the first Open passed on. That happens when the
+	// goroutine that passes the change on reaches its select only after Close, the next Open and the Enable of this
+	// loop, and Go picks the send over the cancelled context.
+	staleChange := throttlerConfigChange{ctx: firstListener.ctx, config: &topodatapb.ThrottlerConfig{Enabled: true, Threshold: 9}}
+	require.Eventually(t, func() bool {
+		select {
+		case throttler.throttlerConfigChan <- staleChange:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the Operate loop didn't receive the change")
+	// The Operate loop is done with the change once it runs the next serial function.
+	done := runSerialFunction(t, t.Context(), throttler, func(context.Context) {})
+	require.Eventually(t, func() bool { return len(done) > 0 }, 30*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 6.0, throttler.GetMetricsThreshold(), "the Operate loop applied a change that the listener of an earlier Open passed on")
+
+	// The listener passes changes on to the Operate loop, which is busy until after Close.
+	release := make(chan struct{})
+	releaseOperate := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOperate)
+	runSerialFunction(t, t.Context(), throttler, func(context.Context) { <-release })
+	// The test takes the first change, as the Operate loop would, to check that Close marks it as stale.
+	assert.True(t, reopenedListener(srvKeyspace(9), nil))
+	var passedOn throttlerConfigChange
+	require.Eventually(t, func() bool {
+		select {
+		case passedOn = <-throttler.throttlerConfigChan:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the listener didn't pass the change on")
+	// The second change is still pending at Close. If it outlived Close, its goroutine would wait for the Operate loop
+	// of a later Enable.
+	assert.True(t, reopenedListener(srvKeyspace(9), nil))
+	throttler.Close()
+	require.Error(t, passedOn.ctx.Err(), "Close didn't mark the change that the listener passed on as stale")
+	assert.Never(t, func() bool {
+		select {
+		case <-throttler.throttlerConfigChan:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond, "the change that the listener passed on outlived Close")
+	releaseOperate()
+}
+
+// readBlockingTopoServer is a topo server whose first GetSrvKeyspace closes reading, and returns srvKeyspace once
+// release is closed. Later calls read the SrvKeyspace from the topo server that it wraps.
+type readBlockingTopoServer struct {
+	throttlerTopoService
+	reading     chan struct{}
+	release     chan struct{}
+	srvKeyspace *topodatapb.SrvKeyspace
+	readOnce    sync.Once
+	releaseOnce sync.Once
+}
+
+func newReadBlockingTopoServer(t *testing.T, ts throttlerTopoService, srvKeyspace *topodatapb.SrvKeyspace) *readBlockingTopoServer {
+	readTopo := &readBlockingTopoServer{
+		throttlerTopoService: ts,
+		reading:              make(chan struct{}),
+		release:              make(chan struct{}),
+		srvKeyspace:          srvKeyspace,
+	}
+	t.Cleanup(readTopo.releaseRead)
+	return readTopo
+}
+
+func (ts *readBlockingTopoServer) GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error) {
+	blocks := false
+	ts.readOnce.Do(func() { blocks = true })
+	if !blocks {
+		return ts.throttlerTopoService.GetSrvKeyspace(ctx, cell, keyspace)
+	}
+	close(ts.reading)
+	<-ts.release
+	return ts.srvKeyspace, nil
+}
+
+// waitForRead waits for the first GetSrvKeyspace to start.
+func (ts *readBlockingTopoServer) waitForRead(t *testing.T) {
+	require.Eventually(t, func() bool {
+		select {
+		case <-ts.reading:
+			return true
+		default:
+			return false
+		}
+	}, 30*time.Second, 10*time.Millisecond, "the throttler didn't read the config")
+}
+
+// releaseRead lets the first GetSrvKeyspace return.
+func (ts *readBlockingTopoServer) releaseRead() {
+	ts.releaseOnce.Do(func() { close(ts.release) })
+}
+
+// TestCloseWhileOpenReadsThrottlerConfig checks that the goroutine that an Open starts doesn't apply the config that
+// it reads if the throttler is closed in the meantime, also when the throttler is opened again before the read ends.
+func TestCloseWhileOpenReadsThrottlerConfig(t *testing.T) {
+	// The first read returns a config that enables the throttler.
+	srvKeyspace := &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Enabled: true, Threshold: 7}}
+	appliedStaleConfig := func(throttler *Throttler) func() bool {
+		return func() bool { return throttler.GetMetricsThreshold() == 7 || throttler.IsEnabled() }
+	}
+
+	t.Run("closed", func(t *testing.T) {
+		throttler, _ := newMemoryTopoThrottler(t)
+		readTopo := newReadBlockingTopoServer(t, throttler.ts, srvKeyspace)
+		throttler.ts = readTopo
+
+		require.NoError(t, throttler.Open())
+		readTopo.waitForRead(t)
+		throttler.Close()
+		readTopo.releaseRead()
+		assert.Never(t, appliedStaleConfig(throttler), time.Second, 10*time.Millisecond, "the closed throttler applied the config that it read")
+	})
+	t.Run("opened again", func(t *testing.T) {
+		throttler, ts := newMemoryTopoThrottler(t)
+		readTopo := newReadBlockingTopoServer(t, throttler.ts, srvKeyspace)
+		throttler.ts = readTopo
+		// No SrvKeyspace listener starts, so that none applies the current config over a stale one.
+		throttler.srvTopoServer = &listenerRecorder{listeners: make(chan srvKeyspaceListener, 2)}
+		// The next Open reads this config, which doesn't enable the throttler.
+		topoSrvKeyspace := &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: 8}}
+		require.NoError(t, ts.UpdateSrvKeyspace(t.Context(), "cell1", "ks", topoSrvKeyspace))
+
+		require.NoError(t, throttler.Open())
+		readTopo.waitForRead(t)
+		throttler.Close()
+		require.NoError(t, throttler.Open())
+		require.Eventually(t, func() bool {
+			return throttler.GetMetricsThreshold() == 8
+		}, 30*time.Second, 10*time.Millisecond)
+		readTopo.releaseRead()
+		assert.Never(t, appliedStaleConfig(throttler), time.Second, 10*time.Millisecond, "the throttler applied the config that an earlier Open read")
+	})
+}
+
+// TestRefreshInventoryReadsShardTabletsOnce checks that the primary's
+// inventory refresh reads the shard's tablets with one GetTabletsByShard,
+// which reads each cell's CellInfo once, rather than a GetTablet per
+// tablet, which reads the tablet's cell's CellInfo every time.
+func TestRefreshInventoryReadsShardTabletsOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), waitForProbesTimeout)
+	defer cancel()
+
+	ts := &stimulateTopoServer{}
+	throttler := newTestThrottler()
+	throttler.ts = ts
+	throttler.isLeader.Store(true)
+
+	require.NoError(t, throttler.refreshInventory(ctx))
+	select {
+	case probes := <-throttler.clusterProbesChan:
+		// This tablet, and the two replicas of the fake GetTabletsByShard.
+		assert.Len(t, probes.TabletProbes, 3)
+	case <-ctx.Done():
+		require.FailNow(t, "waiting for cluster probes", ctx.Err())
+	}
+	assert.Equal(t, 1, ts.listReads, "GetTabletsByShard reads")
+	assert.Empty(t, ts.tabletReads, "GetTablet reads")
 }
 
 // TestProbes enables a throttler for a few seconds, and afterwards expects to find probes and metrics.
@@ -1717,7 +2108,7 @@ func TestProbesPostDisable(t *testing.T) {
 
 	<-time.After(1 * time.Second) // throttler's context was cancelled, but still some functionality needs to complete
 	t.Run("probes", func(t *testing.T) {
-		assert.Len(t, probes, 3) // see fake FindAllTabletAliasesInShard above
+		assert.Len(t, probes, 3) // see fake GetTabletsByShard above
 		localTabletFound := 0
 		for _, probe := range probes {
 			require.NotNil(t, probe)
@@ -1801,6 +2192,158 @@ func TestDormant(t *testing.T) {
 			}
 		}()
 	})
+}
+
+// probesCount reads the inventory's probe count on the Operate goroutine, so the read does not race with
+// updateClusterProbes.
+func probesCount(ctx context.Context, throttler *Throttler) int {
+	result := make(chan int, 1)
+	select {
+	case throttler.serialFuncChan <- func() { result <- len(throttler.inventory.ClustersProbes) }:
+		return <-result
+	case <-ctx.Done():
+		return -1
+	}
+}
+
+// The inventory refresh follows dormancy: a dormant throttler refreshes at dormantInventoryRefreshInterval, and the
+// first check after the quiet period forces a refresh at once and restores inventoryRefreshInterval.
+func TestInventoryRefreshFollowsDormancy(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.dormantInventoryRefreshInterval = 400 * time.Millisecond
+
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
+		// runThrottler hands over after a few seconds without checks: the throttler is dormant by now.
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+
+		// Dormant: paced by dormantInventoryRefreshInterval (400ms). Sync with the next refresh, then time two more:
+		// they are at least 800ms apart, where the active 10ms pace would land them within tens of milliseconds.
+		before := throttler.inventoryRefreshes.Load()
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() > before }, 2*time.Second, 5*time.Millisecond,
+			"a dormant throttler still refreshes at the dormant pace")
+		synced := throttler.inventoryRefreshes.Load()
+		started := time.Now()
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() >= synced+2 }, 3*time.Second, 5*time.Millisecond,
+			"a dormant throttler still refreshes at the dormant pace")
+		// The refresh lands a few goroutine hops after the tick that paces it, so allow a small skew below 800ms.
+		assert.GreaterOrEqual(t, time.Since(started), 750*time.Millisecond, "a dormant throttler must not refresh at the active pace")
+
+		// A check ends dormancy: the transition forces a refresh and the active pace resumes.
+		before = throttler.inventoryRefreshes.Load()
+		throttler.Check(ctx, throttlerapp.OnlineDDLName.String(), nil, &CheckFlags{Scope: base.SelfScope})
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() >= before+10 }, 2*time.Second, 10*time.Millisecond,
+			"checks resumed but the inventory refresh stayed at the dormant pace")
+		assert.False(t, throttler.isDormant())
+		cancel()
+	})
+}
+
+// Waking from dormancy forces exactly one inventory refresh: with both refresh intervals a minute away, only the
+// dormant-to-active transition can produce the refresh observed right after the first check, and the active ticks
+// that follow must not refresh again.
+func TestInventoryRefreshForcedOnWake(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
+
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
+		// Startup and leadership refreshes are long done; the next regular tick is at least a minute away.
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+		before := throttler.inventoryRefreshes.Load()
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != before }, 300*time.Millisecond, 10*time.Millisecond,
+			"no refresh expected while dormant with a one-minute pace")
+
+		throttler.Check(ctx, throttlerapp.OnlineDDLName.String(), nil, &CheckFlags{Scope: base.SelfScope})
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() > before }, time.Second, 10*time.Millisecond,
+			"the first check after dormancy must force an inventory refresh")
+		// The throttler is active for dormantPeriod after the check. Active ticks every 10ms must not refresh again:
+		// the forced refresh belongs to the transition, not to every active tick.
+		forced := throttler.inventoryRefreshes.Load()
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != forced }, 300*time.Millisecond, 10*time.Millisecond,
+			"an active throttler must refresh at inventoryRefreshInterval, not at every active tick")
+		assert.False(t, throttler.isDormant())
+		cancel()
+	})
+}
+
+// A leadership transition forces an inventory refresh whatever the pace: with both refresh intervals a minute
+// away and the throttler dormant, a promotion reads the shard's tablets from the topo at once, and a demotion
+// drops the shard probes at once.
+func TestInventoryRefreshOnLeadershipTransition(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	throttler := newTestThrottler()
+	throttler.dormantPeriod = time.Second
+	throttler.recentCheckDormantDiff = int64(throttler.dormantPeriod / recentCheckRateLimiterInterval)
+	throttler.inventoryRefreshInterval = time.Minute
+	throttler.dormantInventoryRefreshInterval = time.Minute
+	var tabletType atomic.Int32
+	tabletType.Store(int32(topodatapb.TabletType_REPLICA))
+	throttler.tabletTypeFunc = func() topodatapb.TabletType { return topodatapb.TabletType(tabletType.Load()) }
+
+	runThrottler(t, ctx, throttler, 30*time.Second, func(t *testing.T, ctx context.Context) {
+		require.Eventually(t, throttler.isDormant, throttler.dormantPeriod+3*recentCheckRateLimiterInterval, 50*time.Millisecond)
+		// A replica's startup refresh writes the self probe only and reads nothing from the topo.
+		require.False(t, throttler.isLeader.Load())
+		assert.Equal(t, 1, probesCount(ctx, throttler), "a replica probes itself only")
+		assert.Zero(t, throttler.inventoryRefreshes.Load(), "a replica's inventory refresh reads no topo")
+
+		// Promotion: the transition into leadership refreshes at once, although the dormant pace is a minute.
+		tabletType.Store(int32(topodatapb.TabletType_PRIMARY))
+		require.Eventually(t, func() bool { return throttler.inventoryRefreshes.Load() == 1 }, time.Second, 10*time.Millisecond,
+			"promotion must force an inventory refresh")
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 3 }, time.Second, 10*time.Millisecond,
+			"the new leader must probe the shard's tablets (see FakeTopoServer.GetTabletsByShard)")
+		// Still dormant: the forced refresh is the only one.
+		assert.Never(t, func() bool { return throttler.inventoryRefreshes.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond,
+			"a dormant leader must not refresh beyond the forced refresh")
+		assert.True(t, throttler.isDormant())
+
+		// Demotion: the transition out of leadership drops the shard probes at once, and reads no topo.
+		tabletType.Store(int32(topodatapb.TabletType_REPLICA))
+		require.Eventually(t, func() bool { return probesCount(ctx, throttler) == 1 }, time.Second, 10*time.Millisecond,
+			"demotion must drop the shard probes at once")
+		assert.False(t, throttler.isLeader.Load())
+		assert.Equal(t, int64(1), throttler.inventoryRefreshes.Load(), "a demoted tablet's refresh reads no topo")
+		cancel()
+	})
+}
+
+// A legacy threshold or custom query applied through the throttler config takes effect at once, not at the next
+// inventory refresh, which a dormant throttler paces slowly.
+func TestApplyThrottlerConfigLegacyThresholdWithoutRefresh(t *testing.T) {
+	throttler := newTestThrottler()
+	// Nothing has refreshed the inventory yet, so no effective threshold exists.
+	_, ok := throttler.metricThresholds.Get("lag")
+	require.False(t, ok)
+
+	throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{Enabled: false, Threshold: 7.5})
+	assert.Equal(t, 7.5, throttler.GetMetricsThreshold())
+	val, ok := throttler.metricThresholds.Get("lag")
+	require.True(t, ok)
+	assert.Equal(t, 7.5, val)
+
+	// A custom query makes the custom metric the default one; its threshold must apply as promptly. Until then the
+	// custom metric carries its registered default.
+	before, ok := throttler.metricThresholds.Get("custom")
+	require.True(t, ok)
+	require.NotEqual(t, float64(20), before)
+	throttler.applyThrottlerConfig(t.Context(), &topodatapb.ThrottlerConfig{Enabled: false, Threshold: 20, CustomQuery: "select 20"})
+	assert.Equal(t, "select 20", throttler.GetCustomMetricsQuery())
+	val, ok = throttler.metricThresholds.Get("custom")
+	require.True(t, ok)
+	assert.Equal(t, float64(20), val)
 }
 
 // Enable marks the throttler enabled before Operate creates the rate limiter that checks mark, and the query
@@ -2616,9 +3159,9 @@ func (ts *stimulateTopoServer) GetTablet(ctx context.Context, alias *topodatapb.
 	return &topo.TabletInfo{Tablet: &topodatapb.Tablet{Alias: alias, Type: ts.tabletTypes[alias.Uid]}}, nil
 }
 
-func (ts *stimulateTopoServer) FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error) {
+func (ts *stimulateTopoServer) GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error) {
 	ts.listReads++
-	return ts.FakeTopoServer.FindAllTabletAliasesInShard(ctx, keyspace, shard)
+	return ts.FakeTopoServer.GetTabletsByShard(ctx, keyspace, shard)
 }
 
 // stimulateTMClient records which tablets were sent a CheckThrottler request, and the requests.

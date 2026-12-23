@@ -583,7 +583,11 @@ func (blp *BinlogPlayer) setVReplicationState(state binlogdatapb.VReplicationWor
 	blp.blplStats.State.Store(state.String())
 	query := fmt.Sprintf("update _vt.vreplication set state=%v, message=%v where id=%v", encodeString(state.String()), encodeString(MessageTruncate(message)), blp.uid)
 	if _, err := blp.dbClient.ExecuteFetch(query, 1); err != nil {
-		return fmt.Errorf("could not set state: %v: %v", query, err)
+		// Wrap the real failure, not the query: the query quotes the message,
+		// which may quote an earlier MySQL error carrying its own "(errno N)
+		// ... during query:" marker, and reading that marker would log the
+		// wrong mysql_errno for a failure that has nothing to do with it.
+		return fmt.Errorf("could not set state: %w", err)
 	}
 	return nil
 }
@@ -691,17 +695,27 @@ func CreateVReplicationState(workflow string, source *binlogdatapb.BinlogSource,
 
 // GenerateUpdatePos returns a statement to record the latest processed gtid in the _vt.vreplication table.
 func GenerateUpdatePos(uid int32, pos replication.Position, timeUpdated int64, txTimestamp int64, rowsCopied int64, compress bool) string {
+	return generateUpdatePos(uid, pos, timeUpdated, txTimestamp, rowsCopied, compress, ", message=''")
+}
+
+// GenerateUpdatePosKeepMessage returns the statement GenerateUpdatePos
+// returns, without clearing the message.
+func GenerateUpdatePosKeepMessage(uid int32, pos replication.Position, timeUpdated int64, txTimestamp int64, rowsCopied int64, compress bool) string {
+	return generateUpdatePos(uid, pos, timeUpdated, txTimestamp, rowsCopied, compress, "")
+}
+
+func generateUpdatePos(uid int32, pos replication.Position, timeUpdated int64, txTimestamp int64, rowsCopied int64, compress bool, setMessage string) string {
 	strGTID := encodeString(replication.EncodePosition(pos))
 	if compress {
 		strGTID = fmt.Sprintf("compress(%s)", strGTID)
 	}
 	if txTimestamp != 0 {
 		return fmt.Sprintf(
-			"update _vt.vreplication set pos=%v, time_updated=%v, transaction_timestamp=%v, rows_copied=%v, message='' where id=%v",
-			strGTID, timeUpdated, txTimestamp, rowsCopied, uid)
+			"update _vt.vreplication set pos=%v, time_updated=%v, transaction_timestamp=%v, rows_copied=%v%s where id=%v",
+			strGTID, timeUpdated, txTimestamp, rowsCopied, setMessage, uid)
 	}
 	return fmt.Sprintf(
-		"update _vt.vreplication set pos=%v, time_updated=%v, rows_copied=%v, message='' where id=%v", strGTID, timeUpdated, rowsCopied, uid)
+		"update _vt.vreplication set pos=%v, time_updated=%v, rows_copied=%v%s where id=%v", strGTID, timeUpdated, rowsCopied, setMessage, uid)
 }
 
 // GenerateUpdateRowsCopied returns a statement to update the rows_copied value in the _vt.vreplication table.

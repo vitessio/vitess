@@ -260,6 +260,28 @@ func TestDBConnKill(t *testing.T) {
 	require.ErrorContains(t, err, "rejected")
 }
 
+// TestDBConnKillUnknownThread checks that Kill treats ER_NO_SUCH_THREAD from
+// the KILL statement as success: Kill closes the client side first, and an
+// idle session can be reaped by MySQL before the KILL reaches it, in which
+// case the connection is gone, which is what Kill was asked for.
+func TestDBConnKillUnknownThread(t *testing.T) {
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	connPool := newPool()
+	params := dbconfigs.New(db.ConnParams())
+	connPool.Open(params, params, params)
+	t.Cleanup(connPool.Close)
+	dbConn, err := newPooledConn(t.Context(), connPool, params)
+	require.NoError(t, err)
+	t.Cleanup(dbConn.Close)
+
+	query := fmt.Sprintf("kill %d", dbConn.ID())
+	db.AddRejectedQuery(query, sqlerror.NewSQLError(sqlerror.ERNoSuchThread, sqlerror.SSUnknownSQLState, fmt.Sprintf("Unknown thread id: %d", dbConn.ID())))
+	err = dbConn.Kill("test kill", 0)
+	require.NoError(t, err)
+	require.True(t, dbConn.IsClosed())
+}
+
 func TestDBKillWithContext(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()

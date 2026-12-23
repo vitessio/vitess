@@ -18,6 +18,7 @@ package planbuilder
 
 import (
 	"fmt"
+	"strings"
 
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/tableacl"
@@ -91,6 +92,46 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 			case ddl.Select != nil:
 				permissions = buildSubqueryPermissions(ddl.Select, tableacl.READER, permissions)
 			}
+			if ddl.TableSpec != nil {
+				var opaque bool
+				permissions, opaque = buildTableOptionsPermissions(ddl.TableSpec.Options, permissions)
+				tablesUndetermined = tablesUndetermined || opaque
+			}
+			// CREATE TABLE ... LIKE copies a MERGE source's UNION list, so it
+			// binds the new table to the same tables. That list isn't in the
+			// statement, so the source itself requires READER and WRITER,
+			// through which a caller can already read and write those tables.
+			if ddl.OptLike != nil {
+				source := ddl.OptLike.LikeTable
+				permissions = buildTableNamePermissions(source, tableacl.READER, nil, permissions)
+				permissions = buildTableNamePermissions(source, tableacl.WRITER, nil, permissions)
+			}
+		case *sqlparser.AlterTable:
+			// A partially parsed ALTER TABLE is forwarded to MySQL as the
+			// client's raw text, so the planner can't see what its unparsed
+			// tail names; its table set is undetermined.
+			if !ddl.IsFullyParsed() {
+				tablesUndetermined = true
+			}
+			for _, opt := range ddl.AlterOptions {
+				if opts, ok := opt.(sqlparser.TableOptions); ok {
+					var opaque bool
+					permissions, opaque = buildTableOptionsPermissions(opts, permissions)
+					tablesUndetermined = tablesUndetermined || opaque
+				}
+			}
+			// EXCHANGE PARTITION swaps the rows of the named table with
+			// those of a partition of the altered table, so the caller can
+			// then read and write each table's rows under the other's name.
+			// ADMIN on the altered table is already required above.
+			if spec := ddl.PartitionSpec; spec != nil && spec.Action == sqlparser.ExchangeAction {
+				named := spec.TableName
+				permissions = buildTableNamePermissions(named, tableacl.ADMIN, nil, permissions)
+				for _, t := range []sqlparser.TableName{named, ddl.Table} {
+					permissions = buildTableNamePermissions(t, tableacl.READER, nil, permissions)
+					permissions = buildTableNamePermissions(t, tableacl.WRITER, nil, permissions)
+				}
+			}
 		case *sqlparser.CreateView:
 			// A view reads nothing when it is defined, but it reads its
 			// source tables as the tablet's MySQL user every time it is
@@ -156,6 +197,34 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		panic(fmt.Errorf("BUG: unexpected statement type: %T", node))
 	}
 	return permissions, tablesUndetermined
+}
+
+// buildTableOptionsPermissions requires READER and WRITER on every table a
+// table option names. The MERGE engine's UNION=(...) option binds the table
+// to the named tables, and every later read or write of the MERGE table is
+// applied to them by MySQL, while the ACL sees only the MERGE table's name.
+//
+// It also reports whether the options set a CONNECTION string, which binds
+// the table to one the ACL can't check by name. A FEDERATED table sends
+// every read and write to the table that string names, which can be on this
+// same server, and the string can also name a server or another host. The
+// string is flagged whatever engine the statement names, if any, as MySQL
+// resolves engine names loosely and can substitute the session default for
+// an unknown one. ENGINE=FEDERATED alone binds nothing: MySQL needs the
+// string to create a FEDERATED table, from the statement or from a LIKE
+// source (checked on its own), and refuses to ALTER a table into one.
+func buildTableOptionsPermissions(opts sqlparser.TableOptions, permissions []Permission) ([]Permission, bool) {
+	opaque := false
+	for _, opt := range opts {
+		if strings.EqualFold(opt.Name, "connection") {
+			opaque = true
+		}
+		for _, t := range opt.Tables {
+			permissions = buildTableNamePermissions(t, tableacl.READER, nil, permissions)
+			permissions = buildTableNamePermissions(t, tableacl.WRITER, nil, permissions)
+		}
+	}
+	return permissions, opaque
 }
 
 func buildSubqueryPermissions(stmt sqlparser.Statement, role tableacl.Role, permissions []Permission) []Permission {
