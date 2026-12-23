@@ -805,3 +805,22 @@ func TestGetWorkflowsLogsReuseShardPrimaries(t *testing.T) {
 		})
 	}
 }
+
+// TestGetWorkflowsLogsSkipShardsWithoutWorkflow verifies that a workflow's logs
+// are read only from the primaries of the shards that have the workflow.
+func TestGetWorkflowsLogsSkipShardsWithoutWorkflow(t *testing.T) {
+	const keyspace = "target_ks"
+	shardSpecs := []testShardSpec{{shard: "-40", uid: 100}, {shard: "40-80", uid: 101}, {shard: "80-", uid: 102}}
+	ws, _, _ := setupMultiShardWorkflowTestEnv(t, t.Context(), keyspace, shardSpecs, []string{"wf1", "wf2"})
+	tmc := ws.tmc.(*workflowsFakeTMC)
+	first := tmc.workflowsByTablet["zone1-0000000100"]
+	first.Workflows = first.Workflows[:1]
+
+	res, err := ws.GetWorkflows(t.Context(), &vtctldatapb.GetWorkflowsRequest{
+		Keyspace:    keyspace,
+		IncludeLogs: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Workflows, 2)
+	assert.Equal(t, map[string]int{"zone1-0000000100": 1, "zone1-0000000101": 2, "zone1-0000000102": 2}, tmc.logQueries)
+}

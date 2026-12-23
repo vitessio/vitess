@@ -91,6 +91,9 @@ type workflowMetadata struct {
 	targetShards                  sets.Set[string]
 	maxVReplicationLag            float64
 	maxVReplicationTransactionLag float64
+
+	// primaries are the target shard primaries that have the workflow.
+	primaries []*topo.TabletInfo
 }
 
 var vrepLogQuery = strings.TrimSpace(`
@@ -304,6 +307,7 @@ func (wf *workflowFetcher) buildWorkflows(
 			}
 
 			metadata := workflowMetadataMap[workflowName]
+			metadata.primaries = append(metadata.primaries, sw.tablet)
 			err := scanWorkflow(workflow, wfres, sw.tablet, sw.shard, metadata, copyStatesByShardStreamId)
 			if err != nil {
 				return nil, err
@@ -325,19 +329,14 @@ func (wf *workflowFetcher) buildWorkflows(
 	}
 
 	if req.IncludeLogs {
-		primaries := make([]*topo.TabletInfo, 0, len(results))
-		for _, sw := range results {
-			primaries = append(primaries, sw.tablet)
-		}
-
 		var fetchLogsWG sync.WaitGroup
 
-		for _, workflow := range workflowsMap {
+		for name, workflow := range workflowsMap {
 			// Fetch logs for all streams associated with this workflow in the background.
 			fetchLogsWG.Add(1)
 			go func(ctx context.Context, workflow *vtctldatapb.Workflow) {
 				defer fetchLogsWG.Done()
-				wf.fetchStreamLogs(ctx, req.Keyspace, primaries, workflow)
+				wf.fetchStreamLogs(ctx, req.Keyspace, workflowMetadataMap[name].primaries, workflow)
 			}(ctx, workflow)
 		}
 
