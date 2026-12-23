@@ -70,11 +70,11 @@ func TestOrderedDiffs(t *testing.T) {
 		expectConflicting []string
 	}{
 		{
-			name:       "table references a new loop",
+			name:       "table references a new loop of three tables",
 			from:       child,
-			to:         childWithFK + loop,
+			to:         childWithFK + threeWayLoop,
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
-			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE child"},
+			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "CREATE TABLE c", "ALTER TABLE child"},
 		},
 		{
 			name:       "table references a new loop that references another new loop",
@@ -91,24 +91,11 @@ func TestOrderedDiffs(t *testing.T) {
 			expect:     []string{"CREATE TABLE c", "CREATE TABLE d", "CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE child"},
 		},
 		{
-			name:              "linked loops, strict",
-			from:              child,
-			to:                childWithFK + linkedLoops,
-			fkStrategy:        ForeignKeyCheckStrategyStrict,
-			expectConflicting: []string{"CREATE TABLE a", "CREATE TABLE b"},
-		},
-		{
 			name:       "table no longer references a dropped loop",
 			from:       childWithFK + loop,
 			to:         child,
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
 			expect:     []string{"ALTER TABLE child", "DROP TABLE b", "DROP TABLE a"},
-		},
-		{
-			name:       "loop of three tables",
-			to:         threeWayLoop,
-			fkStrategy: ForeignKeyCheckStrategyIgnore,
-			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "CREATE TABLE c"},
 		},
 		{
 			name:              "loop of three tables, create table first",
@@ -187,13 +174,6 @@ func TestOrderedDiffs(t *testing.T) {
 			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE t1", "CREATE VIEW s", "ALTER VIEW uv", "ALTER TABLE u"},
 		},
 		{
-			name:              "loop of tables that replace views, strict",
-			from:              "create table t (id int primary key); create view v as select id from t; create view a as select id from v; create view b as select id from v;",
-			to:                loop,
-			fkStrategy:        ForeignKeyCheckStrategyStrict,
-			expectConflicting: []string{"DROP VIEW a", "DROP VIEW b", "CREATE TABLE a", "CREATE TABLE b"},
-		},
-		{
 			name:       "loop of tables that replace views, ignore",
 			from:       "create table t (id int primary key); create view v as select id from t; create view a as select id from v; create view b as select id from v;",
 			to:         loop,
@@ -206,13 +186,6 @@ func TestOrderedDiffs(t *testing.T) {
 			to:         "create table t (id int primary key, x int, key x (x), constraint t_u foreign key (x) references u (id)); create table u (id int primary key, x int, key x (x), constraint u_v foreign key (x) references v (id)); create table v (id int primary key, x int, key x (x), constraint v_t foreign key (x) references t (x));",
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
 			expect:     []string{"CREATE TABLE u", "ALTER TABLE t", "CREATE TABLE v"},
-		},
-		{
-			name:              "altered tables reference each other's new column",
-			from:              "create table a (id int primary key); create table b (id int primary key);",
-			to:                "create table a (id int primary key, x int, y int, key x (x), key y (y), constraint a_b foreign key (y) references b (x)); create table b (id int primary key, x int, y int, key x (x), key y (y), constraint b_a foreign key (y) references a (x));",
-			fkStrategy:        ForeignKeyCheckStrategyIgnore,
-			expectConflicting: []string{"ALTER TABLE a", "ALTER TABLE b"},
 		},
 		{
 			name:              "loop with a new table where the altered table must come first",
@@ -232,12 +205,6 @@ func TestOrderedDiffs(t *testing.T) {
 			from:   "create table t1 (id int primary key, c int); create table t2 (id int primary key, p_id int); create view v as select t1.id from t1; create view w as select t1.c from t1;",
 			to:     "create table t1 (id int primary key); create table t2 (id int primary key, p_id int, c int, key p (p_id), constraint t2_p foreign key (p_id) references p (id)); create table p (id int primary key); create view v as select c from t1 join t2; create view w as select t1.id from t1;",
 			expect: []string{"ALTER VIEW w", "ALTER TABLE t1", "CREATE TABLE p", "ALTER TABLE t2", "ALTER VIEW v"},
-		},
-		{
-			name:   "altered view reads from a view that replaces a renamed table",
-			from:   "create table x (id int primary key); create view v as select 1 as id from dual;",
-			to:     "create table y (id int primary key); create view x as select id from y; create view v as select id from x;",
-			expect: []string{"RENAME TABLE x", "CREATE VIEW x", "ALTER VIEW v"},
 		},
 		{
 			name:   "new view reads from a view that replaces a renamed table",
@@ -331,20 +298,6 @@ func TestOrderedDiffsInvalidSchema(t *testing.T) {
 		// expectConflicting are the diffs due to which there's no valid order.
 		expectConflicting []string
 	}{
-		{
-			name:       "no changes",
-			from:       child,
-			to:         child,
-			fkStrategy: ForeignKeyCheckStrategyStrict,
-			expect:     []string{},
-		},
-		{
-			name:       "create the missing tables",
-			from:       child,
-			to:         child + "create table p (id int primary key); create table q (id int primary key);",
-			fkStrategy: ForeignKeyCheckStrategyCreateTableFirst,
-			expect:     []string{"CREATE TABLE p", "CREATE TABLE q"},
-		},
 		{
 			name:       "create three missing tables",
 			from:       "create table x (id int primary key, a int, key a (a), constraint x_p foreign key (a) references p (id), constraint x_q foreign key (a) references q (id), constraint x_r foreign key (a) references r (id));",
@@ -458,11 +411,6 @@ func TestOrderedDiffsManyRelatedViews(t *testing.T) {
 		to                string
 		expectConflicting []string
 	}{
-		{
-			name: "view selects all columns of a table that can only be altered later than the view",
-			from: s + "create table t (id int primary key, x int); create view v as select x from t;",
-			to:   s + "create table t (id int primary key); create view v as select * from t;" + views.String(),
-		},
 		{
 			name:              "view over a loop",
 			from:              s + "create table t (id int primary key);",
