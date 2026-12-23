@@ -980,19 +980,21 @@ func (vp *vplayer) applyEventsParallel(ctx context.Context, relay *relayLog) err
 	// Query FK constraints from the target database so that we can
 	// generate writeset keys that create conflicts between child and
 	// parent table transactions, preventing FK constraint violations
-	// during parallel apply.
+	// during parallel apply. Query its triggers too, to serialize the
+	// transactions that fire them.
 	//
-	// Fail closed: if we can't read FK metadata we cannot know whether
-	// the schema has FK constraints that require cross-table ordering.
-	// Continuing with fkRefs=nil would silently degrade to PK-only
-	// writeset scheduling and could reorder parent/child transactions.
-	// Return the error so the workflow retries via the normal retry path.
-	fkRefs, err := queryFKRefs(vp.vr.dbClient, vp.vr.dbClient.DBName())
-	if err != nil {
-		return vterrors.Wrapf(err, "parallel apply: failed to query FK metadata from %q", vp.vr.dbClient.DBName())
+	// Fail closed: if we can't read this metadata we cannot know whether
+	// the schema has FK constraints or triggers that require cross-table
+	// ordering. Continuing with fkRefs=nil would silently degrade to
+	// PK-only writeset scheduling and could reorder parent/child
+	// transactions. Return the error so the workflow retries via the normal
+	// retry path. A missing TRIGGER privilege is not an error, though (see
+	// queryTriggers).
+	if err := vp.loadCrossTableDependencies(); err != nil {
+		return vterrors.Wrapf(err, "parallel apply: failed to query FK and trigger metadata from %q", vp.vr.dbClient.DBName())
 	}
-	if len(fkRefs) > 0 {
-		for table, refs := range fkRefs {
+	if len(vp.fkRefs) > 0 {
+		for table, refs := range vp.fkRefs {
 			for _, ref := range refs {
 				log.Info("Parallel apply: FK ref", vp.vr.logAttrs(slog.String("child", table), slog.String("parent", ref.ParentTable), slog.Any("childCols", ref.ChildColumnNames), slog.Any("referencedCols", ref.ReferencedColumnNames))...)
 				if ref.HashIncompatible {
@@ -1004,12 +1006,6 @@ func (vp *vplayer) applyEventsParallel(ctx context.Context, relay *relayLog) err
 		}
 	} else {
 		log.Info("Parallel apply: no FK refs found", vp.vr.logAttrs(slog.String("db", vp.vr.dbClient.DBName()))...)
-	}
-	vp.fkRefs = fkRefs
-	vp.parentFKRefs = buildParentFKRefs(fkRefs)
-	vp.cascadeUnsafeTables = buildCascadeUnsafeTableSet(fkRefs)
-	for table := range vp.cascadeUnsafeTables {
-		log.Info("Parallel apply: transactions on this table will serialize; its FK relationships are beyond writeset conflict detection", vp.vr.logAttrs(slog.String("table", table))...)
 	}
 
 	log.Info("Parallel applier started", vp.vr.logAttrs(slog.Int("workers", workerCount))...)
@@ -1242,8 +1238,9 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 			return err
 		}
 		// If a DDL was in this fetch, wait for the commitLoop to process it
-		// (including FK metadata refresh) before starting the next fetch.
-		// Without this barrier, the next fetch would snapshot stale FK refs.
+		// (including the FK and trigger metadata refresh) before starting the
+		// next fetch. Without this barrier, the next fetch would snapshot
+		// stale metadata.
 		//
 		// Also drain when the post-DDL stale-plan guard is active. This
 		// ensures that all serialized work (including FIELD events for the
@@ -1372,10 +1369,10 @@ type parallelScheduleState struct {
 	postDDLBarrierLogged bool
 	// serializedTables records, per table, what logSerializedTables last
 	// saw, and serializedTablesVersion and serializedTablesCascade the
-	// tablePlansVersion and the cascade-unsafe table set it saw them with.
+	// tablePlansVersion and the cascade-unsafe tables it saw them with.
 	serializedTables        map[string]serializedTableLog
 	serializedTablesVersion int64
-	serializedTablesCascade map[string]struct{}
+	serializedTablesCascade map[string]string
 	// writesetErrorsLoggedAt records when each writeset error that
 	// serializes transactions was last logged, by its text.
 	writesetErrorsLoggedAt map[string]time.Time
@@ -1401,10 +1398,10 @@ type serializedTableLog struct {
 // applier serializes, with the reason, when the table's plan is built: else
 // the only symptom would be that the extra workers don't help. A table is
 // logged again for a new plan, or after a DDL changes which foreign keys
-// cascade, only once its reason changes or serializedTableLogInterval has
-// passed.
+// cascade or which triggers exist, only once its reason changes or
+// serializedTableLogInterval has passed.
 func (vp *vplayer) logSerializedTables(
-	state *parallelScheduleState, cascadeUnsafeTables map[string]struct{},
+	state *parallelScheduleState, cascadeUnsafeTables map[string]string,
 ) {
 	planSnapshot := snapshotTablePlans(vp.tablePlansMu, vp.tablePlans, vp.tablePlansVersion,
 		&state.cachedPlanVersion, state.cachedPlanSnapshot)
@@ -1421,7 +1418,7 @@ func (vp *vplayer) logSerializedTables(
 	}
 	state.serializedTablesVersion = state.cachedPlanVersion
 	state.serializedTablesCascade = cascadeUnsafeTables
-	cascadeUnsafe := resolveCascadeUnsafeTableSet(cascadeUnsafeTables, planSnapshot)
+	cascadeUnsafe := resolveCascadeUnsafeTables(cascadeUnsafeTables, planSnapshot)
 	now := time.Now()
 	for table, plan := range planSnapshot {
 		seen := state.serializedTables[table]
@@ -1450,10 +1447,14 @@ func (vp *vplayer) logSerializedTables(
 	}
 }
 
-// writesetReasonCascadeUnsafe is why a table in the cascade-unsafe set (see
-// buildCascadeUnsafeTableSet) serializes.
+// writesetReasonCascadeUnsafe is why a table whose foreign keys are beyond
+// writeset conflict detection (see buildCascadeUnsafeTables) serializes.
 const writesetReasonCascadeUnsafe = "a foreign key on or referencing the table cascades, " +
 	"or its columns cannot hash alike on both tables"
+
+// writesetReasonTriggers, followed by the triggers' names, is why a table with
+// triggers (see buildCascadeUnsafeTables) serializes.
+const writesetReasonTriggers = "the table has triggers, which can change other rows: "
 
 // logSerializingWritesetError logs a writeset error that serializes a
 // transaction, at most once per serializedTableLogInterval for each error
@@ -1477,9 +1478,10 @@ func (vp *vplayer) logSerializingWritesetError(state *parallelScheduleState, err
 
 // tablePlanSerializeReason says why the parallel applier serializes the
 // transactions on the plan's table, or returns "" when it doesn't.
-// cascadeUnsafe holds the target names of the tables whose foreign keys are
-// beyond writeset conflict detection (see buildCascadeUnsafeTableSet).
-func tablePlanSerializeReason(plan *TablePlan, cascadeUnsafe map[string]struct{}) string {
+// cascadeUnsafe holds the reasons of the tables whose foreign keys or triggers
+// are beyond writeset conflict detection (see buildCascadeUnsafeTables), by
+// target name.
+func tablePlanSerializeReason(plan *TablePlan, cascadeUnsafe map[string]string) string {
 	var reasons []string
 	if plan.UnsupportedWritesetMappingReason != "" {
 		reasons = append(reasons, plan.UnsupportedWritesetMappingReason)
@@ -1487,8 +1489,8 @@ func tablePlanSerializeReason(plan *TablePlan, cascadeUnsafe map[string]struct{}
 	if plan.ExtraUniqueSecondaryReason != "" {
 		reasons = append(reasons, plan.ExtraUniqueSecondaryReason)
 	}
-	if _, ok := cascadeUnsafe[plan.TargetName]; ok {
-		reasons = append(reasons, writesetReasonCascadeUnsafe)
+	if reason, ok := cascadeUnsafe[plan.TargetName]; ok {
+		reasons = append(reasons, reason)
 	}
 	return strings.Join(reasons, "; ")
 }
@@ -1613,10 +1615,10 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	}
 	vp.serialMu.Unlock()
 
-	// After DDL events that may change schema or FK topology, force all
-	// remaining transactions in this relay fetch to serialize. The
-	// commitLoop will refresh FK metadata when the DDL commits, so the
-	// next relay fetch will have updated snapshots.
+	// After DDL events that may change schema, FK topology or triggers,
+	// force all remaining transactions in this relay fetch to serialize. The
+	// commitLoop will refresh FK and trigger metadata when the DDL commits,
+	// so the next relay fetch will have updated snapshots.
 	//
 	// If a previous DDL that was executed on the target changed the schema,
 	// force-serialize until the DDL-affected table's plan pointer has been
@@ -1647,7 +1649,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	}
 	state.ddlSeen = false
 	vp.logSerializedTables(state, cascadeUnsafeTables)
-	var cascadeUnsafeResolved map[string]struct{}
+	var cascadeUnsafeResolved map[string]string
 	cascadeUnsafeResolvedVersion := int64(-1)
 	writesetCache := &txnWritesetCache{fieldIdxCache: state.fieldIdxCache}
 
@@ -1720,7 +1722,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				state.planFlagsVersion = state.cachedPlanVersion
 			}
 			if len(cascadeUnsafeTables) > 0 && cascadeUnsafeResolvedVersion != state.cachedPlanVersion {
-				cascadeUnsafeResolved = resolveCascadeUnsafeTableSet(cascadeUnsafeTables, planSnapshot)
+				cascadeUnsafeResolved = resolveCascadeUnsafeTables(cascadeUnsafeTables, planSnapshot)
 				cascadeUnsafeResolvedVersion = state.cachedPlanVersion
 			}
 			extraUniqueTouched := state.planHasExtraUniqueSecondary && txnTouchesExtraUniqueSecondary(state.curEvents, planSnapshot)
@@ -2047,11 +2049,12 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 					return err
 				}
 				// DDL that is actually executed on the target (EXEC, EXEC_IGNORE)
-				// may change schema or FK topology. Force all remaining
-				// transactions in this relay fetch to serialize so they don't
-				// use stale FK refs or table plans for writeset computation.
-				// Also set state.ddlSeen so the scheduleLoop waits for the
-				// commitLoop to refresh FK metadata before the next fetch.
+				// may change schema, FK topology or triggers. Force all
+				// remaining transactions in this relay fetch to serialize so
+				// they don't use stale FK refs, triggers or table plans for
+				// conflict detection. Also set state.ddlSeen so the
+				// scheduleLoop waits for the commitLoop to refresh FK and
+				// trigger metadata before the next fetch.
 				// Record the current tablePlansVersion so that force-
 				// serialization persists until workers apply new FIELD events
 				// that bump the version past this snapshot.
@@ -2986,26 +2989,22 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 			}
 			terminalErr = err
 		}
-		// After EXEC DDLs and all EXEC_IGNORE DDLs, refresh FK metadata so
-		// that ADD/DROP FOREIGN KEY changes are reflected in subsequent
-		// writeset conflict detection. EXEC_IGNORE still advances the stream
-		// position after a statement error, and that error can mean the
-		// target is already in the post-DDL FK state (for example, dropping
-		// a foreign key that's already gone). Continuing with the old FK
-		// cache would silently use stale conflict metadata.
+		// After EXEC DDLs and all EXEC_IGNORE DDLs, refresh FK and trigger
+		// metadata so that ADD/DROP FOREIGN KEY and CREATE/DROP TRIGGER
+		// changes are reflected in subsequent conflict detection. EXEC_IGNORE
+		// still advances the stream position after a statement error, and that
+		// error can mean the target is already in the post-DDL state (for
+		// example, dropping a foreign key that's already gone). Continuing
+		// with the old metadata would silently miss conflicts.
 		//
 		// We hold serialMu for the DB round-trip here. DDL is rare, and
 		// the main connection must not be used concurrently by scheduleLoop.
-		// Fail fast on refresh errors: stale FK topology after a schema
-		// change would silently compromise conflict detection.
+		// Fail fast on refresh errors: stale metadata after a schema change
+		// would silently compromise conflict detection.
 		if event.Type == binlogdatapb.VEventType_DDL && (ddlExecuted || vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE) {
-			newRefs, err := queryFKRefs(vp.vr.dbClient, vp.vr.dbClient.DBName())
-			if err != nil {
-				return vterrors.Wrapf(err, "failed to refresh FK metadata after DDL")
+			if err := vp.loadCrossTableDependencies(); err != nil {
+				return vterrors.Wrapf(err, "failed to refresh FK and trigger metadata after DDL")
 			}
-			vp.fkRefs = newRefs
-			vp.parentFKRefs = buildParentFKRefs(newRefs)
-			vp.cascadeUnsafeTables = buildCascadeUnsafeTableSet(newRefs)
 		}
 		if event.Type == binlogdatapb.VEventType_DDL && (ddlExecuted || publishExecIgnoreDDLBarrier) {
 			vp.tablePlansMu.RLock()

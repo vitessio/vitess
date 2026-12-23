@@ -697,7 +697,7 @@ func TestQueryFKRefs(t *testing.T) {
 	require.False(t, refs["other"][0].HashIncompatible)
 }
 
-func TestBuildCascadeUnsafeTableSet(t *testing.T) {
+func TestBuildCascadeUnsafeTables(t *testing.T) {
 	edge := func(parent, deleteRule, updateRule string) fkConstraintRef {
 		return fkConstraintRef{
 			ParentTable:           parent,
@@ -708,13 +708,38 @@ func TestBuildCascadeUnsafeTableSet(t *testing.T) {
 		}
 	}
 	tcases := []struct {
-		name   string
-		fkRefs map[string][]fkConstraintRef
-		want   []string
+		name     string
+		fkRefs   map[string][]fkConstraintRef
+		triggers map[string][]string
+		want     []string
+		// wantReasons is why tables serialize when it isn't only a foreign key.
+		wantReasons map[string]string
 	}{
 		{
-			name:   "no FKs",
-			fkRefs: nil,
+			name: "no FKs or triggers",
+		},
+		{
+			// A trigger can touch any row. Its table serializes with everything,
+			// so b and c don't have to, whichever of them it writes to.
+			name: "a trigger marks its table only",
+			fkRefs: map[string][]fkConstraintRef{
+				"b": {edge("a", "NO ACTION", "RESTRICT")},
+			},
+			triggers:    map[string][]string{"a": {"a_ad", "a_ai"}},
+			want:        []string{"a"},
+			wantReasons: map[string]string{"a": writesetReasonTriggers + "a_ad, a_ai"},
+		},
+		{
+			name: "a table with a cascade and a trigger has both reasons",
+			fkRefs: map[string][]fkConstraintRef{
+				"b": {edge("a", "CASCADE", "NO ACTION")},
+			},
+			triggers: map[string][]string{"a": {"a_ad"}, "c": {"c_bu"}},
+			want:     []string{"a", "c"},
+			wantReasons: map[string]string{
+				"a": writesetReasonCascadeUnsafe + "; " + writesetReasonTriggers + "a_ad",
+				"c": writesetReasonTriggers + "c_bu",
+			},
 		},
 		{
 			// b references a with CASCADE: the child/parent FK writeset keys
@@ -809,10 +834,14 @@ func TestBuildCascadeUnsafeTableSet(t *testing.T) {
 	}
 	for _, tcase := range tcases {
 		t.Run(tcase.name, func(t *testing.T) {
-			got := buildCascadeUnsafeTableSet(tcase.fkRefs)
+			got := buildCascadeUnsafeTables(tcase.fkRefs, tcase.triggers)
 			require.Len(t, got, len(tcase.want))
 			for _, table := range tcase.want {
-				assert.Contains(t, got, table)
+				wantReason, ok := tcase.wantReasons[table]
+				if !ok {
+					wantReason = writesetReasonCascadeUnsafe
+				}
+				assert.Equal(t, wantReason, got[table], table)
 			}
 		})
 	}
@@ -827,6 +856,24 @@ func TestQueryFKRefsError(t *testing.T) {
 	refs, err := queryFKRefs(client, "db")
 	require.Error(t, err)
 	require.Nil(t, refs)
+}
+
+// TestLoadCrossTableDependenciesTriggerError checks that a failure to read the
+// triggers is returned, and doesn't replace the metadata read before.
+func TestLoadCrossTableDependenciesTriggerError(t *testing.T) {
+	vp, mockDB := testVPlayer(t)
+	oldRefs := map[string][]fkConstraintRef{"child": {{ParentTable: "parent"}}}
+	oldUnsafe := map[string]string{"parent": writesetReasonCascadeUnsafe}
+	vp.fkRefs = oldRefs
+	vp.cascadeUnsafeTables = oldUnsafe
+	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.ExpectRequestRE("information_schema\\.TRIGGERS", nil, assert.AnError)
+
+	err := vp.loadCrossTableDependencies()
+	require.EqualError(t, err, "queryTriggers: "+assert.AnError.Error())
+	assert.Equal(t, oldRefs, vp.fkRefs)
+	assert.Equal(t, oldUnsafe, vp.cascadeUnsafeTables)
+	mockDB.Wait()
 }
 
 type maxRowsAssertingDBClient struct {

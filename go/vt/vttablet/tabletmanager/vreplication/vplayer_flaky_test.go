@@ -627,6 +627,126 @@ func TestPlayerForeignKeyCheck(t *testing.T) {
 	cancel()
 }
 
+// TestPlayerTargetTriggers checks that the parallel applier leaves the same
+// rows as the serial one when a table on the target has a trigger that writes
+// to another table. The trigger deletes the children of a deleted parent, and
+// is only on the target, so the source's row events never mention those
+// deletes. The child table has no trigger of its own: its transactions must
+// still keep their order with the parent's.
+func TestPlayerTargetTriggers(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers, savedMaxItems := config.ParallelReplicationWorkers, config.RelayLogMaxItems
+	t.Cleanup(func() {
+		config.ParallelReplicationWorkers, config.RelayLogMaxItems = savedWorkers, savedMaxItems
+	})
+	// Small fetches end a batch every few transactions, so that many deletes
+	// of a parent are in the batch after the one that inserts its child.
+	config.RelayLogMaxItems = 20
+
+	// Each round inserts a child, deletes the parent of the child inserted
+	// lag rounds before, and inserts another child of that deleted parent. In
+	// the source's order the delete takes the first child but not the second.
+	const parents, lag = 400, 5
+	parentRows := make([]string, 0, parents)
+	for id := 1; id <= parents; id++ {
+		parentRows = append(parentRows, fmt.Sprintf("(%d)", id))
+	}
+	statements := make([]string, 0, 3*parents)
+	var want [][]string
+	for id := 1; id <= parents; id++ {
+		statements = append(statements, fmt.Sprintf("insert into trigger_child values (%d, %d)", id, id))
+		if id <= lag {
+			continue
+		}
+		statements = append(statements,
+			fmt.Sprintf("delete from trigger_parent where id = %d", id-lag),
+			fmt.Sprintf("insert into trigger_child values (%d, %d)", parents+id, id-lag))
+	}
+	for id := parents - lag + 1; id <= parents; id++ {
+		want = append(want, []string{strconv.Itoa(id), strconv.Itoa(id)})
+	}
+	for id := lag + 1; id <= parents; id++ {
+		want = append(want, []string{strconv.Itoa(parents + id), strconv.Itoa(id - lag)})
+	}
+
+	for _, workers := range []int{1, 8} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			config.ParallelReplicationWorkers = workers
+			t.Cleanup(func() {
+				execStatements(t, []string{
+					"drop table if exists trigger_parent, trigger_child",
+					fmt.Sprintf("drop table if exists %s.trigger_parent, %s.trigger_child", vrepldb, vrepldb),
+				})
+			})
+			for _, prefix := range []string{"", vrepldb + "."} {
+				execStatements(t, []string{
+					"create table " + prefix + "trigger_parent(id int, primary key(id))",
+					"create table " + prefix + "trigger_child(id int, parent_id int, primary key(id), key(parent_id))",
+					"insert into " + prefix + "trigger_parent values " + strings.Join(parentRows, ", "),
+				})
+			}
+			execStatements(t, []string{
+				fmt.Sprintf("create trigger %s.trigger_parent_ad after delete on %s.trigger_parent "+
+					"for each row delete from %s.trigger_child where parent_id = old.id", vrepldb, vrepldb, vrepldb),
+				fmt.Sprintf("create trigger %s.trigger_parent_bi before insert on %s.trigger_parent "+
+					"for each row set new.id = new.id", vrepldb, vrepldb),
+			})
+			logs := logtest.Capture(t, slog.LevelInfo)
+
+			// Start the stream behind the source, so that it has a backlog.
+			startPos := primaryPosition(t)
+			execStatements(t, statements)
+			endPos := primaryPosition(t)
+			cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+				Keyspace: env.KeyspaceName,
+				Shard:    env.ShardName,
+				Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/trigger_.*"}}},
+			}, startPos)
+			defer cancel()
+
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				qr, err := playerEngine.Exec(fmt.Sprintf("select pos from _vt.vreplication where id=%d", id))
+				require.NoError(c, err)
+				require.Len(c, qr.Rows, 1)
+				got, err := binlogplayer.DecodePosition(qr.Rows[0][0].ToString())
+				require.NoError(c, err)
+				target, err := binlogplayer.DecodePosition(endPos)
+				require.NoError(c, err)
+				assert.True(c, got.AtLeast(target))
+			}, 60*time.Second, 20*time.Millisecond)
+
+			qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf("select id, parent_id from %s.trigger_child order by id", vrepldb))
+			require.NoError(t, err)
+			got := make([][]string, 0, len(qr.Rows))
+			for _, row := range qr.Rows {
+				got = append(got, []string{row[0].ToString(), row[1].ToString()})
+			}
+			assert.Equal(t, want, got)
+
+			// The applier serialized only the table that has the trigger, and
+			// didn't fall back to the serial one.
+			reasons := map[any]any{}
+			for _, record := range logs.Records(t) {
+				if record["msg"] == "Parallel apply: transactions on this table will serialize" {
+					reasons[record["table"]] = record["reason"]
+				}
+			}
+			wantReasons := map[any]any{}
+			if workers > 1 {
+				wantReasons["trigger_parent"] = writesetReasonTriggers + "trigger_parent_ad, trigger_parent_bi"
+			}
+			assert.Equal(t, wantReasons, reasons)
+			globalStats.mu.Lock()
+			defer globalStats.mu.Unlock()
+			assert.Zero(t, globalStats.controllers[int32(id)].blpStats.ErrorCounts.Counts()["ParallelApplyFallback"])
+		})
+	}
+}
+
 // TestPlayerStatementModeWithFilterAndErrorHandling confirms that we get the
 // expected error when using a filter with statement mode. It also tests the
 // general vplayer applyEvent error and log message handling.

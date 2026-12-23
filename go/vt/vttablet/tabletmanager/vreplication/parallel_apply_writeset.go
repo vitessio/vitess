@@ -225,7 +225,7 @@ type fkConstraintRef struct {
 	// values that the FK check treats as equal but that hash to different
 	// writeset keys (see fkColumnsHashAlike), so the FK keys cannot order
 	// the two tables' transactions. Both tables then serialize (see
-	// buildCascadeUnsafeTableSet).
+	// buildCascadeUnsafeTables).
 	HashIncompatible bool
 }
 
@@ -1347,13 +1347,56 @@ func fkRuleMayModifyChildRows(rule string) bool {
 	}
 }
 
-// buildCascadeUnsafeTableSet returns the tables whose changes can implicitly
-// modify rows the table's own row events never mention. A parent table of a
-// cascading constraint (child → parent with CASCADE / SET NULL / SET DEFAULT
-// rules) is unsafe: a change to it cascades into child rows below the server
-// layer — never row-logged — so the writeset built from the parent's row
-// events cannot see what those implicit child changes touch. The scheduler
-// must force such transactions through the global path.
+// queryTriggers returns the names of the triggers on each table in the given
+// database, by table name. information_schema.TRIGGERS leaves out, without an
+// error, the triggers on tables that the user has no TRIGGER privilege for.
+func queryTriggers(dbClient *vdbClient, dbName string) (map[string][]string, error) {
+	query := "SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME FROM information_schema.TRIGGERS " +
+		"WHERE EVENT_OBJECT_SCHEMA = " + encodeString(dbName) +
+		" ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME"
+	qr, err := dbClient.ExecuteFetch(query, -1)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "queryTriggers")
+	}
+	if len(qr.Rows) == 0 {
+		return nil, nil
+	}
+	triggers := make(map[string][]string)
+	for _, row := range qr.Rows {
+		table := row[0].ToString()
+		triggers[table] = append(triggers[table], row[1].ToString())
+	}
+	return triggers, nil
+}
+
+// loadCrossTableDependencies reads the target's foreign keys and triggers,
+// which make a change to one table depend on, or change, the rows of another.
+// It leaves the fields it sets alone on an error.
+func (vp *vplayer) loadCrossTableDependencies() error {
+	dbClient := vp.vr.dbClient
+	fkRefs, err := queryFKRefs(dbClient, dbClient.DBName())
+	if err != nil {
+		return err
+	}
+	triggers, err := queryTriggers(dbClient, dbClient.DBName())
+	if err != nil {
+		return err
+	}
+	vp.fkRefs = fkRefs
+	vp.parentFKRefs = buildParentFKRefs(fkRefs)
+	vp.cascadeUnsafeTables = buildCascadeUnsafeTables(fkRefs, triggers)
+	return nil
+}
+
+// buildCascadeUnsafeTables returns the tables whose changes can implicitly
+// modify rows the table's own row events never mention, with the reason for
+// each.
+//
+// A parent table of a cascading constraint (child → parent with CASCADE /
+// SET NULL / SET DEFAULT rules) is unsafe: a change to it cascades into child
+// rows below the server layer — never row-logged — so the writeset built from
+// the parent's row events cannot see what those implicit child changes touch.
+// The scheduler must force such transactions through the global path.
 //
 // That holds even for a single-edge cascade. The child/parent FK writeset
 // keys only serialize child transactions under the SAME parent value; the
@@ -1371,51 +1414,59 @@ func fkRuleMayModifyChildRows(rule string) bool {
 // Both tables of a HashIncompatible constraint are unsafe as well: their FK
 // writeset keys cannot be trusted to conflict, so only serializing their
 // transactions keeps them in order.
-func buildCascadeUnsafeTableSet(fkRefs map[string][]fkConstraintRef) map[string]struct{} {
-	if len(fkRefs) == 0 {
-		return nil
-	}
-	var unsafeTables map[string]struct{}
+//
+// A table with a trigger is unsafe too: the applier's statements fire the
+// trigger, which can read and write any row of any table. Running the
+// transaction alone also orders it against transactions on the tables that the
+// trigger uses, whether or not those tables are unsafe themselves.
+func buildCascadeUnsafeTables(
+	fkRefs map[string][]fkConstraintRef, triggers map[string][]string,
+) map[string]string {
+	unsafeTables := make(map[string]string, len(triggers))
 	for childTable, refs := range fkRefs {
 		for _, ref := range refs {
 			if !ref.HashIncompatible && !fkRuleMayModifyChildRows(ref.DeleteRule) && !fkRuleMayModifyChildRows(ref.UpdateRule) {
 				continue
 			}
-			if unsafeTables == nil {
-				unsafeTables = make(map[string]struct{})
-			}
-			unsafeTables[ref.ParentTable] = struct{}{}
+			unsafeTables[ref.ParentTable] = writesetReasonCascadeUnsafe
 			if ref.HashIncompatible {
-				unsafeTables[childTable] = struct{}{}
+				unsafeTables[childTable] = writesetReasonCascadeUnsafe
 			}
 		}
+	}
+	for table, names := range triggers {
+		reason := writesetReasonTriggers + strings.Join(names, ", ")
+		if fkReason, ok := unsafeTables[table]; ok {
+			reason = fkReason + "; " + reason
+		}
+		unsafeTables[table] = reason
 	}
 	return unsafeTables
 }
 
-// resolveCascadeUnsafeTableSet canonicalizes the cascade-unsafe table names
+// resolveCascadeUnsafeTables canonicalizes the cascade-unsafe table names
 // (as read from information_schema) into the target-table casing used by the
 // given table plans, so membership checks line up with plan TargetName values.
-func resolveCascadeUnsafeTableSet(unsafeTables map[string]struct{}, tablePlans map[string]*TablePlan) map[string]struct{} {
+func resolveCascadeUnsafeTables(unsafeTables map[string]string, tablePlans map[string]*TablePlan) map[string]string {
 	if len(unsafeTables) == 0 {
 		return nil
 	}
 	canonical := buildCanonicalTargetTableNames(tablePlans)
-	resolved := make(map[string]struct{}, len(unsafeTables))
-	for name := range unsafeTables {
-		resolved[canonicalTargetTableName(name, canonical)] = struct{}{}
+	resolved := make(map[string]string, len(unsafeTables))
+	for name, reason := range unsafeTables {
+		resolved[canonicalTargetTableName(name, canonical)] = reason
 	}
 	return resolved
 }
 
 // txnTouchesCascadeUnsafeTables reports whether any ROW event in the txn
-// targets a table from which a multi-edge FK cascade can depart (see
-// buildCascadeUnsafeTableSet). Those transactions must serialize through the
-// global path: their writeset cannot include keys for the grandchild rows the
-// cascade implicitly locks, so conflict detection would otherwise let a
-// competing transaction run in parallel and deadlock against the cascade
-// under ordered commit.
-func txnTouchesCascadeUnsafeTables(events []*binlogdatapb.VEvent, tablePlans map[string]*TablePlan, unsafeTables map[string]struct{}) bool {
+// targets a table whose changes can modify rows that its row events never
+// mention (see buildCascadeUnsafeTables). Those transactions must serialize
+// through the global path: their writeset cannot include keys for the rows
+// that a cascade or a trigger touches, so conflict detection would otherwise
+// let a competing transaction run in parallel, and apply out of order or
+// deadlock against the cascade under ordered commit.
+func txnTouchesCascadeUnsafeTables(events []*binlogdatapb.VEvent, tablePlans map[string]*TablePlan, unsafeTables map[string]string) bool {
 	if len(unsafeTables) == 0 {
 		return false
 	}

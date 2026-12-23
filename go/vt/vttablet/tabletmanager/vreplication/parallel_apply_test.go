@@ -660,6 +660,7 @@ func TestApplyEventsParallelReturnsScheduleError(t *testing.T) {
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -714,6 +715,7 @@ func TestApplyEventsParallelCommitsScheduledPrefixBeforeScheduleError(t *testing
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.foreign_key_checks", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select count(distinct table_name) from _vt.copy_state where vrepl_id=1", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("count(distinct table_name)", "int64"),
@@ -771,6 +773,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopPosEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -836,6 +839,7 @@ func TestApplyEventsParallelReturnsNilAfterEmptyTxnStopPosEvenIfLaterScheduleFai
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -902,6 +906,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopDDLEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -968,6 +973,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledRelevantJournalEvenIfLaterSc
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -1072,6 +1078,7 @@ func TestApplyEventsParallelReturnsWorkerErrorEvenIfCancellationLooksLikeEOF(t *
 			vp.tablePlansVersion.Store(1)
 
 			mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+			mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 			mockDB.AddInvariant("select count(distinct table_name) from _vt.copy_state where vrepl_id=1", sqltypes.MakeTestResult(
 				sqltypes.MakeTestFields("count(distinct table_name)", "int64"),
 				"0",
@@ -3963,7 +3970,7 @@ func TestScheduleItems_CascadeUnsafeTableForceGlobal(t *testing.T) {
 	// grandparent sits at the top of a multi-level cascading FK chain: its
 	// cascades can implicitly touch rows the writeset cannot see, so its
 	// transactions must serialize. safe has no such reach and stays parallel.
-	vp.cascadeUnsafeTables = map[string]struct{}{"grandparent": {}}
+	vp.cascadeUnsafeTables = map[string]string{"grandparent": writesetReasonCascadeUnsafe}
 	for _, table := range []string{"grandparent", "safe"} {
 		vp.tablePlans[table] = &TablePlan{
 			TargetName: table,
@@ -4277,10 +4284,16 @@ func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 	logs.Reset()
 
 	// A table that becomes serialized without a new plan is logged, here by a
-	// DDL that adds a cascading foreign key.
-	vp.cascadeUnsafeTables = map[string]struct{}{"plain": {}}
-	replacePlans(nil, nil)
-	require.Len(t, serializedTableLogs(), 1)
+	// DDL that adds a cascading foreign key, and again when another one adds a
+	// trigger.
+	for i, triggers := range []map[string][]string{nil, {"plain": {"plain_ad", "plain_ai"}}} {
+		vp.cascadeUnsafeTables = buildCascadeUnsafeTables(map[string][]fkConstraintRef{
+			"child": {{ParentTable: "plain", DeleteRule: "CASCADE", UpdateRule: "NO ACTION"}},
+		}, triggers)
+		replacePlans(nil, nil)
+		require.Len(t, serializedTableLogs(), i+1)
+	}
+	plainReason := writesetReasonCascadeUnsafe + "; " + writesetReasonTriggers + "plain_ad, plain_ai"
 
 	// A changed reason is logged, with every reason the plan has.
 	replacePlans([]string{"extra_unique"}, func(_ string, plan *TablePlan) {
@@ -4293,14 +4306,14 @@ func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 	}
 	assert.Equal(t, map[any]any{
 		"extra_unique": writesetReasonColumnMapping + "; " + writesetReasonNoPrimaryKey,
-		"plain":        writesetReasonCascadeUnsafe,
+		"plain":        plainReason,
 	}, reasons)
 
 	// A dropped table's plan is let go of, but when it was logged is kept.
 	loggedAt := state.serializedTables["plain"].loggedAt
 	delete(vp.tablePlans, "plain")
 	replacePlans([]string{"extra_unique"}, func(string, *TablePlan) {})
-	assert.Equal(t, serializedTableLog{reason: writesetReasonCascadeUnsafe, loggedAt: loggedAt},
+	assert.Equal(t, serializedTableLog{reason: plainReason, loggedAt: loggedAt},
 		state.serializedTables["plain"])
 }
 
@@ -7569,7 +7582,7 @@ func TestCommitLoop_CommitOnlyEOFStillMarksCommitted(t *testing.T) {
 	assert.Zero(t, scheduler.inflightCommitMeta)
 }
 
-func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKMetadata(t *testing.T) {
+func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKAndTriggerMetadata(t *testing.T) {
 	ctx := testCtx(t)
 	vp, mockDB := testVPlayer(t)
 	scheduler := newApplyScheduler(ctx)
@@ -7587,6 +7600,12 @@ func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKMetadata(t *tes
 	mockDB.ExpectRequestRE(
 		"SELECT kcu\\.TABLE_NAME, kcu\\.CONSTRAINT_NAME, kcu\\.COLUMN_NAME, kcu\\.REFERENCED_TABLE_NAME, kcu\\.REFERENCED_COLUMN_NAME, .* FROM information_schema\\.KEY_COLUMN_USAGE kcu JOIN information_schema\\.COLUMNS child_cols .* JOIN information_schema\\.COLUMNS parent_cols .* WHERE kcu\\.TABLE_SCHEMA = 'db' AND kcu\\.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY kcu\\.TABLE_NAME, kcu\\.CONSTRAINT_NAME, kcu\\.ORDINAL_POSITION",
 		&sqltypes.Result{},
+		nil,
+	)
+	// The refresh reads the triggers too.
+	mockDB.ExpectRequest(
+		"SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = 'db' ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME",
+		sqltypes.MakeTestResult(sqltypes.MakeTestFields("EVENT_OBJECT_TABLE|TRIGGER_NAME", "varchar|varchar"), "parent|parent_ad"),
 		nil,
 	)
 	vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
@@ -7625,6 +7644,7 @@ func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKMetadata(t *tes
 	require.NoError(t, err)
 	assert.Nil(t, vp.fkRefs)
 	assert.Nil(t, vp.parentFKRefs)
+	assert.Equal(t, map[string]string{"parent": writesetReasonTriggers + "parent_ad"}, vp.cascadeUnsafeTables)
 	mockDB.Wait()
 
 	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
@@ -7804,6 +7824,9 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 		// dropped is whether tableName ends dropped, so that its barrier
 		// clears with no rebuild or FIELD event.
 		dropped bool
+		// unsafe is the cascade-unsafe tables that the last DDL's commit
+		// reads, with their reasons.
+		unsafe map[string]string
 	}{{
 		name:    "alter in place",
 		steps:   []step{ddls(addUniqueKey)},
@@ -7816,6 +7839,11 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 	}, {
 		name:  "unparsed DDL",
 		steps: []step{ddls(unparsedDDL)},
+	}, {
+		// The parser doesn't support it, but the target runs it.
+		name:   "create trigger",
+		steps:  []step{ddls("create trigger rebuild_bi before insert on " + tableName + " for each row set new.id = new.id")},
+		unsafe: map[string]string{tableName: writesetReasonTriggers + "rebuild_bi"},
 	}, {
 		name:  "table recreated after a drop",
 		steps: []step{ddls("drop table " + tableName), ddls(createTable)},
@@ -7980,6 +8008,8 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			}
 			close(commitCh)
 			require.NoError(t, <-commitDone)
+			assert.Len(t, vp.cascadeUnsafeTables, len(tc.unsafe))
+			assert.Subset(t, vp.cascadeUnsafeTables, tc.unsafe)
 
 			// The next fetches have a row event for the table, without a FIELD
 			// event, and then one for the other table. scheduleRow returns
