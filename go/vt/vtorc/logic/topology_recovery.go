@@ -472,7 +472,45 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 		log.Warn("VTOrc not configured to run EmergencyReparentShard, skipping recovering", slog.String("recovery", recoveryName))
 		return recoveryAttempted, topologyRecovery, nil
 	}
+
+	// PRS can fail after it has promoted the new primary, for example when the old primary can't be
+	// repointed. ERS would then demote that healthy new primary, so only run it if the analyzed
+	// tablet is still the primary. If we can't tell, don't risk it: ERS needs the same full tablet
+	// map, and the next recovery attempt checks again.
+	newPrimary, findErr := findOtherPrimary(ctx, analysisEntry, logger)
+	if findErr != nil {
+		logger.Warn("Skipping EmergencyReparentShard; could not check whether PlannedReparentShard promoted a new primary",
+			slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
+			slog.String("shard", analysisEntry.AnalyzedShard),
+			slog.Any("error", findErr),
+			slog.String("error_code", vterrors.Code(findErr).String()))
+		return recoveryAttempted, topologyRecovery, err
+	}
+	if newPrimary != nil {
+		logger.Warn("Skipping EmergencyReparentShard; the shard already has a new primary",
+			slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
+			slog.String("shard", analysisEntry.AnalyzedShard),
+			slog.String("tablet", topoproto.TabletAliasString(newPrimary.Alias)))
+		return recoveryAttempted, topologyRecovery, err
+	}
 	return runEmergencyReparentOp(ctx, analysisEntry, recoveryName, false, logger)
+}
+
+// findOtherPrimary reads the shard's tablets from the topology server and returns the current primary
+// if it is a tablet other than the analyzed one, or nil if it isn't or there is no clear primary.
+func findOtherPrimary(ctx context.Context, analysisEntry *inst.DetectionAnalysis, logger *log.PrefixedLogger) (*topo.TabletInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+
+	tabletMap, err := ts.GetTabletMapForShard(ctx, analysisEntry.AnalyzedKeyspace, analysisEntry.AnalyzedShard)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to get tablet map for %v/%v", analysisEntry.AnalyzedKeyspace, analysisEntry.AnalyzedShard)
+	}
+	primary := reparentutil.FindCurrentPrimary(tabletMap, logutil.NewStructuredLogger(logger, slog.LevelWarn))
+	if primary == nil || topoproto.TabletAliasEqual(primary.Alias, analysisEntry.AnalyzedInstanceAlias) {
+		return nil, nil
+	}
+	return primary, nil
 }
 
 // isPrimaryReachable loads the analyzed primary tablet from the vtorc DB
@@ -1548,7 +1586,9 @@ func runPlannedReparentOp(ctx context.Context, analysisEntry *inst.DetectionAnal
 		},
 	)
 
-	if ev != nil && ev.NewPrimary != nil {
+	// PRS sets ev.NewPrimary when it elects a candidate, before it promotes anything, so it only
+	// names the promoted primary if PRS succeeded.
+	if err == nil && ev != nil && ev.NewPrimary != nil {
 		promotedReplica, _, _ = inst.ReadInstance(ev.NewPrimary.Alias)
 		if promotedReplica == nil {
 			// Cache miss: PRS succeeded but the new primary is not yet in the instance cache.

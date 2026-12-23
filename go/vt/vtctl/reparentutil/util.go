@@ -124,6 +124,8 @@ func ElectNewPrimary(
 		return candidates[0].Alias, nil
 	}
 
+	noCurrentPrimary := FindCurrentPrimary(tabletMap, logger) == nil
+
 	validTablets := make([]*topodatapb.Tablet, 0, len(candidates))
 	tabletPositions := make([]*RelayLogPositions, 0, len(candidates))
 
@@ -134,6 +136,13 @@ func ElectNewPrimary(
 			pos, replLag, takingBackup, replUnknown, serverVersion, err := findTabletPositionLagBackupStatus(groupCtx, tb, logger, tmc, opts.WaitReplicasTimeout)
 			mu.Lock()
 			defer mu.Unlock()
+			// A candidate in another cell is only a fallback when cross-cell promotion is allowed, so
+			// it must not fail the election. Without a current primary, however, the elect isn't
+			// caught up before its promotion, so we have to know every candidate's position.
+			if err != nil && !noCurrentPrimary && opts.NewPrimaryAlias == nil && primaryCell != "" && tb.Alias.Cell != primaryCell {
+				fmt.Fprintf(&reasonsToInvalidate, "\n%v is not in the same cell as the previous primary and its replication status could not be read: %v", topoproto.TabletAliasString(tb.Alias), err)
+				return nil
+			}
 			if err == nil && (opts.TolerableReplLag == 0 || opts.TolerableReplLag >= replLag) {
 				if takingBackup {
 					fmt.Fprintf(&reasonsToInvalidate, "\n%v is taking a backup", topoproto.TabletAliasString(tablet.Alias))
@@ -212,7 +221,6 @@ func ElectNewPrimary(
 	//   - Otherwise (a current primary exists, so the graceful path catches the elect up; or
 	//     the shard has never had a primary, so nothing has ever replicated): replication
 	//     position is not a data-safety concern and we prefer a compatible MySQL version.
-	noCurrentPrimary := FindCurrentPrimary(tabletMap, logger) == nil
 	promotesWithoutCatchUp := noCurrentPrimary && shardInfo.PrimaryTermStartTime != nil
 
 	mode := SortByVersion
@@ -224,7 +232,8 @@ func ElectNewPrimary(
 		return nil, err
 	}
 
-	elected := validTablets[0]
+	electedIdx := 0
+	elected := validTablets[electedIdx]
 
 	// Prefer a valid candidate in the previous primary's cell that preserves the
 	// sorter's promotion-rule and version-compatibility choices. On the
@@ -247,6 +256,7 @@ func ElectNewPrimary(
 			if len(mysqlVersions) != 0 && mysqlVersions[i].CompareForReplication(mysqlVersions[0]) != 0 {
 				continue
 			}
+			electedIdx = i
 			elected = t
 			break
 		}
@@ -257,9 +267,9 @@ func ElectNewPrimary(
 	// operators that version-correct election could not be honored, since promoting a newer
 	// version can break replication for older-version replicas. They can move to the preferred
 	// version with a follow-up PRS once the shard has a healthy primary to catch up from.
-	if promotesWithoutCatchUp && len(mysqlVersions) != 0 && mysqlVersions[0] != unknownVersion {
-		electedVersion := mysqlVersions[0]
-		for _, v := range mysqlVersions[1:] {
+	if promotesWithoutCatchUp && len(mysqlVersions) != 0 && mysqlVersions[electedIdx] != unknownVersion {
+		electedVersion := mysqlVersions[electedIdx]
+		for _, v := range mysqlVersions {
 			if v == unknownVersion {
 				continue
 			}
