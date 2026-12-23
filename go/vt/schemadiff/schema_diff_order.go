@@ -38,10 +38,7 @@ const (
 	diffStatusApplied
 )
 
-// diffStatuses has the status of each of the diffs, by index.
-//
-// It describes how far along we are, in which case none of them are diffStatusAny. It also describes a conflict: the
-// statuses that make something impossible, no matter the status of the diffs that are diffStatusAny.
+// diffStatuses has the status of each diff, by index. A conflict is a combination of statuses that no order can have.
 type diffStatuses []diffStatus
 
 // appliesTo reports whether the conflict exists given the current statuses.
@@ -87,7 +84,7 @@ func (c diffStatuses) all(status diffStatus) (diffs []int) {
 	return diffs
 }
 
-// compareConflicts orders conflicts by how few applied diffs, and then how few pending diffs are part of it.
+// compareConflicts orders conflicts by their number of applied diffs, and then of pending diffs.
 func compareConflicts(a, b diffStatuses) int {
 	return cmp.Or(
 		cmp.Compare(len(a.all(diffStatusApplied)), len(b.all(diffStatusApplied))),
@@ -102,9 +99,7 @@ const (
 	// foreignKeyRelaxationNone requires foreign keys to be valid.
 	foreignKeyRelaxationNone foreignKeyRelaxation = iota
 
-	// foreignKeyRelaxationLoop allows for invalid foreign keys while applying the diffs of a foreign key loop. With
-	// ForeignKeyCheckStrategyCreateTableFirst that's a CREATE TABLE and one other diff. With
-	// ForeignKeyCheckStrategyIgnore that's any number of CREATE TABLE diffs, or of DROP TABLE diffs.
+	// foreignKeyRelaxationLoop allows for invalid foreign keys partway through a foreign key loop.
 	foreignKeyRelaxationLoop
 
 	// foreignKeyRelaxationAll allows for invalid foreign keys.
@@ -118,8 +113,7 @@ type diffStep struct {
 	// scope are the diffs whose status determines which diffs are in the step.
 	scope []int
 
-	// invalid indicates that foreign keys may still be invalid after applying the diffs. They may always be invalid in
-	// between the diffs.
+	// invalid allows for invalid foreign keys after the step, not just between its diffs.
 	invalid bool
 
 	// conflict is why the step can't be taken, if that is known without trying.
@@ -128,21 +122,17 @@ type diffStep struct {
 
 // diffOrderResult is the outcome of a search.
 type diffOrderResult struct {
-	// order are the diffs in the order in which to apply them, if there are no conflicts.
+	// order are the diffs in order, if there are no conflicts.
 	order []int
 
-	// conflicts are each a reason for which there's no order. There's either one, or none of them have applied diffs.
+	// conflicts are the reasons for which there's no order. If there are several, none of them have applied diffs.
 	conflicts []diffStatuses
 }
 
-// diffOrderSearch looks for an order in which to apply diffs, such that the schema is valid after each.
+// diffOrderSearch looks for an order that keeps the schema valid after each diff.
 //
-// It applies the first diff that it can, then the next, and so on. If none of the remaining diffs can be applied, it
-// determines which diffs are in conflict with each other. It then goes back to the last applied one of these, and tries
-// something else. Conflicts are remembered, so that the search doesn't run into the same one twice.
-//
-// No order can avoid a conflict that has no applied diffs. We then relax the requirements for the diffs in that conflict,
-// if the hints allow for it, and start over.
+// It applies diffs until it gets stuck, determines which diffs conflict, and goes back to the last applied one of these. If
+// none of them are applied then no order avoids the conflict, so it relaxes the requirements and starts over.
 type diffOrderSearch struct {
 	schema *Schema
 	hints  *DiffHints
@@ -153,13 +143,13 @@ type diffOrderSearch struct {
 	// changes has the diffs that change, create or drop the entity with the given name.
 	changes map[string][]int
 
-	// previous has, for each diff, the ALTER TABLE diff of the same table that it has to come after, or -1 if there's none.
+	// previous has, for each diff, the preceding ALTER TABLE of the same table, or -1.
 	previous []int
 
-	// selectAllSources has, for each diff, the other diffs that change an entity from which it selects all columns.
+	// selectAllSources has, for each diff, the changes to what it reads with SELECT *, which MySQL expands immediately.
 	selectAllSources [][]int
 
-	// loops has, for each diff, the CREATE TABLE or DROP TABLE diffs that are in the same foreign key loop, itself included.
+	// loops has, for each diff, the CREATE TABLE or DROP TABLE diffs in the same foreign key loop, including itself.
 	loops [][]int
 
 	// invalidSource indicates that the schema has invalid foreign keys to begin with.
@@ -177,11 +167,10 @@ type diffOrderSearch struct {
 	// failures has, for each diff, the last reason for which it could not be applied with valid foreign keys.
 	failures []diffStatuses
 
-	// applied are the diffs that latest has, in the order in which they were applied.
+	// applied are the diffs in latest, in order.
 	applied []int
 
-	// latest is the schema that the search is at. The search only has this one, because a schema for each of the applied
-	// diffs takes up too much memory.
+	// latest is the current schema. It's the only one that we keep, to limit memory.
 	latest *Schema
 }
 
@@ -221,8 +210,7 @@ func newDiffOrderSearch(schema *Schema, diffs []EntityDiff, hints *DiffHints) *d
 	return s
 }
 
-// run returns the diffs in an order in which they can be applied. If there's no such order it returns diffs that are in
-// conflict with each other.
+// run returns the diffs in order, or the ones that conflict if there's no order.
 func (s *diffOrderSearch) run(ctx context.Context) (ordered []EntityDiff, conflicting []EntityDiff, err error) {
 	pending := slices.Repeat(diffStatuses{diffStatusPending}, len(s.diffs))
 	for {
@@ -251,9 +239,7 @@ func (s *diffOrderSearch) diffsAt(indexes []int) []EntityDiff {
 	return diffs
 }
 
-// relax eases the requirements for the given diffs by one level, and reports whether it was able to. The order with respect
-// to selectAllSources is the first to go, because the schema is valid either way. It is reinstated once foreign keys are
-// relaxed, because that may have been sufficient.
+// relax eases the requirements for the given diffs by one level, and reports whether it was able to.
 func (s *diffOrderSearch) relax(diffs []int) bool {
 	relaxed := false
 	for _, i := range diffs {
@@ -286,7 +272,7 @@ func (s *diffOrderSearch) relax(diffs []int) bool {
 	return true
 }
 
-// search looks for an order in which to apply the pending diffs, once the others are applied in the given order.
+// search looks for an order of the pending diffs, given the order of the applied ones.
 func (s *diffOrderSearch) search(ctx context.Context, order []int, current diffStatuses) (*diffOrderResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -330,8 +316,7 @@ func (s *diffOrderSearch) search(ctx context.Context, order []int, current diffS
 	return &diffOrderResult{conflicts: conflicts}, nil
 }
 
-// avoid looks for an order that avoids the given conflict, by taking one of the other steps that affect it. The result is nil
-// if there is none, in which case the reasons for that are added to the conflict.
+// avoid looks for an order without the given conflict. If there's none, it returns nil and adds to the conflict.
 func (s *diffOrderSearch) avoid(
 	ctx context.Context, order []int, current diffStatuses, steps []diffStep, reasons []diffStatuses, conflict diffStatuses,
 ) (*diffOrderResult, error) {
@@ -355,8 +340,7 @@ func (s *diffOrderSearch) avoid(
 	return nil, nil
 }
 
-// proceed searches for the order of what remains after the given step. The result is nil if another step may still lead to
-// an order, in which case it returns the reason for which this one doesn't.
+// proceed searches for the order after the given step, or returns the reason to try another step.
 func (s *diffOrderSearch) proceed(ctx context.Context, order []int, current diffStatuses, step diffStep) (
 	result *diffOrderResult, reason diffStatuses, err error,
 ) {
@@ -374,8 +358,7 @@ func (s *diffOrderSearch) proceed(ctx context.Context, order []int, current diff
 	return nil, reason, nil
 }
 
-// nextStep returns the first step that affects the conflict, but whose reason for not leading to an order is unknown or not
-// part of the conflict yet. It returns -1 if there's none, which means that the conflict is complete.
+// nextStep returns the index of the next step that may avoid the conflict, or -1.
 func nextStep(steps []diffStep, reasons []diffStatuses, conflict diffStatuses) int {
 	for i, step := range steps {
 		if conflict.has(diffStatusPending, step.diffs) && (reasons[i] == nil || !reasons[i].appliesTo(conflict)) {
@@ -385,8 +368,7 @@ func nextStep(steps []diffStep, reasons []diffStatuses, conflict diffStatuses) i
 	return -1
 }
 
-// deadEndConflicts returns the conflicts that exist if none of the steps are applicable. That's all the smallest ones that
-// have no applied diffs, or else the one that has the fewest.
+// deadEndConflicts returns the conflicts due to which none of the steps are possible.
 func deadEndConflicts(steps []diffStep, reasons []diffStatuses) (conflicts []diffStatuses) {
 	candidates := make([]diffStatuses, 0, len(steps))
 	for _, reason := range reasons {
@@ -412,9 +394,7 @@ func deadEndConflicts(steps []diffStep, reasons []diffStatuses) (conflicts []dif
 	return conflicts
 }
 
-// steps returns the steps to consider given the current statuses, by order of preference: first those that keep foreign keys
-// valid, then loops of foreign keys, then those that ignore selectAllSources, and finally those that may leave foreign keys
-// invalid. It includes the steps that have to wait for their previous diff or selectAllSources, along with that as the conflict.
+// steps returns the possible steps by order of preference, including those that conflict with a pending diff.
 func (s *diffOrderSearch) steps(current diffStatuses) (steps []diffStep) {
 	var early, late, blocked []diffStep
 	for _, i := range current.all(diffStatusPending) {
@@ -439,7 +419,7 @@ func (s *diffOrderSearch) steps(current diffStatuses) (steps []diffStep) {
 	return slices.Concat(early, s.loopSteps(current), late, s.invalidSteps(slices.Concat(early, late)), blocked)
 }
 
-// loopSteps returns the steps that each apply a loop of foreign keys, as far as foreignKeyRelaxationLoop allows.
+// loopSteps returns the steps that apply a foreign key loop.
 func (s *diffOrderSearch) loopSteps(current diffStatuses) (steps []diffStep) {
 	var relaxed []int
 	for i, relaxation := range s.foreignKeys {
@@ -480,8 +460,7 @@ func (s *diffOrderSearch) loopSteps(current diffStatuses) (steps []diffStep) {
 	return steps
 }
 
-// invalidSteps returns those of the steps for which foreignKeyRelaxationAll allows for invalid foreign keys. A table can be
-// created or dropped irrespective of foreign keys, so these are preferred over altering a table.
+// invalidSteps returns the steps that may leave foreign keys invalid, those that create or drop a table first.
 func (s *diffOrderSearch) invalidSteps(steps []diffStep) (invalid []diffStep) {
 	for _, step := range steps {
 		if s.foreignKeys[step.diffs[0]] == foreignKeyRelaxationAll {
@@ -502,8 +481,7 @@ func (s *diffOrderSearch) invalidSteps(steps []diffStep) (invalid []diffStep) {
 	return invalid
 }
 
-// apply sets latest to the schema that results from taking the given step after the diffs in the given order, or else returns
-// the reason for which that's impossible.
+// apply takes the given step after the given order, or returns the reason for which that's impossible.
 func (s *diffOrderSearch) apply(order []int, current diffStatuses, step diffStep) (reason diffStatuses, err error) {
 	if step.conflict != nil {
 		return step.conflict, nil
@@ -551,8 +529,7 @@ func (s *diffOrderSearch) moveTo(order []int) error {
 	return nil
 }
 
-// reason applies a diff that is part of the given step to the given schema, and returns why that's impossible, if it is. If
-// there are multiple reasons then it's the one that has the fewest applied diffs.
+// reason applies a diff to the given schema, or returns the reason for which that's impossible.
 func (s *diffOrderSearch) reason(schema *Schema, current diffStatuses, step diffStep, diff EntityDiff, hints *DiffHints) diffStatuses {
 	base := make(diffStatuses, len(current))
 	for _, i := range slices.Concat(step.diffs, step.scope) {
@@ -597,8 +574,7 @@ func splitErrors(err error) (errs []error) {
 	return errs
 }
 
-// invalidEntityNames returns the names of all the entities, existent or not, that the given error with respect to the schema
-// depends on. The error remains for as long as none of these change. It returns false if the entities are unknown.
+// invalidEntityNames returns the entities of which at least one has to change to resolve the error, if known.
 func invalidEntityNames(schema *Schema, err error) (names []string, ok bool) {
 	switch err := err.(type) {
 	case *ApplyDuplicateEntityError:
@@ -643,8 +619,7 @@ func constraintTableNames(schema *Schema, constraint string) (names []string) {
 	return names
 }
 
-// viewSourceNames returns the name of the view, along with those of all the entities that it directly or indirectly reads
-// from, whether these exist or not.
+// viewSourceNames returns the names of the view and of all that it directly or indirectly reads from.
 func viewSourceNames(schema *Schema, view string) []string {
 	names := []string{view}
 	for i := 0; i < len(names); i++ {
@@ -668,8 +643,7 @@ func changedEntityNames(diff EntityDiff) []string {
 	return []string{diff.EntityName()}
 }
 
-// selectAllSourceNames returns the names of the entities from which a view that the diff creates or alters selects all
-// columns. MySQL expands `SELECT *` when it creates the view, so later changes to these entities don't make it to the view.
+// selectAllSourceNames returns the names of the entities that the view in the diff reads with SELECT *.
 func selectAllSourceNames(diff EntityDiff) (names []string) {
 	var view *sqlparser.CreateView
 	switch diff := diff.(type) {
@@ -722,8 +696,7 @@ func directSources(from []sqlparser.TableExpr) (sources []*sqlparser.AliasedTabl
 	return sources
 }
 
-// foreignKeyLoops returns, for each CREATE TABLE diff, all the CREATE TABLE diffs that it's in a foreign key loop with,
-// including itself. Likewise for DROP TABLE diffs.
+// foreignKeyLoops returns, for each diff, the CREATE TABLE or DROP TABLE diffs in the same foreign key loop, including itself.
 func foreignKeyLoops(diffs []EntityDiff) [][]int {
 	created, dropped := make(map[string]int), make(map[string]int)
 	parents := make([][]int, len(diffs))

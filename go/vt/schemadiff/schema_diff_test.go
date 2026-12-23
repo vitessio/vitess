@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	// loopB references table a. Together with a table a that references b, it's a foreign key loop.
+	// loopB is a foreign key loop together with a table a that references b.
 	loopB = "create table b (id int primary key, a_id int, key a (a_id), constraint b_a foreign key (a_id) references a (id));"
 
 	// loopCD is a pair of tables that reference each other.
@@ -1181,8 +1181,7 @@ func TestSchemaDiff(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsForeignKeyLoops validates the order of diffs around foreign key loops, which can't be applied one by one
-// while keeping the schema valid.
+// TestOrderedDiffsForeignKeyLoops validates the order of diffs with foreign key loops.
 func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 	const (
 		child        = "create table child (id int primary key, a_id int, key a (a_id));"
@@ -1372,7 +1371,7 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsBacktrack validates changes for which applying any applicable diff can lead to a dead end.
+// TestOrderedDiffsBacktrack validates changes for which the first applicable diff can lead to a dead end.
 func TestOrderedDiffsBacktrack(t *testing.T) {
 	tt := []struct {
 		name   string
@@ -1445,7 +1444,7 @@ func TestOrderedDiffsBacktrack(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsInvalidSchema validates diffs from and to a schema with foreign keys that aren't valid.
+// TestOrderedDiffsInvalidSchema validates changes to or from a schema with invalid foreign keys.
 func TestOrderedDiffsInvalidSchema(t *testing.T) {
 	const child = "create table x (id int primary key, a int, b int, key a (a), key b (b), constraint x_p foreign key (a) references p (id), constraint x_q foreign key (b) references q (id));"
 	tt := []struct {
@@ -1519,7 +1518,7 @@ func TestOrderedDiffsInvalidSchema(t *testing.T) {
 	}
 }
 
-// describeDiffs returns the verb, type and name of the entity of each diff, e.g. "CREATE TABLE t".
+// describeDiffs returns a short description of each diff, e.g. "CREATE TABLE t".
 func describeDiffs(diffs []EntityDiff) []string {
 	descriptions := []string{}
 	for _, diff := range diffs {
@@ -1529,8 +1528,7 @@ func describeDiffs(diffs []EntityDiff) []string {
 	return descriptions
 }
 
-// TestOrderedDiffsSubsequentDiffs validates that multiple diffs of the same table remain in sequence, also if the first one
-// has to wait for another diff.
+// TestOrderedDiffsSubsequentDiffs validates that multiple diffs of a table remain in sequence.
 func TestOrderedDiffsSubsequentDiffs(t *testing.T) {
 	env := NewTestEnv()
 	from, err := NewSchemaFromSQL(env, "create table child (id int primary key, a_id int, x text, y text, key a (a_id));")
@@ -1547,7 +1545,7 @@ func TestOrderedDiffsSubsequentDiffs(t *testing.T) {
 	assert.Contains(t, orderedDiffs[3].CanonicalStatementString(), "ADD FULLTEXT KEY `y`")
 }
 
-// TestSelectAllSourceNames validates that we find the entities from which a view selects all columns.
+// TestSelectAllSourceNames validates that we find the entities that a view reads with SELECT *.
 func TestSelectAllSourceNames(t *testing.T) {
 	tt := []struct {
 		query  string
@@ -1578,8 +1576,7 @@ func TestSelectAllSourceNames(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsManyRelatedViews validates that views that aren't part of a conflict don't affect how long it takes to find
-// an order, or to find that there is none.
+// TestOrderedDiffsManyRelatedViews validates that ordering is fast with many unrelated views.
 func TestOrderedDiffsManyRelatedViews(t *testing.T) {
 	var views strings.Builder
 	for i := range 30 {
@@ -1645,7 +1642,7 @@ func TestOrderedDiffsManyRelatedViews(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsManyRelatedTables validates that finding an order remains feasible with many related diffs.
+// TestOrderedDiffsManyRelatedTables validates that ordering is fast with many related tables.
 func TestOrderedDiffsManyRelatedTables(t *testing.T) {
 	const lookups = 30
 	var columns, constraints, tables strings.Builder
@@ -1685,8 +1682,7 @@ func TestOrderedDiffsManyRelatedTables(t *testing.T) {
 	}
 }
 
-// TestOrderedDiffsManyForeignKeyLoops validates that loops that can be created don't affect how long it takes to find that
-// another loop can't be.
+// TestOrderedDiffsManyForeignKeyLoops validates that ordering is fast with many foreign key loops.
 func TestOrderedDiffsManyForeignKeyLoops(t *testing.T) {
 	const loops = 15
 	createTable := func(name, parent string) string {

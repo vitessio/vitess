@@ -785,7 +785,7 @@ func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
 	return s.normalize(hints)
 }
 
-// applyDiffs applies the given list of diffs to this object, without validating or normalizing the resulting schema.
+// applyDiffs applies the diffs without validating or normalizing the resulting schema.
 func (s *Schema) applyDiffs(diffs []EntityDiff) error {
 	for _, diff := range diffs {
 		switch diff := diff.(type) {
@@ -910,7 +910,7 @@ func (s *Schema) Apply(diffs []EntityDiff) (*Schema, error) {
 	return dup, nil
 }
 
-// isStrictlyValidAfter reports whether applying the given diffs results in a valid schema, including its foreign keys.
+// isStrictlyValidAfter reports whether the schema and its foreign keys are valid after applying the diffs.
 func (s *Schema) isStrictlyValidAfter(diffs []EntityDiff, hints *DiffHints) bool {
 	strictHints := *hints
 	strictHints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict

@@ -469,7 +469,7 @@ func (e *InvalidColumnReferencedInViewError) Error() string {
 	return fmt.Sprintf("view %s references unqualified but non-existent column %s", sqlescape.EscapeID(e.View), sqlescape.EscapeID(e.Column))
 }
 
-// viewQueryError is an error in the query of a view for which there is no specific error type.
+// viewQueryError is any other error in the query of a view.
 type viewQueryError struct {
 	view string
 	err  error

@@ -233,9 +233,8 @@ func (d *SchemaDiff) HasImpossibleExecutionDependencies() bool {
 }
 
 // OrderedDiffs returns the list of diff in applicable order, if possible. This is a linearized representation
-// where diffs may be applied in-order one after another, keeping the schema in valid state at all times. The
-// exception is foreign keys that can't be valid at all times no matter the order, e.g. in case of a loop. Depending on
-// ForeignKeyCheckStrategy these may be invalid along the way, though never in the resulting schema.
+// where diffs may be applied in-order one after another, keeping the schema in valid state at all times. If that's
+// impossible, ForeignKeyCheckStrategy may allow for invalid foreign keys along the way.
 func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 	// An impossible-execution dependency cannot be resolved by any ordering of the diffs, so we
 	// reject the batch up front with a precise error rather than searching for an order.
@@ -271,8 +270,7 @@ func (d *SchemaDiff) OrderedDiffs(ctx context.Context) ([]EntityDiff, error) {
 	return ordered, nil
 }
 
-// relatedDiffs returns the diffs, such that those that directly or indirectly depend on each other are adjacent. The result
-// is otherwise, generally speaking, loyal to the order of the original diffs.
+// relatedDiffs returns the diffs in their original order, except that related ones are adjacent.
 func (d *SchemaDiff) relatedDiffs() ([]EntityDiff, error) {
 	classes := make(map[EntityDiff]int, len(d.diffs))
 	for _, diff := range d.diffs {
