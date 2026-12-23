@@ -1320,3 +1320,76 @@ func TestWriteInstanceErrorLogsTablet(t *testing.T) {
 	assert.NotContains(t, record, "tablet")
 	assert.Equal(t, "shard not found", record["error"])
 }
+
+// TestDetectErrantGTIDsWithSourceMissingFromAncestry covers a replica whose
+// SourceUUID still names a former primary that VTOrc has not discovered, so
+// the former primary's UUID is not in the replica's AncestryUUID. The former
+// primary's GTIDs are all present on the current shard primary, so the replica
+// has no errant GTIDs.
+func TestDetectErrantGTIDsWithSourceMissingFromAncestry(t *testing.T) {
+	db.ClearVTOrcDatabase()
+	t.Cleanup(db.ClearVTOrcDatabase)
+
+	keyspaceName := "ks"
+	shardName := "0"
+
+	oldPrimaryUUID := "bb1db5f6-4e56-11ef-8bda-3ae65c7f7f5e"
+	newPrimaryUUID := "a5ce8e8a-4e56-11ef-9f7d-92339a7d9f6c"
+	replicaUUID := "cc946b58-4e56-11ef-9e6f-3e527c1a9e9d"
+
+	newPrimaryTablet := &topodatapb.Tablet{
+		Alias:         &topodatapb.TabletAlias{Cell: "zone-1", Uid: 101},
+		Keyspace:      keyspaceName,
+		Shard:         shardName,
+		Type:          topodatapb.TabletType_PRIMARY,
+		MysqlHostname: "new-primary-host",
+		MysqlPort:     6714,
+	}
+	replicaTablet := &topodatapb.Tablet{
+		Alias:    &topodatapb.TabletAlias{Cell: "zone-1", Uid: 100},
+		Keyspace: keyspaceName,
+		Shard:    shardName,
+		Type:     topodatapb.TabletType_REPLICA,
+	}
+
+	require.NoError(t, SaveShard(topo.NewShardInfo(keyspaceName, shardName, &topodatapb.Shard{
+		PrimaryAlias: newPrimaryTablet.Alias,
+	}, nil)))
+	require.NoError(t, SaveTablet(newPrimaryTablet))
+
+	newPrimaryInstance := &Instance{
+		InstanceAlias:   newPrimaryTablet.Alias,
+		Hostname:        "new-primary-host",
+		Port:            6714,
+		ExecutedGtidSet: fmt.Sprintf("%s:1-100,%s:1-20", oldPrimaryUUID, newPrimaryUUID),
+		ServerUUID:      newPrimaryUUID,
+		AncestryUUID:    newPrimaryUUID,
+	}
+	require.NoError(t, WriteInstance(newPrimaryInstance, true, nil))
+
+	replicaInstance := &Instance{
+		InstanceAlias:   replicaTablet.Alias,
+		Hostname:        "replica-host",
+		Port:            6711,
+		SourceHost:      "old-primary-host",
+		SourcePort:      6720,
+		SourceUUID:      oldPrimaryUUID,
+		ExecutedGtidSet: oldPrimaryUUID + ":1-100",
+		ServerUUID:      replicaUUID,
+	}
+	require.NoError(t, ReadInstanceClusterAttributes(replicaInstance))
+	require.Empty(t, replicaInstance.AncestryUUID)
+
+	// Mirror ReadTopologyInstanceBufferable, which appends the instance's own
+	// UUID before it runs errant GTID detection.
+	replicaInstance.AncestryUUID = replicaUUID
+
+	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
+	assert.Empty(t, replicaInstance.GtidErrant)
+
+	// The replica has one additional transaction from the former primary.
+	replicaInstance.ExecutedGtidSet = oldPrimaryUUID + ":1-101"
+
+	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
+	assert.Equal(t, oldPrimaryUUID+":101", replicaInstance.GtidErrant)
+}
