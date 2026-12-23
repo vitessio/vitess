@@ -47,8 +47,8 @@ func describeDiffs(diffs []EntityDiff) []string {
 	return descriptions
 }
 
-// TestOrderedDiffsForeignKeyLoops validates the order of diffs with foreign key loops.
-func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
+// TestOrderedDiffs validates the order of diffs, or else the ones that conflict.
+func TestOrderedDiffs(t *testing.T) {
 	const (
 		child        = "create table child (id int primary key, a_id int, key a (a_id));"
 		childWithFK  = "create table child (id int primary key, a_id int, key a (a_id), constraint child_a foreign key (a_id) references a (id));"
@@ -64,8 +64,10 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 		from       string
 		to         string
 		fkStrategy int
-		// expect lists the diffs in their expected order. An empty list means that there's no valid order.
-		expect []string
+		expect     []string
+
+		// expectConflicting are the diffs due to which there's no valid order.
+		expectConflicting []string
 	}{
 		{
 			name:       "table references a new loop",
@@ -89,10 +91,11 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 			expect:     []string{"CREATE TABLE c", "CREATE TABLE d", "CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE child"},
 		},
 		{
-			name:       "linked loops, strict",
-			from:       child,
-			to:         childWithFK + linkedLoops,
-			fkStrategy: ForeignKeyCheckStrategyStrict,
+			name:              "linked loops, strict",
+			from:              child,
+			to:                childWithFK + linkedLoops,
+			fkStrategy:        ForeignKeyCheckStrategyStrict,
+			expectConflicting: []string{"CREATE TABLE a", "CREATE TABLE b"},
 		},
 		{
 			name:       "table no longer references a dropped loop",
@@ -108,9 +111,10 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "CREATE TABLE c"},
 		},
 		{
-			name:       "loop of three tables, create table first",
-			to:         threeWayLoop,
-			fkStrategy: ForeignKeyCheckStrategyCreateTableFirst,
+			name:              "loop of three tables, create table first",
+			to:                threeWayLoop,
+			fkStrategy:        ForeignKeyCheckStrategyCreateTableFirst,
+			expectConflicting: []string{"CREATE TABLE a", "CREATE TABLE b", "CREATE TABLE c"},
 		},
 		{
 			name:       "constraint name moves to a table that is otherwise unrelated",
@@ -134,7 +138,7 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 			expect:     []string{"DROP TABLE t2", "ALTER TABLE t1", "DROP TABLE t0", "CREATE VIEW t2", "CREATE VIEW v"},
 		},
 		{
-			name:       "view selects all columns of a table that can only be altered later than the view",
+			name:       "view that selects all columns precedes the table change if its old definition reads a dropped column",
 			from:       "create table t (id int primary key, x int); create view v as select x from t;",
 			to:         "create table t (id int primary key); create view v as select * from t;",
 			fkStrategy: ForeignKeyCheckStrategyStrict,
@@ -142,24 +146,24 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 		},
 		{
 			name:       "drop loop that references another dropped table",
-			from:       "create table e0 (id int primary key); create table e1 (id int primary key, a int, b int, key a (a), key b (b), constraint e1_a foreign key (a) references e0 (id), constraint e1_b foreign key (b) references e4 (id)); create table e4 (id int primary key, b int, key b (b), constraint e4_b foreign key (b) references e1 (id)); create view e5 as select * from e0;",
+			from:       "create table parent (id int primary key); create table a (id int primary key, a int, b int, key a (a), key b (b), constraint a_a foreign key (a) references parent (id), constraint a_b foreign key (b) references b (id)); create table b (id int primary key, b int, key b (b), constraint b_b foreign key (b) references a (id)); create view v as select * from parent;",
 			to:         "",
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
-			expect:     []string{"DROP VIEW e5", "DROP TABLE e4", "DROP TABLE e1", "DROP TABLE e0"},
+			expect:     []string{"DROP VIEW v", "DROP TABLE b", "DROP TABLE a", "DROP TABLE parent"},
 		},
 		{
 			name:       "drop linked loops",
-			from:       "create table e0 (id int primary key, b int, key b (b), constraint e0_b foreign key (b) references e4 (id)); create table e1 (id int primary key, b int, key b (b), constraint e1_b foreign key (b) references e3 (id)); create table e3 (id int primary key, a int, b int, key a (a), key b (b), constraint e3_a foreign key (a) references e1 (id), constraint e3_b foreign key (b) references e4 (id)); create table e4 (id int primary key, b int, key b (b), constraint e4_b foreign key (b) references e0 (id));",
+			from:       "create table a (id int primary key, x int, key x (x), constraint a_d foreign key (x) references d (id)); create table b (id int primary key, x int, key x (x), constraint b_c foreign key (x) references c (id)); create table c (id int primary key, x int, y int, key x (x), key y (y), constraint c_b foreign key (x) references b (id), constraint c_d foreign key (y) references d (id)); create table d (id int primary key, x int, key x (x), constraint d_a foreign key (x) references a (id));",
 			to:         "",
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
-			expect:     []string{"DROP TABLE e3", "DROP TABLE e1", "DROP TABLE e4", "DROP TABLE e0"},
+			expect:     []string{"DROP TABLE c", "DROP TABLE b", "DROP TABLE d", "DROP TABLE a"},
 		},
 		{
 			name:       "views replace a dropped loop and a dropped table",
-			from:       "create table e0 (id int primary key, a int, key a (a), constraint e0_a foreign key (a) references e1 (id)); create table e1 (id int primary key, b int, key b (b), constraint e1_b foreign key (b) references e0 (id)); create table e4 (id int primary key);",
-			to:         "create view e1 as select * from e3; create table e3 (id int primary key, x int); create view e4 as select id from e1; create table e5 (id int primary key, y int);",
+			from:       "create table a (id int primary key, a int, key a (a), constraint a_a foreign key (a) references b (id)); create table b (id int primary key, b int, key b (b), constraint b_b foreign key (b) references a (id)); create table t (id int primary key);",
+			to:         "create view b as select * from source; create table source (id int primary key, x int); create view t as select id from b; create table unrelated (id int primary key, y int);",
 			fkStrategy: ForeignKeyCheckStrategyIgnore,
-			expect:     []string{"CREATE TABLE e3", "DROP TABLE e4", "DROP TABLE e0", "DROP TABLE e1", "CREATE VIEW e1", "CREATE VIEW e4", "CREATE TABLE e5"},
+			expect:     []string{"CREATE TABLE source", "DROP TABLE t", "DROP TABLE a", "DROP TABLE b", "CREATE VIEW b", "CREATE VIEW t", "CREATE TABLE unrelated"},
 		},
 		{
 			name:       "strict order that requires backtracking",
@@ -183,10 +187,11 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 			expect:     []string{"CREATE TABLE a", "CREATE TABLE b", "ALTER TABLE t1", "CREATE VIEW s", "ALTER VIEW uv", "ALTER TABLE u"},
 		},
 		{
-			name:       "loop of tables that replace views, strict",
-			from:       "create table t (id int primary key); create view v as select id from t; create view a as select id from v; create view b as select id from v;",
-			to:         loop,
-			fkStrategy: ForeignKeyCheckStrategyStrict,
+			name:              "loop of tables that replace views, strict",
+			from:              "create table t (id int primary key); create view v as select id from t; create view a as select id from v; create view b as select id from v;",
+			to:                loop,
+			fkStrategy:        ForeignKeyCheckStrategyStrict,
+			expectConflicting: []string{"DROP VIEW a", "DROP VIEW b", "CREATE TABLE a", "CREATE TABLE b"},
 		},
 		{
 			name:       "loop of tables that replace views, ignore",
@@ -203,48 +208,19 @@ func TestOrderedDiffsForeignKeyLoops(t *testing.T) {
 			expect:     []string{"CREATE TABLE u", "ALTER TABLE t", "CREATE TABLE v"},
 		},
 		{
-			name:       "altered tables reference each other's new column",
-			from:       "create table a (id int primary key); create table b (id int primary key);",
-			to:         "create table a (id int primary key, x int, y int, key x (x), key y (y), constraint a_b foreign key (y) references b (x)); create table b (id int primary key, x int, y int, key x (x), key y (y), constraint b_a foreign key (y) references a (x));",
-			fkStrategy: ForeignKeyCheckStrategyIgnore,
+			name:              "altered tables reference each other's new column",
+			from:              "create table a (id int primary key); create table b (id int primary key);",
+			to:                "create table a (id int primary key, x int, y int, key x (x), key y (y), constraint a_b foreign key (y) references b (x)); create table b (id int primary key, x int, y int, key x (x), key y (y), constraint b_a foreign key (y) references a (x));",
+			fkStrategy:        ForeignKeyCheckStrategyIgnore,
+			expectConflicting: []string{"ALTER TABLE a", "ALTER TABLE b"},
 		},
 		{
-			name:       "loop with a new table where the altered table must come first",
-			from:       "create table a (id int primary key, x int, key x (x), constraint shared foreign key (x) references a (id));",
-			to:         "create table a (id int primary key, x int, key x (x), constraint a_b foreign key (x) references b (id)); create table b (id int primary key, x int, key x (x), constraint shared foreign key (x) references a (id));",
-			fkStrategy: ForeignKeyCheckStrategyCreateTableFirst,
+			name:              "loop with a new table where the altered table must come first",
+			from:              "create table a (id int primary key, x int, key x (x), constraint shared foreign key (x) references a (id));",
+			to:                "create table a (id int primary key, x int, key x (x), constraint a_b foreign key (x) references b (id)); create table b (id int primary key, x int, key x (x), constraint shared foreign key (x) references a (id));",
+			fkStrategy:        ForeignKeyCheckStrategyCreateTableFirst,
+			expectConflicting: []string{"ALTER TABLE a", "CREATE TABLE b"},
 		},
-	}
-	for _, tc := range tt {
-		t.Run(tc.name, func(t *testing.T) {
-			env := NewTestEnv()
-			from, err := NewSchemaFromSQL(env, tc.from)
-			require.NoError(t, err)
-			to, err := NewSchemaFromSQL(env, tc.to)
-			require.NoError(t, err)
-			schemaDiff, err := from.SchemaDiff(to, &DiffHints{ForeignKeyCheckStrategy: tc.fkStrategy})
-			require.NoError(t, err)
-
-			orderedDiffs, err := schemaDiff.OrderedDiffs(t.Context())
-			if len(tc.expect) == 0 {
-				var impossibleOrderErr *ImpossibleApplyDiffOrderError
-				require.ErrorAs(t, err, &impossibleOrderErr)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.expect, describeDiffs(orderedDiffs))
-		})
-	}
-}
-
-// TestOrderedDiffsBacktrack validates changes for which the first applicable diff can lead to a dead end.
-func TestOrderedDiffsBacktrack(t *testing.T) {
-	tt := []struct {
-		name   string
-		from   string
-		to     string
-		expect []string
-	}{
 		{
 			name:   "view reads through a view that selects all columns",
 			from:   "create table a (id int primary key, x int); create table c (id int primary key, x int); create view b as select id from e; create view e as select * from a;",
@@ -293,6 +269,12 @@ func TestOrderedDiffsBacktrack(t *testing.T) {
 			to:     "create table t (id int primary key); create table x (id int primary key); create view v as select id from x; create view z as select id from t; create view w as select id from z;",
 			expect: []string{"CREATE VIEW z", "ALTER VIEW w", "DROP VIEW x", "CREATE TABLE x", "CREATE VIEW v"},
 		},
+		{
+			name:              "table replaces a view that another view selects all columns from",
+			from:              "create table t (id int primary key); create view w as select * from v; create view v as select t.* from t join t as t2;",
+			to:                "create view w as select * from v; create table v (id int primary key, x bigint);",
+			expectConflicting: []string{"DROP VIEW v", "CREATE TABLE v"},
+		},
 	}
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
@@ -301,9 +283,15 @@ func TestOrderedDiffsBacktrack(t *testing.T) {
 			require.NoError(t, err)
 			to, err := NewSchemaFromSQL(env, tc.to)
 			require.NoError(t, err)
-			schemaDiff, err := from.SchemaDiff(to, &DiffHints{TableRenameStrategy: TableRenameHeuristicStatement})
+			schemaDiff, err := from.SchemaDiff(to, &DiffHints{ForeignKeyCheckStrategy: tc.fkStrategy, TableRenameStrategy: TableRenameHeuristicStatement})
 			require.NoError(t, err)
 			orderedDiffs, err := schemaDiff.OrderedDiffs(t.Context())
+			if len(tc.expectConflicting) > 0 {
+				var impossibleOrderErr *ImpossibleApplyDiffOrderError
+				require.ErrorAs(t, err, &impossibleOrderErr)
+				assert.ElementsMatch(t, tc.expectConflicting, describeDiffs(impossibleOrderErr.ConflictingDiffs))
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.expect, describeDiffs(orderedDiffs))
 		})
@@ -319,6 +307,9 @@ func TestOrderedDiffsInvalidSchema(t *testing.T) {
 		to         string
 		fkStrategy int
 		expect     []string
+
+		// expectConflicting are the diffs due to which there's no valid order.
+		expectConflicting []string
 	}{
 		{
 			name:       "no changes",
@@ -349,10 +340,11 @@ func TestOrderedDiffsInvalidSchema(t *testing.T) {
 			expect:     []string{"DROP TABLE c", "DROP TABLE b"},
 		},
 		{
-			name:       "create a table without the tables it references",
-			from:       "",
-			to:         child,
-			fkStrategy: ForeignKeyCheckStrategyIgnore,
+			name:              "create a table without the tables it references",
+			from:              "",
+			to:                child,
+			fkStrategy:        ForeignKeyCheckStrategyIgnore,
+			expectConflicting: []string{"CREATE TABLE x"},
 		},
 	}
 	parse := func(t *testing.T, sql string) *Schema {
@@ -373,9 +365,10 @@ func TestOrderedDiffsInvalidSchema(t *testing.T) {
 			schemaDiff, err := parse(t, tc.from).SchemaDiff(parse(t, tc.to), &DiffHints{ForeignKeyCheckStrategy: tc.fkStrategy})
 			require.NoError(t, err)
 			orderedDiffs, err := schemaDiff.OrderedDiffs(t.Context())
-			if tc.expect == nil {
+			if len(tc.expectConflicting) > 0 {
 				var impossibleOrderErr *ImpossibleApplyDiffOrderError
 				require.ErrorAs(t, err, &impossibleOrderErr)
+				assert.ElementsMatch(t, tc.expectConflicting, describeDiffs(impossibleOrderErr.ConflictingDiffs))
 				return
 			}
 			require.NoError(t, err)
@@ -529,7 +522,7 @@ func TestOrderedDiffsManyRelatedTables(t *testing.T) {
 			if !tc.expectOrdered {
 				var impossibleOrderErr *ImpossibleApplyDiffOrderError
 				require.ErrorAs(t, err, &impossibleOrderErr)
-				assert.Len(t, impossibleOrderErr.ConflictingDiffs, 2)
+				assert.ElementsMatch(t, []string{"CREATE TABLE a", "CREATE TABLE b"}, describeDiffs(impossibleOrderErr.ConflictingDiffs))
 				return
 			}
 			require.NoError(t, err)
