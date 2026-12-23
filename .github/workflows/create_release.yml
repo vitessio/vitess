@@ -71,8 +71,18 @@ jobs:
         sudo gem install fpm-$FPM_VERSION.gem
 
     - name: Make Packages
+      env:
+        # The checkout has the release tag but not its Go module tag (v0.X.Z),
+        # which the binaries would otherwise take their version from: name the
+        # release instead.
+        BUILD_VERSION: ${{ github.event.release.tag_name }}
       run: |
         ./tools/make-release-packages.sh
+        version=$(bin/vtgate --version)
+        if [[ "${version}" != *"Version: ${BUILD_VERSION#v} "* ]]; then
+          echo "The packaged binaries report '${version}', not release ${BUILD_VERSION}"
+          exit 1
+        fi
 
     - name: Upload Files
       env:

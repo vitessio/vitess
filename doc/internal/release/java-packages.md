@@ -52,5 +52,7 @@ Then add it to the `settings.xml` in the `$HOME/.m2/` directory, using the serve
     ```bash
     cd java
     export MAVEN_OPTS="--add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.text=ALL-UNNAMED --add-opens=java.desktop/java.awt.font=ALL-UNNAMED"
-    mvn clean deploy -P release
+    mvn clean deploy -P release -Drevision=$(../tools/version.sh maven)
     ```
+
+    `tools/version.sh maven` gives the version of the release tag. The `release` profile refuses a `-SNAPSHOT` version, such as the default revision in `java/pom.xml` that Maven uses without `-Drevision`.

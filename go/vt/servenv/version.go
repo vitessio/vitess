@@ -16,7 +16,20 @@ limitations under the License.
 
 package servenv
 
-// DO NOT EDIT
-// THIS FILE IS AUTO-GENERATED DURING NEW RELEASES BY THE VITESS-RELEASER
+// branchVersion is the release this branch builds, major and minor: "25.0" on
+// main until release-25.0 is cut, then "26.0" on main and "25.0" on the release
+// branch. It changes only when a branch is cut, never for a patch release: a
+// binary reports the version of its release tag, see resolveVersion in
+// buildinfo.go. This is only the fallback for builds that cannot tell, such as
+// `go build` in a shallow checkout without tags.
+const branchVersion = "25.0"
 
-const versionName = "25.0.0-SNAPSHOT"
+// git archive fills these in, in a tree it exports such as a GitHub source
+// tarball: version.go is marked export-subst in .gitattributes. They are the
+// commit, and its release tag (v24.0.7, v24.0.0-rc1). Anywhere else they stay
+// as written, and so does a placeholder an old git cannot fill in; see
+// archiveRevision and archiveVersion in buildinfo.go.
+const (
+	archiveCommit  = "$Format:%H$"
+	archiveRelease = "$Format:%(describe:tags,match=v[1-9]*)$"
+)

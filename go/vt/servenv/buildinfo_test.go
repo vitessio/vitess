@@ -17,6 +17,10 @@ limitations under the License.
 package servenv
 
 import (
+	"os"
+	"regexp"
+	"runtime/debug"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,19 +59,30 @@ func TestVersionString(t *testing.T) {
 }
 
 func TestResolveGitRev(t *testing.T) {
+	const commit = "d54b87ca0be09b678bb4490060e8f23f890ddb92"
+	const notArchived = "$Format:%H$"
+
 	// VCS revision present and clean: used verbatim, ldflag fallback ignored.
-	assert.Equal(t, "abc123", resolveGitRev("abc123", false, "fallback"))
+	assert.Equal(t, "abc123", resolveGitRev("abc123", false, "fallback", notArchived))
 
 	// VCS revision present and dirty: "-dirty" suffix appended.
-	assert.Equal(t, "abc123-dirty", resolveGitRev("abc123", true, "fallback"))
+	assert.Equal(t, "abc123-dirty", resolveGitRev("abc123", true, "fallback", notArchived))
 
 	// No VCS revision (e.g. tarball build): the ldflag fallback is used as-is,
 	// regardless of the modified flag.
-	assert.Equal(t, "fallback", resolveGitRev("", false, "fallback"))
-	assert.Equal(t, "fallback", resolveGitRev("", true, "fallback"))
+	assert.Equal(t, "fallback", resolveGitRev("", false, "fallback", notArchived))
+	assert.Equal(t, "fallback", resolveGitRev("", true, "fallback", notArchived))
 
 	// No VCS revision and no fallback: empty.
-	assert.Empty(t, resolveGitRev("", false, ""))
+	assert.Empty(t, resolveGitRev("", false, "", notArchived))
+	assert.Empty(t, resolveGitRev("", false, "", ""))
+
+	// A tree git archive exported: the commit it filled in, also when the tree
+	// was unpacked inside another git repository, whose revision Go stamped.
+	assert.Equal(t, commit, resolveGitRev("", false, "", commit))
+	assert.Equal(t, commit, resolveGitRev("abc123", true, "fallback", commit))
+	sha256 := strings.Repeat("0123456789abcdef", 4)
+	assert.Equal(t, sha256, resolveGitRev("", false, "", sha256))
 }
 
 func TestParseBuildTime(t *testing.T) {
@@ -114,6 +129,76 @@ func TestParseBuildTime(t *testing.T) {
 }
 
 func TestBuildVersionStats(t *testing.T) {
-	buildVersion := statsBuildVersion.Get()
-	assert.Equal(t, versionName, buildVersion)
+	assert.Equal(t, AppVersion.version, statsBuildVersion.Get())
+}
+
+func TestResolveVersion(t *testing.T) {
+	const pseudo = "0.20261210120000-0123456789ab"
+	const notArchived = "$Format:%(describe:tags,match=v[1-9]*)$"
+	tests := []struct {
+		name           string
+		ldflagsVersion string
+		archiveRelease string
+		moduleVersion  string
+		branch         string
+		want           string
+	}{
+		{"the build script's version wins", "24.0.7", "v24.0.6", "v0.24.8-" + pseudo, "24.0", "24.0.7"},
+		{"the build script's version of another branch", "23.0.9", notArchived, "", "24.0", "23.0.9"},
+		{"a release", "", notArchived, "v0.24.7", "24.0", "24.0.7"},
+		{"a release, changed", "", notArchived, "v0.24.7+dirty", "24.0", "24.0.7"},
+		{"a release candidate", "", notArchived, "v0.24.0-rc1", "24.0", "24.0.0-rc1"},
+		{"a commit after a release", "", notArchived, "v0.24.8-" + pseudo, "24.0", "24.0.8-SNAPSHOT"},
+		{"a commit after a release, changed", "", notArchived, "v0.24.8-" + pseudo + "+dirty", "24.0", "24.0.8-SNAPSHOT"},
+		{"a commit after a release candidate", "", notArchived, "v0.24.0-rc1." + pseudo, "24.0", "24.0.0-SNAPSHOT"},
+		{"main at the branch cut", "", notArchived, "v0.25.0-dev", "25.0", "25.0.0-SNAPSHOT"},
+		{"main after the branch cut", "", notArchived, "v0.25.0-dev." + pseudo, "25.0", "25.0.0-SNAPSHOT"},
+		{"main without the dev tag, after an old tag", "", notArchived, "v0.10.3-" + pseudo, "25.0", "25.0.0-SNAPSHOT"},
+		{"main right after a branch cut, before its dev tag", "", notArchived, "v0.25.0-dev." + pseudo, "26.0", "26.0.0-SNAPSHOT"},
+		{"a checkout without tags", "", notArchived, "v0.0.0-20261210120000-0123456789ab", "25.0", "25.0.0-SNAPSHOT"},
+		{"no version control", "", notArchived, "(devel)", "25.0", "25.0.0-SNAPSHOT"},
+		{"no build info", "", notArchived, "", "25.0", "25.0.0-SNAPSHOT"},
+		{"an archive of a release", "", "v24.0.7", "(devel)", "24.0", "24.0.7"},
+		{"an archive of a release candidate", "", "v24.0.0-rc1", "(devel)", "24.0", "24.0.0-rc1"},
+		{"an archive of a release of another branch", "", "v3.1.4", "(devel)", "24.0", "24.0.0-SNAPSHOT"},
+		{"an archive of a commit after a release", "", "v24.0.7-3-g0123456789ab", "(devel)", "24.0", "24.0.0-SNAPSHOT"},
+		{"an archive by a git without %(describe)", "", "%(describe:tags,match=v[1-9]*)", "(devel)", "24.0", "24.0.0-SNAPSHOT"},
+		{"an archive of a commit without release tags", "", "", "(devel)", "24.0", "24.0.0-SNAPSHOT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resolveVersion(tt.ldflagsVersion, tt.archiveRelease, tt.moduleVersion, tt.branch))
+		})
+	}
+}
+
+func TestVitessModuleVersion(t *testing.T) {
+	other := debug.Module{Path: "example.com/vitess-tool", Version: "v0.3.2"}
+	tests := []struct {
+		name string
+		bi   debug.BuildInfo
+		want string
+	}{
+		{"Vitess", debug.BuildInfo{Main: debug.Module{Path: vitessModule, Version: "v0.24.7"}}, "v0.24.7"},
+		{"a program that requires Vitess", debug.BuildInfo{Main: other, Deps: []*debug.Module{{Path: "example.com/x", Version: "v0.24.1"}, {Path: vitessModule, Version: "v0.24.7"}}}, "v0.24.7"},
+		{"a program that replaces Vitess with a fork", debug.BuildInfo{Main: other, Deps: []*debug.Module{{Path: vitessModule, Version: "v0.24.7", Replace: &debug.Module{Path: "example.com/fork", Version: "v0.24.8"}}}}, "v0.24.8"},
+		{"a program that replaces Vitess with a directory", debug.BuildInfo{Main: other, Deps: []*debug.Module{{Path: vitessModule, Version: "v0.24.7", Replace: &debug.Module{Path: "../vitess"}}}}, ""},
+		{"a program without Vitess", debug.BuildInfo{Main: other}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, vitessModuleVersion(&tt.bi))
+		})
+	}
+}
+
+// TestBranchVersionMatchesJava checks that branchVersion and the default
+// version of the Java artifacts, which change together when a release branch
+// is cut, agree.
+func TestBranchVersionMatchesJava(t *testing.T) {
+	pom, err := os.ReadFile("../../../java/pom.xml")
+	require.NoError(t, err)
+	m := regexp.MustCompile(`<revision>([^<]*)</revision>`).FindSubmatch(pom)
+	require.NotNil(t, m, "java/pom.xml has no revision property")
+	assert.Equal(t, branchVersion+".0-SNAPSHOT", string(m[1]))
 }
