@@ -66,7 +66,7 @@ func TestPRSRefusedWhileShardPrimaryRestores(t *testing.T) {
 	tablets := clusterInstance.Keyspaces[0].Shards[0].Vttablets
 	oldPrimary, primaryElect := tablets[0], tablets[1]
 
-	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets)
+	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets, false)
 
 	// The old primary loses its data and restarts into a restore that does not finish.
 	stallRestore(t, clusterInstance, oldPrimary, backupRoot)
@@ -151,10 +151,10 @@ func waitForTabletType(t *testing.T, clusterInstance *cluster.LocalProcessCluste
 
 // commitWhileReplicasLag takes a backup, makes the replicas lag, and commits acknowledgedRows transactions on the
 // old primary, tablets[0], which every one of them has been acknowledged by a replica. The replicas keep receiving
-// but stop applying, which is what a replica that lags behind its primary looks like. The receiver of the
-// primary-elect, tablets[1], stops too, so that only the other two replicas receive the transactions. It returns
-// the number of rows before the transactions.
-func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablets []*cluster.Vttablet) int {
+// but stop applying, which is what a replica that lags behind its primary looks like. Unless primaryElectReceives,
+// the receiver of the primary-elect, tablets[1], stops too, so that only the other two replicas receive the
+// transactions. It returns the number of rows before the transactions.
+func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *cluster.LocalProcessCluster, tablets []*cluster.Vttablet, primaryElectReceives bool) int {
 	oldPrimary, primaryElect := tablets[0], tablets[1]
 	replicas := tablets[1:]
 
@@ -167,7 +167,9 @@ func commitWhileReplicasLag(ctx context.Context, t *testing.T, clusterInstance *
 	for _, tablet := range replicas {
 		utils.RunSQL(ctx, t, "STOP REPLICA SQL_THREAD", tablet)
 	}
-	utils.RunSQL(ctx, t, "STOP REPLICA IO_THREAD", primaryElect)
+	if !primaryElectReceives {
+		utils.RunSQL(ctx, t, "STOP REPLICA IO_THREAD", primaryElect)
+	}
 	ackedBefore := semiSyncAcknowledgedTransactions(ctx, t, oldPrimary)
 	for i := range acknowledgedRows {
 		utils.RunSQL(ctx, t, utils.GetInsertQuery(1001+i), oldPrimary)
@@ -224,7 +226,7 @@ func TestPRSRefusedWhenReplicasHoldUnappliedTransactions(t *testing.T) {
 	tablets := clusterInstance.Keyspaces[0].Shards[0].Vttablets
 	oldPrimary, primaryElect := tablets[0], tablets[1]
 
-	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets)
+	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets, false)
 
 	// The old primary loses its data and restores from the backup, which does not have the transactions.
 	restoreFromBackup(t, clusterInstance, oldPrimary)
@@ -237,6 +239,100 @@ func TestPRSRefusedWhenReplicasHoldUnappliedTransactions(t *testing.T) {
 	assert.Contains(t, out, "contains transactions not found in primary-elect")
 
 	recoverWithERS(ctx, t, clusterInstance, tablets, nil, rowsBefore)
+}
+
+// TestPRSWaitsForPrimaryElectToApplyReceivedTransactions checks that PlannedReparentShard gives a primary-elect
+// that has received transactions without applying them the time to apply them, and then promotes it.
+//
+// The shard primary lost its data directory and restored from a backup, so there is no PRIMARY tablet and
+// PlannedReparentShard takes the no-clear-primary path. Every transaction that the old primary acknowledged was
+// received by all three replicas, but none of them has applied it. Every other tablet has received nothing that
+// the primary-elect has not, so the primary-elect holds all of them once it has applied its relay log. The
+// appliers stay stopped until the mysqld of the primary-elect is waiting for the transactions, so that the PRS
+// can only succeed by waiting.
+//
+// The PRS has to promote the primary-elect, and every acknowledged transaction has to be on it and, in time, on
+// every other tablet.
+func TestPRSWaitsForPrimaryElectToApplyReceivedTransactions(t *testing.T) {
+	endtoendutils.SkipIfBinaryIsBelowVersion(t, 25, "vtctld")
+	ctx := t.Context()
+	clusterInstance := utils.SetupReparentCluster(t, policy.DurabilitySemiSync)
+	t.Cleanup(func() { utils.TeardownCluster(clusterInstance) })
+	tablets := clusterInstance.Keyspaces[0].Shards[0].Vttablets
+	oldPrimary, primaryElect := tablets[0], tablets[1]
+
+	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets, true)
+
+	// The old primary loses its data and restores from the backup, which does not have the transactions.
+	restoreFromBackup(t, clusterInstance, oldPrimary)
+	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias, "the shard record should still name the restored tablet")
+
+	type prsResult struct {
+		out string
+		err error
+	}
+	done := make(chan prsResult, 1)
+	go func() {
+		out, err := utils.PrsWithTimeout(t, clusterInstance, primaryElect, false, "", "90s")
+		done <- prsResult{out, err}
+	}()
+
+	// The PRS demotes the tablets and then waits for the primary-elect, so its mysqld waits for the transactions.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		waiting, err := waitingForExecutedGTIDSet(ctx, primaryElect)
+		require.NoError(c, err)
+		assert.True(c, waiting, "the mysqld of the primary-elect is not waiting for the transactions yet")
+	}, 60*time.Second, 200*time.Millisecond)
+	select {
+	case res := <-done:
+		require.FailNow(t, "PlannedReparentShard finished before the primary-elect applied the transactions that it had received", "%s\n%v", res.out, res.err)
+	default:
+	}
+
+	// A replica whose receiver runs while its applier is stopped fails to be pointed at the new primary, so every
+	// applier starts, as it would on a replica that lags.
+	for _, tablet := range tablets[1:] {
+		utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", tablet)
+	}
+
+	var res prsResult
+	select {
+	case res = <-done:
+	case <-time.After(2 * time.Minute):
+		require.FailNow(t, "PlannedReparentShard did not finish after the primary-elect applied the transactions")
+	}
+	require.NoError(t, res.err, res.out)
+
+	newPrimary := utils.GetShardPrimary(t, clusterInstance)
+	require.Equal(t, primaryElect.Alias, newPrimary.Alias, "the primary-elect should have been promoted")
+	wantRows := rowsBefore + acknowledgedRows
+	assert.Equal(t, wantRows, rowCount(ctx, t, newPrimary), "transactions that the old primary acknowledged are missing on the new primary")
+	for _, tablet := range tablets {
+		if tablet.Alias == newPrimary.Alias {
+			continue
+		}
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			n, err := queryRowCount(ctx, tablet)
+			require.NoError(c, err)
+			assert.Equal(c, wantRows, n, "%s", tablet.Alias)
+		}, 60*time.Second, 200*time.Millisecond)
+	}
+}
+
+// waitingForExecutedGTIDSet reports whether the mysqld of the tablet is running WAIT_FOR_EXECUTED_GTID_SET, which
+// is how a tablet waits for a position.
+func waitingForExecutedGTIDSet(ctx context.Context, tablet *cluster.Vttablet) (bool, error) {
+	conn, err := utils.GetMySQLConn(ctx, tablet)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	qr, err := conn.ExecuteFetch("select count(*) from information_schema.processlist where info like 'SELECT WAIT_FOR_EXECUTED_GTID_SET%'", 1, false)
+	if err != nil {
+		return false, err
+	}
+	n, err := strconv.Atoi(qr.Rows[0][0].ToString())
+	return n > 0, err
 }
 
 // semiSyncAcknowledgedTransactions returns how many transactions the primary has committed
