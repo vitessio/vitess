@@ -416,8 +416,9 @@ func (tm *TabletManager) Start(tablet *topodatapb.Tablet, config *tabletenv.Tabl
 
 	// From here on Start spawns the keyspace rebuild and shard sync goroutines,
 	// which use the topo server. Neither may outlive a failed Start: the caller
-	// is free to close the topo server as soon as Start has returned. createKeyspaceShard can itself spawn the
-	// keyspace rebuild and then fail, so this has to be in place before it.
+	// is free to close the topo server as soon as Start has returned.
+	// createKeyspaceShard can itself spawn the keyspace rebuild and then fail,
+	// so this has to be in place before it.
 	// (The mysql port lookup that checkMysql may spawn is not stopped here.)
 	startSucceeded := false
 	defer func() {
