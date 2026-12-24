@@ -19,7 +19,9 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,10 +29,13 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 func setupMoveTables(t *testing.T, ctx context.Context) *testEnv {
@@ -285,6 +290,81 @@ func TestGetCellsWithShardReadsSwitched(t *testing.T) {
 					assert.Equal(t, []string{cell}, cellsNotSwitched, "cells not switched for %s", tabletType)
 				}
 			}
+		})
+	}
+}
+
+// TestReshardIgnoringSourceKeyspace verifies that deleting or completing a
+// Reshard workflow or its reverse with --ignore-source-keyspace, which is only
+// supported for MoveTables, fails with INVALID_ARGUMENT.
+func TestReshardIgnoringSourceKeyspace(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflow     string
+		sourceShards []string
+		targetShards []string
+	}{
+		{
+			name:         "forward",
+			workflow:     "reshard_wf",
+			sourceShards: []string{"0"},
+			targetShards: []string{"-80", "80-"},
+		},
+		{
+			name:         "reverse",
+			workflow:     "reshard_wf_reverse",
+			sourceShards: []string{"-80", "80-"},
+			targetShards: []string{"0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}},
+				&testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}})
+			t.Cleanup(env.close)
+
+			for _, tablet := range env.tablets["ks"] {
+				res := &tabletmanagerdata.ReadVReplicationWorkflowResponse{Workflow: tt.workflow}
+				if slices.Contains(tt.targetShards, tablet.Shard) {
+					res.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
+					for i, shard := range tt.sourceShards {
+						res.Streams = append(res.Streams, &tabletmanagerdata.ReadVReplicationWorkflowResponse_Stream{
+							Id: int32(i + 1),
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: "ks",
+								Shard:    shard,
+								Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*"}}},
+							},
+						})
+					}
+				}
+				env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdata.ReadVReplicationWorkflowRequest{Workflow: tt.workflow},
+					res: res,
+				})
+			}
+
+			_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:             "ks",
+				Workflow:             tt.workflow,
+				KeepData:             new(false),
+				IgnoreSourceKeyspace: true,
+			})
+			require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			_, err = env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+				TargetKeyspace:       "ks",
+				Workflow:             tt.workflow,
+				KeepData:             new(false),
+				IgnoreSourceKeyspace: true,
+			})
+			require.ErrorContains(t, err, "--ignore-source-keyspace is only supported for MoveTables workflows")
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 		})
 	}
 }

@@ -2562,6 +2562,11 @@ func (s *Server) buildTrafficSwitcher(ctx context.Context, targetKeyspace, workf
 		}
 	}
 	if wopts.ignoreSourceKeyspace {
+		if ts.migrationType == binlogdatapb.MigrationType_SHARDS {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"cannot ignore the source keyspace of workflow %s.%s: --ignore-source-keyspace is only supported for MoveTables workflows",
+				targetKeyspace, workflowName)
+		}
 		// We cannot build the source schema then.
 		// And since we cannot compare the source and target shards we rely on
 		// the workflow sub type, which is set when creating a partial MoveTables
