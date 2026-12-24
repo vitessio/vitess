@@ -3158,6 +3158,18 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		return nil
 	}
 
+	// Read the workflow's streams again now that we hold the locks. The workflow
+	// was read before then, and Complete, which can hold a different workflow
+	// lock, may have dropped the source tables and deleted the workflow while we
+	// waited. Do this before we check the locks, so that the check also covers
+	// this read.
+	if !req.DryRun {
+		if _, err := BuildTargets(ctx, s.ts, s.tmc, ts.targetKeyspace, ts.workflow); err != nil {
+			return defaultErrorHandler(ts.Logger(),
+				"failed to read the workflow again after locking the keyspaces", err)
+		}
+	}
+
 	// With the etcd topo, the wait for the target keyspace lock can outlast the
 	// source keyspace lock's TTL. Another action, such as Complete, may then
 	// have taken that lock and dropped the tables that we would route traffic
@@ -3291,6 +3303,14 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
 		}
 		return nil
+	}
+
+	// As in switchReads, the workflow may have been completed and deleted while
+	// we waited for the locks.
+	if !req.DryRun {
+		if _, err := BuildTargets(ctx, s.ts, s.tmc, ts.targetKeyspace, ts.workflow); err != nil {
+			return handleError("failed to read the workflow again after locking the keyspaces", err)
+		}
 	}
 
 	// As in switchReads, the source keyspace lock can expire during the wait for
