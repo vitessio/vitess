@@ -589,10 +589,15 @@ func (tm *TabletManager) UpdateVReplicationWorkflow(ctx context.Context, req *ta
 		if req.Message != nil {
 			message = *req.Message
 		}
-		tabletTypesStr := topoproto.MakeStringTypeCSV(tabletTypes)
+		// A tablet selection preference that is not set, or that is
+		// UNKNOWN, means that the existing preference is kept.
 		if req.TabletSelectionPreference != nil &&
-			((inorder && *req.TabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN) ||
-				(*req.TabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_INORDER)) {
+			*req.TabletSelectionPreference != tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN {
+			inorder = *req.TabletSelectionPreference == tabletmanagerdatapb.TabletSelectionPreference_INORDER
+		}
+		tabletTypesStr := topoproto.MakeStringTypeCSV(tabletTypes)
+		// The hint has nothing to order when the tablet types are cleared.
+		if inorder && tabletTypesStr != "" {
 			tabletTypesStr = discovery.InOrderHint + tabletTypesStr
 		}
 		if err = prototext.Unmarshal(source, bls); err != nil {
