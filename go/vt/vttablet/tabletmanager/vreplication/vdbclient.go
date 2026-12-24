@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,20 +32,41 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-const beginStmtLen = int64(len("begin;"))
+const (
+	beginStmtLen             = int64(len("begin;"))
+	setSessionFKChecksPrefix = "set @@session.foreign_key_checks="
+)
+
+func parseSetForeignKeyChecks(query string) (bool, bool) {
+	valStr, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(query)), setSessionFKChecksPrefix)
+	if !ok {
+		return false, false
+	}
+	val, err := strconv.ParseBool(strings.TrimSpace(valStr))
+	if err != nil {
+		return false, false
+	}
+	return val, true
+}
 
 // vdbClient is a wrapper on binlogplayer.DBClient.
 // It allows us to retry a failed transactions on lock errors.
 type vdbClient struct {
 	binlogplayer.DBClient
-	stats            *binlogplayer.Stats
-	InTransaction    bool
-	startTime        time.Time
-	queries          []string
-	queriesPos       int64
-	batchSize        int64
-	maxBatchSize     int64
-	relayLogMaxItems int
+	stats               *binlogplayer.Stats
+	InTransaction       bool
+	startTime           time.Time
+	queries             []string
+	queriesPos          int64
+	batchSize           int64
+	maxBatchSize        int64
+	relayLogMaxItems    int
+	hasFKChecks         bool
+	fkChecks            bool
+	hasFKChecksAtBegin  bool
+	fkChecksAtBegin     bool
+	fkChecksChangedInTx bool
+	retrying            bool
 }
 
 func newVDBClient(dbclient binlogplayer.DBClient, stats *binlogplayer.Stats, relayLogMaxItems int) *vdbClient {
@@ -75,6 +97,11 @@ func (vc *vdbClient) Begin() error {
 	vc.queries = append(vc.queries, "begin")
 	vc.InTransaction = true
 	vc.startTime = time.Now()
+	if !vc.retrying {
+		vc.hasFKChecksAtBegin = vc.hasFKChecks
+		vc.fkChecksAtBegin = vc.fkChecks
+		vc.fkChecksChangedInTx = false
+	}
 	return nil
 }
 
@@ -85,6 +112,7 @@ func (vc *vdbClient) Commit() error {
 	vc.InTransaction = false
 	vc.queries = nil
 	vc.batchSize = 0
+	vc.fkChecksChangedInTx = false
 	vc.stats.Timings.Record(binlogplayer.BlplTransaction, vc.startTime)
 	return nil
 }
@@ -128,7 +156,17 @@ func (vc *vdbClient) ExecuteFetch(query string, maxrows int) (*sqltypes.Result, 
 	} else {
 		vc.queries = append(vc.queries, query)
 	}
-	return vc.DBClient.ExecuteFetch(query, maxrows)
+	qr, err := vc.DBClient.ExecuteFetch(query, maxrows)
+	if err == nil {
+		if val, ok := parseSetForeignKeyChecks(query); ok {
+			vc.hasFKChecks = true
+			vc.fkChecks = val
+			if vc.InTransaction {
+				vc.fkChecksChangedInTx = true
+			}
+		}
+	}
+	return qr, err
 }
 
 // AddQueryToTrxBatch adds the query to the current transaction's query
@@ -198,11 +236,27 @@ func (vc *vdbClient) ExecuteWithRetry(ctx context.Context, query string) (*sqlty
 }
 
 func (vc *vdbClient) Retry() (*sqltypes.Result, error) {
+	vc.retrying = true
+	defer func() {
+		vc.retrying = false
+	}()
+
+	restoreFK := vc.hasFKChecksAtBegin && vc.fkChecksChangedInTx
 	var qr *sqltypes.Result
 	for _, q := range vc.queries {
 		if q == "begin" {
 			if err := vc.Begin(); err != nil {
 				return nil, err
+			}
+			// MySQL ROLLBACK does not restore session variables. If this
+			// transaction changed @@session.foreign_key_checks, restore the
+			// value from BEGIN before replaying the first statements.
+			if restoreFK {
+				restoreQuery := setSessionFKChecksPrefix + strconv.FormatBool(vc.fkChecksAtBegin)
+				if _, err := vc.DBClient.ExecuteFetch(restoreQuery, vc.relayLogMaxItems); err != nil {
+					return nil, err
+				}
+				vc.fkChecks = vc.fkChecksAtBegin
 			}
 			continue
 		}
@@ -210,6 +264,10 @@ func (vc *vdbClient) Retry() (*sqltypes.Result, error) {
 		result, err := vc.DBClient.ExecuteFetch(q, vc.relayLogMaxItems)
 		if err != nil {
 			return nil, err
+		}
+		if val, ok := parseSetForeignKeyChecks(q); ok {
+			vc.hasFKChecks = true
+			vc.fkChecks = val
 		}
 		qr = result
 	}
