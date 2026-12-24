@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path"
@@ -518,6 +519,37 @@ func (itc *internalTabletConn) Execute(
 	return reply, nil
 }
 
+// wrapStreamCallback wraps a streaming callback so callback errors match
+// grpctabletconn's contract: io.EOF stops streaming cleanly (returning nil)
+// and other callback errors are returned directly rather than re-wrapped as
+// tablet RPC errors.
+func wrapStreamCallback[T any](callback func(T) error) (func(T) error, func(error) error) {
+	// MessageStream can return on cancellation while its callback is still running.
+	var mu sync.Mutex
+	var callbackErr error
+	wrapped := func(res T) error {
+		err := callback(res)
+		if err != nil {
+			mu.Lock()
+			callbackErr = err
+			mu.Unlock()
+		}
+		return err
+	}
+	finish := func(err error) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if callbackErr != nil {
+			if callbackErr == io.EOF {
+				return nil
+			}
+			return callbackErr
+		}
+		return tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	}
+	return wrapped, finish
+}
+
 // StreamExecute is part of queryservice.QueryService
 // We need to copy the bind variables as tablet server will change them.
 func (itc *internalTabletConn) StreamExecute(
@@ -532,8 +564,9 @@ func (itc *internalTabletConn) StreamExecute(
 	callback func(*sqltypes.Result) error,
 ) error {
 	bindVars = sqltypes.CopyBindVariables(bindVars)
-	err := itc.tablet.qsc.QueryService().StreamExecute(ctx, session, target, query, bindVars, transactionID, reservedID, options, callback)
-	return tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	err := itc.tablet.qsc.QueryService().StreamExecute(ctx, session, target, query, bindVars, transactionID, reservedID, options, wrapped)
+	return finish(err)
 }
 
 // Begin is part of queryservice.QueryService
@@ -647,14 +680,23 @@ func (itc *internalTabletConn) BeginStreamExecute(
 	callback func(*sqltypes.Result) error,
 ) (queryservice.TransactionState, error) {
 	bindVars = sqltypes.CopyBindVariables(bindVars)
-	state, err := itc.tablet.qsc.QueryService().BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
-	return state, tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	state, err := itc.tablet.qsc.QueryService().BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, wrapped)
+	return state, finish(err)
 }
 
 // MessageStream is part of queryservice.QueryService
 func (itc *internalTabletConn) MessageStream(ctx context.Context, target *querypb.Target, name string, callback func(*sqltypes.Result) error) error {
-	err := itc.tablet.qsc.QueryService().MessageStream(ctx, target, name, callback)
-	return tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	err := itc.tablet.qsc.QueryService().MessageStream(ctx, target, name, func(res *sqltypes.Result) error {
+		// Only io.EOF cancels the subscription after the initial fields.
+		// finish returns the original callback error to the caller.
+		if wrapped(res) != nil {
+			return io.EOF
+		}
+		return nil
+	})
+	return finish(err)
 }
 
 // MessageAck is part of queryservice.QueryService
@@ -696,8 +738,9 @@ func (itc *internalTabletConn) ReserveBeginStreamExecute(
 	callback func(*sqltypes.Result) error,
 ) (queryservice.ReservedTransactionState, error) {
 	bindVariables = sqltypes.CopyBindVariables(bindVariables)
-	state, err := itc.tablet.qsc.QueryService().ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
-	return state, tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	state, err := itc.tablet.qsc.QueryService().ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, wrapped)
+	return state, finish(err)
 }
 
 // ReserveExecute is part of the QueryService interface.
@@ -729,8 +772,9 @@ func (itc *internalTabletConn) ReserveStreamExecute(
 	callback func(*sqltypes.Result) error,
 ) (queryservice.ReservedState, error) {
 	bindVariables = sqltypes.CopyBindVariables(bindVariables)
-	state, err := itc.tablet.qsc.QueryService().ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
-	return state, tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	state, err := itc.tablet.qsc.QueryService().ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, wrapped)
+	return state, finish(err)
 }
 
 // Release is part of the QueryService interface.
@@ -741,8 +785,9 @@ func (itc *internalTabletConn) Release(ctx context.Context, target *querypb.Targ
 
 // GetSchema is part of the QueryService interface.
 func (itc *internalTabletConn) GetSchema(ctx context.Context, target *querypb.Target, tableType querypb.SchemaTableType, tableNames []string, callback func(schemaRes *querypb.GetSchemaResponse) error) error {
-	err := itc.tablet.qsc.QueryService().GetSchema(ctx, target, tableType, tableNames, callback)
-	return tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	wrapped, finish := wrapStreamCallback(callback)
+	err := itc.tablet.qsc.QueryService().GetSchema(ctx, target, tableType, tableNames, wrapped)
+	return finish(err)
 }
 
 // Close is part of queryservice.QueryService
