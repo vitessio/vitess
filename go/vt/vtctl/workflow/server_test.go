@@ -3692,6 +3692,9 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		// lockLost is the keyspace whose keyspace lock is lost during the
 		// reload, as the lock check must report.
 		lockLost string
+		// unfrozenWhileWaiting simulates the streams no longer being frozen
+		// under the locks while writes remain switched and stream IDs match.
+		unfrozenWhileWaiting bool
 		// wantAllFrozen is whether the streams of every target must end up frozen.
 		wantAllFrozen bool
 		wantErr       string
@@ -3740,6 +3743,11 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			lockLost: targetKeyspaceName,
 			wantErr:  "keyspace lock was lost",
 		},
+		{
+			name:                 "refuses the retry when streams are no longer frozen",
+			unfrozenWhileWaiting: true,
+			wantErr:              "no longer the same partially frozen workflow",
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3780,7 +3788,7 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			}
 			// The freeze only runs when the retry still finds the same partial
 			// freeze under the locks, and a dry run never freezes.
-			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun && tc.lockLost == ""
+			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun && tc.lockLost == "" && !tc.unfrozenWhileWaiting
 			if freezeRuns {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
 			}
@@ -3799,6 +3807,11 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			if tc.streamIDsChanged {
 				// Simulate a different migration ID from the reloaded streams.
 				ts.id++
+			}
+			if tc.unfrozenWhileWaiting {
+				env.tmc.mu.Lock()
+				delete(env.tmc.frozenTablets, frozenTargetUID)
+				env.tmc.mu.Unlock()
 			}
 			if tc.lockLost != "" {
 				// The keyspace lock is lost during the reload, as a lease that

@@ -584,6 +584,21 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 			sw = &switcher{ts: lockedTS, wr: wr}
 		}
 
+		// Confirm the locks are still held right before the freeze: the reload
+		// above reads the workflow from every target primary, and a lock lost in
+		// that window would let a waiting reverse switch recreate the streams
+		// that this freeze would then mark frozen.
+		if !dryRun {
+			if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
+				return handleError("locks were lost", vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName()))
+			}
+			if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+				if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
+					return handleError("locks were lost", vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName()))
+				}
+			}
+		}
+
 		if err := sw.freezeTargetVReplication(ctx); err != nil {
 			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", lockedTS.TargetKeyspaceName()), err)
 		}

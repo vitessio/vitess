@@ -30,6 +30,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
 
@@ -2205,9 +2206,19 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		// still frozen) once the keyspace locks are taken.
 		streamIDsChanged bool
 		// workflowDeleted simulates another operation deleting the workflow's
-		// streams before the keyspace locks are acquired.
+		// streams while waiting for the locks.
 		workflowDeleted bool
-		wantErr         string
+		// lockLost is the keyspace whose keyspace lock is lost during the
+		// reload, as the lock check before the freeze must report.
+		lockLost string
+		// dryRun makes the switch a dry run, which must not freeze anything.
+		dryRun bool
+		// freezeErr, when set, is the error that the freeze update returns.
+		freezeErr string
+		// anotherSwitchFrozeEverything simulates another switch completing the
+		// freeze between the initial read and acquiring the keyspace locks.
+		anotherSwitchFrozeEverything bool
+		wantErr                      string
 	}{
 		{
 			name:    "cannot be canceled",
@@ -2235,6 +2246,29 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			name:            "refuses to freeze when workflow was deleted",
 			workflowDeleted: true,
 			wantErr:         "no longer the same partially frozen workflow",
+		},
+		{
+			name:     "refuses to freeze when the source keyspace lock was lost",
+			lockLost: "ks1",
+			wantErr:  "ks1 keyspace lock was lost",
+		},
+		{
+			name:     "refuses to freeze when the target keyspace lock was lost",
+			lockLost: "ks2",
+			wantErr:  "ks2 keyspace lock was lost",
+		},
+		{
+			name:   "dry run does not freeze",
+			dryRun: true,
+		},
+		{
+			name:      "returns a freeze failure",
+			freezeErr: "injected freeze failure",
+			wantErr:   "failed to freeze the workflow in the ks2 keyspace",
+		},
+		{
+			name:                         "does nothing when another switch completed the freeze",
+			anotherSwitchFrozeEverything: true,
 		},
 	}
 	for _, tc := range testcases {
@@ -2299,17 +2333,59 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 				tme.dbTargetClients[1].addQuery(streamInfoKs2, tme.dbTargetClients[1].getInvariant(streamInfoKs2), nil)
 				tme.dbTargetClients[1].addQuery(streamInfoKs2, &sqltypes.Result{}, nil)
 			}
+			if tc.lockLost != "" {
+				// The keyspace lock is lost during the reload, as a lease that
+				// stopped being renewed would be: the lock check before the
+				// freeze must refuse to freeze the streams.
+				tme.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/"+tc.lockLost+"$", errors.New("lease expired"))
+			}
+			if tc.anotherSwitchFrozeEverything {
+				// First read (before locking) sees target 1 unfrozen; second
+				// read (under locks) sees target 1 frozen as well.
+				unfrozen := tme.dbTargetClients[1].getInvariant(streamInfoKs2)
+				messageCol := -1
+				for i, field := range unfrozen.Fields {
+					if field.Name == "message" {
+						messageCol = i
+					}
+				}
+				require.NotEqual(t, -1, messageCol)
+				frozen := &sqltypes.Result{Fields: unfrozen.Fields}
+				for _, row := range unfrozen.Rows {
+					frozenRow := append([]sqltypes.Value(nil), row...)
+					frozenRow[messageCol] = sqltypes.NewVarChar("FROZEN")
+					frozen.Rows = append(frozen.Rows, frozenRow)
+				}
+				tme.dbTargetClients[1].addQuery(streamInfoKs2, unfrozen, nil)
+				tme.dbTargetClients[1].addQuery(streamInfoKs2, frozen, nil)
+			}
 			// The freeze only runs when the switch still finds the same partial
-			// freeze under the locks.
-			if !tc.cancel && !tc.recreateStreams && !tc.streamIDsChanged && !tc.workflowDeleted && !tc.freezeEveryTarget {
-				expectFreeze(tme)
+			// freeze under the locks, and a dry run never freezes.
+			if !tc.cancel && !tc.recreateStreams && !tc.streamIDsChanged && !tc.workflowDeleted && !tc.freezeEveryTarget && !tc.anotherSwitchFrozeEverything && !tc.dryRun && tc.lockLost == "" {
+				if tc.freezeErr != "" {
+					for _, dc := range tme.dbTargetClients {
+						dc.addQuery("select id from _vt.vreplication where db_name = 'vt_ks2' and workflow = 'test'", resultid12, nil)
+						dc.addQuery("update _vt.vreplication set message = 'FROZEN' where id in (1, 2)", nil, errors.New(tc.freezeErr))
+					}
+				} else {
+					expectFreeze(tme)
+				}
 			}
 
-			_, _, err = tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", time.Second, tc.cancel, false, false, false, false)
+			var results *[]string
+			_, results, err = tme.wr.SwitchWrites(ctx, tme.targetKeyspace, "test", time.Second, tc.cancel, false, false, tc.dryRun, false)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				if tc.freezeErr != "" {
+					require.ErrorContains(t, err, tc.freezeErr)
+				}
 			} else {
 				require.NoError(t, err)
+				if tc.dryRun {
+					// The dry run reports the freeze without executing it.
+					require.NotNil(t, results)
+					require.Contains(t, strings.Join(*results, "\n"), "Mark vreplication streams frozen on:")
+				}
 			}
 			verifyQueries(t, tme.allDBClients)
 		})
