@@ -757,7 +757,7 @@ func (nz *normalizer) sysVarRewrite(cursor *Cursor, node *Variable) {
 	}
 
 	if found {
-		cursor.Replace(NewArgument("__vt" + lowered))
+		cursor.Replace(NewArgument(internalBindNamePrefix + lowered))
 		nz.bindVarNeeds.AddSysVar(lowered)
 	}
 }
