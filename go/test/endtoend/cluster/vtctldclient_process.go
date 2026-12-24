@@ -17,6 +17,7 @@ limitations under the License.
 package cluster
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -72,6 +73,13 @@ func (vtctldclient *VtctldClientProcess) ExecuteCommand(args ...string) (err err
 
 // ExecuteCommandWithOutput executes any vtctldclient command and returns output.
 func (vtctldclient *VtctldClientProcess) ExecuteCommandWithOutput(args ...string) (string, error) {
+	return vtctldclient.ExecuteCommandWithOutputContext(context.Background(), args...)
+}
+
+// ExecuteCommandWithOutputContext executes any vtctldclient command and returns
+// output. If the context is canceled or times out, the command is killed and is
+// not run again.
+func (vtctldclient *VtctldClientProcess) ExecuteCommandWithOutputContext(ctx context.Context, args ...string) (string, error) {
 	var resultByte []byte
 	var resultStr string
 	var err error
@@ -94,10 +102,14 @@ func (vtctldclient *VtctldClientProcess) ExecuteCommandWithOutput(args ...string
 	}
 	pArgs = append(pArgs, args...)
 	for i := range retries {
-		tmpProcess := exec.Command(
+		tmpProcess := exec.CommandContext(ctx,
 			vtctldclient.Binary,
 			pArgs...,
 		)
+		if ctx.Done() != nil {
+			// Once the command is killed, do not wait indefinitely for its output.
+			tmpProcess.WaitDelay = 5 * time.Second
+		}
 		msg := binlogplayer.LimitString(strings.Join(tmpProcess.Args, " "), 256) // limit log line length
 		if !vtctldclient.Quiet {
 			log.Info(fmt.Sprintf("Executing vtctldclient with command: %v (attempt %d of %d)", msg, i+1, retries))
