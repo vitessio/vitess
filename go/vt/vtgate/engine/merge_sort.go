@@ -29,7 +29,8 @@ import (
 )
 
 // StreamExecutor is a subset of Primitive that MergeSort
-// requires its inputs to satisfy.
+// requires its inputs to satisfy. StreamExecute must return promptly when its
+// context is canceled, because MergeSort waits for every input before it returns.
 type StreamExecutor interface {
 	StreamExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool, fetchLastInsertID bool, callback func(*sqltypes.Result) error) error
 }
