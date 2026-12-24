@@ -525,8 +525,9 @@ func (expr *NegateExpr) compile(c *compiler) (ctype, error) {
 			neg = sqltypes.Float64
 			c.asm.Neg_hex()
 		} else {
-			neg = sqltypes.Int64
-			c.asm.Neg_u()
+			arg = c.compileToDecimal(arg, 1)
+			neg = sqltypes.Decimal
+			c.asm.Neg_d()
 		}
 	case sqltypes.Float64:
 		neg = sqltypes.Float64

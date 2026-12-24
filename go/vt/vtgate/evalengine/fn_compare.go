@@ -52,12 +52,31 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ta typeAggregation
+	var result eval
 	for _, arg := range args {
-		if arg != nil {
-			return arg, nil
+		ta.addEval(arg)
+		if result == nil {
+			result = arg
 		}
 	}
-	return nil, nil
+	if result == nil {
+		return nil, nil
+	}
+	return coalesceCoerce(result, ta.result()), nil
+}
+
+// coalesceCoerce converts the argument selected by COALESCE to a DECIMAL or
+// FLOAT64 aggregated type. Other aggregated types return it unchanged.
+func coalesceCoerce(e eval, typ sqltypes.Type) eval {
+	switch typ {
+	case sqltypes.Decimal:
+		return evalToDecimal(e, 0, 0)
+	case sqltypes.Float64:
+		f, _ := evalToFloat(e)
+		return f
+	}
+	return e
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
@@ -81,6 +100,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		}
 	}
 
+	typ := ta.result()
 	args := len(b.Arguments)
 	c.asm.adjustStack(-(args - 1))
 	c.asm.emit(func(env *ExpressionEnv) int {
@@ -91,10 +111,15 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			}
 		}
 		env.vm.sp -= args - 1
+		// Later instructions are selected for the static type, so the value
+		// left on the stack must match it.
+		if e := env.vm.stack[env.vm.sp-1]; e != nil {
+			env.vm.stack[env.vm.sp-1] = coalesceCoerce(e, typ)
+		}
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	return ctype{Type: typ, Flag: f, Col: ca.result()}, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

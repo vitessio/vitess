@@ -445,10 +445,7 @@ func (e *evalUint64) negate() evalNumeric {
 	if e.hexLiteral {
 		return newEvalFloat(-float64(e.u))
 	}
-	if e.u > math.MaxInt64+1 {
-		return newEvalDecimalWithPrec(decimal.NewFromUint(e.u).NegInPlace(), 0)
-	}
-	return newEvalInt64(-int64(e.u))
+	return newEvalDecimalWithPrec(decimal.NewFromUint(e.u).NegInPlace(), 0)
 }
 
 func (e *evalUint64) toInt64() *evalInt64 {

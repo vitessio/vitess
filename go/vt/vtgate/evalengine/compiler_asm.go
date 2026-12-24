@@ -3524,18 +3524,6 @@ func (asm *assembler) Neg_i() {
 	}, "NEG INT64(SP-1)")
 }
 
-func (asm *assembler) Neg_u() {
-	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-1].(*evalUint64)
-		if arg.u > math.MaxInt64+1 {
-			env.vm.err = errDeoptimize
-		} else {
-			env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalInt64(-int64(arg.u))
-		}
-		return 1
-	}, "NEG UINT64(SP-1)")
-}
-
 func (asm *assembler) NullCheck1(j *jump) {
 	asm.emit(func(env *ExpressionEnv) int {
 		if env.vm.stack[env.vm.sp-1] == nil {
@@ -4378,9 +4366,17 @@ func (asm *assembler) Fn_UNIX_TIMESTAMP0() {
 	}, "FN UNIX_TIMESTAMP")
 }
 
-func (asm *assembler) Fn_UNIX_TIMESTAMP1() {
+func (asm *assembler) Fn_UNIX_TIMESTAMP1(typ sqltypes.Type) {
 	asm.emit(func(env *ExpressionEnv) int {
 		res := dateTimeUnixTimestamp(env, env.vm.stack[env.vm.sp-1])
+		// The result type also depends on the value, and later instructions rely on typ.
+		if res.SQLType() != typ {
+			if typ == sqltypes.Decimal {
+				res = res.toDecimal(0, 0)
+			} else {
+				env.vm.err = errDeoptimize
+			}
+		}
 		env.vm.stack[env.vm.sp-1] = res
 		return 1
 	}, "FN UNIX_TIMESTAMP (SP-1)")

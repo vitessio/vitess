@@ -17,6 +17,7 @@ limitations under the License.
 package evalengine
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -411,6 +412,12 @@ func (ast *astCompiler) translateUnaryExpr(unary *sqlparser.UnaryExpr) (IR, erro
 
 	switch unary.Operator {
 	case sqlparser.UMinusOp:
+		// The digits of the smallest BIGINT only fit a UINT64, but MySQL types the negated literal as BIGINT.
+		if lit, ok := expr.(*Literal); ok {
+			if u, ok := lit.inner.(*evalUint64); ok && !u.hexLiteral && u.u == math.MaxInt64+1 {
+				return NewLiteralInt(math.MinInt64), nil
+			}
+		}
 		return &NegateExpr{UnaryExpr: UnaryExpr{expr}}, nil
 	case sqlparser.BangOp:
 		return &NotExpr{UnaryExpr{expr}}, nil
