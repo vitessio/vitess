@@ -75,6 +75,121 @@ func TestMultiply(t *testing.T) {
 	assert.Equal(t, "[[UINT64(6)] [UINT64(0)] [UINT64(2)]]", fmt.Sprintf("%v", qr.Rows))
 }
 
+func TestProjectionFieldTypes(t *testing.T) {
+	// The expression is not typed at plan time and a NULL carries no type of
+	// its own: only the input's fields declare j as JSON, which makes MySQL
+	// compare 0 and '0' as JSON values, however the plan is executed.
+	fields := sqltypes.MakeTestFields("j", "json")
+	expr, err := sqlparser.NewTestParser().ParseExpr(`0 in (j, '0')`)
+	require.NoError(t, err)
+	evalExpr, err := evalengine.Translate(expr, &evalengine.Config{
+		Environment:   vtenv.NewTestEnv(),
+		Collation:     collations.MySQL8().DefaultConnectionCharset(),
+		ResolveColumn: evalengine.FieldResolver(fields).Column,
+	})
+	require.NoError(t, err)
+	fp := &fakePrimitive{
+		results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, "null", "0", `"0"`)},
+	}
+	proj := &Projection{
+		Cols:       []string{"apa"},
+		Exprs:      []evalengine.Expr{evalExpr},
+		Input:      fp,
+		noTxNeeded: noTxNeeded{},
+	}
+	qr, err := proj.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL] [INT64(1)] [INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	fp.rewind()
+	qr, err = wrapStreamExecute(proj, &noopVCursor{}, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL] [INT64(1)] [INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	// A route streams its fields whether or not they were asked for, as on
+	// the right side of a join after its first row.
+	fp.rewind()
+	fp.async = true
+	qr, err = wrapStreamExecute(proj, &noopVCursor{}, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL] [INT64(1)] [INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	// A join returns its fields only when it is asked for them, which an
+	// INSERT ... SELECT or the right side of another join does not do.
+	left := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("id", "int64"), "1")}}
+	fp.async = false
+	proj.Input = &Join{Opcode: InnerJoin, Left: left, Right: fp, Cols: []int{1}}
+	fp.rewind()
+	qr, err = proj.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL] [INT64(1)] [INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	left.rewind()
+	fp.rewind()
+	qr, err = wrapStreamExecute(proj, &noopVCursor{}, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL] [INT64(1)] [INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	// A projection that was not asked for fields returns none: those that it
+	// asked for itself are its input's. The join has one column and the
+	// projection two, which the Distinct above it truncates to.
+	distinct := &Distinct{
+		Source: &Projection{Cols: []string{"apa", "bepa"}, Exprs: []evalengine.Expr{evalExpr, evalExpr}, Input: proj.Input},
+		CheckCols: []CheckCol{
+			{Col: 0, Type: evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID), CollationEnv: collations.MySQL8()},
+			{Col: 1, Type: evalengine.NewType(sqltypes.Int64, collations.CollationBinaryID), CollationEnv: collations.MySQL8()},
+		},
+		Truncate: 2,
+	}
+	left.rewind()
+	fp.rewind()
+	qr, err = distinct.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL NULL] [INT64(1) INT64(1)] [INT64(0) INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	left.rewind()
+	fp.rewind()
+	qr, err = wrapStreamExecute(distinct, &noopVCursor{}, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[NULL NULL] [INT64(1) INT64(1)] [INT64(0) INT64(0)]]", fmt.Sprintf("%v", qr.Rows))
+
+	// A hash join over that projection builds its fields only when it is
+	// asked for them, as a join does.
+	right := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("id", "int64"), "1")}}
+	hashJoin := &HashJoin{
+		Opcode:         InnerJoin,
+		Left:           distinct.Source,
+		Right:          right,
+		Cols:           []int{-1, -2, 1},
+		ComparisonType: sqltypes.Int64,
+		Collation:      collations.CollationBinaryID,
+		CollationEnv:   collations.MySQL8(),
+	}
+	left.rewind()
+	fp.rewind()
+	qr, err = hashJoin.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	assert.Equal(t, "[[INT64(1) INT64(1) INT64(1)]]", fmt.Sprintf("%v", qr.Rows))
+
+	// An expression that reads no declared type asks its input for no
+	// fields, although it is not typed at plan time either.
+	expr, err = sqlparser.NewTestParser().ParseExpr(`j is null`)
+	require.NoError(t, err)
+	evalExpr, err = evalengine.Translate(expr, &evalengine.Config{
+		Environment:   vtenv.NewTestEnv(),
+		Collation:     collations.MySQL8().DefaultConnectionCharset(),
+		ResolveColumn: evalengine.FieldResolver(fields).Column,
+	})
+	require.NoError(t, err)
+	require.IsType(t, &evalengine.UntypedExpr{}, evalExpr)
+	proj.Exprs = []evalengine.Expr{evalExpr}
+	proj.Input = fp
+	fp.rewind()
+	_, err = proj.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+	fp.ExpectLog(t, []string{"Execute  false"})
+}
+
 func TestProjectionStreaming(t *testing.T) {
 	expr := &sqlparser.BinaryExpr{
 		Operator: sqlparser.MultOp,
