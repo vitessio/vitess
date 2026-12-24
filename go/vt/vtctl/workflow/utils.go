@@ -344,18 +344,6 @@ func shouldInclude(table string, excludes []string) bool {
 	return !slices.Contains(excludes, table)
 }
 
-// getMigrationID produces a reproducible hash based on the input parameters.
-func getMigrationID(targetKeyspace string, shardTablets []string) (int64, error) {
-	sort.Strings(shardTablets)
-	hasher := fnv.New64()
-	hasher.Write([]byte(targetKeyspace))
-	for _, str := range shardTablets {
-		hasher.Write([]byte(str))
-	}
-	// Convert to int64 after dropping the highest bit.
-	return int64(hasher.Sum64() & math.MaxInt64), nil
-}
-
 // BuildTargets collects MigrationTargets and other metadata (see TargetInfo)
 // from a workflow in the target keyspace.
 //

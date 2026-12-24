@@ -5532,3 +5532,215 @@ func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 	assert.Contains(t, resp.CurrentState, "Error reloading workflow state after switching traffic:")
 	assert.Contains(t, resp.CurrentState, "injected mirror rules reload error")
 }
+
+// TestLoadWorkflowStateReverseReshardWritesSwitched verifies that reloading
+// the state of a reverse Reshard workflow reads whether writes have switched
+// from the topo server rather than from the shard records in the traffic
+// switcher, which go stale once a switch changes them.
+func TestLoadWorkflowStateReverseReshardWritesSwitched(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	sourceKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}}
+	targetKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKs, targetKs)
+	t.Cleanup(env.close)
+
+	_, err := env.ts.UpdateShardFields(ctx, "ks", "0", func(si *topo.ShardInfo) error {
+		si.IsPrimaryServing = false
+		return nil
+	})
+	require.NoError(t, err)
+	for _, shard := range []string{"-80", "80-"} {
+		_, err = env.ts.UpdateShardFields(ctx, "ks", shard, func(si *topo.ShardInfo) error {
+			si.IsPrimaryServing = true
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
+	revResp := makeWorkflowResponse("reshard_wf_reverse", "ks", []string{"-80", "80-"}, []string{"t1"})
+	revResp.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
+	env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID, &readVReplicationWorkflowRequestResponse{
+		req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf_reverse"},
+		res: revResp,
+	})
+	for _, uid := range []uint32{startingTargetTabletUID, startingTargetTabletUID + tabletUIDStep} {
+		env.tmc.expectReadVReplicationWorkflowRequest(uid, &readVReplicationWorkflowRequestResponse{
+			req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf_reverse"},
+			res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{Workflow: "reshard_wf_reverse"},
+		})
+	}
+
+	tsw, err := env.ws.buildTrafficSwitcher(ctx, "ks", "reshard_wf_reverse")
+	require.NoError(t, err)
+	require.Equal(t, binlogdatapb.MigrationType_SHARDS, tsw.MigrationType())
+
+	stateBefore, err := env.ws.loadWorkflowState(ctx, tsw)
+	require.NoError(t, err)
+	assert.True(t, stateBefore.IsReverse)
+	assert.True(t, stateBefore.WritesSwitched)
+
+	_, err = env.ts.UpdateShardFields(ctx, "ks", "0", func(si *topo.ShardInfo) error {
+		si.IsPrimaryServing = true
+		return nil
+	})
+	require.NoError(t, err)
+
+	stateAfter, err := env.ws.loadWorkflowState(ctx, tsw)
+	require.NoError(t, err)
+	assert.True(t, stateAfter.IsReverse)
+	assert.False(t, stateAfter.WritesSwitched)
+}
+
+// TestWorkflowSwitchTrafficSkipsSecondBuildScan verifies that
+// WorkflowSwitchTraffic reports the state after the switch without reading
+// the workflow from the target shards a second time.
+func TestWorkflowSwitchTrafficSkipsSecondBuildScan(t *testing.T) {
+	t.Run("MoveTables switch reads", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		sourceKs := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+		targetKs := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"-80", "80-"}}
+		env := newTestEnv(t, ctx, defaultCellName, sourceKs, targetKs)
+		t.Cleanup(env.close)
+
+		env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+			"t1": {
+				TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+					Name:   "t1",
+					Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))",
+				}},
+			},
+		}
+		env.updateTableRoutingRules(t, ctx, nil, []string{"t1"}, "sourceks", "targetks", "sourceks")
+		env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKs.KeyspaceName, &queryResult{
+			query:  "select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in (1) and id in (select max(id) from _vt.copy_state where vrepl_id in (1) group by vrepl_id, table_name)",
+			result: &querypb.QueryResult{},
+		})
+		env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKs.KeyspaceName, &queryResult{
+			query:  "/select val from _vt.resharding_journal.*",
+			result: &querypb.QueryResult{},
+		})
+
+		var readCalls atomic.Int32
+		env.ws.tmc = &hookTMClient{
+			TabletManagerClient: env.tmc,
+			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+				readCalls.Add(1)
+				return env.tmc.ReadVReplicationWorkflow(ctx, tablet, req)
+			},
+		}
+
+		resp, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+			Keyspace:    "targetks",
+			Workflow:    "wf1",
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			Direction:   int32(DirectionForward),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Reads Not Switched. Writes Not Switched", resp.StartState)
+		assert.Equal(t, "All Reads Switched. Writes Not Switched", resp.CurrentState)
+		assert.Equal(t, int32(len(targetKs.ShardNames)), readCalls.Load(), "expected one ReadVReplicationWorkflow call per target shard with no post-switch buildTrafficSwitcher rescan")
+	})
+
+	t.Run("Reshard switch writes returns fresh state without second scan", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		sourceKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"0"}}
+		targetKs := &testKeyspace{KeyspaceName: "ks", ShardNames: []string{"-80", "80-"}}
+		env := newTestEnv(t, ctx, defaultCellName, sourceKs, targetKs)
+		t.Cleanup(env.close)
+
+		env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID, &readVReplicationWorkflowRequestResponse{
+			req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
+			res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{Workflow: "reshard_wf"},
+		})
+		for i := range targetKs.ShardNames {
+			uid := uint32(startingTargetTabletUID + i*tabletUIDStep)
+			resp := makeWorkflowResponse("reshard_wf", "ks", []string{"0"}, []string{"t1"})
+			resp.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
+			env.tmc.expectReadVReplicationWorkflowRequest(uid, &readVReplicationWorkflowRequestResponse{
+				req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
+				res: resp,
+			})
+			env.tmc.expectVRQuery(int(uid), "select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in (1) and id in (select max(id) from _vt.copy_state where vrepl_id in (1) group by vrepl_id, table_name)", &sqltypes.Result{})
+			env.tmc.expectVRQuery(int(uid), "update _vt.vreplication set state='Stopped', message='stopped for cutover' where id=1", &sqltypes.Result{})
+			env.tmc.expectVRQuery(int(uid), "update _vt.vreplication set message = 'FROZEN' where db_name='vt_ks' and workflow='reshard_wf'", &sqltypes.Result{})
+		}
+		env.tmc.expectVRQuery(startingSourceTabletUID, "select vrepl_id, table_name, lastpk from _vt.copy_state where vrepl_id in (1) and id in (select max(id) from _vt.copy_state where vrepl_id in (1) group by vrepl_id, table_name)", &sqltypes.Result{})
+		env.tmc.expectVRQuery(startingSourceTabletUID, "/select val from _vt.resharding_journal.*", &sqltypes.Result{})
+		env.tmc.expectVRQuery(startingSourceTabletUID, "delete from _vt.vreplication where db_name = 'vt_ks' and workflow = 'reshard_wf_reverse'", &sqltypes.Result{})
+		env.tmc.expectVRQuery(startingSourceTabletUID, "/insert into _vt.vreplication.*", &sqltypes.Result{})
+		env.tmc.expectVRQuery(startingSourceTabletUID, "/insert into _vt.vreplication.*", &sqltypes.Result{})
+		env.tmc.expectVRQuery(startingSourceTabletUID, "/insert into _vt.resharding_journal.*", &sqltypes.Result{})
+
+		var readCalls atomic.Int32
+		env.ws.tmc = &hookTMClient{
+			TabletManagerClient: env.tmc,
+			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+				readCalls.Add(1)
+				return env.tmc.ReadVReplicationWorkflow(ctx, tablet, req)
+			},
+		}
+
+		resp, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+			Keyspace:    "ks",
+			Workflow:    "reshard_wf",
+			TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+			Direction:   int32(DirectionForward),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "All Reads Switched. Writes Not Switched", resp.StartState)
+		assert.Equal(t, "All Reads Switched. Writes Switched", resp.CurrentState)
+		assert.Equal(t, int32(len(sourceKs.ShardNames)+len(targetKs.ShardNames)), readCalls.Load(), "expected one ReadVReplicationWorkflow call per shard in ks with no post-switch buildTrafficSwitcher rescan")
+	})
+}
+
+// TestWorkflowMirrorTrafficSkipsSecondBuildScan verifies that
+// WorkflowMirrorTraffic reports the state after mirroring without reading the
+// workflow from the target shards a second time.
+func TestWorkflowMirrorTrafficSkipsSecondBuildScan(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	te := newTestMaterializerEnv(t, ctx, &vtctldatapb.MaterializeSettings{
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		Workflow:       "wf1",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{
+			{TargetTable: "t1", SourceExpression: "select * from t1"},
+		},
+	}, []string{"0"}, []string{"-80", "80-"})
+	t.Cleanup(te.close)
+
+	require.NoError(t, topotools.SaveRoutingRules(ctx, te.topoServ, map[string][]string{
+		"targetks.t1":         {"sourceks.t1"},
+		"targetks.t1@replica": {"sourceks.t1"},
+		"targetks.t1@rdonly":  {"sourceks.t1"},
+	}))
+	require.NoError(t, te.topoServ.RebuildSrvVSchema(ctx, []string{te.cell}))
+
+	var readCalls atomic.Int32
+	baseRead := te.tmc.ReadVReplicationWorkflow
+	te.ws.tmc = &hookTMClient{
+		TabletManagerClient: te.tmc,
+		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+			readCalls.Add(1)
+			return baseRead(ctx, tablet, req)
+		},
+	}
+
+	resp, err := te.ws.WorkflowMirrorTraffic(ctx, &vtctldatapb.WorkflowMirrorTrafficRequest{
+		Keyspace:    "targetks",
+		Workflow:    "wf1",
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+		Percent:     50,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Reads Not Switched. Writes Not Switched", resp.StartState)
+	assert.Equal(t, "Reads Not Switched. Writes Not Switched", resp.CurrentState)
+	assert.Equal(t, int32(2), readCalls.Load(), "expected one ReadVReplicationWorkflow call per target shard with no post-mirror buildTrafficSwitcher rescan")
+}
