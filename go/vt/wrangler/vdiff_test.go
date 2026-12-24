@@ -17,7 +17,9 @@ limitations under the License.
 package wrangler
 
 import (
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1389,4 +1391,18 @@ func TestGetColumnCollations(t *testing.T) {
 			require.Equal(t, tt.wantValues, gotValues)
 		})
 	}
+}
+
+// TestShardStreamerStopsOnCancel tests that a merge sort returns the error of a
+// failed shard while another shard has nothing to send.
+func TestShardStreamerStopsOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := &shardStreamer{result: make(chan *sqltypes.Result), err: errors.New("shard failed")}
+		close(failed.result)
+		idle := &shardStreamer{result: make(chan *sqltypes.Result)}
+		ms := &engine.MergeSort{Primitives: []engine.StreamExecutor{failed, idle}}
+
+		err := ms.TryStreamExecute(t.Context(), nil, nil, true, func(*sqltypes.Result) error { return nil })
+		require.EqualError(t, err, "shard failed")
+	})
 }

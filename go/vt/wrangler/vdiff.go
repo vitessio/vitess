@@ -1180,13 +1180,21 @@ func (pe *primitiveExecutor) drain(ctx context.Context) (int, error) {
 // -----------------------------------------------------------------
 // shardStreamer
 
-func (sm *shardStreamer) StreamExecute(_ context.Context, _ engine.VCursor, _ map[string]*querypb.BindVariable, _, _ bool, callback func(*sqltypes.Result) error) error {
-	for result := range sm.result {
-		if err := callback(result); err != nil {
-			return err
+func (sm *shardStreamer) StreamExecute(ctx context.Context, _ engine.VCursor, _ map[string]*querypb.BindVariable, _, _ bool, callback func(*sqltypes.Result) error) error {
+	for {
+		select {
+		case result, ok := <-sm.result:
+			if !ok {
+				return sm.err
+			}
+			if err := callback(result); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			// The merge sorter waits for this stream before it returns an error from another shard.
+			return ctx.Err()
 		}
 	}
-	return sm.err
 }
 
 // -----------------------------------------------------------------
