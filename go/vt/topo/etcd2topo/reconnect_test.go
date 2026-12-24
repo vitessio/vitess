@@ -33,13 +33,15 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"vitess.io/vitess/go/vt/topo"
 )
+
+// fakeLeaseID is the lease that fakeEtcd grants.
+const fakeLeaseID = 42
 
 // fakeEtcd stands in for a load balancer in front of an etcd cluster. The first
 // connection leads to a member without a leader, and later ones to a healthy
@@ -57,11 +59,17 @@ type fakeEtcd struct {
 	// succeeds.
 	write func(ctx context.Context) error
 
+	// keepAliveErr is how the member without a leader ends a lease keepalive. If
+	// nil, the keepalive succeeds.
+	keepAliveErr error
+
 	grpcServer *grpc.Server
 
 	mu sync.Mutex
 	// clients holds the address of each connection, in order of first use.
 	clients []string
+	// revoked holds the leases that have been revoked.
+	revoked []int64
 }
 
 func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) error) *fakeEtcd {
@@ -108,13 +116,24 @@ func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcd
 	return &etcdserverpb.TxnResponse{Header: &etcdserverpb.ResponseHeader{}, Succeeded: true}, nil
 }
 
+func (f *fakeEtcd) LeaseGrant(ctx context.Context, req *etcdserverpb.LeaseGrantRequest) (*etcdserverpb.LeaseGrantResponse, error) {
+	return &etcdserverpb.LeaseGrantResponse{Header: &etcdserverpb.ResponseHeader{}, ID: fakeLeaseID, TTL: req.TTL}, nil
+}
+
+func (f *fakeEtcd) LeaseRevoke(ctx context.Context, req *etcdserverpb.LeaseRevokeRequest) (*etcdserverpb.LeaseRevokeResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revoked = append(f.revoked, req.ID)
+	return &etcdserverpb.LeaseRevokeResponse{Header: &etcdserverpb.ResponseHeader{}}, nil
+}
+
 func (f *fakeEtcd) LeaseKeepAlive(stream etcdserverpb.Lease_LeaseKeepAliveServer) error {
 	req, err := stream.Recv()
 	if err != nil {
 		return err
 	}
-	if f.onStalled(stream.Context()) {
-		return rpctypes.ErrGRPCNoLeader
+	if f.onStalled(stream.Context()) && f.keepAliveErr != nil {
+		return f.keepAliveErr
 	}
 	return stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
 		Header: &etcdserverpb.ResponseHeader{},
@@ -390,6 +409,7 @@ func TestConnResetterDialOptions(t *testing.T) {
 // makes the next one use a new connection when the member has no leader.
 func TestReconnectWhenLockCheckFails(t *testing.T) {
 	etcd := newFakeEtcd(t, nil)
+	etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
 	server := newResettingClient(t, etcd, 0)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -408,6 +428,7 @@ func TestReconnectWhenLockCheckFails(t *testing.T) {
 // the background when the member it first reaches has no leader.
 func TestReconnectWhenKeepAliveFails(t *testing.T) {
 	etcd := newFakeEtcd(t, nil)
+	etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
 	server := newResettingClient(t, etcd, 100*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -497,6 +518,7 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 				readCancel()
 				return hang(ctx, key)
 			})
+			etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
 			reached := make(chan struct{})
 			release := make(chan struct{})
 			etcd.write = func(ctx context.Context) error {
@@ -531,7 +553,8 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 			if tc.memberErr != nil {
 				// The read was retried on the new connection, and the write cut off.
 				require.NoError(t, err)
-				require.Equal(t, codes.Unavailable, status.Code(<-done))
+				err = <-done
+				require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
 			} else {
 				require.True(t, topo.IsErrType(err, wantCode), "unexpected error: %v", err)
 				close(release)
@@ -547,6 +570,89 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 			assert.Equal(t, tc.wantConnections, etcd.connections())
 		})
 	}
+}
+
+// TestFailedLockRevokesLease checks that a lock that fails while etcd creates its
+// file revokes the lease, since etcd may still create the file, and that it
+// reports a timeout if the client closed the connection under it.
+func TestFailedLockRevokesLease(t *testing.T) {
+	testcases := []struct {
+		name    string
+		giveUp  bool
+		errCode topo.ErrorCode
+	}{
+		{name: "caller gives up", giveUp: true, errCode: topo.Interrupted},
+		{name: "client reconnects", errCode: topo.Timeout},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			etcd := newFakeEtcd(t, func(context.Context, string) error { return rpctypes.ErrGRPCTimeout })
+			reached := make(chan struct{})
+			etcd.write = func(ctx context.Context) error {
+				close(reached)
+				<-ctx.Done()
+				return nil
+			}
+			server := newResettingClient(t, etcd, 0)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			lockCtx, lockCancel := context.WithCancel(ctx)
+			defer lockCancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := server.LockName(lockCtx, "name", "contents")
+				done <- err
+			}()
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				require.Fail(t, "the write did not reach etcd")
+			}
+			if tc.giveUp {
+				lockCancel()
+			} else {
+				_, _, err := server.Get(ctx, "key")
+				require.NoError(t, err)
+			}
+			err := <-done
+			require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
+
+			etcd.mu.Lock()
+			defer etcd.mu.Unlock()
+			assert.Equal(t, []int64{fakeLeaseID}, etcd.revoked)
+		})
+	}
+}
+
+// TestCloseDuringLock checks that a lock fails, rather than panics, when the
+// server is closed while etcd creates the lock's file.
+func TestCloseDuringLock(t *testing.T) {
+	etcd := newFakeEtcd(t, nil)
+	reached := make(chan struct{})
+	etcd.write = func(ctx context.Context) error {
+		close(reached)
+		<-ctx.Done()
+		return nil
+	}
+	server, err := NewServer(etcd.addr, "/")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.LockName(ctx, "name", "contents")
+		done <- err
+	}()
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		require.Fail(t, "the write did not reach etcd")
+	}
+	server.Close()
+	err = <-done
+	require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
 }
 
 // TestMaxWriteWait checks that a write that never ends delays closing a stalled
