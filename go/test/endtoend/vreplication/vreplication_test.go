@@ -91,8 +91,6 @@ func init() {
 
 // TestVReplicationDDLHandling tests the DDL handling in
 // VReplication for the values of IGNORE, STOP, and EXEC.
-// NOTE: this is a manual test. It is not executed in the
-// CI.
 func TestVReplicationDDLHandling(t *testing.T) {
 	var err error
 	workflow := "onddl_test"
@@ -218,7 +216,6 @@ func TestVReplicationDDLHandling(t *testing.T) {
 // and/or InnoDB MVCC history to be below a certain threshold
 // before starting the next copy phase. This test focuses on
 // the innodb history list length check.
-// NOTE: this is a manual test. It is not executed in the CI.
 func TestVreplicationCopyThrottling(t *testing.T) {
 	workflow := "copy-throttling"
 	cell := "zone1"
@@ -2445,6 +2442,7 @@ func printSwitchWritesExtraDebug(t *testing.T, ksWorkflow, msg string) {
 // work, such as rolling it back directly or using the releaseInnoDBRowHistory call.
 func generateInnoDBRowHistory(t *testing.T, defaultSourceKs string, neededTrxHistory int64) *mysql.Conn {
 	dbConn1 := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+	defer dbConn1.Close()
 	dbConn2 := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
 	execQuery(t, dbConn1, fmt.Sprintf("use `%s`", defaultSourceKs))
 	execQuery(t, dbConn2, fmt.Sprintf("use `%s`", defaultSourceKs))
@@ -2464,6 +2462,12 @@ func generateInnoDBRowHistory(t *testing.T, defaultSourceKs string, neededTrxHis
 	execQuery(t, dbConn2, "rollback")
 	execQuery(t, dbConn2, "start transaction")
 	execQuery(t, dbConn2, "select count(*) from product")
+	// Each committed update adds a history entry that InnoDB cannot purge while
+	// dbConn2's transaction is open. Older entries, such as those from the cluster
+	// setup, can still be purged at any time, so they cannot be relied on here.
+	for i := range neededTrxHistory * 2 {
+		execQuery(t, dbConn1, fmt.Sprintf("update product set description = 'history' where pid = %d", offset+i))
+	}
 	execQuery(t, dbConn1, fmt.Sprintf("delete from product where pid >= %d and pid <= %d", offset, offset+limit))
 	return dbConn2
 }
@@ -2481,7 +2485,7 @@ func waitForInnoDBHistoryLength(t *testing.T, tablet *cluster.VttabletProcess, e
 		require.Len(t, res.Rows, 1)
 		historyLen, err = res.Rows[0][0].ToInt64()
 		require.NoError(t, err)
-		if historyLen >= expectedLength {
+		if historyLen > expectedLength {
 			return
 		}
 		select {
