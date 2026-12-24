@@ -967,6 +967,40 @@ func TestPrepareTx(t *testing.T) {
 	}
 }
 
+// TestPrepareTxRecordsTablesForCutOver verifies that a transaction prepared
+// again from the redo log holds off the Online DDL cut-over of every table of
+// the tablet's database it wrote, whether the name was quoted or qualified
+// with that database; and not of a same-named table of another database.
+func TestPrepareTxRecordsTablesForCutOver(t *testing.T) {
+	db := setUpQueryExecutorTest(t)
+	t.Cleanup(db.Close)
+	db.AddQueryPattern(".*", &sqltypes.Result{})
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.DB = newDBConfigs(db)
+	cfg.TwoPCAbandonAge = 200 * time.Second
+	te := NewTxEngine(tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, "TabletServerTest"), nil)
+	te.AcceptReadWrite()
+	t.Cleanup(te.Close)
+
+	// newDBConfigs names the tablet's database "fakesqldb".
+	failed, err := te.prepareTx(t.Context(), &tx.PreparedTx{
+		Dtid: "aa",
+		Queries: []string{
+			"insert into t1 select * from `order`",
+			"update `key` set id = 1",
+			"update fakesqldb.t2 join t1 on t2.id = t1.id set t2.id = 1",
+			"delete from other.t3",
+		},
+	})
+	require.False(t, failed)
+	require.NoError(t, err)
+
+	for _, table := range []string{"t1", "order", "key", "t2"} {
+		assert.False(t, te.preparedPool.IsEmptyForTable(table), table)
+	}
+	assert.True(t, te.preparedPool.IsEmptyForTable("t3"))
+}
+
 // TestBeginNewDbaConnectionClosesOnFailure verifies that the fresh dba
 // connection is closed when its setup fails (applying the settings query or
 // starting the transaction): the redo-prepared-transactions caller returns

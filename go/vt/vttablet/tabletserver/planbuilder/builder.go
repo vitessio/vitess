@@ -223,10 +223,17 @@ func lookupTables(tableExprs sqlparser.TableExprs, tables map[string]*schema.Tab
 	return singleTable
 }
 
-func lookupAllTables(stmt sqlparser.Statement, tables map[string]*schema.Table) (allTables []*schema.Table) {
-	tablesUsed := sqlparser.ExtractAllTables(stmt)
-	for _, tbl := range tablesUsed {
-		if t := tables[tbl]; t != nil {
+// lookupAllTables returns the schema tables that the table expressions of stmt
+// name, each once. See sqlparser.ExtractAllTables for the names it covers.
+func lookupAllTables(stmt sqlparser.Statement, tables map[string]*schema.Table, dbName string) (allTables []*schema.Table) {
+	seen := make(map[*schema.Table]struct{})
+	for _, name := range sqlparser.ExtractAllTables(stmt) {
+		t := resolveTable(name, tables, dbName)
+		if t == nil {
+			continue
+		}
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
 			allTables = append(allTables, t)
 		}
 	}
@@ -243,6 +250,17 @@ func lookupSingleTable(tableExpr sqlparser.TableExpr, tables map[string]*schema.
 		return nil
 	}
 	return tables[tableName.String()]
+}
+
+// resolveTable returns the schema table that name refers to on this tablet,
+// whose database is dbName. An unqualified name, or one qualified with dbName,
+// is looked up by its table name. A name qualified with any other database is
+// not one of the tablet's tables.
+func resolveTable(name sqlparser.TableName, tables map[string]*schema.Table, dbName string) *schema.Table {
+	if name.Qualifier.NotEmpty() && name.Qualifier.String() != dbName {
+		return nil
+	}
+	return tables[name.Name.String()]
 }
 
 func analyzeDDL(stmt sqlparser.DDLStatement) (*Plan, error) {

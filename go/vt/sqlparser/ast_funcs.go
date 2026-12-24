@@ -3434,18 +3434,22 @@ func Clone[K SQLNode](x K) K {
 	return CloneSQLNode(x).(K)
 }
 
-// ExtractAllTables returns all the table names in the SQLNode as slice of string
-func ExtractAllTables(stmt Statement) []string {
-	var tables []string
-	tableMap := make(map[string]any)
+// ExtractAllTables returns the names in the statement's table expressions, in
+// the order of first appearance, as parsed: qualifier included, never flattened
+// to text. References to a CTE are included. Tables that a statement names
+// outside a table expression, like the target of a DDL, are not.
+// It drops only names that are written the same, so t and db.t are both
+// returned even when db is the current database.
+func ExtractAllTables(stmt Statement) []TableName {
+	var tables []TableName
+	seen := make(map[TableName]struct{})
 	_ = Walk(func(node SQLNode) (kontinue bool, err error) {
 		switch node := node.(type) {
 		case *AliasedTableExpr:
 			if tblName, ok := node.Expr.(TableName); ok {
-				name := String(tblName)
-				if _, exists := tableMap[name]; !exists {
-					tableMap[name] = nil
-					tables = append(tables, name)
+				if _, ok := seen[tblName]; !ok {
+					seen[tblName] = struct{}{}
+					tables = append(tables, tblName)
 				}
 				return false, nil
 			}
