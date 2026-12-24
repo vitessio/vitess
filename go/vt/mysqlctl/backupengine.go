@@ -175,6 +175,15 @@ type RestoreParams struct {
 	MysqlShutdownTimeout time.Duration
 	// AllowedBackupEngines if present will filter out any backups taken with engines not included in the list
 	AllowedBackupEngines []string
+
+	// excludeBackupNames lists the backups that must be skipped when selecting a full backup to restore.
+	// Restore adds each backup it fails to restore, so that FindBackupToRestore selects the next-older
+	// complete backup instead of retrying one that is corrupt or unreadable.
+	excludeBackupNames map[string]bool
+	// skipBackupsNeedingRunningMysqld makes FindBackupToRestore skip backups whose engine restores into a
+	// running mysqld. Restore sets it once a restore failed with an engine that stops mysqld, which may
+	// have left it stopped.
+	skipBackupsNeedingRunningMysqld bool
 }
 
 func (p *RestoreParams) Copy() RestoreParams {
@@ -205,6 +214,14 @@ func (p *RestoreParams) IsIncrementalRecovery() bool {
 		return true
 	}
 	return false
+}
+
+// canFallBackToOlderBackup reports whether a failed restore may fall back to an older backup.
+// Fallback must be enabled with --restore-fallback-to-older-backup, and only a normal full-backup
+// restore falls back. Point-in-time and incremental restores must use the exact backup(s)
+// resolved for the requested position, so they never fall back.
+func (p *RestoreParams) canFallBackToOlderBackup() bool {
+	return restoreFallbackToOlderBackup && !p.IsIncrementalRecovery()
 }
 
 // RestoreEngine is the interface to restore a backup with a given engine.
@@ -609,13 +626,33 @@ func FindBackupToRestore(ctx context.Context, params RestoreParams, bhs []backup
 				}
 				bh := manifestHandleMap.Handle(bm)
 
-				// check if the backup can be used with this MySQL version, unless
-				// the engine that created the backup opts out of the version check.
+				// Skip backups that a previous restore attempt already failed on, so we fall back
+				// to the next-older complete backup instead of retrying one that is corrupt.
+				if params.excludeBackupNames[bh.Name()] {
+					params.Logger.Info("Skipping backup excluded after a failed restore attempt",
+						slog.String("dir", backupDir),
+						slog.String("backup_name", bh.Name()))
+					continue
+				}
+
 				engineName := bm.BackupMethod
 				if engineName == "" {
 					// The builtin engine is the only one that ever left BackupMethod unset.
 					engineName = builtinBackupEngineName
 				}
+
+				// A failed restore with an engine that stops mysqld may have left it stopped, and
+				// an engine that restores into a running mysqld cannot restore then.
+				if engine, ok := BackupRestoreEngineMap[engineName]; ok && params.skipBackupsNeedingRunningMysqld && !engine.ShouldStartMySQLAfterRestore() {
+					params.Logger.Info("Skipping backup whose engine needs a running mysqld after a failed restore",
+						slog.String("dir", backupDir),
+						slog.String("backup_name", bh.Name()),
+						slog.String("backup_engine", engineName))
+					continue
+				}
+
+				// check if the backup can be used with this MySQL version, unless
+				// the engine that created the backup opts out of the version check.
 				skipVersionCheck := false
 				if skipper, ok := BackupRestoreEngineMap[engineName].(versionCheckSkipper); ok {
 					skipVersionCheck = skipper.ShouldSkipVersionCheck()

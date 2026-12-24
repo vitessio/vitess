@@ -423,6 +423,10 @@ func TestBackup(t *testing.T, setupType int, streamMode string, stripes int, cDe
 			method: testRestoreDoneHookOnFailure,
 		}, //
 		{
+			name:   "TestRestoreFallbackToOlderBackup",
+			method: testRestoreFallbackToOlderBackup,
+		}, //
+		{
 			name:   "DoNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup",
 			method: doNotDemoteNewlyPromotedPrimaryIfReparentingDuringBackup,
 		}, //
@@ -2185,22 +2189,7 @@ func testRestoreDoneHookOnFailure(t *testing.T) {
 	require.Len(t, backups, 1)
 
 	// 3. Corrupt the backup by overwriting one of its data files with garbage.
-	backupDir := filepath.Join(replica1.VttabletProcess.FileBackupStorageRoot, keyspaceName, shardName, backups[0])
-	entries, err := os.ReadDir(backupDir)
-	require.NoError(t, err)
-
-	corrupted := false
-	for _, entry := range entries {
-		if entry.IsDir() || entry.Name() == "MANIFEST" {
-			continue
-		}
-		// Overwrite with deterministic garbage to cause a checksum/read error.
-		garbage := []byte("CORRUPTED_FOR_TEST_DO_NOT_USE")
-		require.NoError(t, os.WriteFile(filepath.Join(backupDir, entry.Name()), garbage, 0o644))
-		corrupted = true
-		break
-	}
-	require.True(t, corrupted, "expected at least one data file to corrupt in backup")
+	corruptBackup(t, backups[0])
 
 	// 4. Start replica3 — it will attempt to restore from the corrupted backup.
 	//    The restore will fail and the process will exit with os.Exit(1).
@@ -2242,4 +2231,104 @@ func testRestoreDoneHookOnFailure(t *testing.T) {
 
 	// Clean up: remove all backups so other tests aren't affected.
 	localCluster.RemoveAllBackups(t, shardKsName)
+}
+
+// backupDirectory returns the directory of the named backup in the file backup storage.
+func backupDirectory(backupName string) string {
+	return filepath.Join(replica1.VttabletProcess.FileBackupStorageRoot, keyspaceName, shardName, backupName)
+}
+
+// corruptBackup overwrites one data file of the named backup with garbage, so that restoring the
+// backup fails.
+func corruptBackup(t *testing.T, backupName string) {
+	backupDir := backupDirectory(backupName)
+	entries, err := os.ReadDir(backupDir)
+	require.NoError(t, err)
+
+	corrupted := false
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == "MANIFEST" {
+			continue
+		}
+		// Overwrite with deterministic garbage to cause a checksum/read error.
+		garbage := []byte("CORRUPTED_FOR_TEST_DO_NOT_USE")
+		require.NoError(t, os.WriteFile(filepath.Join(backupDir, entry.Name()), garbage, 0o644))
+		corrupted = true
+		break
+	}
+	require.True(t, corrupted, "expected at least one data file to corrupt in backup")
+}
+
+// backupTime returns the time recorded in the MANIFEST of the named backup.
+func backupTime(t *testing.T, backupName string) string {
+	manifestBytes, err := os.ReadFile(filepath.Join(backupDirectory(backupName), "MANIFEST"))
+	require.NoError(t, err)
+	var manifest struct{ BackupTime string }
+	require.NoError(t, json.Unmarshal(manifestBytes, &manifest))
+	require.NotEmpty(t, manifest.BackupTime)
+	return manifest.BackupTime
+}
+
+// testRestoreFallbackToOlderBackup verifies that with --restore-fallback-to-older-backup a tablet
+// whose latest backup is corrupt restores the previous backup, catches up from that backup's
+// position and serves, instead of failing to start.
+func testRestoreFallbackToOlderBackup(t *testing.T) {
+	// Ensure a clean cluster state: preceding tests may have torn down all tablets, and may have left
+	// replica3's tablet record behind with no vttablet to answer, which fails the shard initialization.
+	removeReplica3Tablet := func() {
+		replica3.VttabletProcess.TearDown()
+		_ = localCluster.VtctldClientProcess.ExecuteCommand("DeleteTablets", "--allow-primary", replica3.Alias)
+	}
+	removeReplica3Tablet()
+	restartPrimaryAndReplica(t)
+	t.Cleanup(func() { localCluster.RemoveAllBackups(t, shardKsName) })
+	t.Cleanup(removeReplica3Tablet)
+
+	insertRow := func(msg string) {
+		_, err := primary.VttabletProcess.QueryTablet(fmt.Sprintf("insert into vt_insert_test (msg) values ('%s')", msg), keyspaceName, true)
+		require.NoError(t, err)
+	}
+
+	// 1. Take a backup with one row in the table.
+	verifyInitialReplication(t)
+	err := localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+	require.NoError(t, err)
+	backups := localCluster.VerifyBackupCount(t, shardKsName, 1)
+	require.Len(t, backups, 1)
+	olderBackup := backups[0]
+
+	// 2. Take a second backup with two rows, then write a third row.
+	insertRow("test2")
+	cluster.VerifyRowsInTablet(t, replica1, keyspaceName, 2)
+	err = localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+	require.NoError(t, err)
+	backups = localCluster.VerifyBackupCount(t, shardKsName, 2)
+	require.Len(t, backups, 2)
+	var newerBackup string
+	for _, backup := range backups {
+		if backup != olderBackup {
+			newerBackup = backup
+		}
+	}
+	require.NotEmpty(t, newerBackup)
+	insertRow("test3")
+	cluster.VerifyRowsInTablet(t, replica1, keyspaceName, 3)
+
+	// 3. Corrupt the newer backup, which is the one a restore selects first.
+	corruptBackup(t, newerBackup)
+
+	// 4. Start replica3 with the fallback enabled. Restoring the newer backup fails, so it restores
+	//    the older one.
+	replica3.VttabletProcess.ExtraArgs = append(slices.Clone(commonTabletArg), "--restore-fallback-to-older-backup")
+	replica3.VttabletProcess.ServingStatus = "SERVING"
+	replica3.VttabletProcess.ExplicitServingStatus = true
+	err = replica3.VttabletProcess.Setup()
+	require.NoError(t, err, "expected vttablet to restore the older backup and serve")
+
+	// 5. The restored backup is the older one, and replica3 caught up from its position with the
+	//    rows written after it.
+	vars := replica3.VttabletProcess.GetVars()
+	require.Equal(t, backupTime(t, olderBackup), vars["RestoredBackupTime"])
+	require.NotEqual(t, backupTime(t, newerBackup), vars["RestoredBackupTime"])
+	cluster.VerifyRowsInTablet(t, replica3, keyspaceName, 3)
 }
