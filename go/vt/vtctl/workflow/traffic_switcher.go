@@ -442,6 +442,64 @@ func (ts *trafficSwitcher) deleteRoutingRules(ctx context.Context) error {
 	return nil
 }
 
+var mirrorTabletTypes = []topodatapb.TabletType{
+	topodatapb.TabletType_PRIMARY,
+	topodatapb.TabletType_REPLICA,
+	topodatapb.TabletType_RDONLY,
+}
+
+func mirrorRuleEndpoints(sourceKeyspace, targetKeyspace, table string, tabletType topodatapb.TabletType) (string, string) {
+	fromTable := fmt.Sprintf("%s.%s", sourceKeyspace, table)
+	if tabletType != topodatapb.TabletType_PRIMARY {
+		fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
+	}
+	toTable := fmt.Sprintf("%s.%s", targetKeyspace, table)
+	return fromTable, toTable
+}
+
+func (ts *trafficSwitcher) removeMirrorRulesFromMap(mrs map[string]map[string]float32, types []topodatapb.TabletType) int {
+	var removed int
+	for _, table := range ts.Tables() {
+		for _, tabletType := range types {
+			fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
+			targets, ok := mrs[fromTable]
+			if !ok {
+				continue
+			}
+			if _, ok := targets[toTable]; ok {
+				delete(targets, toTable)
+				removed++
+				if len(targets) == 0 {
+					delete(mrs, fromTable)
+				}
+			}
+		}
+	}
+	return removed
+}
+
+// deleteMirrorRules removes any mirror rules created for this workflow's tables
+// from the global topology and rebuilds per-cell SrvVSchema without disturbing
+// mirror rules belonging to other workflows.
+func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" {
+		return nil
+	}
+	mrs, err := topotools.GetMirrorRules(ctx, ts.TopoServer())
+	if err != nil {
+		return err
+	}
+	if removed := ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes); removed > 0 {
+		if err := topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs); err != nil {
+			return err
+		}
+	}
+	// Always publish to every cell before the caller deletes the workflow streams:
+	// a previous attempt may have saved the global rules but failed this rebuild,
+	// and once the streams are gone the operation can no longer be retried.
+	return ts.TopoServer().RebuildSrvVSchema(ctx, nil)
+}
+
 func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {
 	if !ts.isPartialMigration {
 		return nil
@@ -1647,31 +1705,19 @@ func (ts *trafficSwitcher) mirrorTableTraffic(ctx context.Context, types []topod
 	}
 
 	var numExisting int
-	for _, table := range ts.Tables() {
-		for _, tabletType := range types {
-			fromTable := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
-			if tabletType != topodatapb.TabletType_PRIMARY {
-				fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
-			}
-			toTable := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
-
-			if _, ok := mrs[fromTable]; !ok {
-				mrs[fromTable] = make(map[string]float32)
-			}
-
-			if _, ok := mrs[fromTable][toTable]; ok {
-				numExisting++
-			}
-
-			if percent == 0 {
-				// When percent is 0, remove mirror rule if it exists.
-				if _, ok := mrs[fromTable][toTable]; ok {
-					delete(mrs[fromTable], toTable)
-					if len(mrs[fromTable]) == 0 {
-						delete(mrs, fromTable)
-					}
+	if percent == 0 {
+		// When percent is 0, remove mirror rules if they exist.
+		numExisting = ts.removeMirrorRulesFromMap(mrs, types)
+	} else {
+		for _, table := range ts.Tables() {
+			for _, tabletType := range types {
+				fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
+				if _, ok := mrs[fromTable]; !ok {
+					mrs[fromTable] = make(map[string]float32)
 				}
-			} else {
+				if _, ok := mrs[fromTable][toTable]; ok {
+					numExisting++
+				}
 				mrs[fromTable][toTable] = percent
 			}
 		}
@@ -1694,12 +1740,8 @@ func (ts *trafficSwitcher) mirrorTableTraffic(ctx context.Context, types []topod
 	// for this workflow (PRIMARY, REPLICA, or RDONLY).
 	allowReads := false
 	for _, table := range ts.Tables() {
-		for _, tabletType := range []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY} {
-			fromTable := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
-			if tabletType != topodatapb.TabletType_PRIMARY {
-				fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
-			}
-			toTable := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+		for _, tabletType := range mirrorTabletTypes {
+			fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
 			if targets, ok := mrs[fromTable]; ok {
 				if _, ok := targets[toTable]; ok {
 					allowReads = true

@@ -28,6 +28,7 @@ import (
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topotools"
 )
 
 func newTrafficSwitcherEnv(t *testing.T, tables []string, sourceKeyspaceName string, sourceShards []string, targetKeyspaceName string, targetShards []string, workflowName string) (*testEnv, *trafficSwitcher) {
@@ -367,4 +368,40 @@ func TestChangeRouting(t *testing.T) {
 	assert.Contains(t, drLog.logs[4], "true")
 	assert.Contains(t, drLog.logs[4], "shard:-80")
 	assert.Contains(t, drLog.logs[4], "shard:80-")
+}
+
+func TestDeleteMirrorRulesDryRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1", "t2"}, "sourceks", []string{"0"}, "targetks", []string{"-80", "80-"}, "wf1")
+	defer env.close()
+
+	drLog := NewLogRecorder()
+	dr := switcherDryRun{
+		ts:    ts,
+		drLog: drLog,
+	}
+
+	// Without mirror rules for the workflow's tables, e.g. for a Reshard
+	// workflow or a MoveTables workflow that never mirrored traffic, nothing
+	// is logged.
+	err := dr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Empty(t, drLog.logs)
+
+	// With mirror rules for the workflow's tables, the dry run reports that
+	// they will be deleted.
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1":         {"targetks.t1": 100},
+		"sourceks.t1@replica": {"targetks.t1": 100},
+		"sourceks.t1@rdonly":  {"targetks.t1": 100},
+		"sourceks.t2":         {"targetks.t2": 50},
+		"sourceks.t2@rdonly":  {"targetks.t2": 50},
+		"otherks.unrelated":   {"anotherks.unrelated": 25},
+	}))
+	err = dr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, drLog.logs, 1)
+	assert.Contains(t, drLog.logs[0], "Mirror rules")
 }
