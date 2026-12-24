@@ -132,16 +132,19 @@ func (c *CallExpr) simplify(env *ExpressionEnv) error {
 	return c.Arguments.simplify(env)
 }
 
+// simplifyExpr folds e if it is constant and simplifies its children
+// otherwise. On error it returns e itself, so that a caller assigning the
+// result keeps a usable expression.
 func simplifyExpr(env *ExpressionEnv, e IR) (IR, error) {
 	if e.constant() {
 		simplified, err := e.eval(env)
 		if err != nil {
-			return nil, err
+			return e, err
 		}
 		return evalToIR(simplified), nil
 	}
 	if err := e.simplify(env); err != nil {
-		return nil, err
+		return e, err
 	}
 	return e, nil
 }

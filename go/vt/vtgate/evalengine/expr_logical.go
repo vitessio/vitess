@@ -345,7 +345,7 @@ func (n *NotExpr) eval(env *ExpressionEnv) (eval, error) {
 func (expr *NotExpr) compile(c *compiler) (ctype, error) {
 	arg, err := expr.Inner.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
 	}
 
 	skip := c.compileNullCheck1(arg)
@@ -590,48 +590,58 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	var result eval
 	matched := false
 
-	// From what we can tell, MySQL actually evaluates all the branches
-	// of a CASE expression, even after a truthy match. I.e. the CASE
-	// operator does _not_ short-circuit.
-
+	// The type of the result depends on every branch, so every branch is
+	// evaluated. MySQL evaluates the WHEN conditions only up to the first
+	// true one, and only the branch it returns, so an error fails the whole
+	// expression only if it comes from one of those. A branch that fails
+	// without being chosen does not count for the type.
 	for _, whenThen := range c.cases {
 		when, err := whenThen.when.eval(env)
-		if err != nil {
+		if err != nil && !matched {
 			return nil, err
 		}
-		truthy := evalIsTruthy(when) == boolTrue
+		chosen := err == nil && !matched && evalIsTruthy(when) == boolTrue
 
 		then, err := whenThen.then.eval(env)
 		if err != nil {
-			return nil, err
+			if chosen {
+				return nil, err
+			}
+			continue
 		}
 		ta.addEval(then)
 		if err := ca.add(evalCollation(then), env.collationEnv); err != nil {
 			return nil, err
 		}
 
-		if !matched && truthy {
+		if chosen {
 			result = then
 			matched = true
 		}
 	}
 	if c.Else != nil {
 		e, err := c.Else.eval(env)
-		if err != nil {
+		switch {
+		case err != nil && !matched:
 			return nil, err
-		}
-		ta.addEval(e)
-		if err := ca.add(evalCollation(e), env.collationEnv); err != nil {
-			return nil, err
-		}
-		if !matched {
-			result = e
-			matched = true
+		case err == nil:
+			ta.addEval(e)
+			if err := ca.add(evalCollation(e), env.collationEnv); err != nil {
+				return nil, err
+			}
+			if !matched {
+				result = e
+				matched = true
+			}
 		}
 	}
 
 	if !matched {
 		return nil, nil
+	}
+	// the type does not count a VECTOR, and a VECTOR has no temporal value
+	if result != nil && result.SQLType() == sqltypes.Vector && sqltypes.IsDateOrTime(ta.result()) {
+		return result, nil
 	}
 	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
 }
@@ -655,42 +665,50 @@ func (c *CaseExpr) constant() bool {
 }
 
 func (c *CaseExpr) simplify(env *ExpressionEnv) error {
-	var err error
 	for i := range c.cases {
 		whenThen := &c.cases[i]
-		whenThen.when, err = simplifyExpr(env, whenThen.when)
-		if err != nil {
-			return err
-		}
-		whenThen.then, err = simplifyExpr(env, whenThen.then)
-		if err != nil {
-			return err
-		}
+		whenThen.when = simplifyBranch(env, whenThen.when)
+		whenThen.then = simplifyBranch(env, whenThen.then)
 	}
 	if c.Else != nil {
-		c.Else, err = simplifyExpr(env, c.Else)
+		c.Else = simplifyBranch(env, c.Else)
 	}
-	return err
+	return nil
 }
 
 func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
+	// the largest fractional second precision of the temporal branches
+	var prec int32
+	// a branch typed NULL from a NULL value of an untyped column is not
+	// flagged nullable, but makes the CASE NULL when it is chosen
+	var null bool
 
+	// As on main, every WHEN and branch is evaluated, and CaseSelect picks
+	// the result. An error in one of them leaves the expression to the
+	// interpreter, which returns it only if MySQL evaluates that WHEN or
+	// branch.
 	for _, wt := range cs.cases {
-		when, err := wt.when.compile(c)
-		if err != nil {
+		if err := c.compileBranch(func() error {
+			when, err := wt.when.compile(c)
+			if err != nil {
+				return err
+			}
+			return c.compileCheckTrue(when, 1)
+		}); err != nil {
 			return ctype{}, err
 		}
 
-		if err := c.compileCheckTrue(when, 1); err != nil {
+		var then ctype
+		if err := c.compileBranch(func() (err error) {
+			then, err = wt.then.compile(c)
+			return err
+		}); err != nil {
 			return ctype{}, err
 		}
-
-		then, err := wt.then.compile(c)
-		if err != nil {
-			return ctype{}, err
-		}
+		null = null || then.Type == sqltypes.Null
+		prec = max(prec, temporalPrecision(then))
 
 		ta.add(then.Type, then.Flag, then.Size, then.Scale)
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
@@ -699,10 +717,15 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	if cs.Else != nil {
-		els, err := cs.Else.compile(c)
-		if err != nil {
+		var els ctype
+		if err := c.compileBranch(func() (err error) {
+			els, err = cs.Else.compile(c)
+			return err
+		}); err != nil {
 			return ctype{}, err
 		}
+		null = null || els.Type == sqltypes.Null
+		prec = max(prec, temporalPrecision(els))
 
 		ta.add(els.Type, els.Flag, els.Size, els.Scale)
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
@@ -711,12 +734,36 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	var f typeFlag
-	if ta.nullable {
+	// without an ELSE, no matching WHEN returns NULL
+	if ta.nullable || cs.Else == nil || null {
 		f |= flagNullable
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
-	c.asm.CmpCase(len(cs.cases), cs.Else != nil, ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())
+	c.asm.CaseSelect(len(cs.cases), cs.Else != nil, ct, prec, c.sqlmode.AllowZeroDate())
 	return ct, nil
+}
+
+// temporalPrecision returns the fractional second precision of ct if it is a
+// temporal type: its size, or for a column typed from its field, whose size is
+// the display width, its scale.
+func temporalPrecision(ct ctype) int32 {
+	if !sqltypes.IsDateOrTime(ct.Type) {
+		return 0
+	}
+	if ct.Size <= maxTimePrec {
+		return ct.Size
+	}
+	return min(ct.Scale, maxTimePrec)
+}
+
+// simplifyBranch folds a branch that is only evaluated when it is chosen. A
+// branch that fails to fold is kept as is, so that it fails only if chosen.
+func simplifyBranch(env *ExpressionEnv, e IR) IR {
+	simplified, err := simplifyExpr(env, e)
+	if err != nil {
+		return e
+	}
+	return simplified
 }
 
 var _ IR = (*CaseExpr)(nil)
