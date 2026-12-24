@@ -2280,11 +2280,15 @@ func (s *Server) dropTargets(
 			}
 			if !wopts.ignoreSourceKeyspace {
 				if err = sw.dropSourceDeniedTables(ctx); err != nil {
-					return nil, err
+					// The wrap hides the topo.NoNode of a lost lock, which
+					// WorkflowDelete would report as a missing keyspace.
+					return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+						ts.SourceKeyspaceName())
 				}
 			}
 			if err = sw.dropTargetDeniedTables(ctx); err != nil {
-				return nil, err
+				return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+					ts.TargetKeyspaceName())
 			}
 		case binlogdatapb.MigrationType_SHARDS:
 			if err = sw.removeTargetTables(ctx); err != nil {

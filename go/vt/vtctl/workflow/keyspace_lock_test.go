@@ -157,8 +157,10 @@ func (l *leaseLock) expired() bool {
 // keyspace lock while they wait for the target keyspace lock, which another
 // action holds for longer than the lease. If the keep-alive's checks stall, so
 // that a lock expires, they change nothing when that happens during this wait.
-// When it happens later, they, and a Migrate's complete and cancel, finish and
-// return a warning.
+// When it happens while MoveTablesCancel drops the tables, it fails at the
+// denied tables update, and doesn't report a missing keyspace. When it happens
+// after the last topo update that checks the lock, they, and a Migrate's
+// complete and cancel, finish and return a warning.
 //
 // It also checks that a multi-tenant MoveTablesCancel keeps its locks while it
 // waits for the routing rules lock, which another action holds for longer than
@@ -551,6 +553,47 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				rr, err := env.ts.GetRoutingRules(ctx)
 				require.NoError(t, err)
 				require.NotEmpty(t, rr.Rules)
+			},
+		},
+		{
+			name: "MoveTablesCancel stops when the locks expire during the drops",
+			targetQueries: []*queryResult{
+				slowDrop(targetKeyspaceName),
+			},
+			keepAliveStalled: true,
+			leasesLost:       2,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace: targetKeyspaceName,
+					Workflow: workflowName,
+				})
+				// The error doesn't say that a keyspace doesn't exist.
+				require.EqualError(t, err, fmt.Sprintf(
+					"failed to update the denied tables in the %s keyspace: "+
+						"node doesn't exist: lease", sourceKeyspaceName))
+			},
+		},
+		{
+			name: "MoveTablesCancel that ignores the source stops when the lock expires",
+			targetQueries: []*queryResult{
+				slowDrop(targetKeyspaceName),
+			},
+			keepAliveStalled: true,
+			leasesLost:       1,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+				_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+					Keyspace:             targetKeyspaceName,
+					Workflow:             workflowName,
+					IgnoreSourceKeyspace: true,
+				})
+				// Each of the two target shards fails.
+				require.EqualError(t, err, fmt.Sprintf(
+					"failed to update the denied tables in the %s keyspace: "+
+						"node doesn't exist: lease\nnode doesn't exist: lease", targetKeyspaceName))
 			},
 		},
 		{
