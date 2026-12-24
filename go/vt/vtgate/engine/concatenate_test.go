@@ -175,6 +175,21 @@ func TestConcatenate_WithErrors(t *testing.T) {
 	require.EqualError(t, err, strFailed)
 }
 
+// TestConcatenateParallelExecConcurrentErrors runs a non-transactional UNION
+// whose sources all fail concurrently. Under -race this must not report a data
+// race on error propagation.
+func TestConcatenateParallelExecConcurrentErrors(t *testing.T) {
+	const sourceCount = 8
+	sources := make([]Primitive, 0, sourceCount)
+	for range sourceCount {
+		sources = append(sources, &fakePrimitive{sendErr: errors.New("failed")})
+	}
+	concatenate := NewConcatenate(sources, nil)
+
+	_, err := concatenate.TryExecute(t.Context(), &noopVCursor{}, nil, true)
+	require.EqualError(t, err, "failed")
+}
+
 // TestConcatenateStreamBindVarIsolation ensures the streaming execution paths
 // hand each source its own copy of the bindVars map, matching the buffered
 // paths. Sources such as the information_schema route mutate bindVars in place
