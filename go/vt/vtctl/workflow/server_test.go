@@ -1632,9 +1632,14 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 		for _, tablet := range env.tablets[reqKeyspace] {
 			var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
 			if slices.Contains(activeShards, tablet.Shard) {
+				msg := ""
+				if env.tmc.frozen.Load() {
+					msg = Frozen
+				}
 				streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 					{
-						Id: 1,
+						Id:      1,
+						Message: msg,
 						Bls: &binlogdatapb.BinlogSource{
 							Keyspace: streamSourceKeyspace,
 							Shard:    tablet.Shard,
@@ -1827,6 +1832,32 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			Workflow:             wfName,
 			IgnoreSourceKeyspace: true,
 		}, targetKsName, sourceKsName, "80-", initialRules)
+	})
+
+	t.Run("prefers partial guidance over frozen error when target streams are frozen and source exists", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+		env.tmc.frozen.Store(true)
+
+		wfName := "partial80Dash"
+		mockPartialStreams(env, targetKsName, sourceKsName, wfName, "80-")
+		initialRules := map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}
+		assertRejectedWithoutCleanupWithCheck(t, env, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             targetKsName,
+			Workflow:             wfName,
+			KeepData:             ptr.Of(false),
+			IgnoreSourceKeyspace: true,
+		}, targetKsName, sourceKsName, "80-", initialRules, nil, func(err error) {
+			require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+			require.ErrorContains(t, err, fmt.Sprintf("source keyspace %s still exists; re-run with --keep-data and --keep-routing-rules", sourceKsName))
+		})
 	})
 
 	t.Run("refuses delete when source exists with IgnoreSourceKeyspace and KeepData", func(t *testing.T) {
@@ -2547,6 +2578,237 @@ func TestWorkflowDeletePartialMoveTables(t *testing.T) {
 			targetKsName + ".-80": sourceKsName,
 			targetKsName + ".80-": sourceKsName,
 		})
+	})
+}
+
+func TestWorkflowDeleteFrozenWorkflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	tableName := "t1"
+	sourceKsName := "sourceks"
+	targetKsName := "targetks"
+	schema := map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{
+					Name:   tableName,
+					Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+				},
+			},
+		},
+	}
+
+	t.Run("non-partial frozen workflow refuses delete without KeepData and allows with KeepData", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+		env.tmc.frozen.Store(true)
+
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: targetKsName,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+
+		recTMC := &recordingTMClient{testTMClient: env.tmc}
+		env.ws.tmc = recTMC
+		env.topoFactory.GetCallStats().ResetAll()
+
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: "wf1",
+			KeepData: ptr.Of(false),
+		})
+		require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+		require.Contains(t, err.Error(), "frozen")
+		require.Contains(t, err.Error(), "--keep-data")
+		require.Nil(t, resp)
+
+		require.Zero(t, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries when delete is refused")
+		require.Zero(t, recTMC.updateWorkflowCalls.Load(), "expected no workflow state updates when delete is refused")
+		require.Zero(t, recTMC.deleteWorkflowCalls.Load(), "expected no workflow deletions when delete is refused")
+
+		topoCounts := env.topoFactory.GetCallStats().Counts()
+		require.Zero(t, topoCounts["Lock"], "expected no keyspace locks when delete is refused")
+		require.Zero(t, topoCounts["Update"], "expected no topo updates when delete is refused")
+		require.Zero(t, topoCounts["Delete"], "expected no topo deletes when delete is refused")
+		require.Zero(t, topoCounts["Create"], "expected no topo creates when delete is refused")
+
+		gotVSchema, err := env.ts.GetVSchema(ctx, targetKsName)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
+
+		// Re-running with KeepData deletes the workflow without dropping target tables.
+		for _, tablet := range env.tablets[sourceKsName] {
+			env.tmc.expectVRQuery(int(tablet.Alias.Uid),
+				fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'", sourceKsName, ReverseWorkflowName("wf1")),
+				&sqltypes.Result{},
+			)
+		}
+		resp, err = env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: "wf1",
+			KeepData: ptr.Of(true),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		require.Zero(t, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries with KeepData")
+		require.NotZero(t, recTMC.deleteWorkflowCalls.Load(), "expected workflow to be deleted with KeepData")
+
+		gotVSchema, err = env.ts.GetVSchema(ctx, targetKsName)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
+	})
+
+	t.Run("partial forward workflow stays protected after reverse deletion clears routing rules", func(t *testing.T) {
+		env := newTestEnv(t, ctx, defaultCellName,
+			&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+		)
+		t.Cleanup(env.close)
+		env.tmc.schema = schema
+
+		wfName := "partial80Dash"
+		reverseWf := ReverseWorkflowName(wfName)
+		mockStreamForShard := func(reqKs, srcKs, name string, frozen bool) {
+			for _, tablet := range env.tablets[reqKs] {
+				var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+				if tablet.Shard == "80-" {
+					msg := ""
+					if frozen {
+						msg = Frozen
+					}
+					streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+						{
+							Id:      1,
+							Message: msg,
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: srcKs,
+								Shard:    tablet.Shard,
+								Tables:   []string{tableName},
+								Filter: &binlogdatapb.Filter{
+									Rules: []*binlogdatapb.Rule{
+										{Match: tableName, Filter: "select * from " + tableName},
+									},
+								},
+							},
+						},
+					}
+				}
+				env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: name},
+					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+						Workflow:        name,
+						WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+						WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+						Streams:         streams,
+					},
+				})
+			}
+		}
+
+		// Target forward workflow is frozen after SwitchWrites; reverse workflow is running.
+		mockStreamForShard(targetKsName, sourceKsName, wfName, true)
+		mockStreamForShard(sourceKsName, targetKsName, reverseWf, false)
+
+		require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+			Name: targetKsName,
+			Keyspace: &vschemapb.Keyspace{
+				Sharded: true,
+				Tables:  map[string]*vschemapb.Table{tableName: {}},
+			},
+		}))
+		env.saveRoutingRules(t, map[string][]string{
+			tableName:                      {sourceKsName + "." + tableName},
+			sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
+			targetKsName + "." + tableName: {sourceKsName + "." + tableName},
+		})
+		require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, map[string]string{
+			targetKsName + ".-80": sourceKsName,
+			sourceKsName + ".80-": targetKsName,
+		}))
+
+		recTMC := &recordingTMClient{testTMClient: env.tmc}
+		env.ws.tmc = recTMC
+
+		// Deleting _reverse with --ignore-source-keyspace clears the routing rules
+		// while leaving the forward workflow intact on targetks.
+		resp, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace:             sourceKsName,
+			Workflow:             reverseWf,
+			KeepData:             ptr.Of(true),
+			IgnoreSourceKeyspace: true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		gotRR, err := topotools.GetRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Empty(t, gotRR)
+		gotSRR, err := topotools.GetShardRoutingRules(ctx, env.ts)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			targetKsName + ".-80": sourceKsName,
+		}, gotSRR)
+
+		beforeDBA := recTMC.executeFetchAsDbaCalls.Load()
+		beforeUpdate := recTMC.updateWorkflowCalls.Load()
+		beforeDelete := recTMC.deleteWorkflowCalls.Load()
+		env.topoFactory.GetCallStats().ResetAll()
+
+		// Deleting the surviving forward workflow without --keep-data must still
+		// be refused because its streams are frozen.
+		resp, err = env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+			KeepData: ptr.Of(false),
+		})
+		require.ErrorIs(t, err, ErrWorkflowDeleteWritesSwitched)
+		require.Contains(t, err.Error(), "frozen")
+		require.Contains(t, err.Error(), "--keep-data")
+		require.Nil(t, resp)
+
+		require.Equal(t, beforeDBA, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries when delete is refused")
+		require.Equal(t, beforeUpdate, recTMC.updateWorkflowCalls.Load(), "expected no workflow state updates when delete is refused")
+		require.Equal(t, beforeDelete, recTMC.deleteWorkflowCalls.Load(), "expected no workflow deletions when delete is refused")
+
+		topoCounts := env.topoFactory.GetCallStats().Counts()
+		require.Zero(t, topoCounts["Lock"], "expected no keyspace locks when delete is refused")
+
+		gotVSchema, err := env.ts.GetVSchema(ctx, targetKsName)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
+
+		// Re-running with KeepData cleans up the frozen workflow while preserving target tables.
+		for uid, tablet := range env.tablets[sourceKsName] {
+			if tablet.Shard == "80-" {
+				env.tmc.expectVRQuery(uid,
+					fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'", sourceKsName, reverseWf),
+					&sqltypes.Result{},
+				)
+			}
+		}
+		resp, err = env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+			Keyspace: targetKsName,
+			Workflow: wfName,
+			KeepData: ptr.Of(true),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		require.Equal(t, beforeDBA, recTMC.executeFetchAsDbaCalls.Load(), "expected no drop table / DBA queries with KeepData")
+		require.Greater(t, recTMC.deleteWorkflowCalls.Load(), beforeDelete, "expected forward workflow to be deleted with KeepData")
+
+		gotVSchema, err = env.ts.GetVSchema(ctx, targetKsName)
+		require.NoError(t, err)
+		require.Contains(t, gotVSchema.Tables, tableName)
 	})
 }
 

@@ -1643,6 +1643,14 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		if err := s.ensurePartialWorkflowDeleteAllowed(ctx, ts, keepData, req.GetKeepRoutingRules(), req.GetIgnoreSourceKeyspace()); err != nil {
 			return nil, err
 		}
+		// SwitchWrites marks target streams FROZEN. Even if routing rules are
+		// later removed (e.g. canceling _reverse with --ignore-source-keyspace),
+		// refuse dropping target data unless --keep-data is set.
+		if ts.frozen && !keepData {
+			return nil, fmt.Errorf(
+				"workflow %s is frozen; re-run with --keep-data to delete it without dropping target data: %w",
+				ts.WorkflowName(), ErrWorkflowDeleteWritesSwitched)
+		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
