@@ -486,6 +486,53 @@ func TestWarmingReadsErrorsOnFindRouteFailure(t *testing.T) {
 	}, time.Second, 10*time.Millisecond, "ReplicaWarmingReadsErrors should be incremented on findRoute failure")
 }
 
+func TestWarmingReadsSkipsWhenFindRouteReturnsNoShards(t *testing.T) {
+	vindex, err := vindexes.CreateVindex("lookup_unique", "", map[string]string{
+		"table": "lkp",
+		"from":  "from",
+		"to":    "toc",
+	})
+	require.NoError(t, err)
+	route := NewRoute(
+		IN,
+		&vindexes.Keyspace{Name: "ks", Sharded: true},
+		"SELECT * FROM users WHERE non_planable IN ::__vals",
+		"dummy_select_field",
+	)
+	parser, err := sqlparser.NewTestParser().Parse(route.Query)
+	require.NoError(t, err)
+	route.QueryStatement = parser
+	route.Vindex = vindex.(vindexes.SingleColumn)
+	route.Values = []evalengine.Expr{evalengine.TupleExpr{evalengine.NewLiteralInt(1)}}
+	route.NoRoutesSpecialHandling = true
+
+	var warmingReadExecuted atomic.Bool
+	vc := &warmingReadsVCursor{
+		loggingVCursor: &loggingVCursor{
+			shards: []string{"-20", "20-"},
+			results: []*sqltypes.Result{
+				{}, // The lookup misses on both the primary and warming reads.
+				defaultSelectResult,
+			},
+		},
+		warmingReadsPercent:   100,
+		warmingReadsSemaphore: semaphore.NewWeighted(100),
+		warmingReadsTimeout:   5 * time.Second,
+	}
+	vc.warmingReadsExecuteFunc = func(context.Context, Primitive, []*srvtopo.ResolvedShard, []*querypb.BoundQuery, bool, bool) {
+		warmingReadExecuted.Store(true)
+	}
+
+	errorsBefore := replicaWarmingReadsErrors.Counts()["ks.UNKNOWN"]
+	_, err = route.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+	require.NoError(t, err)
+
+	require.Never(t, warmingReadExecuted.Load, 100*time.Millisecond, 5*time.Millisecond,
+		"warming read should be skipped after a lookup miss finds no shards")
+	require.Equal(t, errorsBefore, replicaWarmingReadsErrors.Counts()["ks.UNKNOWN"],
+		"a lookup miss should not be reported as a warming-read error")
+}
+
 func TestWarmingReadsErrorsOnExecuteMultiShardFailure(t *testing.T) {
 	vindex, _ := vindexes.CreateVindex("hash", "", nil)
 	route := NewRoute(

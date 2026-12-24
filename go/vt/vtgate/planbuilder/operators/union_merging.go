@@ -113,15 +113,18 @@ func mergeUnionInputs(
 	distinct bool,
 ) (Operator, []sqlparser.SelectExpr) {
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
+	containsSpecialInput := routeContainsSpecialUnionInput(lhsRoute) || routeContainsSpecialUnionInput(rhsRoute)
 	if lhsRoute == nil || rhsRoute == nil {
 		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
 		return nil, nil
 	}
 
 	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
 	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
+		markSpecialUnionInput(op, containsSpecialInput)
 		return op, exprs
 	}
 
@@ -167,6 +170,31 @@ func mergeUnionRoutings(
 	}
 
 	return nil, nil
+}
+
+func routeContainsSpecialUnionInput(route *Route) bool {
+	if route == nil {
+		return false
+	}
+	if route.ContainsSpecialUnionInput {
+		return true
+	}
+	switch route.Routing.(type) {
+	case *AnyShardRouting, *DualRouting:
+		return true
+	}
+	return false
+}
+
+func markSpecialUnionInput(op Operator, needed bool) {
+	if !needed {
+		return
+	}
+	route, ok := op.(*Route)
+	if !ok {
+		return
+	}
+	route.ContainsSpecialUnionInput = true
 }
 
 // tryMergeNoneUnion merges a union pairing in which at least one side has a

@@ -268,10 +268,12 @@ func (jm *joinMerger) merge(ctx *plancontext.PlanningContext, op1, op2 *Route, r
 			ctx.PredTracker.Set(*column.JoinPredicateID, column.Original)
 		}
 	}
-	return &Route{
+	route := &Route{
 		unaryOperator: newUnaryOp(aj),
 		MergedWith:    append([]*Route{op2}, op1.MergedWith...),
 		Routing:       r,
 		Conditions:    conditions,
 	}
+	inheritSpecialUnionInput(route, op1, op2)
+	return route
 }
