@@ -1,4 +1,6 @@
 ## v23.0
+* **[23.0.10](23.0.10)**
+
 * **[23.0.9](23.0.9)**
 	* [Changelog](23.0.9/changelog.md)
 	* [Release Notes](23.0.9/release_notes.md)
