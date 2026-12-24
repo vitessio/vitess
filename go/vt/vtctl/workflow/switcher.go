@@ -68,9 +68,14 @@ func (r *switcher) dropSourceShards(ctx context.Context) error {
 	return r.ts.dropSourceShards(ctx)
 }
 
-func (r *switcher) switchKeyspaceReads(ctx context.Context, servedTypes []topodatapb.TabletType) error {
+func (r *switcher) switchKeyspaceReads(ctx context.Context, servedTypes []topodatapb.TabletType, direction TrafficSwitchDirection) error {
+	toKeyspace := r.ts.TargetKeyspaceName()
+	if direction == DirectionBackward {
+		// Restore the source's routes without redirecting the shared target keyspace.
+		toKeyspace = r.ts.SourceKeyspaceName()
+	}
 	if err := changeKeyspaceRouting(ctx, r.ts.TopoServer(), servedTypes,
-		r.ts.SourceKeyspaceName() /* from */, r.ts.TargetKeyspaceName() /* to */, "SwitchReads"); err != nil {
+		r.ts.SourceKeyspaceName() /* from */, toKeyspace /* to */, "SwitchReads"); err != nil {
 		return err
 	}
 	return nil

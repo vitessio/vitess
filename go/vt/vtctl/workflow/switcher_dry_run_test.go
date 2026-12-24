@@ -289,13 +289,17 @@ func TestSwitchKeyspaceReads(t *testing.T) {
 		drLog: drLog,
 	}
 
-	err := dr.switchKeyspaceReads(ctx, []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_RDONLY})
+	err := dr.switchKeyspaceReads(ctx, roTabletTypes, DirectionForward)
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 1)
-	log := drLog.logs[0]
-	assert.Contains(t, log, fmt.Sprintf("keyspace %s to keyspace %s", sourceKeyspaceName, targetKeyspaceName))
-	assert.Contains(t, log, "PRIMARY")
-	assert.Contains(t, log, "RDONLY")
+	assert.Equal(t, fmt.Sprintf("Switch reads from keyspace %s to keyspace %s for tablet types [REPLICA,RDONLY]",
+		sourceKeyspaceName, targetKeyspaceName), drLog.logs[0])
+
+	err = dr.switchKeyspaceReads(ctx, roTabletTypes, DirectionBackward)
+	require.NoError(t, err)
+	require.Len(t, drLog.logs, 2)
+	assert.Equal(t, fmt.Sprintf("Switch reads from keyspace %s to keyspace %s for tablet types [REPLICA,RDONLY]",
+		targetKeyspaceName, sourceKeyspaceName), drLog.logs[1])
 }
 
 func TestSwitchShardReads(t *testing.T) {
