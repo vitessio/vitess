@@ -2914,7 +2914,7 @@ func setupCrossCellShard(t *testing.T, preventCrossCellFailover, ersEnabled bool
 		PrimaryPositionResults: map[string]struct {
 			Position string
 			Error    error
-		}{primaryKey: {Position: pos}},
+		}{primaryKey: {Position: pos}, replicaKey: {Position: pos}},
 		SetReplicationSourceResults: map[string]error{primaryKey: nil, replicaKey: nil},
 		DemotePrimaryResults: map[string]struct {
 			Status *replicationdatapb.PrimaryStatus
@@ -3001,8 +3001,8 @@ func TestRecoverIncapacitatedPrimaryCrossCell(t *testing.T) {
 }
 
 // TestRecoverIncapacitatedPrimaryERSFallback verifies that a failed planned reparent falls back to ERS
-// unless another tablet is the primary and answers, so that ERS never demotes a healthy primary that the
-// planned reparent has just promoted.
+// unless another tablet is the primary and its MySQL answers, so that ERS never demotes a healthy primary
+// that the planned reparent has just promoted.
 func TestRecoverIncapacitatedPrimaryERSFallback(t *testing.T) {
 	const primaryKey, replicaKey = "zone1-0000000100", "zone2-0000000101"
 	tests := []struct {
@@ -3027,10 +3027,20 @@ func TestRecoverIncapacitatedPrimaryERSFallback(t *testing.T) {
 			wantERS: true,
 		},
 		{
-			name: "runs ERS when the new primary doesn't answer",
+			// The new primary's vttablet still answers a Ping.
+			name: "runs ERS when the new primary's MySQL is down",
 			breakTMClient: func(c *crossCellTMClient) {
 				c.failAfterTopoUpdate = true
-				c.PingResults[replicaKey] = assert.AnError
+				delete(c.PrimaryPositionResults, replicaKey)
+			},
+			wantERS: true,
+		},
+		{
+			// Without a timeout, the call would succeed after the delay and ERS would be skipped.
+			name: "runs ERS when the new primary's MySQL doesn't answer in time",
+			breakTMClient: func(c *crossCellTMClient) {
+				c.failAfterTopoUpdate = true
+				c.PrimaryPositionDelays = map[string]time.Duration{replicaKey: 30 * time.Second}
 			},
 			wantERS: true,
 		},

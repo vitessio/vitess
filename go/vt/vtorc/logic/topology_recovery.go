@@ -475,8 +475,8 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 
 	// PRS can fail after it has promoted the new primary, for example when the old primary can't be
 	// repointed. ERS would then demote that new primary, so only run it if no other tablet is the
-	// primary, or if that tablet doesn't answer. If we can't read the tablets, don't risk it: ERS needs
-	// the same full tablet map, and the next recovery attempt checks again.
+	// primary, or if that tablet's MySQL doesn't answer. If we can't read the tablets, don't risk it:
+	// ERS needs the same full tablet map, and the next recovery attempt checks again.
 	//
 	// The new primary can still be read-only, because its tablet record is updated before its MySQL
 	// is made read-write. The PrimaryIsReadOnly recovery then completes the promotion, unless the new
@@ -491,8 +491,8 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 		return recoveryAttempted, topologyRecovery, err
 	}
 	if newPrimary != nil {
-		pingErr := pingTablet(ctx, newPrimary.Tablet)
-		if pingErr == nil {
+		primaryErr := checkPrimaryMySQL(ctx, newPrimary.Tablet)
+		if primaryErr == nil {
 			logger.Warn("Skipping EmergencyReparentShard; the shard already has a new primary",
 				slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
 				slog.String("shard", analysisEntry.AnalyzedShard),
@@ -501,12 +501,12 @@ func recoverIncapacitatedPrimary(ctx context.Context, analysisEntry *inst.Detect
 		}
 		// If the new primary died before any tablet was repointed to it, it is analyzed as
 		// DeadPrimaryWithoutReplicas, which has no recovery. ERS has to run now.
-		logger.Warn("Running EmergencyReparentShard; the shard has a new primary but it is not reachable",
+		logger.Warn("Running EmergencyReparentShard; the shard has a new primary but its MySQL doesn't answer",
 			slog.String("keyspace", analysisEntry.AnalyzedKeyspace),
 			slog.String("shard", analysisEntry.AnalyzedShard),
 			slog.String("tablet", topoproto.TabletAliasString(newPrimary.Alias)),
-			slog.Any("error", pingErr),
-			slog.String("error_code", vterrors.Code(pingErr).String()))
+			slog.Any("error", primaryErr),
+			slog.String("error_code", vterrors.Code(primaryErr).String()))
 	}
 	return runEmergencyReparentOp(ctx, analysisEntry, recoveryName, false, logger)
 }
@@ -526,6 +526,17 @@ func findOtherPrimary(ctx context.Context, analysisEntry *inst.DetectionAnalysis
 		return nil, nil
 	}
 	return primary, nil
+}
+
+// checkPrimaryMySQL returns an error if the tablet's MySQL doesn't answer within a short timeout. A Ping
+// isn't enough, because vttablet answers it without using MySQL. Reading the position also works on a
+// primary that is still read-only.
+func checkPrimaryMySQL(ctx context.Context, tablet *topodatapb.Tablet) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	_, err := tmc.PrimaryPosition(ctx, tablet)
+	return err
 }
 
 // isPrimaryReachable loads the analyzed primary tablet from the vtorc DB
@@ -555,19 +566,14 @@ func isPrimaryReachable(ctx context.Context, analysisEntry *inst.DetectionAnalys
 		return false, errors.New("tablet manager client is not initialized")
 	}
 
-	if err := pingTablet(ctx, tablet); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if err := tmc.Ping(ctx, tablet); err != nil {
 		return false, err
 	}
 
 	return true, nil
-}
-
-// pingTablet checks whether the tablet's tabletmanager answers a Ping within a short timeout.
-func pingTablet(ctx context.Context, tablet *topodatapb.Tablet) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	return tmc.Ping(ctx, tablet)
 }
 
 // recoverPrimaryTabletDeleted tries to run a recovery for the case where the primary tablet has been deleted.
