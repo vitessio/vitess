@@ -839,18 +839,25 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 		require.NoError(t, ts.CreateShard(ctx, keyspace, shard))
 	}
 
-	// setDeniedTables sets the PRIMARY denied tables of each shard to the
-	// given list, in order, and clears the denial on all others.
-	setDeniedTables := func(t *testing.T, deniedTables map[string][]string) {
+	// setDeniedTables sets the PRIMARY, then the REPLICA, denied tables of
+	// each shard to the given lists, in order, and clears the denial on all
+	// others.
+	setDeniedTables := func(t *testing.T, primaryDenied, replicaDenied map[string][]string) {
 		t.Helper()
 		for _, shard := range shards {
 			_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
 				si.TabletControls = nil
-				if tables := deniedTables[shard]; len(tables) > 0 {
-					si.TabletControls = []*topodatapb.Shard_TabletControl{{
+				if tables := primaryDenied[shard]; len(tables) > 0 {
+					si.TabletControls = append(si.TabletControls, &topodatapb.Shard_TabletControl{
 						TabletType:   topodatapb.TabletType_PRIMARY,
 						DeniedTables: tables,
-					}}
+					})
+				}
+				if tables := replicaDenied[shard]; len(tables) > 0 {
+					si.TabletControls = append(si.TabletControls, &topodatapb.Shard_TabletControl{
+						TabletType:   topodatapb.TabletType_REPLICA,
+						DeniedTables: tables,
+					})
 				}
 				return nil
 			})
@@ -892,6 +899,9 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 		// deniedTables, when set, replaces deniedShards: each shard's PRIMARY
 		// denied tables, in the order the shard record lists them.
 		deniedTables map[string][]string
+		// replicaDeniedTables is each shard's REPLICA denied tables, listed
+		// after its PRIMARY ones.
+		replicaDeniedTables map[string][]string
 		// noShardRouting runs the case as a vtgate that doesn't follow shard
 		// routing rules (no --enable-partial-keyspace-migration).
 		noShardRouting bool
@@ -1929,6 +1939,90 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitched,
 		},
+		{
+			// vtgate unescapes each part of a to-table, so a backticked rule
+			// still routes t1's writes here while a1's have switched. Only
+			// qualified rules exist, so the classifier, which looks up the
+			// unqualified a1, reports switching and the hold decides.
+			name: "a backticked to-table routes a denied table here",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"target.a1"}},
+						{FromTable: "source.t1", ToTables: []string{"`source`.`t1`"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// The same for a rule for another name of t1, which routes its
+			// writes here while t1's own rule routes them away.
+			name: "another name's backticked to-table routes a denied table here",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.a1", ToTables: []string{"target.a1"}},
+						{FromTable: "t1", ToTables: []string{"`source`.`t1`"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a1", "t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// A to-table vtgate rejects routes no writes, so its keyspace
+			// prefix doesn't count as a switch of t1.
+			name: "a to-table vtgate rejects routes nothing away",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"target.t1.x"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// Only a PRIMARY denial rejects writes. t1, denied only on
+			// REPLICA tablets, has switched, but that says nothing about
+			// the table no workflow owns that the primary still denies.
+			name: "a REPLICA denial doesn't show that a shard's writes switched",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+			},
+			deniedTables:        map[string][]string{"-80": {"junk"}},
+			replicaDeniedTables: map[string][]string{"-80": {"t1"}},
+			wantType:            MoveTablesRegular,
+			wantState:           MoveTablesSwitching,
+		},
+		{
+			// A shard that denies t1 only on REPLICA tablets rejects no
+			// writes, so it doesn't hold the keyspace, even though the
+			// rules route t1's writes here.
+			name: "REPLICA denials alone don't hold the keyspace",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+					},
+				},
+			},
+			replicaDeniedTables: map[string][]string{"-80": {"t1"}},
+			deniedTables:        map[string][]string{},
+			wantType:            MoveTablesRegular,
+			wantState:           MoveTablesSwitched,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1940,7 +2034,7 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 					deniedTables[shard] = []string{"t1"}
 				}
 			}
-			setDeniedTables(t, deniedTables)
+			setDeniedTables(t, deniedTables, tc.replicaDeniedTables)
 			kss.kew.shardRouting = !tc.noShardRouting
 
 			logs := logtest.Capture(t, slog.LevelInfo)
