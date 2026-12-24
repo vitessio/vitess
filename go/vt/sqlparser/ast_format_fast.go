@@ -354,9 +354,15 @@ func (node *Flush) FormatFast(buf *TrackedBuffer) {
 		}
 	} else {
 		buf.WriteString(" tables")
-		if len(node.TableNames) != 0 {
-			buf.WriteByte(' ')
-			node.TableNames.FormatFast(buf)
+		prefix := " "
+		for _, tableName := range node.TableNames {
+			buf.WriteString(prefix)
+			if tableName.Qualifier.NotEmpty() {
+				formatIDForMySQL(buf, tableName.Qualifier.String())
+				buf.WriteString(".")
+			}
+			formatIDForMySQL(buf, tableName.Name.String())
+			prefix = ", "
 		}
 		if node.ForExport {
 			buf.WriteString(" for export")
@@ -1641,19 +1647,19 @@ func (node *Rollback) FormatFast(buf *TrackedBuffer) {
 // FormatFast formats the node.
 func (node *SRollback) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("rollback to ")
-	node.Name.FormatFast(buf)
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.
 func (node *Savepoint) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("savepoint ")
-	node.Name.FormatFast(buf)
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.
 func (node *Release) FormatFast(buf *TrackedBuffer) {
 	buf.WriteString("release savepoint ")
-	node.Name.FormatFast(buf)
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // FormatFast formats the node.

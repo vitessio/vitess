@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/datetime"
 	"vitess.io/vitess/go/mysql/decimal"
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/log"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -1015,9 +1016,9 @@ func UpdateSetExprsScope(setExprs SetExprs, scope Scope) SetExprs {
 	return setExprs
 }
 
-// NewSetVariable returns a variable that can be used with SET.
+// NewSetVariable returns a variable that can be used with SET. The name has no quotes.
 func NewSetVariable(str string, scope Scope) *Variable {
-	return &Variable{Name: createIdentifierCI(str), Scope: scope}
+	return &Variable{Name: NewIdentifierCI(str), Scope: scope}
 }
 
 // NewSetStatement returns a Set struct
@@ -1025,32 +1026,16 @@ func NewSetStatement(comments *ParsedComments, exprs SetExprs) *Set {
 	return &Set{Exprs: exprs, Comments: comments}
 }
 
-// NewVariableExpression returns an expression the evaluates to a variable at runtime.
-// The AtCount and the prefix of the name of the variable will decide how it's evaluated
-func NewVariableExpression(str string, at AtCount) *Variable {
-	l := strings.ToLower(str)
-	v := &Variable{
-		Name: createIdentifierCI(str),
-	}
+// NewVariableExpression returns the variable @name (SingleAt) or @@name (DoubleAt). The name
+// has no quotes and no scope.
+func NewVariableExpression(name string, at AtCount) *Variable {
+	v := &Variable{Name: NewIdentifierCI(name)}
 
 	switch at {
 	case DoubleAt:
-		switch {
-		case strings.HasPrefix(l, "local."):
-			v.Name = createIdentifierCI(str[6:])
-			v.Scope = SessionScope
-		case strings.HasPrefix(l, "session."):
-			v.Name = createIdentifierCI(str[8:])
-			v.Scope = SessionScope
-		case strings.HasPrefix(l, "global."):
-			v.Name = createIdentifierCI(str[7:])
-			v.Scope = GlobalScope
-		case strings.HasPrefix(l, "vitess_metadata."):
-			v.Name = createIdentifierCI(str[16:])
-			v.Scope = VitessMetadataScope
-		case strings.HasSuffix(l, TransactionIsolationStr) || strings.HasSuffix(l, TransactionReadOnlyStr):
+		if v.Name.EqualString(TransactionIsolationStr) || v.Name.EqualString(TransactionReadOnlyStr) {
 			v.Scope = NextTxScope
-		default:
+		} else {
 			v.Scope = SessionScope
 		}
 	case SingleAt:
@@ -1060,14 +1045,6 @@ func NewVariableExpression(str string, at AtCount) *Variable {
 	}
 
 	return v
-}
-
-func createIdentifierCI(str string) IdentifierCI {
-	size := len(str)
-	if str[0] == '`' && str[size-1] == '`' {
-		str = str[1 : size-1]
-	}
-	return NewIdentifierCI(str)
 }
 
 // NewOffset creates an offset and returns it
@@ -1198,6 +1175,50 @@ func containEscapableChars(s string, at AtCount) bool {
 	}
 
 	return false
+}
+
+// mysqlNeedsQuoting reports whether MySQL needs a name quoted that the Vitess
+// keyword table and containEscapableChars let through: a word that MySQL
+// reserves but that isn't a Vitess keyword (master_ssl_verify_server_cert is
+// reserved on 8.0 only), or a name that starts with '$'. MySQL 8.4 rejects an
+// unquoted name that starts with '$' and holds another '$', and both 8.0 and
+// 8.4 warn about every unquoted name that starts with '$'.
+func mysqlNeedsQuoting(s string) bool {
+	if s != "" && s[0] == '$' {
+		return true
+	}
+	switch len(s) {
+	case 4:
+		return strings.EqualFold(s, "cube")
+	case 6:
+		return strings.EqualFold(s, "except")
+	case 9:
+		return strings.EqualFold(s, "intersect")
+	case 15:
+		return strings.EqualFold(s, "io_before_gtids")
+	case 29:
+		return strings.EqualFold(s, "master_ssl_verify_server_cert")
+	}
+	return false
+}
+
+// formatIDForMySQL writes a savepoint name or a part of a FLUSH TABLES name
+// as formatID does, and also quotes a name that mysqlNeedsQuoting reports.
+// Vitess sends these statements to MySQL as it formats them, so such a name
+// has to keep its backticks for MySQL to accept it. A quoted name keeps its
+// bytes even where they aren't valid UTF-8, because replacing them could turn
+// two savepoint names into the same one.
+func formatIDForMySQL(buf *TrackedBuffer, name string) {
+	if buf.escape == escapeNoIdentifiers {
+		buf.WriteString(name)
+		return
+	}
+	_, isKeyword := keywordLookupTable.LookupString(name)
+	if buf.escape == escapeAllIdentifiers || isKeyword || containEscapableChars(name, NoAt) || mysqlNeedsQuoting(name) {
+		sqlescape.WriteEscapeID(buf.Builder, name)
+	} else {
+		buf.WriteString(name)
+	}
 }
 
 func formatID(buf *TrackedBuffer, original string, at AtCount) {

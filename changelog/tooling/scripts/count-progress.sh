@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Progress monitoring script for PR analysis
 # Usage: ./count-progress.sh

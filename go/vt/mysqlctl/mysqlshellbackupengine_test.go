@@ -398,7 +398,7 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 
 		// this simulates mysql shell completing without any issues.
 		generateTestFile(t, be.binaryName, fmt.Sprintf(
-			"#!/bin/bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
+			"#!/usr/bin/env bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
 
 		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
 		require.NoError(t, err)
@@ -445,7 +445,7 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		}
 
 		// this simulates mysqlshell completing, but we don't see the message that is released its lock.
-		generateTestFile(t, be.binaryName, "#!/bin/bash\nexit 0")
+		generateTestFile(t, be.binaryName, "#!/usr/bin/env bash\nexit 0")
 
 		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
 		require.NoError(t, err)
@@ -472,7 +472,7 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		}
 
 		// this simulates the backup process failing.
-		generateTestFile(t, be.binaryName, "#!/bin/bash\nexit 1")
+		generateTestFile(t, be.binaryName, "#!/usr/bin/env bash\nexit 1")
 
 		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
 		require.NoError(t, err)
@@ -494,7 +494,7 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 
 		// this simulates mysql shell completing without any issues.
 		generateTestFile(t, be.binaryName, fmt.Sprintf(
-			"#!/bin/bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
+			"#!/usr/bin/env bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
 
 		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
 		require.NoError(t, err)
@@ -541,7 +541,7 @@ func TestMySQLShellLogOmitsFlags(t *testing.T) {
 	// and fails.
 	fakeMySQLShell := func(t *testing.T, binary string) (argsFile string) {
 		argsFile = path.Join(t.TempDir(), "args")
-		generateTestFile(t, binary, "#!/bin/bash\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\nexit 1")
+		generateTestFile(t, binary, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\nexit 1")
 		return argsFile
 	}
 	// assertRanAndLogged checks that mysqlsh got the flags and the "-e" call
