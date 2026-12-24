@@ -1827,61 +1827,50 @@ type mysqlServer struct {
 	tcpListener     *mysql.Listener
 	unixListener    *mysql.Listener
 	sigChan         chan os.Signal
+	tlsReloader     *servenv.TLSReloader
 	vtgateHandle    *vtgateHandler
 	heartbeatCancel context.CancelFunc
 }
 
-// initTLSConfig inits tls config for the given mysql listener. It returns
-// an error, and changes nothing, when the minimal TLS version is not
-// allowed or the TLS config can't be built.
+// initTLSConfig inits tls config for the given mysql listener. A SIGHUP
+// reloads every TLS file when reloadAllOnSIGHUP is set, and the CRL alone
+// otherwise, as it did before the other files could be reloaded. It
+// returns an error, and changes nothing, when the minimal TLS version is
+// not allowed or the TLS config can't be built.
 func initTLSConfig(
 	ctx context.Context, srv *mysqlServer,
 	mysqlSslCert, mysqlSslKey, mysqlSslCa, mysqlSslCrl, mysqlSslServerCA string,
-	mysqlServerRequireSecureTransport bool, mysqlTLSMinVersion string,
+	mysqlServerRequireSecureTransport bool, mysqlTLSMinVersion string, reloadAllOnSIGHUP bool,
 ) error {
 	tlsMinVersion, err := vttls.TLSVersionToNumber(mysqlTLSMinVersion)
 	if err != nil {
 		return err
 	}
+	// The listener is captured here rather than read off srv when a reload
+	// hands a config over: shutdown clears srv.tcpListener and stops the
+	// reloader only once its clients have drained, so a reload that
+	// publishes a config in that window would store it on a nil listener
+	// and panic in the middle of a graceful shutdown.
+	tcpListener := srv.tcpListener
 	// The deprecated TLSv1.2 setting lowers the floor for clients without
-	// TLS 1.3; one that has it still negotiates TLS 1.3. The reload on
-	// SIGHUP keeps the floor.
-	newServerConfig := func() (*tls.Config, error) {
-		serverConfig, err := vttls.ServerConfig(mysqlSslCert, mysqlSslKey,
-			mysqlSslCa, mysqlSslCrl, mysqlSslServerCA)
-		if err != nil {
-			return nil, err
-		}
-		serverConfig.MinVersion = tlsMinVersion
-		return serverConfig, nil
-	}
-	serverConfig, err := newServerConfig()
+	// TLS 1.3; one that has it still negotiates TLS 1.3. The reloader keeps
+	// that floor for every config it builds on a later reload.
+	reloader, err := servenv.NewTLSReloader("mysql", vttls.ServerTLSFiles{
+		Cert: mysqlSslCert, Key: mysqlSslKey, CA: mysqlSslCa, CRL: mysqlSslCrl, ServerCA: mysqlSslServerCA,
+	}, tlsMinVersion, func(config *tls.Config) {
+		tcpListener.TLSConfig.Store(config)
+	})
 	if err != nil {
 		return err
 	}
 	if tlsMinVersion < tls.VersionTLS13 {
 		vttls.WarnDeprecatedTLSMinVersion("--mysql-server-tls-min-version")
 	}
-	srv.tcpListener.TLSConfig.Store(serverConfig)
 	srv.tcpListener.RequireSecureTransport = mysqlServerRequireSecureTransport
 	srv.sigChan = make(chan os.Signal, 1)
 	signal.Notify(srv.sigChan, syscall.SIGHUP)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-srv.sigChan:
-				serverConfig, err := newServerConfig()
-				if err != nil {
-					log.Error("vttls.ServerConfig failed", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
-				} else {
-					log.Info("vttls.ServerConfig updated")
-					srv.tcpListener.TLSConfig.Store(serverConfig)
-				}
-			}
-		}
-	}()
+	reloader.Start(ctx, srv.sigChan, reloadAllOnSIGHUP, servenv.TLSReloadInterval())
+	srv.tlsReloader = reloader
 	return nil
 }
 
@@ -1962,7 +1951,7 @@ func initMySQLProtocol(vtgate *VTGate) *mysqlServer {
 		if tlsEnabled {
 			err := initTLSConfig(context.Background(), srv, mysqlSslCert, mysqlSslKey,
 				mysqlSslCa, mysqlSslCrl, mysqlSslServerCA, mysqlServerRequireSecureTransport,
-				mysqlTLSMinVersion)
+				mysqlTLSMinVersion, servenv.TLSReloadOnSIGHUP())
 			if err != nil {
 				log.Error("initTLSConfig failed", slog.Any("error", err),
 					slog.String("error_code", vterrors.Code(err).String()))
@@ -2056,6 +2045,14 @@ func (srv *mysqlServer) shutdownMysqlProtocolAndDrain() {
 	}
 	if srv.sigChan != nil {
 		signal.Stop(srv.sigChan)
+	}
+	if srv.tlsReloader != nil {
+		// Stopping waits for a reload already reading the files to finish,
+		// and a reload that catches them changing reads them again, so it
+		// is left to after the listeners are closed and the clients drained:
+		// a reload only stores a config for handshakes to pick up, and no
+		// handshake of a server that is shutting down is to be served.
+		defer srv.tlsReloader.Stop()
 	}
 	setListenerToNil := func() {
 		srv.tcpListener = nil

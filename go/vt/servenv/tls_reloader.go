@@ -1,0 +1,476 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package servenv
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"log/slog"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"vitess.io/vitess/go/stats"
+	"vitess.io/vitess/go/vt/log"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttls"
+)
+
+var (
+	tlsReloadSuccessTimestamp = stats.NewGaugesWithSingleLabel("TLSReloadSuccessTimestamp", "Unix time of the last successful load of the TLS files of a server, or of the process's clients, including a check that found them unchanged", "Server")
+	tlsReloadErrors           = stats.NewCountersWithSingleLabel("TLSReloadErrors", "Number of failed reloads of the TLS files of a server, or of the process's clients", "Server")
+	tlsCertNotAfter           = stats.NewGaugesWithSingleLabel("TLSCertNotAfter", "Unix time at which the certificate a server presents expires", "Server")
+)
+
+// TLSReloader keeps a server's TLS config in step with its files. It
+// builds a new config whenever it is told to, on SIGHUP or on a
+// timer, and hands it to a sink, which stores it where the server's
+// handshakes load it from. A config is never changed once handed
+// over. A reload that fails leaves the previous config in place, and
+// still applies the CRL the CRL file holds; see failedReload.
+type TLSReloader struct {
+	name          string
+	files         vttls.ServerTLSFiles
+	minTLSVersion uint16
+	sink          func(*tls.Config)
+
+	mu sync.Mutex
+	// fingerprint digests the contents the current config was built
+	// from, or is zero once ReloadCRL changed the config.
+	fingerprint [sha256.Size]byte
+	// config is the current config, and ca the CA file it was built
+	// from, which ReloadCRL validates the CRLs under.
+	config *tls.Config
+	ca     vttls.TLSFileContents
+	// crls are the CRLs that the config in force checks client certificates
+	// against. A reload of every file that produced no config applies the CRL file
+	// with these, so that a CRL file holding another CA's CRL cannot drop the
+	// revocations already in force; see reloadCRL. A reload of the CRL alone
+	// replaces them with what the file holds.
+	crls []*x509.RevocationList
+
+	// testHook, when set, runs on every read a reload makes of the files
+	// after the first, so a test can change the files in that window. It
+	// never runs on the load at startup, which reads the files once. Nil
+	// outside tests.
+	testHook func()
+
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// maxReadAttempts bounds how many times a reload reads the files, looking
+// for two reads in a row that hold the same contents, before giving up and
+// keeping the previous config.
+const maxReadAttempts = 5
+
+// readServerTLSFiles reads the files a server's TLS config is built from.
+// Tests replace it to hand out a file that holds something only once.
+var readServerTLSFiles = func(files vttls.ServerTLSFiles) (vttls.ServerFileContents, error) {
+	return files.Read()
+}
+
+// NewTLSReloader loads the TLS config of the server that name
+// identifies in logs and metrics from files and hands it to sink.
+// minTLSVersion is the minimal TLS version that config and every config a
+// reload builds require; see vttls.TLSVersionToNumber for the versions a
+// setting may ask for. A caller whose setting asks for the deprecated
+// TLSv1.2 warns when that setting loads, with
+// vttls.WarnDeprecatedTLSMinVersion: only the caller knows the name of
+// the setting to name in that warning, and a caller that has no setting,
+// such as a gRPC server, has nothing to warn about.
+func NewTLSReloader(name string, files vttls.ServerTLSFiles, minTLSVersion uint16, sink func(*tls.Config)) (*TLSReloader, error) {
+	r := &TLSReloader{
+		name:          name,
+		files:         files,
+		minTLSVersion: minTLSVersion,
+		sink:          sink,
+	}
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Start reloads the config on every signal received on signals, and
+// every interval if it is positive, when the files changed since the
+// last load, until ctx is done or Stop is called. A signal reloads
+// every file when signalReloadsAll is set, and the CRL alone, with
+// ReloadCRL, otherwise. signals may be nil when the config reloads on
+// a timer alone. It must be called at most once.
+func (r *TLSReloader) Start(ctx context.Context, signals <-chan os.Signal, signalReloadsAll bool, interval time.Duration) {
+	ctx, r.cancel = context.WithCancel(ctx)
+	r.done = make(chan struct{})
+
+	go func() {
+		defer close(r.done)
+		var tick <-chan time.Time
+		if interval > 0 {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			tick = ticker.C
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-signals:
+				if signalReloadsAll {
+					_ = r.Reload(true)
+				} else {
+					_ = r.ReloadCRL()
+				}
+			case <-tick:
+				_ = r.Reload(false)
+			}
+		}
+	}()
+}
+
+// StartOnProcessSignals is Start with the process's SIGHUPs as the
+// signals when onSIGHUP is set, and none otherwise. It starts nothing
+// when there is neither a signal nor an interval to reload on.
+func (r *TLSReloader) StartOnProcessSignals(onSIGHUP bool, interval time.Duration) {
+	if !onSIGHUP {
+		if interval > 0 {
+			r.Start(context.Background(), nil, true, interval)
+		}
+		return
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGHUP)
+	r.Start(context.Background(), signals, true, interval)
+	go func() {
+		<-r.done
+		signal.Stop(signals)
+	}()
+}
+
+// Stop ends what Start started and waits for it to finish.
+func (r *TLSReloader) Stop() {
+	if r.cancel == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+}
+
+// load builds the first config from the files, reading each of them once and
+// recording the digest of what it read, so that a later check still notices
+// a file that changed in between. Unlike a reload, a failed load is only a
+// failed load: there is no previous config to hand a new CRL over, and the
+// caller starts the process with the error.
+//
+// The load at startup reads once because a file can hold something that is
+// only there for the reading: a deployment that hands a process
+// `--grpc-key <(vault kv get -field=key secret/tls)`, or the equivalent for
+// any other of these files, gets a config out of it, as Vitess did before
+// these files could be reloaded. Such a file holds nothing on the next read,
+// and two reads of it agree on nothing. A reload cannot read it again
+// whatever a reload does, and fails with the previous config in place.
+func (r *TLSReloader) load() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	contents, fingerprint, err := r.read(r.files)
+	if err != nil {
+		return r.failed(err)
+	}
+	if err := r.build(contents, fingerprint); err != nil {
+		return r.failed(err)
+	}
+	return nil
+}
+
+// Reload builds a new config from the files and hands it to the sink.
+// Unless force is set, it does nothing when the files are the same as
+// the ones the current config was built from. A reload that produces no
+// config still applies the CRLs the CRL file holds, so that a certificate,
+// key or CA file that cannot be used does not hold back revocation; see
+// failedReload.
+func (r *TLSReloader) Reload(force bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// The config is built from contents that two reads in a row agreed
+	// on, so a certificate is never paired with another certificate's
+	// key because the files were replaced while they were read.
+	contents, fingerprint, err := r.readStable(r.files)
+	if err != nil {
+		return r.failedReload(err)
+	}
+	if !force && fingerprint == r.fingerprint {
+		// Reading the files successfully is what the gauge reports, and a
+		// check that found them unchanged is one: what an alert on the
+		// gauge going stale is about is the reload no longer reading them,
+		// not nobody having rotated them. The reloads of the process's
+		// clients report the same way.
+		tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
+		return nil
+	}
+
+	if err := r.build(contents, fingerprint); err != nil {
+		return r.failedReload(err)
+	}
+	return nil
+}
+
+// build hands the sink the config of contents, whose fingerprint is
+// recorded with it. The contents are what the files hold, since a reload
+// built them out of reads that agreed on them: a config that cannot be built
+// from them is a set of files no reload can use, and the previous config
+// stays in place until the files change again. Its error is the raw one, for
+// the caller to report as a failed load or a failed reload.
+func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha256.Size]byte) error {
+	config, err := vttls.ServerConfigFromContents(contents)
+	if err != nil {
+		return err
+	}
+	// The CRLs the config checks are in its checker, which nothing outside vttls
+	// can reach, so read them off the contents again: one more parse of a CRL
+	// file that was just parsed, and only when a config is built. The reloader
+	// keeps them because a reload that kept this config applies its CRL file
+	// with them, see reloadCRL.
+	crls, err := vttls.ParseCRLs(contents.CRL)
+	if err != nil {
+		return err
+	}
+	// vttls.ServerConfigFromContents requires TLS 1.3, and only a setting
+	// that asks for the deprecated TLSv1.2 lowers that floor: the floor is
+	// applied here rather than passed on, so that every config a reload
+	// builds keeps what the process started with.
+	config.MinVersion = r.minTLSVersion
+	r.publish(config, contents.CA, crls, fingerprint)
+	return nil
+}
+
+// publish hands config to the sink and records the CA it was built from,
+// which ReloadCRL validates the CRLs under, the CRLs it checks against, which
+// a reload that kept the config applies with the CRLs of the CRL file, and the fingerprint of the
+// contents it was built from.
+func (r *TLSReloader) publish(config *tls.Config, ca vttls.TLSFileContents, crls []*x509.RevocationList, fingerprint [sha256.Size]byte) {
+	r.sink(config)
+	r.fingerprint = fingerprint
+	r.config, r.ca, r.crls = config, ca, crls
+
+	now := time.Now()
+	tlsReloadSuccessTimestamp.Set(r.name, now.Unix())
+	if leaf := leafCertificate(config); leaf != nil {
+		tlsCertNotAfter.Set(r.name, leaf.NotAfter.Unix())
+		log.Info("Loaded a server's TLS config",
+			slog.String("server", r.name),
+			slog.String("subject", leaf.Subject.String()),
+			slog.String("serial", leaf.SerialNumber.String()),
+			slog.Time("not_after", leaf.NotAfter))
+	}
+}
+
+// ReloadCRL hands the sink the current config with the CRLs that the CRL file
+// holds now, validated under the CA file the config was built from, and replaces
+// the CRLs that config checks with them. The certificate, key and CA stay as they
+// were loaded, and it does nothing for a server without a CRL file. A reload of
+// every file that produced no config applies the CRL together with the CRLs
+// already in force instead, see failedReload, and only this reports the reload as a success, by moving
+// the gauge: a reload of every file that made no config is a failed reload
+// whatever its CRL reload does.
+func (r *TLSReloader) ReloadCRL() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.files.CRL == "" {
+		// Nothing to reload, and nothing to report as a success.
+		return nil
+	}
+	if err := r.reloadCRL(false); err != nil {
+		return r.failed(err)
+	}
+	// Reading the CRL file and applying what it holds is what the gauge of a
+	// successful load reports. It moves here rather than in reloadCRL because this
+	// is the reload whose whole job is the CRL: for a reload of every file that
+	// made no config, reloadCRL only applied the CRL file, and an
+	// alert on the gauge going stale is about exactly the reload that stopped
+	// working.
+	tlsReloadSuccessTimestamp.Set(r.name, time.Now().Unix())
+	return nil
+}
+
+// reloadCRL hands the sink the current config with the CRLs the CRL file holds
+// now. With merge set it applies them together with the CRLs that config already
+// checks, and without it they replace those, so that a CRL file put back to an
+// earlier one takes effect and the CRLs of earlier files are not kept for the life
+// of the process. It does nothing for a server without a CRL file, and reports its error unwrapped and uncounted, for
+// the caller to report as a failed CRL reload, or, for a reload of every file
+// that has already reported itself, as a line in the log. It reports no success
+// either: the caller knows whether the reload it belongs to succeeded, see
+// ReloadCRL. The caller holds r.mu.
+func (r *TLSReloader) reloadCRL(merge bool) error {
+	if r.files.CRL == "" {
+		return nil
+	}
+	// Only the CRL file is read, and, as for a full reload, until two
+	// reads in a row hold the same contents, so that a CRL replaced while
+	// it is read is read again rather than failing the reload.
+	crl, err := r.readCRL()
+	if err != nil {
+		return err
+	}
+	// The CRL file has to give parsable CRLs on its own, before anything is merged
+	// with it: an empty or broken file is a CRL file an operator has to hear
+	// about, not one quietly left out of what the config checks against.
+	crls, err := vttls.ParseCRLs(crl)
+	if err != nil {
+		return err
+	}
+	// A reload that kept the config for want of a usable certificate, key or CA
+	// applies the CRLs already in force with the file's. The file can hold another
+	// CA's CRL while a rotation is going on, which says nothing about the CA this
+	// config still trusts, and dropping the revocations in force would admit a
+	// client the server refuses today; vttls.ServerConfigWithCRL applies the
+	// newest of each issuer, so a CRL that supersedes one in force still takes
+	// effect. The next reload of every file that succeeds starts the list over.
+	// A reload of the CRL alone takes what the file holds, so that a file put back
+	// to an earlier one takes effect, and the list does not grow with every CRL.
+	inForce := crls
+	if merge {
+		inForce = vttls.MergeCRLs(r.crls, crls)
+	}
+	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce)
+	if err != nil {
+		return err
+	}
+	r.sink(config)
+	r.config = config
+	r.crls = inForce
+	// The fingerprint no longer describes the config, whose CRL may
+	// differ from the one the last full load read: have the next reload
+	// build it from the files again, whatever they hold.
+	r.fingerprint = [sha256.Size]byte{}
+	log.Info("Reloaded a server's CRL", slog.String("server", r.name), slog.String("crl", r.files.CRL))
+	return nil
+}
+
+func (r *TLSReloader) failed(err error) error {
+	tlsReloadErrors.Add(r.name, 1)
+	err = vterrors.Wrapf(err, "cannot load the %s server's TLS config from cert %s, key %s, ca %s, crl %s, server-ca %s; the previous config stays in place", r.name, r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA)
+	log.Error("Cannot load a server's TLS config; the previous config stays in place", slog.String("server", r.name), slog.Any("error", err))
+	return err
+}
+
+// failedReload reports err as a reload of every file that produced no config,
+// and then applies the CRLs the CRL file holds to the config in use. An
+// unusable certificate, key or CA file must not hold back revocation: without
+// this, a rotation that leaves one of them unusable stops a new CRL from being
+// applied until the files are fixed or the process restarts, which is less
+// than Vitess did before these files could be reloaded, where a SIGHUP
+// reloaded the CRL alone whatever else was wrong. The CRL is validated under
+// the CA already in use, as a reload of the CRL alone validates it.
+//
+// What it returns is the reload's own error, counted once as a failed reload,
+// whatever the CRL reload does: a config that could not be built is what the
+// operator needs to hear about, and a CRL that cannot be applied is its own
+// line in the log. The caller holds r.mu.
+func (r *TLSReloader) failedReload(err error) error {
+	err = r.failed(err)
+	if crlErr := r.reloadCRL(true); crlErr != nil {
+		log.Error("Cannot reload a server's CRL after its TLS config failed to load",
+			slog.String("server", r.name), slog.String("crl", r.files.CRL), slog.Any("error", crlErr))
+	}
+	return err
+}
+
+// readCRL reads the CRL file alone.
+func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
+	onlyCRL := vttls.ServerTLSFiles{CRL: r.files.CRL}
+	contents, _, err := r.readStable(onlyCRL)
+	if err != nil {
+		return vttls.TLSFileContents{}, err
+	}
+	return contents.CRL, nil
+}
+
+// readStable reads files until two reads in a row hold the same contents,
+// so that the contents it returns are of one set of files rather than of
+// two that were each half-replaced, and a certificate is never paired with
+// another certificate's key. Only a reload reads this way, never the load at
+// startup, see load. It gives up after maxReadAttempts reads.
+func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	// Only the digest of the read before the current one is kept: what two
+	// reads agreed on is what the later of them holds.
+	_, fingerprint, err := r.read(files)
+	if err != nil {
+		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+	}
+	for attempt := 2; attempt <= maxReadAttempts; attempt++ {
+		if r.testHook != nil {
+			r.testHook()
+		}
+		contents, contentsFingerprint, err := r.read(files)
+		if err != nil {
+			return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+		}
+		if contentsFingerprint == fingerprint {
+			return contents, contentsFingerprint, nil
+		}
+		fingerprint = contentsFingerprint
+	}
+	return vttls.ServerFileContents{}, [sha256.Size]byte{}, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "the files kept changing across %d attempts to read them consistently", maxReadAttempts)
+}
+
+// read reads files and digests what they hold.
+func (r *TLSReloader) read(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	contents, err := readServerTLSFiles(files)
+	if err != nil {
+		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+	}
+	return contents, digestContents(contents), nil
+}
+
+// digestContents digests the contents of a set of files.
+func digestContents(contents vttls.ServerFileContents) (digest [sha256.Size]byte) {
+	h := sha256.New()
+	for _, body := range [][]byte{contents.Cert.Contents, contents.Key.Contents, contents.CA.Contents, contents.CRL.Contents, contents.ServerCA.Contents} {
+		// Length-prefixed, so that no two sets of files digest alike.
+		_ = binary.Write(h, binary.BigEndian, uint64(len(body)))
+		h.Write(body)
+	}
+	copy(digest[:], h.Sum(nil))
+	return digest
+}
+
+// leafCertificate returns the certificate that config presents.
+func leafCertificate(config *tls.Config) *x509.Certificate {
+	if len(config.Certificates) == 0 {
+		return nil
+	}
+	cert := config.Certificates[0]
+	if cert.Leaf != nil {
+		return cert.Leaf
+	}
+	if len(cert.Certificate) == 0 {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	return leaf
+}

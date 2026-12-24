@@ -119,8 +119,9 @@ func handshake(t *testing.T, serverConfig, clientConfig *tls.Config) handshakeRe
 
 // tlsVersions are the protocol versions the handshakes that depend on
 // the version's mechanics, such as session resumption, are run with:
-// TLS 1.3, and TLS 1.2, to which the deprecated TLSv1.2 settings lower the
-// floor of the configs that ClientConfig and ServerConfig return.
+// TLS 1.3, the floor that ClientConfig and ServerConfig return, and
+// TLS 1.2, which a test reaches by lowering MinVersion itself, as the
+// deprecated TLSv1.2 settings do.
 var tlsVersions = []uint16{tls.VersionTLS12, tls.VersionTLS13}
 
 // recordResumption wraps config's VerifyConnection so that the test
@@ -135,6 +136,291 @@ func recordResumption(config *tls.Config) *bool {
 		return verify(cs)
 	}
 	return &resumed
+}
+
+// TestServerTLSFilesReadNamesTheCause checks that a file which cannot be read
+// is named with the reason it cannot be, and not by its path alone: an operator
+// told that the CRL file at some path could not be read has to hear that the
+// path is a directory, or that the file is there and may not be read.
+func TestServerTLSFilesReadNamesTheCause(t *testing.T) {
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	// A directory where the CRL file is expected: it is there, and reading it
+	// fails for a reason of its own. A file with no read permission would say
+	// nothing to the root user these tests may run as.
+	crl := filepath.Join(root, "ca-crl-dir")
+	require.NoError(t, os.Mkdir(crl, 0o755))
+
+	_, err := ServerTLSFiles{
+		Cert: filepath.Join(root, "server-cert.pem"),
+		Key:  filepath.Join(root, "server-key.pem"),
+		CA:   filepath.Join(root, "ca-cert.pem"),
+		CRL:  crl,
+	}.Read()
+	require.ErrorContains(t, err, "failed to read crl file")
+	require.ErrorContains(t, err, crl)
+	require.ErrorContains(t, err, "is a directory")
+}
+
+// TestServerConfigNamesTheCauseOfAMismatchedPair checks that a server
+// certificate presented with the chain of --grpc-server-ca, or of its MySQL
+// equivalent, next to a key that is not its own says what is wrong with that
+// pair. Merging the two files is the one branch of a server's config that
+// discards the reason crypto/tls gave for the pair it could not make, and an
+// operator told only which three files were read has to work out that the
+// certificate and the key are what do not match.
+func TestServerConfigNamesTheCauseOfAMismatchedPair(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	cert, err := os.ReadFile(certs.ServerCert)
+	require.NoError(t, err)
+	key, err := os.ReadFile(other.ServerKey)
+	require.NoError(t, err)
+	serverCA, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+
+	// The cause belongs to crypto/tls, so take it from the call that meets it
+	// rather than from a wording this test would then depend on.
+	_, cause := tls.X509KeyPair(append(append([]byte{}, cert...), serverCA...), key)
+	require.Error(t, cause, "a certificate of one pair and the key of another must make no key pair for this test to be meaningful")
+
+	_, err = ServerConfig(certs.ServerCert, other.ServerKey, "", "", certs.ServerCA)
+	require.ErrorContains(t, err, "failed to load and merge tls certificate with CA")
+	require.ErrorContains(t, err, certs.ServerCert)
+	require.ErrorContains(t, err, other.ServerKey)
+	require.ErrorContains(t, err, certs.ServerCA)
+	require.ErrorContains(t, err, cause.Error(), "the error must say what is wrong with the certificate and the key")
+}
+
+// TestServerConfigRereadsFiles checks that ServerConfig picks
+// up a server certificate, key, client CA and CRL that were replaced
+// on disk, under the same paths, by ones from an unrelated CA.
+func TestServerConfigRereadsFiles(t *testing.T) {
+	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	live := t.TempDir()
+	cert, key, ca, crl, serverCA := path.Join(live, "cert.pem"), path.Join(live, "key.pem"), path.Join(live, "ca.pem"), path.Join(live, "crl.pem"), path.Join(live, "server-ca.pem")
+	install := func(certs tlstest.ClientServerKeyPairs) {
+		for dst, src := range map[string]string{cert: certs.ServerCert, key: certs.ServerKey, ca: certs.ClientCA, crl: certs.ClientCRL, serverCA: certs.ServerCA} {
+			b, err := os.ReadFile(src)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dst, b, 0o600))
+		}
+	}
+	clientConfig := func(certs tlstest.ClientServerKeyPairs, cert, key string) *tls.Config {
+		config, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		return config
+	}
+
+	install(oldCerts)
+	before, err := ServerConfig(cert, key, ca, crl, serverCA)
+	require.NoError(t, err)
+
+	install(newCerts)
+	after, err := ServerConfig(cert, key, ca, crl, serverCA)
+	require.NoError(t, err)
+
+	require.Equal(t, loadOneCert(t, newCerts.ServerCert).Raw, after.Certificates[0].Certificate[0])
+
+	res := handshake(t, after, clientConfig(newCerts, newCerts.ClientCert, newCerts.ClientKey))
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr)
+
+	res = handshake(t, before, clientConfig(newCerts, newCerts.ClientCert, newCerts.ClientKey))
+	require.Error(t, res.clientErr, "the config loaded before the files changed must still serve the old certificate")
+
+	// The client trusts the new server CA, so that it is the server
+	// that rejects the handshake, and presents its certificate even
+	// though the server asks for one from another CA, so that it is
+	// the server's CA that rejects it.
+	stale := clientConfig(newCerts, oldCerts.ClientCert, oldCerts.ClientKey)
+	staleCertificate := stale.Certificates[0]
+	stale.Certificates = nil
+	stale.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &staleCertificate, nil }
+	res = handshake(t, after, stale)
+	require.ErrorContains(t, res.serverErr, "certificate signed by unknown authority", "a client of the old CA must not be accepted once the CA file changed")
+
+	res = handshake(t, after, clientConfig(newCerts, newCerts.RevokedClientCert, newCerts.RevokedClientKey))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+newCerts.RevokedClientName)
+}
+
+// TestServerConfigRereadsCAForCRLs checks that ServerConfig
+// holds the CRL against the CA certificates now on disk: once the CA
+// file grows to trust an intermediate that the configured CRL
+// revokes, no client chain may end at that intermediate.
+func TestServerConfigRereadsCAForCRLs(t *testing.T) {
+	root := t.TempDir()
+	certs := tlstest.CreateClientServerCertPairs(root)
+	clientCA := loadOneCert(t, certs.ClientCA)
+	tlstest.RevokeCertAndRegenerateCRL(root, tlstest.CA, strings.TrimSuffix(filepath.Base(certs.ClientCA), "-cert.pem"))
+	rootPEM, err := os.ReadFile(path.Join(root, "ca-cert.pem"))
+	require.NoError(t, err)
+	clientCAPEM, err := os.ReadFile(certs.ClientCA)
+	require.NoError(t, err)
+	rootCRL := path.Join(root, "ca-crl.pem")
+
+	ca := path.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(ca, rootPEM, 0o600))
+	_, err = ServerConfig(certs.ServerCert, certs.ServerKey, ca, rootCRL, certs.ServerCA)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(ca, append(clientCAPEM, rootPEM...), 0o600))
+	serverConfig, err := ServerConfig(certs.ServerCert, certs.ServerKey, ca, rootCRL, certs.ServerCA)
+	require.NoError(t, err)
+
+	clientConfig, err := ClientConfig(VerifyIdentity, certs.ClientCert, certs.ClientKey, certs.ServerCA, "", certs.ServerName)
+	require.NoError(t, err)
+	res := handshake(t, serverConfig, clientConfig)
+	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+clientCA.Subject.CommonName)
+}
+
+// fileContents reads file as what a TLS file holds, as a caller that read
+// the files itself hands them to the functions that build a config from
+// contents.
+func fileContents(t *testing.T, file string) TLSFileContents {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	require.NoError(t, err)
+	return TLSFileContents{Path: file, Contents: b}
+}
+
+// TestServerConfigWithCRLKeepsTheConfig checks that ServerConfigWithCRL,
+// with which a server reloads its CRL alone, hands back the config it was
+// given with nothing but its CRLs added: a config that lowered the TLS 1.3
+// requirement because its setting asks for the deprecated TLSv1.2 must keep
+// that floor, and its certificate, CA and client-authentication mode must
+// stay as they were, or the first SIGHUP of a server with a CRL file would
+// rebuild them. The config it was given stays as it was, too.
+func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
+	root := t.TempDir()
+	certs := tlstest.CreateClientServerCertPairs(root)
+
+	// Without a CRL, so that the revoked client below is accepted by the
+	// config ServerConfigWithCRL started from and refused by the one it
+	// returns.
+	config, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", certs.ServerCA)
+	require.NoError(t, err)
+	// What a caller whose setting asks for the deprecated TLSv1.2 gives.
+	config.MinVersion = tls.VersionTLS12
+
+	crls, err := ParseCRLs(fileContents(t, certs.ClientCRL))
+	require.NoError(t, err)
+	withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), crls)
+	require.NoError(t, err)
+
+	require.Equal(t, uint16(tls.VersionTLS12), withCRL.MinVersion, "a CRL-only reload must keep the floor of the config it reloaded")
+	require.Equal(t, config.Certificates, withCRL.Certificates, "a CRL-only reload must keep the certificate")
+	require.Equal(t, config.ClientAuth, withCRL.ClientAuth, "a CRL-only reload must keep how clients are authenticated")
+	require.Equal(t, config.ClientCAs, withCRL.ClientCAs, "a CRL-only reload must keep the CAs of the clients it trusts")
+
+	// The floor of the returned config is really TLS 1.2, and its CRLs
+	// really apply, both through handshakes.
+	clientOf := func(cert, key string, maxVersion uint16) *tls.Config {
+		clientConfig, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		clientConfig.MinVersion, clientConfig.MaxVersion = tls.VersionTLS12, maxVersion
+		return clientConfig
+	}
+	res := handshake(t, withCRL, clientOf(certs.ClientCert, certs.ClientKey, tls.VersionTLS12))
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "a TLS 1.2 client must still be served by the reloaded config")
+
+	res = handshake(t, withCRL, clientOf(certs.RevokedClientCert, certs.RevokedClientKey, tls.VersionTLS13))
+	require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName="+certs.RevokedClientName)
+
+	// And the config that was handed in is unchanged: no CRL, TLS 1.2.
+	res = handshake(t, config, clientOf(certs.RevokedClientCert, certs.RevokedClientKey, tls.VersionTLS13))
+	require.NoError(t, res.clientErr)
+	require.NoError(t, res.serverErr, "the config handed to ServerConfigWithCRL must stay as it was")
+}
+
+// TestServerConfigWithCRLKeepsTheRevocationsAlreadyInForce checks that the CRLs
+// a server applies to a config it keeps are joined with the CRLs that config
+// already checks rather than put in place of them. Mid-rotation the CRL file
+// holds another CA's CRL, which says nothing about the CA that config still
+// trusts, and a client that config refuses has to stay refused. And that joining
+// them does not make a revocation permanent: of the CRLs of one issuer the newest
+// is the one that applies, so the CRL that takes a certificate off hold is enough
+// on its own.
+func TestServerConfigWithCRLKeepsTheRevocationsAlreadyInForce(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	// The config in force, whose CRL revokes one of its clients.
+	config, err := ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, certs.ClientCRL, certs.ServerCA)
+	require.NoError(t, err)
+	inForce, err := ParseCRLs(fileContents(t, certs.ClientCRL))
+	require.NoError(t, err)
+
+	clientOf := func(cert, key string) *tls.Config {
+		clientConfig, err := ClientConfig(VerifyIdentity, cert, key, certs.ServerCA, "", certs.ServerName)
+		require.NoError(t, err)
+		return clientConfig
+	}
+	requireRefused := func(config *tls.Config, cert, key, why string) {
+		t.Helper()
+		res := handshake(t, config, clientOf(cert, key))
+		require.ErrorContains(t, res.serverErr, "Certificate revoked: CommonName=", why)
+	}
+	accepted := func(config *tls.Config, cert, key, why string) {
+		t.Helper()
+		res := handshake(t, config, clientOf(cert, key))
+		require.NoError(t, res.clientErr)
+		require.NoError(t, res.serverErr, why)
+	}
+	requireRefused(config, certs.RevokedClientCert, certs.RevokedClientKey, "the CRL of the config in force must revoke this client for this test to be meaningful")
+
+	t.Run("another CA's CRL keeps the revocations already in force", func(t *testing.T) {
+		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
+		require.NoError(t, err)
+		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), MergeCRLs(inForce, fresh))
+		require.NoError(t, err)
+		requireRefused(withCRL, certs.RevokedClientCert, certs.RevokedClientKey, "the CRL of a CA that is not in use yet must not drop the revocations already in force")
+		accepted(withCRL, certs.ClientCert, certs.ClientKey, "a client of the CA in force that no CRL revokes must still be accepted")
+	})
+
+	t.Run("the newest CRL of the CA in force is the one that applies", func(t *testing.T) {
+		fresh := crlsThatRevokeNothing(t, certs.ClientCA, 3)
+		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), MergeCRLs(inForce, fresh))
+		require.NoError(t, err)
+		accepted(withCRL, certs.RevokedClientCert, certs.RevokedClientKey, "the newer CRL of the CA in force supersedes the one in force, or a certificate taken off hold stays revoked forever")
+		accepted(withCRL, certs.ClientCert, certs.ClientKey, "a client of the CA in force that no CRL revokes must still be accepted")
+	})
+
+	t.Run("a CRL read again is not applied again", func(t *testing.T) {
+		// A reload on a timer reads the same CRL file again and again while the
+		// key that cannot be used keeps the config from changing: what is in
+		// force is the CRLs of that file, not one copy per read.
+		fresh, err := ParseCRLs(fileContents(t, certs.ClientCRL))
+		require.NoError(t, err)
+		require.Len(t, MergeCRLs(inForce, fresh), len(inForce), "the CRL file's own CRLs are what is in force, once")
+		require.Len(t, MergeCRLs(MergeCRLs(inForce, fresh), fresh), len(inForce), "reading the same CRL again adds nothing to what is in force")
+	})
+}
+
+// crlsThatRevokeNothing returns the CRL of the given number that the CA file ca
+// signs and that lists no revocation, of a higher number than the one tlstest
+// wrote for that CA, as the CRL that takes a certificate off hold is.
+func crlsThatRevokeNothing(t *testing.T, ca string, number int64) []*x509.RevocationList {
+	t.Helper()
+	caCert := loadOneCert(t, ca)
+	keyPair, err := tls.LoadX509KeyPair(ca, strings.TrimSuffix(ca, "-cert.pem")+"-key.pem")
+	require.NoError(t, err)
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(number),
+		ThisUpdate: time.Now().Add(-time.Hour),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, caCert, keyPair.PrivateKey.(crypto.Signer))
+	require.NoError(t, err)
+	crls, err := ParseCRLs(TLSFileContents{Path: ca, Contents: pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})})
+	require.NoError(t, err)
+	require.Len(t, crls, 1)
+	return crls
 }
 
 // TestClientConfigCRL checks the revocation of server certificates by
@@ -367,7 +653,7 @@ func TestPeerChainRoots(t *testing.T) {
 // loadOneCert returns the single certificate in the PEM file.
 func loadOneCert(t *testing.T, file string) *x509.Certificate {
 	t.Helper()
-	loaded, err := loadx509Certificates(file)
+	loaded, err := readx509Certificates(file)
 	require.NoError(t, err)
 	require.Len(t, loaded, 1)
 	return loaded[0]
