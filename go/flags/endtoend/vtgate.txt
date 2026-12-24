@@ -27,7 +27,7 @@ Flags:
       --allow-kill-statement[=true|false]                                             Allows the execution of kill statement
       --allowed-tablet-types strings                                                  Specifies the tablet types this vtgate is allowed to route queries to. Should be provided as a comma-separated set of tablet types.
       --balancer-keyspaces strings                                                    Comma-separated list of keyspaces for which to use the balancer (optional). If empty, applies to all keyspaces.
-      --balancer-vtgate-cells strings                                                 Comma-separated list of cells that contain vttablets. For 'prefer-cell' mode, this is required. For 'random' mode, this is optional and filters tablets to those cells.
+      --balancer-vtgate-cells strings                                                 Comma-separated list of cells. For 'prefer-cell' mode, this is required and lists the cells that have vtgates; this vtgate's own cell is added if missing. For 'random' mode, this is optional and filters tablets to those cells.
       --bind-address string                                                           Bind address for the server. If empty, the server will listen on all available unicast and anycast IP addresses of the local system.
       --binlog-dump-authorized-users string                                           Comma-separated list of users authorized to execute binlog dump operations, or '%' to allow all users.
       --buffer-drain-concurrency int                                                  Maximum number of requests retried simultaneously. More concurrency will increase the load on the PRIMARY vttablet when draining the buffer. (default 1)

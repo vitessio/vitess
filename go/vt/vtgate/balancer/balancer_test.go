@@ -17,10 +17,12 @@ limitations under the License.
 package balancer
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/discovery"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -366,5 +368,36 @@ func TestTopologyChanged(t *testing.T) {
 		assert.Equalf(t, ALLOCATION/2, totalAllocation, "totalAllocation mismatch %s", b.print())
 		assert.Equalf(t, ALLOCATION/4, allocation[th.Tablet.Alias.Uid], "allocation mismatch %s, cell %s", b.print(), allTablets[0].Tablet.Alias.Cell)
 		assert.Equalf(t, "b", th.Tablet.Alias.Cell, "shuffle promoted wrong tablet from cell %s", allTablets[0].Tablet.Alias.Cell)
+	}
+}
+
+// A prefer-cell balancer whose own cell is missing from the vtgate cells treats
+// it as a vtgate cell: it picks the local tablet when there is one, and still
+// picks a tablet when there is none.
+func TestPreferCellPickLocalCellNotInVtgateCells(t *testing.T) {
+	target := &querypb.Target{Keyspace: "k", Shard: "s", TabletType: topodatapb.TabletType_REPLICA}
+
+	for _, tabletCells := range [][]string{{"zone1", "zone2"}, {"zone1", "zone2", "zone3"}} {
+		hasLocalTablet := slices.Contains(tabletCells, "zone3")
+
+		b, err := NewTabletBalancer(ModePreferCell, "zone3", []string{"zone1", "zone2"})
+		require.NoError(t, err)
+
+		var tablets []*discovery.TabletHealth
+		for _, cell := range tabletCells {
+			tablets = append(tablets, createTestTablet(cell))
+		}
+
+		// Pick is random, so repeat it to catch picks that leave the local cell.
+		for range 200 {
+			var picked *discovery.TabletHealth
+			require.NotPanics(t, func() {
+				picked = b.Pick(target, tablets)
+			})
+			require.Contains(t, tablets, picked)
+			if hasLocalTablet {
+				require.Equal(t, "zone3", picked.Tablet.Alias.Cell)
+			}
+		}
 	}
 }
