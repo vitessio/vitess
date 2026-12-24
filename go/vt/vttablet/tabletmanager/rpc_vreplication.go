@@ -119,8 +119,8 @@ func (tm *TabletManager) CreateVReplicationWorkflow(ctx context.Context, req *ta
 	if req == nil || len(req.BinlogSource) == 0 {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no binlog source specified")
 	}
-	// Read and Delete reject an empty workflow name, so refuse to create
-	// streams that could never be managed again.
+	// ReadVReplicationWorkflow and DeleteVReplicationWorkflow reject an empty
+	// workflow name, so refuse to create streams that they cannot manage.
 	if req.Workflow == "" {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no workflow provided")
 	}

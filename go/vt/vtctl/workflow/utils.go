@@ -95,8 +95,9 @@ func getTablesInKeyspace(ctx context.Context, ts *topo.Server, tmc tmclient.Tabl
 }
 
 // validateWorkflowName rejects an empty workflow name. The tablet manager
-// refuses to read or delete a workflow with an empty name, so any
-// vreplication streams created under it could never be managed again.
+// refuses to read or delete a workflow with an empty name, so the
+// vtctldclient commands cannot cancel or delete vreplication streams created
+// under it.
 func validateWorkflowName(workflow string) error {
 	if workflow == "" {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "workflow name cannot be empty")

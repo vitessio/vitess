@@ -43,8 +43,8 @@ const (
 // keyspace related methods for Wrangler
 
 // validateNewWorkflow ensures that the specified workflow has a name and
-// doesn't already exist in the keyspace. No command can cancel or delete a
-// workflow with an empty name, so its streams could never be managed again.
+// doesn't already exist in the keyspace. The vtctldclient commands cannot
+// cancel or delete a workflow with an empty name.
 func (wr *Wrangler) validateNewWorkflow(ctx context.Context, keyspace, workflow string) error {
 	if workflow == "" {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "workflow name cannot be empty")

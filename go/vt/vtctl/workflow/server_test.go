@@ -5469,8 +5469,8 @@ func TestMoveTablesPreventsSourceEqualsTarget(t *testing.T) {
 
 // TestCreateRejectsEmptyWorkflowName ensures that every workflow create
 // refuses an empty workflow name. The tablet manager rejects an empty name
-// when a workflow is read or deleted, so streams created under it could never
-// be cancelled or cleaned up again.
+// when a workflow is read or deleted, so the vtctldclient commands cannot
+// cancel or delete streams created under it.
 func TestCreateRejectsEmptyWorkflowName(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
