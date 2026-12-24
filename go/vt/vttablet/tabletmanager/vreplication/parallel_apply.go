@@ -1148,6 +1148,12 @@ drainApplyErrs:
 // the batches, the likelier they conflict, above all on tables with foreign
 // keys, which makes the workers wait for each other. That can cost some speed
 // when rows are expensive to apply, but far less than many slow commits do.
+//
+// A batch also runs alone as a whole when one of its transactions has to, so a
+// small share of those can cost most of the parallelism. Ending the batch
+// around them would keep the other transactions parallel, but it adds up to two
+// commits for each of them, which costs more than it saves when they are
+// frequent, above all when commits are slow.
 const maxBatchedCommitsPerWorker = 64
 
 // scheduleLoop reads event batches from the relay log and dispatches them
