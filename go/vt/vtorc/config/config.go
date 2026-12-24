@@ -369,6 +369,11 @@ func GetPreventCrossCellFailover() bool {
 	return preventCrossCellFailover.Get()
 }
 
+// SetPreventCrossCellFailover sets the value for the preventCrossCellFailover variable. This should only be used from tests.
+func SetPreventCrossCellFailover(val bool) {
+	preventCrossCellFailover.Set(val)
+}
+
 // GetDiscoveryWorkers is a getter function.
 func GetDiscoveryWorkers() uint {
 	return uint(discoveryWorkers.Get())

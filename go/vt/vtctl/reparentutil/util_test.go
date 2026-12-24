@@ -86,7 +86,12 @@ func TestElectNewPrimary(t *testing.T) {
 		// version-correct election could not be honored (it elected a more-advanced,
 		// higher-version candidate on a no-catch-up path).
 		expectVersionWarning bool
-		errContains          []string
+		// versionWarningContains is text that the version warning must contain.
+		versionWarningContains string
+		// durability is the durability policy to use. It defaults to policy.DurabilityNone.
+		durability     string
+		errContains    []string
+		errNotContains string
 	}{
 		{
 			name: "found a replica",
@@ -1460,6 +1465,485 @@ func TestElectNewPrimary(t *testing.T) {
 			},
 		},
 		{
+			name: "prefers in-cell replica over ahead cross-cell replica when cross cell allowed",
+			tmc: &chooseNewPrimaryTestTMClient{
+				// zone1-102 (cross-cell) is ahead of both in-cell replicas, so
+				// without in-cell preference it would be selected first.
+				// zone2-199 has a lower UID than zone2-201 but lags behind it,
+				// ensuring we pick the best in-cell candidate (zone2-201).
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000199": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+					},
+					"zone2-0000000201": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-3",
+					},
+					"zone1-0000000102": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  200,
+						},
+						Type: topodatapb.TabletType_PRIMARY,
+					},
+				},
+				"laggingInCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  199,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  201,
+			},
+		},
+		{
+			name: "no clear primary: skips cell preference so ahead cross-cell replica wins",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+					},
+					"zone1-0000000102": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  102,
+			},
+		},
+		{
+			name: "no clear primary: prefers in-cell replica tied on position with cross-cell replica",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+					"zone1-0000000102": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  201,
+			},
+		},
+		{
+			// Both replicas have executed 1-5, but the cross-cell replica has received
+			// 1-7 in its relay log. On the no-clear-primary path the in-cell replica must
+			// not be preferred, since promoting it without catching up could lose 6-7.
+			name: "no clear primary: skips in-cell replica tied on executed but behind on relay log",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+						RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+					},
+					"zone1-0000000102": {
+						Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+						RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-7",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  102,
+			},
+		},
+		{
+			name: "mixed versions: preserves compatible cross-cell replica over newer in-cell replica",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {
+						Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+						ServerVersion: "Ver 8.4.0",
+					},
+					"zone1-0000000102": {
+						Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+						ServerVersion: "Ver 8.0.35",
+					},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone2",
+					Uid:  200,
+				},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  200,
+						},
+						Type: topodatapb.TabletType_PRIMARY,
+					},
+				},
+				"inCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone2",
+							Uid:  201,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"crossCellReplica": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone2",
+				Uid:  200,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  102,
+			},
+		},
+		{
+			// The best candidate is already in the primary's cell, so the in-cell preference must not
+			// replace it with the lagging in-cell replica that sorts after the cross-cell one.
+			name: "cross cell allowed: keeps the best in-cell replica when it already sorts first",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000199": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1"},
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+					"zone1-0000000102": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-3"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 199}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica3": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			expected:          &topodatapb.TabletAlias{Cell: "zone2", Uid: 201},
+		},
+		{
+			// Mixed flavor families disable version-aware election, so there are no versions to compare.
+			name: "cross cell allowed: prefers in-cell replica when candidates mix MySQL and MariaDB",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1", ServerVersion: "Ver 10.11.6-MariaDB"},
+					"zone1-0000000102": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5", ServerVersion: "Ver 8.0.35"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			expected:          &topodatapb.TabletAlias{Cell: "zone2", Uid: 201},
+		},
+		{
+			// The test durability policy prefers zone2-0000000200, which must win over the neutral
+			// in-cell replica.
+			name: "cross cell allowed: keeps cross-cell replica with a better promotion rule",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone1-0000000101": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+					"zone2-0000000200": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			durability:              policy.DurabilityTest,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			expected:          &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+		},
+		{
+			// The cross-cell replica has no status, so its RPC fails.
+			name: "cross cell allowed: ignores cross-cell replica whose status can't be read",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			expected:          &topodatapb.TabletAlias{Cell: "zone2", Uid: 201},
+		},
+		{
+			// Only cross-cell candidates are optional. The in-cell replica has no status, so its RPC fails.
+			name: "cross cell allowed: fails when the in-cell replica's status can't be read",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone1-0000000102": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			errContains:       []string{"assert.AnError"},
+		},
+		{
+			// The requested tablet is the only candidate, so its RPC error must be returned as is. The
+			// tolerable lag makes the election read its status.
+			name: "cross cell allowed: fails when the requested cross-cell replica's status can't be read",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			tolerableReplLag:        10 * time.Second,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			newPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102},
+			errContains:     []string{"assert.AnError"},
+			errNotContains:  "cannot find a tablet to reparent to",
+		},
+		{
+			// The shard record names no primary, so there is no preferred cell and no candidate is optional.
+			name: "cross cell allowed: fails when a replica's status can't be read and the primary's cell is unknown",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo:               topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"primary":  {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_PRIMARY}},
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			errContains:       []string{"assert.AnError"},
+		},
+		{
+			// Without a current primary to catch up from, the unreadable replica could be the most advanced.
+			name: "no clear primary: fails when a cross-cell replica's status can't be read",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias:         &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			errContains:       []string{"assert.AnError"},
+		},
+		{
+			// zone1-102 sorts first, but the in-cell preference elects zone2-201, which has another patch
+			// version. The lower-version zone2-202 is behind, which triggers the warning.
+			name: "no clear primary: version warning names the elected in-cell replica's version",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone1-0000000102": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5", ServerVersion: "Ver 8.4.3"},
+					"zone2-0000000201": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5", ServerVersion: "Ver 8.4.1"},
+					"zone2-0000000202": {Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1", ServerVersion: "Ver 8.0.35"},
+				},
+			},
+			allowCrossCellPromotion: true,
+			expectVersionWarning:    true,
+			versionWarningContains:  "tablet=zone2-0000000201 mysql_version=8.4.1",
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias:         &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 100},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}, Type: topodatapb.TabletType_REPLICA}},
+				"replica2": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 201}, Type: topodatapb.TabletType_REPLICA}},
+				"replica3": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 202}, Type: topodatapb.TabletType_REPLICA}},
+			},
+			avoidPrimaryAlias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200},
+			expected:          &topodatapb.TabletAlias{Cell: "zone2", Uid: 201},
+		},
+		{
 			name: "only available tablet is AvoidPrimary",
 			tmc: &chooseNewPrimaryTestTMClient{
 				// zone1-101 is behind zone1-102
@@ -1681,11 +2165,16 @@ zone1-0000000100 is not a replica`,
 		},
 	}
 
-	durability, err := policy.GetDurabilityPolicy(policy.DurabilityNone)
-	require.NoError(t, err)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+
+			durabilityName := tt.durability
+			if durabilityName == "" {
+				durabilityName = policy.DurabilityNone
+			}
+			durability, err := policy.GetDurabilityPolicy(durabilityName)
+			require.NoError(t, err)
 
 			logger := logutil.NewMemoryLogger()
 			options := &PlannedReparentOptions{
@@ -1701,6 +2190,9 @@ zone1-0000000100 is not a replica`,
 				for _, errC := range tt.errContains {
 					require.ErrorContains(t, err, errC)
 				}
+				if tt.errNotContains != "" {
+					assert.NotContains(t, err.Error(), tt.errNotContains)
+				}
 				return
 			}
 
@@ -1711,6 +2203,7 @@ zone1-0000000100 is not a replica`,
 			for _, e := range logger.Events {
 				if strings.Contains(e.Value, "could not honor version-correct election") {
 					loggedVersionWarning = true
+					assert.Contains(t, e.Value, tt.versionWarningContains)
 					break
 				}
 			}
