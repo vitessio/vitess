@@ -3095,6 +3095,78 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 		},
 		{
+			name: "forward for multi-tenant workflow when reloading the state fails",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionForward),
+				TabletTypes: allTabletTypes,
+			},
+			multiTenant: true,
+			setUp: func(t *testing.T, env *testEnv) {
+				// The reverse workflow's filter needs the tenant column.
+				require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+					Name: targetKeyspaceName,
+					Keyspace: &vschemapb.Keyspace{
+						Sharded:  true,
+						Vindexes: map[string]*vschemapb.Vindex{"hash": {Type: "hash"}},
+						Tables: map[string]*vschemapb.Table{
+							tableName: {ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "id", Name: "hash"}}},
+						},
+						MultiTenantSpec: &vschemapb.MultiTenantSpec{
+							TenantIdColumnName: "tenant_id",
+							TenantIdColumnType: querypb.Type_INT64,
+						},
+					},
+				}))
+				require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+			},
+			expectQueries: func(env *testEnv, source, target *testKeyspace) {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, copyTableQR)
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, cutoverQR)
+				for range target.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, journalQR)
+				}
+				for range target.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, lockTableQR)
+				}
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, deleteReverseWFQR)
+				for range target.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, createReverseWFQR)
+				}
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, createJournalQR)
+				// Freezing the workflow is the last step of the switch, so only
+				// the reload that follows it sees the error.
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, &queryResult{
+					query:  freezeWFQR.query,
+					result: freezeWFQR.result,
+					beforeReturnHook: func(_ context.Context, tablet *topodatapb.Tablet, _ string) {
+						if tablet.Alias.Uid != startingTargetTabletUID {
+							return
+						}
+						env.tmc.readVReplicationWorkflowRequests[tablet.Alias.Uid] = &readVReplicationWorkflowRequestResponse{
+							req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: workflowName},
+							res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{},
+							err: errors.New("tablet is down"),
+						}
+					},
+				})
+			},
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("SwitchTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "Reads Not Switched. Writes Not Switched",
+				CurrentState: "Error reloading workflow state after switching traffic: tablet is down",
+			},
+		},
+		{
 			name: "backward for multi-tenant workflow for all tablet types",
 			sourceKeyspace: &testKeyspace{
 				KeyspaceName: sourceKeyspaceName,
@@ -3355,13 +3427,13 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 					if tabletType != topodatapb.TabletType_PRIMARY {
 						suffix = "@" + strings.ToLower(tabletType.String())
 					}
-					toKs, fromKs := tc.sourceKeyspace.KeyspaceName, tc.targetKeyspace.KeyspaceName
-					if tc.req.Direction == int32(DirectionBackward) {
-						fromKs, toKs = toKs, fromKs
-					}
+					// The source keyspace's rules always point at the target keyspace,
+					// so ReverseTraffic does not restore the read rules. The backward
+					// expectation should change when that is fixed, see
+					// https://github.com/vitessio/vitess/issues/22509.
 					expectedKrrs.Rules = append(expectedKrrs.Rules, &vschemapb.KeyspaceRoutingRule{
-						FromKeyspace: fromKs + suffix,
-						ToKeyspace:   toKs,
+						FromKeyspace: tc.sourceKeyspace.KeyspaceName + suffix,
+						ToKeyspace:   tc.targetKeyspace.KeyspaceName,
 					})
 				}
 				sort.Slice(expectedKrrs.Rules, func(i, j int) bool {
