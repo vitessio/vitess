@@ -18,7 +18,6 @@ package replication
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"vitess.io/vitess/go/vt/proto/vtrpc"
@@ -109,8 +108,9 @@ func AppendGTID(rp Position, gtid GTID) Position {
 	return Position{GTIDSet: rp.GTIDSet.AddGTID(gtid)}
 }
 
-// AppendGTID returns a new Position that represents the position
-// after the given GTID is replicated.
+// AppendGTIDInPlace returns the Position after the given GTID is replicated,
+// changing rp's GTID set in place where its flavor allows. A FilePos position
+// is a value, so use the returned Position.
 func AppendGTIDInPlace(rp Position, gtid GTID) Position {
 	// If gtid is nil, treat it as a no-op and return the input Position.
 	if gtid == nil {
@@ -119,7 +119,7 @@ func AppendGTIDInPlace(rp Position, gtid GTID) Position {
 	if rp.GTIDSet == nil {
 		rp.GTIDSet = gtid.GTIDSet()
 	} else {
-		rp.GTIDSet.AddGTIDInPlace(gtid)
+		rp.GTIDSet = rp.GTIDSet.AddGTIDInPlace(gtid)
 	}
 	return rp
 }
@@ -164,7 +164,12 @@ func EncodePosition(rp Position) string {
 	if rp.GTIDSet == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s/%s", rp.GTIDSet.Flavor(), rp.GTIDSet.String())
+	// A vstreamer encodes its position on every transaction, so build a MySQL 5.6
+	// position in one allocation.
+	if set, ok := rp.GTIDSet.(Mysql56GTIDSet); ok {
+		return set.stringWithPrefix(Mysql56FlavorID + "/")
+	}
+	return rp.GTIDSet.Flavor() + "/" + rp.GTIDSet.String()
 }
 
 // DecodePosition converts a string in the format returned by

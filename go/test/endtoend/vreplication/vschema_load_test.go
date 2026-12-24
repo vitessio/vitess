@@ -101,7 +101,7 @@ func TestVSchemaChangesUnderLoad(t *testing.T) {
 		}
 		defer conn.Close()
 
-		flags := &vtgatepb.VStreamFlags{}
+		flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
 
 		ctx2, cancel := context.WithTimeout(ctx, extendedTimeout/2)
 		defer cancel()

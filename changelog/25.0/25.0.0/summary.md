@@ -43,6 +43,8 @@
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
+        - [VStream: opt-in `skip_empty_transactions` flag](#vstream-skip-empty-transactions)
+        - [Experimental: vstreams can share binary log connections](#vttablet-vstream-shared-binlog-reader)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -589,6 +591,14 @@ The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTa
 This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
+
+#### <a id="vstream-skip-empty-transactions"/>VStream: opt-in `skip_empty_transactions` flag</a>
+
+The new `skip_empty_transactions` VStream flag tells the tablet to skip transactions that have no events for the stream. It still sends about one a second, so the stream's position keeps advancing. This mainly helps clients that open one VStream per table. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
+
+#### <a id="vttablet-vstream-shared-binlog-reader"/>Experimental: vstreams can share binary log connections</a>
+
+With the new experimental `vttablet` flag `--vstream-shared-binlog-reader`, the vstreams that replicate from a tablet share one binary log connection per throttler app, rather than each opening its own. It is off by default. See [#22564](https://github.com/vitessio/vitess/pull/22564) for the details and trade-offs.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 

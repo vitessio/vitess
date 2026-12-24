@@ -165,24 +165,38 @@ func sortSIDs(sids []SID) {
 
 // String implements GTIDSet.
 func (set Mysql56GTIDSet) String() string {
-	var buf strings.Builder
-	for i, sid := range set.SIDs() {
+	return set.stringWithPrefix("")
+}
+
+// stringWithPrefix returns prefix followed by the set in the form String
+// returns. A vstreamer formats its position on every transaction, so this
+// formats into stack buffers, which hold a position of up to 8 single-interval
+// SIDs, and allocates only the result.
+func (set Mysql56GTIDSet) stringWithPrefix(prefix string) string {
+	var sidStack [8]SID
+	sids := sidStack[:0]
+	for sid := range set {
+		sids = append(sids, sid)
+	}
+	sortSIDs(sids)
+
+	var stack [512]byte
+	buf := append(stack[:0], prefix...)
+	for i, sid := range sids {
 		if i != 0 {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		buf.WriteString(sid.String())
-
+		buf = sid.appendTo(buf)
 		for _, interval := range set[sid] {
-			buf.WriteByte(':')
-			buf.WriteString(strconv.FormatInt(interval.start, 10))
-
+			buf = append(buf, ':')
+			buf = strconv.AppendInt(buf, interval.start, 10)
 			if interval.end != interval.start {
-				buf.WriteByte('-')
-				buf.WriteString(strconv.FormatInt(interval.end, 10))
+				buf = append(buf, '-')
+				buf = strconv.AppendInt(buf, interval.end, 10)
 			}
 		}
 	}
-	return buf.String()
+	return string(buf)
 }
 
 // Last returns the last gtid as string
@@ -378,62 +392,23 @@ func (set Mysql56GTIDSet) AddGTID(gtid GTID) GTIDSet {
 	return newSet
 }
 
-// AddGTID implements GTIDSet.
+// AddGTIDInPlace implements GTIDSet. It changes the set, and the backing array
+// of the GTID server's intervals, in place: a set that shares that array (as
+// Union's result can share its inputs') changes too.
 func (set Mysql56GTIDSet) AddGTIDInPlace(gtid GTID) GTIDSet {
 	gtid56, ok := gtid.(Mysql56GTID)
 	if !ok {
 		return set
 	}
-
-	added := false
-	intervals, ok := set[gtid56.Server]
-	if !ok {
-		set[gtid56.Server] = []interval{{start: gtid56.Sequence, end: gtid56.Sequence}}
+	intervals := set[gtid56.Server]
+	// A replica or binlog reader adds each server's GTIDs in order, so the GTID
+	// usually extends the server's last interval.
+	if n := len(intervals); n > 0 && gtid56.Sequence == intervals[n-1].end+1 {
+		intervals[n-1].end = gtid56.Sequence
 		return set
 	}
-
-	var newIntervals []interval
-	// Look for the right place to add this GTID.
-	for _, iv := range intervals {
-		if gtid56.Sequence >= iv.start && gtid56.Sequence <= iv.end {
-			// GTID already exists in the set.
-			return set
-		}
-		if !added {
-			switch {
-			case gtid56.Sequence == iv.start-1:
-				// Expand the interval at the beginning.
-				iv.start = gtid56.Sequence
-				added = true
-			case gtid56.Sequence == iv.end+1:
-				// Expand the interval at the end.
-				iv.end = gtid56.Sequence
-				added = true
-			case gtid56.Sequence < iv.start-1:
-				// The next interval is beyond the new GTID, but it can't
-				// be expanded, so we have to insert a new interval.
-				newIntervals = append(newIntervals, interval{start: gtid56.Sequence, end: gtid56.Sequence})
-				added = true
-			}
-		}
-		// Check if this interval can be merged with the previous one.
-		count := len(newIntervals)
-		if count != 0 && iv.start == newIntervals[count-1].end+1 {
-			// Merge instead of appending.
-			newIntervals[count-1].end = iv.end
-		} else {
-			// Can't be merged.
-			newIntervals = append(newIntervals, iv)
-		}
-		set[gtid56.Server] = newIntervals
-	}
-
-	if !added {
-		// There wasn't any place to insert the new GTID, so just append it
-		// as a new interval.
-		set[gtid56.Server] = append(set[gtid56.Server], interval{start: gtid56.Sequence, end: gtid56.Sequence})
-	}
-
+	// AddGTID returns the set itself when it already contains the GTID.
+	set[gtid56.Server] = set.AddGTID(gtid).(Mysql56GTIDSet)[gtid56.Server]
 	return set
 }
 

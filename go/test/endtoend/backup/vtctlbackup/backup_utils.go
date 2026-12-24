@@ -1740,6 +1740,7 @@ func verifyVStream(t *testing.T, tablet *cluster.Vttablet, pos replication.Posit
 		Target:   &querypb.Target{Keyspace: keyspaceName, Shard: shardName, TabletType: tabletInfo.Type},
 		Position: replication.EncodePosition(pos),
 		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "vt_insert_test", Filter: "select * from vt_insert_test"}}},
+		Options:  &binlogdatapb.VStreamOptions{SkipEmptyTransactions: true},
 	}, func(events []*binlogdatapb.VEvent) error {
 		for _, event := range events {
 			for _, change := range event.GetRowEvent().GetRowChanges() {

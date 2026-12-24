@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -639,6 +641,62 @@ func TestVersion(t *testing.T) {
 	mt, err := env.SchemaEngine.GetTableForPos(ctx, sqlparser.NewIdentifierCS("t1"), gtid)
 	require.NoError(t, err)
 	assert.True(t, proto.Equal(mt, dbSchema.Tables[0]))
+
+	// With SkipEmptyTransactions, the rest of a transaction that was sent in
+	// part with its VERSION event is sent too, though it has no rows, and is
+	// not dropped for the next transaction.
+	execStatement(t, "create table version_rows(id int, primary key(id))")
+	defer execStatement(t, "drop table version_rows")
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	batches := make(chan []binlogdatapb.VEventType, 10)
+	pos := primaryPosition(t)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() {
+		options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: true}
+		filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}}
+		_ = engine.Stream(streamCtx, pos, nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
+			var batch []binlogdatapb.VEventType
+			for _, ev := range evs {
+				if ev.Type != binlogdatapb.VEventType_HEARTBEAT {
+					batch = append(batch, ev.Type)
+				}
+			}
+			if len(batch) > 0 {
+				select {
+				case batches <- batch:
+				case <-streamCtx.Done():
+				}
+			}
+			return nil
+		}, options)
+	})
+	execStatements(t, []string{
+		"insert into version_rows values (1)",
+		fmt.Sprintf("insert into _vt.schema_version values(2, '%s', 123, 'create table t1', %v)", gtid, buf.String()),
+		"insert into version_rows values (2)",
+	})
+	var got [][]binlogdatapb.VEventType
+	for len(got) < 4 {
+		select {
+		case batch := <-batches:
+			got = append(got, batch)
+		case <-time.After(30 * time.Second):
+			require.Failf(t, "timeout", "got %v", got)
+		}
+	}
+	rows := []binlogdatapb.VEventType{
+		binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_FIELD, binlogdatapb.VEventType_ROW,
+		binlogdatapb.VEventType_GTID, binlogdatapb.VEventType_COMMIT,
+	}
+	assert.Equal(t, [][]binlogdatapb.VEventType{
+		rows,
+		{binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_VERSION},
+		{binlogdatapb.VEventType_GTID, binlogdatapb.VEventType_COMMIT},
+		slices.Delete(slices.Clone(rows), 1, 2),
+	}, got)
 }
 
 func TestHistorianStartupRefreshOnNewStream(t *testing.T) {
@@ -2134,6 +2192,30 @@ func TestDDLAddColumn(t *testing.T) {
 	ts.Run()
 }
 
+// TestVStreamReloadsSchemaForEachDDL checks that every DDL in a stream reloads
+// the schema engine. The schema engine keeps the position of its last reload,
+// so a stream must not share its own position with it, or a later DDL looks
+// already reloaded. TestSpec reloads the schema engine after each statement
+// group, so this test streams by itself.
+func TestVStreamReloadsSchemaForEachDDL(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		execStatements(t, []string{"drop table if exists reload_ddl_a", "drop table if exists reload_ddl_b"})
+	})
+	wg, ch := startStream(ctx, t, nil, "", nil)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	for _, table := range []string{"reload_ddl_a", "reload_ddl_b"} {
+		ddl := "create table " + table + "(id int, primary key(id))"
+		execStatements(t, []string{ddl})
+		expectLog(ctx, t, table, ch, [][]string{{`gtid`, `type:DDL statement:"` + ddl + `"`}})
+		// The stream reloads the schema before it sends the DDL event.
+		require.NotNil(t, env.SchemaEngine.GetTable(sqlparser.NewIdentifierCS(table)), "%s is not in the schema engine", table)
+	}
+}
+
 func TestDDLDropColumn(t *testing.T) {
 	execStatement(t, "create table ddl_test2(id int, val1 varbinary(128), val2 varbinary(128), primary key(id))")
 	defer execStatement(t, "drop table ddl_test2")
@@ -2251,6 +2333,593 @@ func TestVStreamFilteredTerminalEventsFlushBufferedState(t *testing.T) {
 
 	cancel()
 	wg.Wait()
+}
+
+// TestVStreamSkipEmptyTransactions checks that with SkipEmptyTransactions a
+// stream holds back transactions that have none of its tables' events (rows
+// query events included), sends one when no transaction was sent for
+// HeartbeatTime, sends the held one when the stream goes idle, so that its
+// position catches up, and never sends positions out of order.
+func TestVStreamSkipEmptyTransactions(t *testing.T) {
+	execStatements(t, []string{
+		"create table skip_empty_a(id int, primary key(id))",
+		"create table skip_empty_b(id int, primary key(id))",
+	})
+	t.Cleanup(func() { execStatements(t, []string{"drop table skip_empty_a", "drop table skip_empty_b"}) })
+
+	pos := primaryPosition(t)
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{Match: "skip_empty_a", Filter: "select * from skip_empty_a"}},
+	}
+	options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: true}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var (
+		mu         sync.Mutex
+		batches    [][]binlogdatapb.VEventType
+		positions  []replication.Position
+		heartbeats int
+		wg         sync.WaitGroup
+	)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	wg.Go(func() {
+		_ = engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
+			mu.Lock()
+			defer mu.Unlock()
+			var batch []binlogdatapb.VEventType
+			for _, ev := range evs {
+				switch ev.Type {
+				case binlogdatapb.VEventType_HEARTBEAT:
+					heartbeats++
+					continue
+				case binlogdatapb.VEventType_GTID:
+					pos, err := replication.DecodePosition(ev.Gtid)
+					if err != nil {
+						return err
+					}
+					positions = append(positions, pos)
+				}
+				batch = append(batch, ev.Type)
+			}
+			if len(batch) > 0 {
+				batches = append(batches, batch)
+			}
+			return nil
+		}, options)
+	})
+	caughtUp := func(end replication.Position) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(positions) > 0 && positions[len(positions)-1].AtLeast(end)
+	}
+
+	// With rows query events, every transaction has one, whatever its tables.
+	// The session's connection is pooled, so turn them off again.
+	rowsQueryOn := checkIfOptionIsSupported(t, "binlog_rows_query_log_events")
+	// write runs queries and waits for the stream to catch up with them, and
+	// returns how long that took.
+	write := func(queries []string) time.Duration {
+		if rowsQueryOn {
+			queries = append([]string{"set @@session.binlog_rows_query_log_events=ON"}, queries...)
+			queries = append(queries, "set @@session.binlog_rows_query_log_events=OFF")
+		}
+		start := time.Now()
+		execStatements(t, queries)
+		end, err := replication.DecodePosition(primaryPosition(t))
+		require.NoError(t, err)
+		// The last transactions are held until the stream is idle for a heartbeat.
+		assert.Eventually(t, func() bool { return caughtUp(end) }, 30*time.Second, 50*time.Millisecond)
+		return time.Since(start)
+	}
+	var queries []string
+	for i := range 20 {
+		if i == 10 {
+			queries = append(queries, "insert into skip_empty_a values (1)")
+		}
+		queries = append(queries, fmt.Sprintf("insert into skip_empty_b values (%d)", i))
+	}
+	elapsed1 := write(queries)
+
+	// A held transaction is dropped when a later one is sent, so an idle
+	// heartbeat must not send it after that later one.
+	queries = nil
+	for i := range 5 {
+		queries = append(queries, fmt.Sprintf("insert into skip_empty_b values (%d)", 100+i))
+	}
+	elapsed2 := write(append(queries, "insert into skip_empty_a values (2)"))
+	mu.Lock()
+	idle := heartbeats
+	mu.Unlock()
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return heartbeats > idle
+	}, 30*time.Second, 50*time.Millisecond)
+
+	mu.Lock()
+	for i := 1; i < len(positions); i++ {
+		assert.True(t, positions[i].AtLeast(positions[i-1]), "position %d is before position %d", i, i-1)
+	}
+	var empties, withRows int
+	for _, batch := range batches {
+		if slices.Contains(batch, binlogdatapb.VEventType_ROW) {
+			withRows++
+		} else {
+			empties++
+		}
+	}
+	assert.Equal(t, 2, withRows)
+	// About one empty transaction is sent per HeartbeatTime until the stream
+	// caught up, and one when it went idle; without the option, all 25 would be.
+	maxEmpties := 4 + int((elapsed1+elapsed2)/HeartbeatTime)
+	assert.LessOrEqual(t, empties, maxEmpties, "catching up took %v and %v", elapsed1, elapsed2)
+	assert.Positive(t, empties)
+	mu.Unlock()
+	// The stream reads HeartbeatTime, which the subtest changes.
+	cancel()
+	wg.Wait()
+
+	t.Run("heartbeats inside a transaction", func(t *testing.T) {
+		// Heartbeats in the middle of a transaction, as a throttled stream sends,
+		// send it in parts; the rest of it is sent though it has no rows.
+		saved := HeartbeatTime
+		HeartbeatTime = 100 * time.Millisecond
+		t.Cleanup(func() { HeartbeatTime = saved })
+		assert.Equal(t, streamHeartbeatsInTransaction(t, false), streamHeartbeatsInTransaction(t, true))
+	})
+}
+
+// streamHeartbeatsInTransaction feeds parseEvents an empty transaction, then a
+// transaction with heartbeats inside it, then a statement, and returns the
+// types of the events it sends, without heartbeats.
+func streamHeartbeatsInTransaction(t *testing.T, skipEmpty bool) []binlogdatapb.VEventType {
+	ctx, cancel := context.WithCancel(t.Context())
+	var got []binlogdatapb.VEventType
+	sentOther := make(chan struct{})
+	sentHeartbeat := make(chan struct{}, 100)
+	send := func(evs []*binlogdatapb.VEvent) error {
+		for _, ev := range evs {
+			switch ev.Type {
+			case binlogdatapb.VEventType_HEARTBEAT:
+				select {
+				case sentHeartbeat <- struct{}{}:
+				default:
+				}
+				continue
+			case binlogdatapb.VEventType_OTHER:
+				close(sentOther)
+			}
+			got = append(got, ev.Type)
+		}
+		return nil
+	}
+	options := &binlogdatapb.VStreamOptions{SkipEmptyTransactions: skipEmpty}
+	filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}}
+	vs, err := newVStreamer(ctx, env.Dbcfgs.DbaWithDB(), env.SchemaEngine, "", "", filter,
+		&localVSchema{}, throttlerapp.VStreamerName, send, "replicate", engine, options)
+	require.NoError(t, err)
+	events := make(chan mysql.BinlogEvent)
+	done := make(chan error, 1)
+	go func() { done <- vs.parseEvents(ctx, events, make(chan error)) }()
+	var parseErr error
+	stop := sync.OnceFunc(func() {
+		cancel()
+		parseErr = <-done
+	})
+	defer stop()
+	timeout := time.After(30 * time.Second)
+	wait := func(c <-chan struct{}, what string) {
+		select {
+		case <-c:
+		case <-timeout:
+			require.FailNow(t, "timed out waiting for "+what)
+		}
+	}
+	feed := func(ev mysql.BinlogEvent) {
+		select {
+		case events <- ev:
+		case parseErr = <-done:
+			done <- parseErr
+			require.FailNow(t, "parseEvents ended", "%v", parseErr)
+		case <-timeout:
+			require.FailNow(t, "timed out feeding events")
+		}
+	}
+	format := mysql.NewMySQL56BinlogFormat()
+	stream := mysql.NewFakeBinlogStream()
+	begin := mysql.NewQueryEvent(format, stream, mysql.Query{Database: "vttest", SQL: "BEGIN"})
+	feed(mysql.NewFormatDescriptionEvent(format, stream))
+	// An empty transaction.
+	feed(begin)
+	feed(mysql.NewXIDEvent(format, stream))
+	// Heartbeats in the next transaction: of three sent after its BEGIN was
+	// read, one may come before the stream handles it.
+	for len(sentHeartbeat) > 0 {
+		<-sentHeartbeat
+	}
+	feed(begin)
+	for range 3 {
+		wait(sentHeartbeat, "heartbeats")
+	}
+	feed(mysql.NewXIDEvent(format, stream))
+	// A statement, which is sent at once and so drops a held transaction.
+	feed(mysql.NewQueryEvent(format, stream, mysql.Query{Database: "vttest", SQL: "flush privileges"}))
+	wait(sentOther, "the statement")
+	stop()
+	require.NoError(t, parseErr)
+	return got
+}
+
+// TestVStreamSharedBinlogReader checks that vstreams share one binary log
+// reader once they reach its position, that each gets every row of its table
+// once, that a stalled vstream is detached only while others wait for events,
+// that it doesn't hold back the vstreams of another throttler app, that the
+// reader stops with its last vstream, and that a reader error ends every
+// vstream that shares it.
+func TestVStreamSharedBinlogReader(t *testing.T) {
+	savedShared, savedStall, savedJoin :=
+		sharedBinlogReader, sharedReaderStallTimeout, sharedReaderJoinInterval
+	sharedBinlogReader = true
+	sharedReaderStallTimeout = time.Second
+	sharedReaderJoinInterval = 0
+	execStatements(t, []string{
+		"create table shared_a(id int, primary key(id))",
+		"create table shared_b(id int, primary key(id))",
+	})
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+		sharedBinlogReader, sharedReaderStallTimeout, sharedReaderJoinInterval =
+			savedShared, savedStall, savedJoin
+		execStatements(t, []string{"drop table shared_a", "drop table shared_b"})
+	})
+	hub := engine.binlogHub
+	subscribers := func() int64 { return hub.subscribers.Get() }
+
+	// stream streams the rows of table from pos until ctx ends, and keeps the
+	// ids it gets and the error it ends with.
+	type result struct {
+		mu  sync.Mutex
+		ids []string
+		// positions are the positions of the transactions it got.
+		positions []string
+		err       chan error
+	}
+	streamWithOptions := func(ctx context.Context, table, pos string, beforeSend func(),
+		options *binlogdatapb.VStreamOptions,
+	) *result {
+		res := &result{err: make(chan error, 1)}
+		filter := &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: table, Filter: "select * from " + table}},
+		}
+		wg.Go(func() {
+			send := func(evs []*binlogdatapb.VEvent) error {
+				if beforeSend != nil {
+					beforeSend()
+				}
+				res.mu.Lock()
+				defer res.mu.Unlock()
+				for _, ev := range evs {
+					switch ev.Type {
+					case binlogdatapb.VEventType_ROW:
+						for _, change := range ev.RowEvent.RowChanges {
+							res.ids = append(res.ids, string(change.After.Values))
+						}
+					case binlogdatapb.VEventType_GTID:
+						res.positions = append(res.positions, ev.Gtid)
+					}
+				}
+				return nil
+			}
+			res.err <- engine.Stream(ctx, pos, nil, filter, throttlerapp.VStreamerName, send, options)
+		})
+		return res
+	}
+	stream := func(ctx context.Context, table, pos string, beforeSend func()) *result {
+		return streamWithOptions(ctx, table, pos, beforeSend, nil)
+	}
+
+	ids := func(res *result) []string {
+		res.mu.Lock()
+		defer res.mu.Unlock()
+		return slices.Clone(res.ids)
+	}
+	insert := func(table string, from, to int) []string {
+		var want []string
+		for id := from; id <= to; id++ {
+			execStatements(t, []string{fmt.Sprintf("insert into %s values (%d)", table, id)})
+			want = append(want, strconv.Itoa(id))
+		}
+		return want
+	}
+	// insertUntil inserts rows into table from id from, one transaction at a
+	// time, until joined reports true.
+	insertUntil := func(table string, from int, joined func() bool) []string {
+		var want []string
+		deadline := time.Now().Add(30 * time.Second)
+		for id := from; !joined(); id++ {
+			require.True(t, time.Now().Before(deadline), "the vstream never joined the reader")
+			want = append(want, insert(table, id, id)...)
+		}
+		return want
+	}
+	// stalled returns a send hook that blocks until the returned func is called.
+	stalled := func() (func(), func()) {
+		release := make(chan struct{})
+		var once sync.Once
+		releaseFunc := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(releaseFunc)
+		return func() { <-release }, releaseFunc
+	}
+	eventually := func(condition func() bool) {
+		t.Helper()
+		assert.Eventually(t, condition, 30*time.Second, 10*time.Millisecond)
+	}
+	ended := func(res *result) error {
+		select {
+		case err := <-res.err:
+			return err
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the vstream did not end")
+			return nil
+		}
+	}
+	stopped := func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.readers) == 0 && subscribers() == 0
+	}
+
+	// other returns pos with the transactions from..to of another server.
+	other := func(pos replication.Position, from, to int64) replication.Position {
+		for seq := from; seq <= to; seq++ {
+			pos = replication.AppendGTID(pos, replication.Mysql56GTID{Server: replication.SID{1}, Sequence: seq})
+		}
+		return pos
+	}
+	// Until a reader has read the start of the binary log, it can still fail on
+	// its start position, so only a vstream at that position joins it.
+	start, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	fakeHub := &binlogHub{subscribers: stats.NewGauge("", "")}
+	unread := &sharedReader{pos: start}
+	assert.Nil(t, fakeHub.join(unread, other(start, 1, 1)))
+	assert.NotNil(t, fakeHub.join(unread, copyPosition(start)))
+	// Once it has, a vstream joins it unless the vstream lacks transactions it
+	// read, or has more than sharedReaderJoinAhead that it hasn't read.
+	read := &sharedReader{
+		pos:         other(start, 1, 1),
+		formatEvent: mysql.NewFormatDescriptionEvent(mysql.NewMySQL56BinlogFormat(), mysql.NewFakeBinlogStream()),
+	}
+	assert.Nil(t, fakeHub.join(read, start))
+	assert.NotNil(t, fakeHub.join(read, copyPosition(read.pos)))
+	assert.NotNil(t, fakeHub.join(read, other(read.pos, 2, sharedReaderJoinAhead+1)))
+	assert.Nil(t, fakeHub.join(read, other(read.pos, 2, sharedReaderJoinAhead+2)))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	// Two vstreams from the same position share the reader. The second joins
+	// once the reader has read the start of the binary log, or else at the
+	// start of a transaction.
+	pos := primaryPosition(t)
+	streamA := stream(ctx, "shared_a", pos, nil)
+	eventually(func() bool { return subscribers() == 1 })
+	streamB := stream(ctx, "shared_b", pos, nil)
+	wantA := insertUntil("shared_a", 1, func() bool { return subscribers() == 2 })
+	wantA = append(wantA, insert("shared_a", len(wantA)+1, len(wantA)+5)...)
+	wantB := insert("shared_b", 1, 5)
+
+	// A vstream from a position the reader is past reads over a connection of
+	// its own until it catches up, then joins at the start of a transaction.
+	streamC := stream(ctx, "shared_a", pos, nil)
+	joinedC := func() bool { return subscribers() == 3 }
+	wantA = append(wantA, insertUntil("shared_a", len(wantA)+1, joinedC)...)
+	wantA = append(wantA, insert("shared_a", len(wantA)+1, len(wantA)+3)...)
+	eventually(func() bool {
+		return len(ids(streamA)) == len(wantA) && len(ids(streamB)) == len(wantB) &&
+			len(ids(streamC)) == len(wantA)
+	})
+	assert.Equal(t, wantA, ids(streamA))
+	assert.Equal(t, wantB, ids(streamB))
+	assert.Equal(t, wantA, ids(streamC))
+
+	// A vstream that stops taking events is detached while the others wait
+	// for events.
+	stalledSend, release := stalled()
+	streamD := stream(ctx, "shared_b", primaryPosition(t), stalledSend)
+	eventually(func() bool { return subscribers() == 4 })
+	detached := hub.detached.Get()
+	wantB = append(wantB, insert("shared_b", 6, 45)...)
+	eventually(func() bool { return hub.detached.Get() == detached+1 })
+	release()
+	require.ErrorContains(t, ended(streamD), "fell behind the shared binary log reader")
+	eventually(func() bool { return len(ids(streamB)) == len(wantB) })
+	assert.Equal(t, wantB, ids(streamB))
+	assert.EqualValues(t, 3, subscribers())
+
+	// A slow vstream that keeps taking events is not detached: the reader
+	// waits for it while the others wait for events. In each burst, it sends
+	// a one-row transaction for a quarter of the stall timeout while a
+	// transaction of 40 rows fills its buffer.
+	slowSend := func() { <-time.After(sharedReaderStallTimeout / 4) }
+	streamI := stream(ctx, "shared_b", primaryPosition(t), slowSend)
+	eventually(func() bool { return subscribers() == 4 })
+	var wantI []string
+	for range 2 {
+		next := len(wantB) + 1
+		rows := insert("shared_b", next, next)
+		queries := []string{"begin"}
+		for id := next + 1; id <= next+40; id++ {
+			queries = append(queries, fmt.Sprintf("insert into shared_b values (%d)", id))
+			rows = append(rows, strconv.Itoa(id))
+		}
+		execStatements(t, append(queries, "commit"))
+		wantB = append(wantB, rows...)
+		wantI = append(wantI, rows...)
+		eventually(func() bool { return len(ids(streamI)) == len(wantI) })
+	}
+	assert.Equal(t, detached+1, hub.detached.Get())
+	assert.Equal(t, wantI, ids(streamI))
+	assert.EqualValues(t, 4, subscribers())
+
+	// The reader stops when the last vstream leaves.
+	cancel()
+	wg.Wait()
+	assert.True(t, stopped())
+
+	// Vstreams that stop reading while no other waits hold the reader back
+	// rather than being detached, as when every vstream is throttled. They
+	// stop two transactions apart, so their buffers fill at different events.
+	ctx, cancel = context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	beforeSend, release := stalled()
+	var stallE, stallE2, blockedE, blockedE2 atomic.Bool
+	stallIf := func(stall, blocked *atomic.Bool) func() {
+		return func() {
+			if stall.Load() {
+				blocked.Store(true)
+				beforeSend()
+			}
+		}
+	}
+	pos = primaryPosition(t)
+	streamE := stream(ctx, "shared_b", pos, stallIf(&stallE, &blockedE))
+	eventually(func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		reader := hub.readers[throttlerapp.VStreamerName]
+		return reader != nil && reader.formatEvent != nil
+	})
+	streamE2 := stream(ctx, "shared_b", pos, stallIf(&stallE2, &blockedE2))
+	eventually(func() bool { return subscribers() == 2 })
+	// A VTGate VStream at the same position has another throttler app, and so
+	// a reader of its own.
+	vtgateCtx, vtgateCancel := context.WithCancel(ctx)
+	streamVTGate := streamWithOptions(vtgateCtx, "shared_a", pos, nil,
+		&binlogdatapb.VStreamOptions{FromVtgate: true})
+	eventually(func() bool { return subscribers() == 3 })
+	detached = hub.detached.Get()
+	stallE.Store(true)
+	wantE2 := insert("shared_b", 20001, 20002)
+	eventually(func() bool { return blockedE.Load() && len(ids(streamE2)) == len(wantE2) })
+	stallE2.Store(true)
+	insert("shared_b", 20003, 20004)
+	eventually(blockedE2.Load)
+	wantA = insert("shared_a", 10001, 10040+sharedReaderJoinAhead)
+	require.Never(t, func() bool { return hub.detached.Get() != detached },
+		3*sharedReaderStallTimeout, 10*time.Millisecond)
+	// The VTGate VStream waits for events but gets no vstream of the other app
+	// detached, and they don't hold it back. Its reader stops with it, and
+	// theirs keeps running.
+	eventually(func() bool { return len(ids(streamVTGate)) == len(wantA) })
+	assert.Equal(t, wantA, ids(streamVTGate))
+	vtgateCancel()
+	require.NoError(t, ended(streamVTGate))
+	assert.EqualValues(t, 2, subscribers())
+	hub.mu.Lock()
+	assert.Len(t, hub.readers, 1)
+	assert.NotNil(t, hub.readers[throttlerapp.VStreamerName])
+	hub.mu.Unlock()
+
+	// A vstream far ahead of the held-back reader doesn't join it, and so
+	// doesn't wait for it: it reads over a connection of its own.
+	aheadCtx, aheadCancel := context.WithCancel(ctx)
+	streamAhead := stream(aheadCtx, "shared_a", primaryPosition(t), nil)
+	next := 10001 + len(wantA)
+	wantAhead := insert("shared_a", next, next+2)
+	eventually(func() bool { return len(ids(streamAhead)) == len(wantAhead) })
+	assert.Equal(t, wantAhead, ids(streamAhead))
+	assert.EqualValues(t, 2, subscribers())
+	assert.Equal(t, detached, hub.detached.Get())
+	aheadCancel()
+	require.NoError(t, ended(streamAhead))
+	wantA = append(wantA, wantAhead...)
+
+	// A vstream a little ahead of the held-back reader joins it, and skips
+	// the transactions it has. It waits for events, so the vstreams that hold
+	// the reader back are detached, both together, not a stall timeout apart.
+	hub.mu.Lock()
+	heldPos := copyPosition(hub.readers[throttlerapp.VStreamerName].pos)
+	hub.mu.Unlock()
+	primaryPos, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	unreadByReader := primaryPos.GTIDSet.(replication.Mysql56GTIDSet).
+		Difference(heldPos.GTIDSet.(replication.Mysql56GTIDSet)).String()
+	sid, intervals, ok := strings.Cut(unreadByReader, ":")
+	require.True(t, ok, unreadByReader)
+	require.NotContains(t, unreadByReader, ",")
+	first, _, _ := strings.Cut(intervals, "-")
+	firstSeq, err := strconv.ParseInt(first, 10, 64)
+	require.NoError(t, err)
+	server, err := replication.ParseSID(sid)
+	require.NoError(t, err)
+	// nearPos is heldPos and the next two transactions the reader reads.
+	nearPos := heldPos
+	for seq := firstSeq; seq < firstSeq+2; seq++ {
+		nearPos = replication.AppendGTID(nearPos, replication.Mysql56GTID{Server: server, Sequence: seq})
+	}
+	streamF := stream(ctx, "shared_a", replication.EncodePosition(nearPos), nil)
+	eventually(func() bool { return subscribers() == 3 })
+	eventually(func() bool { return hub.detached.Get() > detached })
+	assert.Eventually(t, func() bool { return hub.detached.Get() == detached+2 },
+		sharedReaderStallTimeout/2, 10*time.Millisecond)
+	release()
+	require.ErrorContains(t, ended(streamE), "fell behind the shared binary log reader")
+	require.ErrorContains(t, ended(streamE2), "fell behind the shared binary log reader")
+	next = 10001 + len(wantA)
+	wantA = append(wantA, insert("shared_a", next, next+2)...)
+	// F gets every row after its position, which is past the rows the reader
+	// sent before it was held back.
+	eventually(func() bool {
+		got := ids(streamF)
+		return len(got) > 0 && got[len(got)-1] == wantA[len(wantA)-1]
+	})
+	gotF := ids(streamF)
+	require.GreaterOrEqual(t, len(wantA), len(gotF))
+	assert.Equal(t, wantA[len(wantA)-len(gotF):], gotF)
+	assert.Subset(t, gotF, wantAhead)
+	// F skips the rest of the transaction the reader was held back in, and
+	// the two after it, which are all in its position: its first transaction
+	// is the one after them.
+	streamF.mu.Lock()
+	positionsF := slices.Clone(streamF.positions)
+	streamF.mu.Unlock()
+	require.NotEmpty(t, positionsF)
+	firstF, err := replication.DecodePosition(positionsF[0])
+	require.NoError(t, err)
+	require.True(t, firstF.AtLeast(nearPos), positionsF[0])
+	assert.EqualValues(t, 1, firstF.GTIDSet.(replication.Mysql56GTIDSet).
+		Difference(nearPos.GTIDSet.(replication.Mysql56GTIDSet)).Count(), positionsF[0])
+	cancel()
+	wg.Wait()
+	assert.True(t, stopped())
+
+	// A reader error ends every vstream that shares it.
+	ctx, cancel = context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	pos = primaryPosition(t)
+	streamG := stream(ctx, "shared_a", pos, nil)
+	eventually(func() bool { return subscribers() == 1 })
+	streamH := stream(ctx, "shared_b", pos, nil)
+	insertUntil("shared_a", 100001, func() bool { return subscribers() == 2 })
+	// Kill the reader's dump thread. MySQL ends the dump threads of closed
+	// connections, such as H's own, only when it next sends them an event,
+	// so kill them all.
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+		"select id from information_schema.processlist where command like 'Binlog Dump%'")
+	require.NoError(t, err)
+	require.NotEmpty(t, qr.Rows)
+	for _, row := range qr.Rows {
+		// It may have ended by itself meanwhile.
+		_ = env.Mysqld.ExecuteSuperQuery(t.Context(), "kill "+row[0].ToString())
+	}
+	require.Error(t, ended(streamG))
+	require.Error(t, ended(streamH))
+	assert.True(t, stopped())
 }
 
 func TestBuffering(t *testing.T) {
@@ -3524,4 +4193,85 @@ func TestEventGTIDAcrossBinlogRotation(t *testing.T) {
 		require.False(t, seen[gtid], "transaction %d reuses %s", i, gtid)
 		seen[gtid] = true
 	}
+}
+
+// TestTableMapRejectedTableCache checks that the TABLE_MAP events of a table
+// the filter rejects, and of a table with a plan, are skipped after reading
+// only their names, and that an id reused for another table is parsed again:
+// one of the keyspace's tables gets its FIELD event.
+func TestTableMapRejectedTableCache(t *testing.T) {
+	ctx := t.Context()
+	execStatements(t, []string{"create table accepted (id int primary key)"})
+	t.Cleanup(func() { execStatements(t, []string{"drop table accepted"}) })
+	require.NoError(t, engine.se.Reload(ctx))
+	pos, err := replication.DecodePosition(primaryPosition(t))
+	require.NoError(t, err)
+	format := mysql.NewMySQL56BinlogFormat()
+	vs := &vstreamer{
+		ctx: ctx,
+		se:  engine.se,
+		cp:  env.Dbcfgs.AppWithDB(),
+		vse: engine,
+		pos: pos,
+		filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: "accepted", Filter: "select * from accepted"}},
+		},
+		vschema:  engine.lvschema,
+		plans:    make(map[uint64]*streamerPlan),
+		rejected: make(map[uint64]string),
+		format:   format,
+	}
+	keyspaceDB := vs.cp.DBName()
+	stream := mysql.NewFakeBinlogStream()
+	// tableMap returns a TABLE_MAP event; with corrupt set, the names parse but
+	// the column definitions don't.
+	tableMap := func(id uint64, database, name string, corrupt bool) mysql.BinlogEvent {
+		ev := mysql.NewTableMapEvent(format, stream, id, &mysql.TableMap{
+			Database:  database,
+			Name:      name,
+			Types:     []byte{mysqlbinlog.TypeLong},
+			CanBeNull: mysql.NewServerBitmap(1),
+			Metadata:  []uint16{0},
+		})
+		if !corrupt {
+			return ev
+		}
+		raw := slices.Clone(ev.Bytes())
+		// The metadata length follows the id, flags, names and the one column type.
+		raw[int(format.HeaderLength)+6+2+1+len(database)+1+1+len(name)+1+1+1] = 5
+		return mysql.NewMysql56BinlogEvent(raw)
+	}
+	parse := func(ev mysql.BinlogEvent) []*binlogdatapb.VEvent {
+		t.Helper()
+		vevents, err := vs.parseEvent(ev, nil)
+		require.NoError(t, err)
+		return vevents
+	}
+
+	_, err = vs.parseEvent(tableMap(6, keyspaceDB, "rejected", true), nil)
+	require.Error(t, err, "a table seen for the first time is parsed")
+
+	assert.Empty(t, parse(tableMap(7, keyspaceDB, "rejected", false)))
+	assert.Equal(t, map[uint64]string{7: "rejected"}, vs.rejected)
+	assert.Empty(t, parse(tableMap(7, keyspaceDB, "rejected", true)), "the rejection is cached")
+
+	// The id now names a table of another database.
+	assert.Empty(t, parse(tableMap(7, "other_db", "rejected", false)))
+	assert.Empty(t, vs.rejected)
+	assert.Contains(t, vs.plans, uint64(7))
+	assert.Nil(t, vs.plans[7])
+
+	// The id now names an accepted table, as after a MySQL restart.
+	assert.Empty(t, parse(tableMap(8, keyspaceDB, "rejected", false)))
+	vevents := parse(tableMap(8, keyspaceDB, "accepted", false))
+	require.Len(t, vevents, 1)
+	assert.Equal(t, binlogdatapb.VEventType_FIELD, vevents[0].Type)
+	assert.Equal(t, "accepted", vevents[0].FieldEvent.TableName)
+	assert.Empty(t, vs.rejected)
+	assert.Empty(t, parse(tableMap(8, keyspaceDB, "accepted", true)), "the plan is cached")
+
+	for id := range uint64(maxRejectedTables + 1) {
+		parse(tableMap(100+id, keyspaceDB, "rejected", false))
+	}
+	assert.Len(t, vs.rejected, 1, "the cache is cleared when full")
 }

@@ -126529,6 +126529,7 @@ export const binlogdata = $root.binlogdata = (() => {
          * @property {boolean|null} [no_timeouts] VStreamOptions no_timeouts
          * @property {Array.<binlogdata.VEventType>|null} [event_types] VStreamOptions event_types
          * @property {boolean|null} [from_vtgate] VStreamOptions from_vtgate
+         * @property {boolean|null} [skip_empty_transactions] VStreamOptions skip_empty_transactions
          * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
          */
 
@@ -126613,6 +126614,14 @@ export const binlogdata = $root.binlogdata = (() => {
         VStreamOptions.prototype.from_vtgate = false;
 
         /**
+         * VStreamOptions skip_empty_transactions.
+         * @member {boolean} skip_empty_transactions
+         * @memberof binlogdata.VStreamOptions
+         * @instance
+         */
+        VStreamOptions.prototype.skip_empty_transactions = false;
+
+        /**
          * Creates a new VStreamOptions instance using the specified properties.
          * @function create
          * @memberof binlogdata.VStreamOptions
@@ -126659,6 +126668,8 @@ export const binlogdata = $root.binlogdata = (() => {
                 writer.uint32(/* id 5, wireType 2 =*/42).int32s(message.event_types);
             if (message.from_vtgate != null && $Object.hasOwnProperty.call(message, "from_vtgate") && message.from_vtgate !== false)
                 writer.uint32(/* id 6, wireType 0 =*/48).bool(message.from_vtgate);
+            if (message.skip_empty_transactions != null && $Object.hasOwnProperty.call(message, "skip_empty_transactions") && message.skip_empty_transactions !== false)
+                writer.uint32(/* id 7, wireType 0 =*/56).bool(message.skip_empty_transactions);
             if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                 for (let i = 0; i < message.$unknowns.length; ++i)
                     writer.raw(message.$unknowns[i]);
@@ -126800,6 +126811,15 @@ export const binlogdata = $root.binlogdata = (() => {
                             delete message.from_vtgate;
                         continue;
                     }
+                case 7: {
+                        if (wireType !== 0)
+                            break;
+                        if (value = reader.bool())
+                            message.skip_empty_transactions = value;
+                        else
+                            delete message.skip_empty_transactions;
+                        continue;
+                    }
                 }
                 reader.skipType(wireType, _depth, tag);
                 if (!reader.discardUnknown) {
@@ -126883,6 +126903,9 @@ export const binlogdata = $root.binlogdata = (() => {
             if (message.from_vtgate != null && $Object.hasOwnProperty.call(message, "from_vtgate"))
                 if (typeof message.from_vtgate !== "boolean")
                     return "from_vtgate: boolean expected";
+            if (message.skip_empty_transactions != null && $Object.hasOwnProperty.call(message, "skip_empty_transactions"))
+                if (typeof message.skip_empty_transactions !== "boolean")
+                    return "skip_empty_transactions: boolean expected";
             return null;
         };
 
@@ -127037,6 +127060,9 @@ export const binlogdata = $root.binlogdata = (() => {
             if (object.from_vtgate != null)
                 if (object.from_vtgate)
                     message.from_vtgate = $Boolean(object.from_vtgate);
+            if (object.skip_empty_transactions != null)
+                if (object.skip_empty_transactions)
+                    message.skip_empty_transactions = $Boolean(object.skip_empty_transactions);
             return message;
         };
 
@@ -127067,6 +127093,7 @@ export const binlogdata = $root.binlogdata = (() => {
             if (options.defaults) {
                 object.no_timeouts = false;
                 object.from_vtgate = false;
+                object.skip_empty_transactions = false;
             }
             if (message.internal_tables && message.internal_tables.length) {
                 object.internal_tables = $Array(message.internal_tables.length);
@@ -127096,6 +127123,8 @@ export const binlogdata = $root.binlogdata = (() => {
             }
             if (message.from_vtgate != null && $Object.hasOwnProperty.call(message, "from_vtgate"))
                 object.from_vtgate = message.from_vtgate;
+            if (message.skip_empty_transactions != null && $Object.hasOwnProperty.call(message, "skip_empty_transactions"))
+                object.skip_empty_transactions = message.skip_empty_transactions;
             return object;
         };
 

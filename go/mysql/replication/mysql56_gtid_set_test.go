@@ -17,13 +17,18 @@ limitations under the License.
 package replication
 
 import (
+	"fmt"
 	"maps"
+	"math/rand/v2"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/race"
 )
 
 func TestSortSIDList(t *testing.T) {
@@ -154,7 +159,92 @@ func TestMysql56GTIDSetString(t *testing.T) {
 	for want, input := range table {
 		got := strings.ToLower(input.String())
 		assert.Equal(t, want, got, "%#v.String() = %#v, want %#v", input, got, want)
+		gotPos := EncodePosition(Position{GTIDSet: input})
+		assert.Equal(t, "MySQL56/"+want, gotPos, "EncodePosition(%#v)", input)
 	}
+
+	// String must match the plain formatting it replaced for any set, and a
+	// set that fits the stack buffers must cost exactly one allocation.
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 1000 {
+		set := Mysql56GTIDSet{}
+		for range 1 + rnd.IntN(4) {
+			var sid SID
+			for i := range sid {
+				sid[i] = byte(rnd.IntN(256))
+			}
+			var intervals []interval
+			next := int64(1)
+			for range 1 + rnd.IntN(4) {
+				start := next + rnd.Int64N(1_000_000_000)
+				end := start + rnd.Int64N(3)*rnd.Int64N(1_000_000_000)
+				intervals = append(intervals, interval{start, end})
+				next = end + 2
+			}
+			set[sid] = intervals
+		}
+		want := plainMysql56GTIDSetString(set)
+		require.Equal(t, want, set.String(), "%#v.String()", set)
+		gotPos := EncodePosition(Position{GTIDSet: set})
+		require.Equal(t, "MySQL56/"+want, gotPos, "EncodePosition(%#v)", set)
+	}
+	// Sets the randomized loop doesn't make: empty, an SID without intervals,
+	// zero and negative bounds, and more SIDs than the stack holds.
+	edgeSets := []Mysql56GTIDSet{
+		nil,
+		{},
+		{sid1: nil, sid2: []interval{{5, 5}}},
+		{sid1: []interval{{0, 0}, {-3, -1}}},
+	}
+	manySIDs := Mysql56GTIDSet{}
+	for i := range 12 {
+		manySIDs[SID{byte(i)}] = []interval{{1, int64(i) + 1}}
+	}
+	edgeSets = append(edgeSets, manySIDs)
+	for _, set := range edgeSets {
+		want := plainMysql56GTIDSetString(set)
+		assert.Equal(t, want, set.String(), "%#v.String()", set)
+		gotPos := EncodePosition(Position{GTIDSet: set})
+		assert.Equal(t, "MySQL56/"+want, gotPos, "EncodePosition(%#v)", set)
+	}
+
+	// Allocation counts differ under the race detector.
+	if !race.Enabled {
+		oneSID := Mysql56GTIDSet{sid1: []interval{{1, 123456789}, {123456791, 123456800}}}
+		eightSIDs := Mysql56GTIDSet{}
+		for i := range 8 {
+			eightSIDs[SID{byte(i)}] = []interval{{1, 123456789}}
+		}
+		for _, set := range []Mysql56GTIDSet{oneSID, eightSIDs} {
+			allocs := testing.AllocsPerRun(100, func() { gtidStringSink = set.String() })
+			assert.EqualValues(t, 1, allocs, "%v.String()", set)
+			allocs = testing.AllocsPerRun(100, func() {
+				gtidStringSink = EncodePosition(Position{GTIDSet: set})
+			})
+			assert.EqualValues(t, 1, allocs, "EncodePosition(%v)", set)
+		}
+	}
+}
+
+// plainMysql56GTIDSetString is how Mysql56GTIDSet.String formatted a set
+// before it formatted into stack buffers; the tests compare against it.
+func plainMysql56GTIDSetString(set Mysql56GTIDSet) string {
+	var buf strings.Builder
+	for i, sid := range set.SIDs() {
+		if i != 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString(sid.String())
+		for _, interval := range set[sid] {
+			buf.WriteByte(':')
+			buf.WriteString(strconv.FormatInt(interval.start, 10))
+			if interval.end != interval.start {
+				buf.WriteByte('-')
+				buf.WriteString(strconv.FormatInt(interval.end, 10))
+			}
+		}
+	}
+	return buf.String()
 }
 
 func TestMysql56GTIDSetFlavor(t *testing.T) {
@@ -438,6 +528,22 @@ func TestMysql56GTIDSetAddGTID(t *testing.T) {
 			},
 		},
 		{
+			"Adding a GTID that is in a later interval",
+			Mysql56GTID{Server: sid1, Sequence: 37},
+			Mysql56GTIDSet{
+				sid1: []interval{{20, 30}, {35, 40}, {42, 45}},
+				sid2: []interval{{1, 5}, {50, 50}, {60, 70}},
+			},
+		},
+		{
+			"Extend the last interval",
+			Mysql56GTID{Server: sid2, Sequence: 71},
+			Mysql56GTIDSet{
+				sid1: []interval{{20, 30}, {35, 40}, {42, 45}},
+				sid2: []interval{{1, 5}, {50, 50}, {60, 71}},
+			},
+		},
+		{
 			"Merge intervals",
 			Mysql56GTID{Server: sid1, Sequence: 41},
 			Mysql56GTIDSet{
@@ -471,6 +577,24 @@ func TestMysql56GTIDSetAddGTID(t *testing.T) {
 			assert.Equal(t, gotInplace, set) // ensure mutable
 			assert.Equal(t, tcase.expect, gotInplace)
 		})
+	}
+
+	// Allocation counts differ under the race detector.
+	if !race.Enabled {
+		// Adding each server's next GTID, as a binlog reader does, extends the
+		// last interval without allocating.
+		set := Mysql56GTIDSet{sid1: []interval{{1, 5}, {7, 10}}}
+		gtids := make([]GTID, 200)
+		for i := range gtids {
+			gtids[i] = Mysql56GTID{Server: sid1, Sequence: int64(11 + i)}
+		}
+		next := 0
+		allocs := testing.AllocsPerRun(100, func() {
+			set.AddGTIDInPlace(gtids[next])
+			next++
+		})
+		assert.Zero(t, allocs)
+		assert.Equal(t, Mysql56GTIDSet{sid1: []interval{{1, 5}, {7, 10 + int64(next)}}}, set)
 	}
 }
 
@@ -901,4 +1025,38 @@ func TestSIDs(t *testing.T) {
 	assert.NotNil(t, sids)
 	require.Len(t, sids, 1)
 	assert.Equal(t, "8bc65cca-3fe4-11ed-bbfb-091034d48b3e", sids[0].String())
+}
+
+// BenchmarkMysql56GTIDSetString formats GTID sets shaped like the ones a vstreamer encodes
+// on every transaction: one source, several sources after reparents, and a gapped set.
+func BenchmarkMysql56GTIDSetString(b *testing.B) {
+	inputs := map[string]string{
+		"one_sid": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-123456789",
+		"three_sids": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-123456789," +
+			"4f22ab58-82db-22f2-af44-d91bba53a673:1-5432,5a33bc69-93ec-33a3-b055-ea2ccb64b784:1-77",
+		"gaps": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-100:102-200:205:300-123456789",
+	}
+	var twelveSIDs []string
+	for i := range 12 {
+		sid := fmt.Sprintf("3e11fa47-71ca-11e1-9e33-c80aa94295%02d", i)
+		twelveSIDs = append(twelveSIDs, sid+":1-123456789")
+	}
+	inputs["twelve_sids"] = strings.Join(twelveSIDs, ",")
+	for name, input := range inputs {
+		set, err := ParseMysql56GTIDSet(input)
+		require.NoError(b, err)
+		pos := Position{GTIDSet: set}
+		b.Run(name+"/String", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				gtidStringSink = set.String()
+			}
+		})
+		b.Run(name+"/EncodePosition", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				gtidStringSink = EncodePosition(pos)
+			}
+		})
+	}
 }

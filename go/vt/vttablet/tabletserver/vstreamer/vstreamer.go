@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/schema"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 
 	mysqlbinlog "vitess.io/vitess/go/mysql/binlog"
@@ -90,9 +91,15 @@ type vstreamer struct {
 	send         func([]*binlogdatapb.VEvent) error
 	throttlerApp throttlerapp.Name
 
-	vevents        chan *localVSchema
-	vschema        *localVSchema
-	plans          map[uint64]*streamerPlan
+	vevents chan *localVSchema
+	vschema *localVSchema
+	plans   map[uint64]*streamerPlan
+	// rejected holds the names of the keyspace's tables whose TABLE_MAP events
+	// the filter rejected, by table id, so that later TABLE_MAP events for them
+	// are skipped without parsing their column definitions. MySQL reuses a table
+	// id for another table after a restart, so a rejection holds only while the
+	// names match. It is cleared when it reaches maxRejectedTables entries.
+	rejected       map[uint64]string
 	journalTableID uint64
 	versionTableID uint64
 
@@ -122,6 +129,11 @@ type vstreamer struct {
 
 	eventTypesToStream map[binlogdatapb.VEventType]bool
 }
+
+// maxRejectedTables bounds vstreamer.rejected, which costs about 60 bytes an
+// entry. MySQL assigns a new table id whenever a table is reopened, so a
+// long-running stream can see many ids for one table.
+const maxRejectedTables = 4096
 
 // streamerPlan extends the original plan to also include
 // the TableMap, which comes from the binlog. It's used
@@ -175,6 +187,7 @@ func newVStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engine
 		vevents:      make(chan *localVSchema, 1),
 		vschema:      vschema,
 		plans:        make(map[uint64]*streamerPlan),
+		rejected:     make(map[uint64]string),
 		phase:        phase,
 		vse:          vse,
 		options:      options,
@@ -250,6 +263,17 @@ func (vs *vstreamer) replicate(ctx context.Context) error {
 		return wrapError(err, vs.pos, vs.vse)
 	}
 
+	if sharedBinlogReader && vs.phase == "replicate" && canShare(vs.pos) {
+		ctx, cancel := context.WithCancel(vs.ctx)
+		events, errs, wait := vs.startSharedSource(ctx)
+		defer func() {
+			cancel()
+			wait()
+		}()
+		err := vs.parseEvents(ctx, events, errs)
+		return wrapError(err, vs.pos, vs.vse)
+	}
+
 	conn, err := binlog.NewBinlogConnection(vs.cp)
 	if err != nil {
 		return wrapError(err, vs.pos, vs.vse)
@@ -289,6 +313,49 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		bufferedEvents []*binlogdatapb.VEvent
 		curSize        int
 	)
+
+	// With skipEmpty, a transaction that has no events for the stream's tables
+	// (only BEGIN, GTID, COMMIT and ROWS_QUERY) is held back instead of sent,
+	// unless no batch outside a transaction was sent for HeartbeatTime. A held
+	// transaction is dropped when a later batch is sent, since a later GTID
+	// event covers its position, and is sent with the next heartbeat when the
+	// stream goes idle.
+	// Only the replicate phase holds transactions: catchup and fastforward
+	// track their position from the GTID events.
+	skipEmpty := vs.phase == "replicate" && vs.options.GetSkipEmptyTransactions()
+	var (
+		heldEmpty []*binlogdatapb.VEvent
+		// lastEndSent is when the stream last sent a batch that was not in the
+		// middle of a transaction.
+		lastEndSent time.Time
+		// partialSent is set when part of the current transaction was sent before
+		// its COMMIT, as a HEARTBEAT, VERSION or full packet does, so that its
+		// remainder is sent even if it holds no rows.
+		partialSent bool
+	)
+	isEmpty := func(vevents []*binlogdatapb.VEvent) bool {
+		for _, vevent := range vevents {
+			switch vevent.Type {
+			case binlogdatapb.VEventType_BEGIN, binlogdatapb.VEventType_GTID,
+				binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_ROWS_QUERY:
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	// send sends vevents, which end a transaction when ends is set, and keeps
+	// skipEmpty's state.
+	send := func(vevents []*binlogdatapb.VEvent, ends bool) error {
+		if skipEmpty {
+			heldEmpty = nil
+			partialSent = !ends
+			if ends {
+				lastEndSent = time.Now()
+			}
+		}
+		return vs.send(vevents)
+	}
 
 	// Only the following patterns are possible:
 	// BEGIN->ROWs or Statements->GTID->COMMIT. In the case of large transactions, this can be broken into chunks.
@@ -341,16 +408,33 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			// events we have already buffered (for example GTIDs in a filtered
 			// GTID+DDL stream) would remain buffered until a later heartbeat and
 			// could grow without bound on a busy stream.
+			// A HEARTBEAT or VERSION can come in the middle of a transaction, which
+			// it is when events of the transaction are buffered or were sent. With
+			// BEGIN filtered from the stream, a VERSION reads as outside one, and
+			// the GTID of its transaction can be held; a later GTID covers it.
+			midTransaction := (vevent.Type == binlogdatapb.VEventType_HEARTBEAT ||
+				vevent.Type == binlogdatapb.VEventType_VERSION) &&
+				(len(bufferedEvents) > 0 || partialSent)
 			if shouldBuffer(vevent) {
 				bufferedEvents = append(bufferedEvents, vevent)
 			}
 			vevents := bufferedEvents
 			bufferedEvents = nil
 			curSize = 0
+			if skipEmpty {
+				switch {
+				case vevent.Type == binlogdatapb.VEventType_COMMIT && !partialSent &&
+					isEmpty(vevents) && time.Since(lastEndSent) < HeartbeatTime:
+					heldEmpty = vevents
+					return nil
+				case vevent.Type == binlogdatapb.VEventType_HEARTBEAT && heldEmpty != nil:
+					vevents = append(heldEmpty, vevents...)
+				}
+			}
 			if len(vevents) == 0 {
 				return nil
 			}
-			return vs.send(vevents)
+			return send(vevents, !midTransaction)
 		case binlogdatapb.VEventType_INSERT, binlogdatapb.VEventType_DELETE, binlogdatapb.VEventType_UPDATE, binlogdatapb.VEventType_REPLACE:
 			if !shouldBuffer(vevent) {
 				return nil
@@ -361,7 +445,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
-				return vs.send(vevents)
+				return send(vevents, false)
 			}
 			curSize += newSize
 			bufferedEvents = append(bufferedEvents, vevent)
@@ -385,7 +469,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
-				return vs.send(vevents)
+				return send(vevents, false)
 			}
 			curSize += newSize
 			bufferedEvents = append(bufferedEvents, vevent)
@@ -423,9 +507,12 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	defer close(throttlerErrs)
 	throttleEvents := func(throttledEvents chan mysql.BinlogEvent) {
 		throttledTime := atomic.Int64{}
+		// The throttler is checked for every binlog event; keep this stream's own
+		// cache so that streams don't contend on the shared client's mutex.
+		var throttleCache throttle.CheckCache
 		for {
 			// Check throttler.
-			if checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(ctx, vs.throttlerApp); !ok {
+			if checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOKOrWaitAppNameCached(ctx, vs.throttlerApp, &throttleCache); !ok {
 				// Make sure to leave if context is cancelled.
 				select {
 				case <-ctx.Done():
@@ -607,7 +694,10 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				SequenceNumber: sequenceNumber,
 			})
 		}
-		vs.pos = replication.AppendGTID(vs.pos, gtid)
+		// vs.pos is this stream's own, and every reader but ReloadAtDDL formats it
+		// before the next GTID event, so update it in place: copying it costs an
+		// allocation per server per transaction.
+		vs.pos = replication.AppendGTIDInPlace(vs.pos, gtid)
 		vs.commitParent = commitParent
 		vs.sequenceNumber = sequenceNumber
 		vs.setEventGTID(gtid)
@@ -711,7 +801,12 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				})
 			}
 			if schema.MustReloadSchemaOnDDL(q.SQL, vs.cp.DBName(), vs.vse.env.Environment().Parser()) {
-				if err := vs.se.ReloadAtDDL(vs.ctx, vs.pos, vs.gtid); err != nil {
+				// The schema engine keeps the position, so give it a copy.
+				pos, err := replication.DecodePosition(replication.EncodePosition(vs.pos))
+				if err != nil {
+					return nil, vterrors.Wrap(err, "failed to copy the position of a DDL encountered in stream")
+				}
+				if err := vs.se.ReloadAtDDL(vs.ctx, pos, vs.gtid); err != nil {
 					return nil, vterrors.Wrap(err, "failed to reload schema after DDL encountered in stream")
 				}
 				if err := vs.rebuildPlans(); err != nil {
@@ -772,7 +867,9 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 		// will generate a new plan and FIELD event.
 		id := ev.TableID(vs.format)
 
-		tm, err := ev.TableMap(vs.format)
+		// Most TABLE_MAP events are for a table seen before. Read only the
+		// names to check the cached decision; the comparisons don't allocate.
+		database, name, err := ev.TableMapName(vs.format)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to parse table map from binlog event: %#v", ev)
 		}
@@ -781,16 +878,29 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// Usually the vstreamer will also error out when this happens, and vstreamer re-initializes its table map.
 			// But if the vstreamer is not aware of the restart, we could get an id that matches one in the cache, but
 			// is for a different table. We then invalidate and recompute the plan for this id.
-			isInternal := tm.Database == sidecar.GetName()
+			isInternal := string(database) == sidecar.GetName()
 			if plan == nil ||
-				(plan.Table.Name == tm.Name && isInternal == plan.IsInternal) {
+				(plan.Table.Name == string(name) && isInternal == plan.IsInternal) {
 				return nil, nil
 			}
 			vs.plans[id] = nil
 			log.Info("table map changed",
 				slog.Uint64("id", id),
 				slog.String("from", plan.Table.Name),
-				slog.String("to", tm.Name))
+				slog.String("to", string(name)))
+		}
+		if rejected, ok := vs.rejected[id]; ok {
+			// A rejection is only cached for a table of the keyspace's database.
+			inKeyspace := len(database) == 0 || string(database) == vs.cp.DBName()
+			if inKeyspace && rejected == string(name) {
+				return nil, nil
+			}
+			delete(vs.rejected, id)
+		}
+
+		tm, err := ev.TableMap(vs.format)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to parse table map from binlog event: %#v", ev)
 		}
 
 		// The database connector `vs.cp` points to the keyspace's database.
@@ -810,6 +920,10 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			return nil, nil
 		}
 		if !ruleMatches(tm.Name, vs.filter) {
+			if len(vs.rejected) >= maxRejectedTables {
+				clear(vs.rejected)
+			}
+			vs.rejected[id] = tm.Name
 			return nil, nil
 		}
 
