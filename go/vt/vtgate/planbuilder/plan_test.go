@@ -106,6 +106,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"none-merge", "select id from ref union all select id from music where id = 1 union all select id from music where 1 = 0", true},
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
+		{"subquery-reference-union-to-lookup", "select id from ref where id in (select id from ref union all select id from ref where id in (select id from music where id = 1))", true},
 		// An EXISTS inside OR takes the non-top-level subquery merge branch.
 		{"non-top-level-subquery", "select d.id from (select id from ref union all select id from music where id = 1) d where d.id = 5 or exists (select 1 from ref)", true},
 		// A merged recursive CTE must retain its reference UNION seed's fallback.

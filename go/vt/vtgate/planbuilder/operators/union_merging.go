@@ -194,13 +194,7 @@ func markSpecialUnionInput(op Operator, needed bool) {
 	if !ok {
 		return
 	}
-	sharded, ok := route.Routing.(*ShardedRouting)
-	if !ok {
-		return
-	}
-	if _, isLookupVindex := sharded.SelectedVindex().(vindexes.Lookup); isLookupVindex {
-		route.ContainsSpecialUnionInput = true
-	}
+	route.ContainsSpecialUnionInput = true
 }
 
 // tryMergeNoneUnion merges a union pairing in which at least one side has a
