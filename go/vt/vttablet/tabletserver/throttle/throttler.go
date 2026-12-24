@@ -218,10 +218,9 @@ type Throttler struct {
 
 	throttleTabletTypesMap map[topodatapb.TabletType]bool
 
-	throttleMetricChan  chan *base.ThrottleMetric
-	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan throttlerConfigChange
-	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
+	throttleMetricChan chan *base.ThrottleMetric
+	clusterProbesChan  chan *base.ClusterProbes
+	serialFuncChan     chan func() // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
 
@@ -298,7 +297,6 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan throttlerConfigChange)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -475,16 +473,8 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-// throttlerConfigChange is a config change that the SrvKeyspace listener of an enabled throttler passes on to the
-// Operate loop. ctx is the context of the Open that started the listener.
-type throttlerConfigChange struct {
-	ctx    context.Context
-	config *topodatapb.ThrottlerConfig
-}
-
 // WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
-// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and the Operate
-// loop doesn't apply a change that the callback passed on to it.
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change.
 func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -501,23 +491,11 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks 
 	}
 	throttlerConfig := throttler.normalizeThrottlerConfig(throttler.getConfigLoader().loadConfig(srvks))
 
-	if throttler.IsEnabled() {
-		// Throttler is enabled and we should apply the config change
-		// through Operate() or else we get into race conditions.
-		go func() {
-			select {
-			case throttler.throttlerConfigChan <- throttlerConfigChange{ctx: ctx, config: throttlerConfig}:
-			case <-ctx.Done():
-				// The throttler was closed. Only the Operate loop of a later Enable could receive the change, and
-				// it wouldn't apply it.
-			}
-		}()
-	} else {
-		// Throttler is not enabled, we should apply directly.
-		return throttler.applyListenerThrottlerConfig(ctx, throttlerConfig)
-	}
-
-	return true
+	// The config is applied here, whether or not the throttler is enabled, rather than handed to Operate:
+	// applyThrottlerConfig touches none of the state that Operate owns. Every config is applied under initMutex,
+	// under which the throttler is enabled and disabled, so configs take effect in the order that they arrive, and
+	// none waits for an Operate that may exit first.
+	return throttler.applyListenerThrottlerConfig(ctx, throttlerConfig)
 }
 
 // applyListenerThrottlerConfig applies a config change that the SrvKeyspace listener of an Open received, unless
@@ -556,6 +534,9 @@ func (throttler *Throttler) applyInventoryThresholds() {
 //   - inventory (also includes changes to throttler.MetricsThreshold). This always includes all known metrics
 //     ie lag, threads_running, etc...
 //   - throttler config. This can be a list of zero or more entries. These metrics override the inventory.
+//
+// Callers hold initMutex, so that a config change and an inventory refresh don't converge the thresholds at the
+// same time, which could leave a threshold stale until the next refresh.
 func (throttler *Throttler) convergeMetricThresholds() {
 	for _, metricName := range base.KnownMetricNames {
 		if val, ok := throttler.metricThresholds.Get(throttlerConfigPrefix + metricName.String()); ok {
@@ -641,10 +622,12 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 		// change is effective now and does not wait for the next inventory refresh.
 		throttler.applyInventoryThresholds()
 	}
+	// The throttler is enabled or disabled before the next config is applied, so that it ends up as the latest
+	// config says. Neither Enable nor Disable waits for Operate, whose leader check takes initMutex.
 	if throttlerConfig.Enabled {
-		go throttler.Enable()
+		throttler.Enable()
 	} else {
-		go throttler.Disable()
+		throttler.Disable()
 	}
 }
 
@@ -1143,10 +1126,6 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					throttler.requestHeartbeats()
 				}
-			case change := <-throttler.throttlerConfigChan:
-				// This may be the Operate loop of a later Enable, and the throttler may have been closed and opened
-				// again since the listener passed the change on. Then the change isn't applied.
-				throttler.applyListenerThrottlerConfig(change.ctx, change.config)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
@@ -1371,7 +1350,12 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}
 
-	throttler.applyInventoryThresholds()
+	func() {
+		// Config changes set and converge the thresholds under initMutex too.
+		throttler.initMutex.Lock()
+		defer throttler.initMutex.Unlock()
+		throttler.applyInventoryThresholds()
+	}()
 
 	clusterSettingsCopy := throttler.configSettings.MySQLStore
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)
