@@ -13,13 +13,16 @@ jobs:
     permissions:
       pull-requests: write
     runs-on: ubuntu-latest
+    environment:
+      name: github-app
+      deployment: false
     timeout-minutes: 5
     # Skip the other vitessio repositories, such as vitess-security.
     if: (github.repository_owner != 'vitessio' || github.repository == 'vitessio/vitess') && github.event.label.name == 'Benchmark me'
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
 
@@ -27,7 +30,7 @@ jobs:
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
-          app-id: ${{ vars.APP_ID }}
+          client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-pull-requests: write
 

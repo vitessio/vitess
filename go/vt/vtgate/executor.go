@@ -711,7 +711,7 @@ func (e *Executor) addNeededBindVars(vcursor *econtext.VCursorImpl, bindVarNeeds
 		if err := sqltypes.ValidateBindVariable(val); err != nil {
 			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "user-defined variable @%s: %v", udv, err)
 		}
-		bindVars[sqlparser.UserDefinedVariableName+udv] = val
+		bindVars[sqlparser.UserDefinedVariableBindName(udv)] = val
 	}
 
 	return nil
@@ -781,7 +781,12 @@ func (e *Executor) handleRollback(ctx context.Context, vcursor *econtext.VCursor
 	return &sqltypes.Result{}, err
 }
 
-func (e *Executor) handleSavepoint(ctx context.Context, vcursor *econtext.VCursorImpl, safeSession *econtext.SafeSession, sql string, queryType string, logStats *logstats.LogStats, nonTxResponse func(query string) (*sqltypes.Result, error), ignoreMaxMemoryRows bool) (*sqltypes.Result, error) {
+func (e *Executor) handleSavepoint(ctx context.Context, vcursor *econtext.VCursorImpl, safeSession *econtext.SafeSession, stmt sqlparser.Statement, queryType string, logStats *logstats.LogStats, nonTxResponse func() (*sqltypes.Result, error), ignoreMaxMemoryRows bool) (*sqltypes.Result, error) {
+	// Send and store the statement as Vitess parsed it, never the client's
+	// text, so that MySQL runs the statement Vitess planned even where it
+	// lexes a comment differently, for example a versioned comment for a
+	// version between the parser's and the server's.
+	sql := sqlparser.String(stmt)
 	execStart := time.Now()
 	logStats.PlanTime = execStart.Sub(logStats.StartTime)
 	logStats.StmtType = queryType
@@ -804,7 +809,7 @@ func (e *Executor) handleSavepoint(ctx context.Context, vcursor *econtext.VCurso
 			safeSession.StoreSavepoint(sql)
 			return &sqltypes.Result{}, nil
 		}
-		return nonTxResponse(sql)
+		return nonTxResponse()
 	}
 	orig := safeSession.GetCommitOrder()
 	qr, err := e.executeSPInAllSessions(ctx, safeSession, sql, ignoreMaxMemoryRows)

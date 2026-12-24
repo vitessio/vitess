@@ -444,7 +444,25 @@ var (
 	getModeSQL    = "select @@global.sql_mode"
 	getAutocommit = "select @@autocommit"
 	getAutoIsNull = "select @@sql_auto_is_null"
+
+	getLowerCaseTableNames = "select @@global.lower_case_table_names"
 )
+
+// LowerCaseTableNames returns MySQL's @@global.lower_case_table_names.
+func (dbc *Conn) LowerCaseTableNames() (int64, error) {
+	qr, err := dbc.conn.ExecuteFetch(getLowerCaseTableNames, 2, false)
+	if err != nil {
+		return 0, err
+	}
+	if len(qr.Rows) != 1 || len(qr.Rows[0]) != 1 {
+		return 0, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "incorrect rowcount received for %s: %d", getLowerCaseTableNames, len(qr.Rows))
+	}
+	value, err := qr.Rows[0][0].ToCastInt64()
+	if err != nil {
+		return 0, vterrors.Wrapf(err, "failed to parse @@global.lower_case_table_names")
+	}
+	return value, nil
+}
 
 // VerifyMode is a helper method to verify mysql is running with
 // sql_mode = STRICT_TRANS_TABLES or STRICT_ALL_TABLES and autocommit=ON.
@@ -578,6 +596,13 @@ func (dbc *Conn) kill(ctx context.Context, reason string, elapsed time.Duration)
 		return context.Cause(ctx)
 	}
 	if err != nil {
+		var sqlErr *sqlerror.SQLError
+		if errors.As(err, &sqlErr) && sqlErr.Number() == sqlerror.ERNoSuchThread {
+			// Closing our side of the connection above let MySQL reap
+			// the session before the KILL reached it. The connection is
+			// gone, which is all this needed; nothing to report.
+			return nil
+		}
 		log.Error("Could not kill connection",
 			slog.Int64("connection_id", dbc.conn.ID()),
 			slog.String("query", dbc.CurrentForLogging()),

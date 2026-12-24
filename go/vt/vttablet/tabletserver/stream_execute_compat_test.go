@@ -681,6 +681,51 @@ func TestStreamExecuteCompat_SavepointViaStreamExecute(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestStreamExecuteCompat_SavepointSendsParsedStatement checks that streamed
+// savepoint statements reach MySQL as Vitess parsed them, with and without a
+// transaction, so a comment that MySQL lexes differently never reaches it.
+func TestStreamExecuteCompat_SavepointSendsParsedStatement(t *testing.T) {
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{query: "savepoint /*!99999 select 1 */ a", want: "savepoint a"},
+		{query: "rollback work to savepoint /*!99999 select 1 */ a", want: "rollback to a"},
+		{query: "release savepoint /*!99999 select 1 */ a", want: "release savepoint a"},
+	}
+	for _, inTx := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/inTx=%t", tc.query, inTx), func(t *testing.T) {
+				ctx := t.Context()
+				db, tsv := setupTabletServerTest(t, ctx, "")
+				t.Cleanup(tsv.StopService)
+				t.Cleanup(db.Close)
+
+				target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+				db.AddQuery(tc.want, &sqltypes.Result{})
+				db.AddRejectedQuery(tc.query, errRejected)
+
+				var transactionID int64
+				if inTx {
+					state, err := tsv.Begin(ctx, nil, &target, nil)
+					require.NoError(t, err)
+					transactionID = state.TransactionID
+				}
+
+				callback := func(*sqltypes.Result) error { return nil }
+				err := tsv.StreamExecute(ctx, nil, &target, tc.query, nil, transactionID, 0, nil, callback)
+				require.NoError(t, err)
+				assert.Equal(t, 1, db.GetQueryCalledNum(tc.want), "query log: %s", db.QueryLog())
+
+				if inTx {
+					_, err = tsv.Rollback(ctx, &target, transactionID)
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 // SET requires a reserved connection (NeedsReservedConn=true).
 // Use ReserveStreamExecute which provides sys settings context.
 func TestStreamExecuteCompat_SetViaStreamExecute(t *testing.T) {
