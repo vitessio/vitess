@@ -1197,3 +1197,25 @@ func TestPlanMapBitmap(t *testing.T) {
 		assert.Equal(t, w, got.Cols[i/8]&(1<<(i%8)) != 0, "bit %d", i)
 	}
 }
+
+func TestTableRuleMatcher(t *testing.T) {
+	filters := []*binlogdatapb.Filter{
+		{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}},
+		{Rules: []*binlogdatapb.Rule{{Match: "/^t[0-9]$/"}, {Match: "other"}}},
+		{Rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/^x/"}}},
+		// An invalid expression stops matching, even if a later rule would match.
+		{Rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/(/"}, {Match: "t2"}}},
+		{Rules: []*binlogdatapb.Rule{}},
+		{},
+	}
+	names := []string{"t1", "t2", "t12", "other", "x_table", "", "T1"}
+	for _, filter := range filters {
+		m := newTableRuleMatcher(filter)
+		for _, name := range names {
+			// The matcher is reused, so repeat to cover the cached path.
+			for range 2 {
+				assert.Equalf(t, ruleMatches(name, filter), m.matches(name), "filter %v, table %q", filter, name)
+			}
+		}
+	}
+}
