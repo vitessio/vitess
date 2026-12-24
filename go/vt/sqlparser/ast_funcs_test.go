@@ -446,6 +446,95 @@ func TestVersionedCommentParsing(t *testing.T) {
 	}
 }
 
+// TestVariableNames checks the name and the scope of a variable. The quotes around a name
+// are not part of it, and the backticks inside them are.
+func TestVariableNames(t *testing.T) {
+	testcases := []struct {
+		sql   string
+		name  string
+		scope Scope
+	}{
+		{"select @a from t", "a", VariableScope},
+		{"select @`a` from t", "a", VariableScope},
+		{"select @```` from t", "`", VariableScope},
+		{"select @`````` from t", "``", VariableScope},
+		{"select @```a``` from t", "`a`", VariableScope},
+		{"select 1 into @```a``` from t", "`a`", VariableScope},
+		{"set @```` = 1", "`", VariableScope},
+
+		{"set ```` = 1", "`", NoScope},
+		{"set ```a``` = 1", "`a`", NoScope},
+		{"set session ```` = 1", "`", SessionScope},
+
+		{"select @@a from t", "a", SessionScope},
+		{"select @@```` from t", "`", SessionScope},
+		{"select @@```a``` from t", "`a`", SessionScope},
+		{"select @@a.b from t", "a.b", SessionScope},
+		{"select @@`global.a` from t", "global.a", SessionScope},
+		{"select @@transaction_isolation from t", "transaction_isolation", NextTxScope},
+
+		{"select @@session.a from t", "a", SessionScope},
+		{"select @@LOCAL.`a` from t", "a", SessionScope},
+		{"select @@session.transaction_isolation from t", "transaction_isolation", SessionScope},
+		{"select @@global.a from t", "a", GlobalScope},
+		{"select @@Global.`a b` from t", "a b", GlobalScope},
+		{"select @@global.`a``b` from t", "a`b", GlobalScope},
+		{"select @@global.```a``` from t", "`a`", GlobalScope},
+		{"set @@global.```` = 1", "`", GlobalScope},
+		{"set @@vitess_metadata.`a` = 1", "a", VitessMetadataScope},
+	}
+	parser := NewTestParser()
+	for _, tc := range testcases {
+		t.Run(tc.sql, func(t *testing.T) {
+			find := func(sql string) (vars []*Variable) {
+				stmt, err := parser.Parse(sql)
+				require.NoError(t, err)
+				_ = Walk(func(node SQLNode) (bool, error) {
+					if v, ok := node.(*Variable); ok {
+						vars = append(vars, v)
+					}
+					return true, nil
+				}, stmt)
+				return vars
+			}
+			vars := find(tc.sql)
+			require.Len(t, vars, 1)
+			require.Equal(t, tc.name, vars[0].Name.String())
+			require.Equal(t, tc.scope, vars[0].Scope)
+
+			if tc.scope == NoScope || tc.scope == VitessMetadataScope {
+				// The printed variable does not show these scopes.
+				return
+			}
+			again := find("select " + String(vars[0]) + " from t")
+			require.Len(t, again, 1)
+			require.Equal(t, vars[0], again[0], "the printed variable is another variable: %s", String(vars[0]))
+		})
+	}
+}
+
+// TestSelectIntoLocalVariableName checks that SELECT ... INTO keeps the name of a local
+// variable of a stored procedure.
+func TestSelectIntoLocalVariableName(t *testing.T) {
+	sql := "create procedure p () begin select 1 from t into ```a```; end;"
+	stmt, err := NewTestParser().Parse(sql)
+	require.NoError(t, err)
+	require.Contains(t, String(stmt), "into ```a```")
+}
+
+func TestUserDefinedVariableBindName(t *testing.T) {
+	seen := map[string]string{}
+	for _, name := range []string{"a", "_", "`", "a_b", "a b", "a.b", "a`b", "1a", "_a", "café", "caf_", "caf__", "\U00010061", "qudv61", "$"} {
+		bindName := UserDefinedVariableBindName(name)
+		require.NotContains(t, seen, bindName, "%q and %q share a bind variable", name, seen[bindName])
+		seen[bindName] = name
+
+		stmt, err := NewTestParser().Parse("select :" + bindName + " from t")
+		require.NoError(t, err)
+		require.Equal(t, "select :"+bindName+" from t", String(stmt))
+	}
+}
+
 // TestSavepointAndFlushKeepNameBytes checks that savepoint names and FLUSH
 // TABLES names keep bytes that aren't valid UTF-8, which a client that uses a
 // character set such as latin1 sends. Two names that differ only in such bytes

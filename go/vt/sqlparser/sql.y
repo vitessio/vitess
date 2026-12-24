@@ -297,7 +297,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %left <str> SUBQUERY_AS_EXPR
 %left <str> '(' ',' ')'
 %nonassoc <str> STRING SQL_BUFFER_RESULT
-%token <str> ID AT_ID AT_AT_ID HEX NCHAR_STRING INTEGRAL FLOAT DECIMAL HEXNUM COMMENT COMMENT_KEYWORD BITNUM BIT_LITERAL COMPRESSION
+%token <str> ID AT_ID AT_AT_ID AT_AT_SESSION_ID AT_AT_GLOBAL_ID AT_AT_VITESS_METADATA_ID HEX NCHAR_STRING INTEGRAL FLOAT DECIMAL HEXNUM COMMENT COMMENT_KEYWORD BITNUM BIT_LITERAL COMPRESSION
 %token <str> VALUE_ARG LIST_ARG OFFSET_ARG
 %token <str> JSON_PRETTY JSON_STORAGE_SIZE JSON_STORAGE_FREE JSON_CONTAINS JSON_CONTAINS_PATH JSON_EXTRACT JSON_KEYS JSON_OVERLAPS JSON_SEARCH JSON_VALUE
 %token <str> JSON_ARRAYAGG JSON_OBJECTAGG
@@ -1038,6 +1038,18 @@ variable_expr:
 | AT_AT_ID
   {
     $$ = NewVariableExpression(string($1), DoubleAt)
+  }
+| AT_AT_SESSION_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: SessionScope}
+  }
+| AT_AT_GLOBAL_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: GlobalScope}
+  }
+| AT_AT_VITESS_METADATA_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: VitessMetadataScope}
   }
 
 do_statement:
@@ -8318,7 +8330,7 @@ into_var:
   }
 | ID
   {
-    $$ = &Variable{Name: createIdentifierCI($1), Scope: NoScope}
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: NoScope}
   }
 
 format_opt:

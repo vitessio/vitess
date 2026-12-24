@@ -683,7 +683,7 @@
   },
   {
     "comment": "global variable name that cannot be a system variable is rejected",
-    "query": "set @@`global.version = 1 union select sleep(5) -- ` = 1",
+    "query": "set @@global.`version = 1 union select sleep(5) -- ` = 1",
     "plan": "VT05006: unknown system variable '@@global.`version = 1 union select sleep(5) -- ` = 1'"
   },
   {
