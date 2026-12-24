@@ -292,6 +292,26 @@ func TestStripAutoIncrement(t *testing.T) {
 	}
 }
 
+// TestStripAutoIncrementReplaceColumnName checks that the replace callback gets
+// the column name itself, not the name as it is written in SQL, so that the
+// VSchema names the real column even when the name has to be quoted in SQL.
+func TestStripAutoIncrementReplaceColumnName(t *testing.T) {
+	parser := sqlparser.NewTestParser()
+	for _, name := range []string{"id", "$id", "cube", "select", "a`b"} {
+		t.Run(name, func(t *testing.T) {
+			quoted := "`" + strings.ReplaceAll(name, "`", "``") + "`"
+			ddl := "create table t (" + quoted + " int not null auto_increment, primary key (" + quoted + "))"
+			var got []string
+			_, err := stripAutoIncrement(ddl, parser, func(columnName string) error {
+				got = append(got, columnName)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, []string{name}, got)
+		})
+	}
+}
+
 func TestAddTablesToVSchema(t *testing.T) {
 	ctx := t.Context()
 	ts := memorytopo.NewServer(ctx, "zone1")

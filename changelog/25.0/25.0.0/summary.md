@@ -27,6 +27,7 @@
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
         - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
+        - [Versioned comments in statements sent to MySQL as written are refused](#vttablet-forwarded-versioned-comments)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -436,6 +437,20 @@ The execute options that the `WORKLOAD_NAME`, `PRIORITY`, `CONSOLIDATOR` and `QU
 **Migration**: a client that relied on a `WORKLOAD_NAME` directive carrying over to later statements has to repeat the directive on each statement, or, over gRPC, set `WorkloadName` in its session's `Options`. A gRPC client that uses `WORKLOAD_NAME`, `PRIORITY` or `CONSOLIDATOR` directives should start new sessions, for example by recycling its connection pool, once every VTGate runs v25.
 
 See [#22008](https://github.com/vitessio/vitess/pull/22008) for details.
+
+#### <a id="vttablet-forwarded-versioned-comments"/>Versioned comments in statements sent to MySQL as written are refused</a>
+
+VTTablet now refuses a statement that it sends to MySQL as the client wrote it when its text contains a versioned comment (`/*!` or `/*M!`), with `versioned comments are not supported in a statement that is sent to MySQL as written` (error 1235). VTGate and VTTablet expand or skip a versioned comment by `--mysql-server-version`, not by the server's actual version, so MySQL could run a different statement from the one Vitess planned. Savepoint, `FLUSH` and `SHOW ENGINE` statements are now sent as Vitess parsed them, and a versioned comment that applies now fails to parse when it is nested inside another one that applies.
+
+**Impact**:
+
+- These statements fail when they contain `/*!` or `/*M!`, even inside a quoted string or identifier: the `SHOW` forms that VTTablet sends as written, such as `SHOW GRANTS`; `OPTIMIZE` and `REPAIR`, for example with `/*!40000 NO_WRITE_TO_BINLOG */`; `DO`; `LOAD DATA`; DDL that Vitess parses only partially; `UNLOCK TABLES` sent straight to VTTablet; and reserved-connection settings that a gRPC client writes itself.
+- Statements that Vitess sends as SQL generated from the parse are unaffected, including the `SHOW /*!40100 ENGINE*/ INNODB STATUS` that Percona Toolkit and innotop send, and most versioned comments in mysqldump output (`/*!40000 ALTER TABLE … DISABLE KEYS */`, `/*!50001 CREATE … VIEW … */`, `/*!50100 PARTITION BY … */`, `SELECT /*!40001 SQL_NO_CACHE */` and `/*!40101 SET … */`). A column's `/*!50606 STORAGE DISK */` or `/*!50606 STORAGE MEMORY */` is an exception: Vitess parses such a `CREATE TABLE` only partially, so VTTablet refuses it.
+- While only some VTTablets are upgraded, a direct DDL that Vitess parses only partially and that contains a versioned comment runs on the shards whose VTTablet isn't upgraded yet and is refused on the others. VTGate sends such a DDL to every shard as written and doesn't undo it on the shards where it ran, so the shards' schemas can differ.
+
+**Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. Remove it from direct DDL that Vitess parses only partially before you upgrade the first VTTablet. The refusal is in VTTablet and takes effect once VTTablet is upgraded. The parser changes take effect in each of VTGate and VTTablet as soon as it is upgraded.
+
+See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
