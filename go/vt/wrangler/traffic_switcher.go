@@ -118,8 +118,10 @@ type trafficSwitcher struct {
 	wr                 *Wrangler
 	workflow           string
 
-	// If frozen is true, the rest of the fields are not set.
+	// frozen is true if the streams of any target are frozen, and allFrozen
+	// only if the streams of every target are.
 	frozen           bool
+	allFrozen        bool
 	reverseWorkflow  string
 	id               int64
 	sources          map[string]*workflow.MigrationSource
@@ -510,8 +512,7 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 		return 0, nil, werr
 	}
 
-	ts, ws, err := wr.getWorkflowState(ctx, targetKeyspace, workflowName)
-	_ = ws
+	ts, _, err := wr.getWorkflowState(ctx, targetKeyspace, workflowName)
 	if err != nil {
 		return handleError("failed to get the current workflow state", err)
 	}
@@ -528,7 +529,79 @@ func (wr *Wrangler) SwitchWrites(ctx context.Context, targetKeyspace, workflowNa
 	}
 
 	if ts.frozen {
-		ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+		if ts.allFrozen {
+			ts.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", ts.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		if cancel {
+			return handleError("invalid cancel", errors.New("traffic switching has reached the point of no return, cannot cancel"))
+		}
+		// A previous switch switched the writes but failed to freeze the streams,
+		// its last step, on some of the targets. The freeze is the only step left
+		// and is repeated on every target, as freezing an already frozen one
+		// changes nothing.
+		tctx, sourceUnlock, lockErr := sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "SwitchWrites")
+		if lockErr != nil {
+			return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()), lockErr)
+		}
+		ctx = tctx
+		defer sourceUnlock(&err)
+
+		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+			tctx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchWrites")
+			if lockErr != nil {
+				return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
+			}
+			ctx = tctx
+			defer targetUnlock(&err)
+		}
+
+		// The ts snapshot was taken before the locks. A concurrent switch, such
+		// as a reverse one, can move the writes and recreate the workflow's
+		// streams before this retry acquires the locks. Re-read the state under
+		// the locks and only complete the freeze if it is still the same
+		// partial freeze that the snapshot described.
+		lockedTS, lockedWS, err := wr.getWorkflowState(ctx, ts.targetKeyspace, ts.workflow)
+		if err != nil {
+			return handleError("failed to reload the workflow state under the keyspace locks", err)
+		}
+		if lockedTS == nil {
+			return handleError("workflow changed while waiting for the locks", errors.New(
+				"workflow is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams"))
+		}
+		if lockedTS.allFrozen {
+			lockedTS.Logger().Warningf("Writes have already been switched for workflow %s, nothing to do here", lockedTS.WorkflowName())
+			return 0, sw.logs(), nil
+		}
+		writesSwitchedToTargets := lockedWS.WritesSwitched != strings.HasSuffix(ts.workflow, "_reverse")
+		if !lockedTS.frozen || !writesSwitchedToTargets || lockedTS.id != ts.id {
+			return handleError("workflow changed while waiting for the locks", errors.New(
+				"workflow is no longer the same partially frozen workflow it was when the switch was retried; refusing to freeze its streams"))
+		}
+		// Freeze through the reloaded targets in case a primary changed while
+		// waiting for the locks.
+		if !dryRun {
+			sw = &switcher{ts: lockedTS, wr: wr}
+		}
+
+		// Confirm the locks are still held right before the freeze: the reload
+		// above reads the workflow from every target primary, and a lock lost in
+		// that window would let a waiting reverse switch recreate the streams
+		// that this freeze would then mark frozen.
+		if !dryRun {
+			if err := topo.CheckKeyspaceLocked(ctx, ts.SourceKeyspaceName()); err != nil {
+				return handleError("locks were lost", vterrors.Wrapf(err, "%s keyspace lock was lost", ts.SourceKeyspaceName()))
+			}
+			if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
+				if err := topo.CheckKeyspaceLocked(ctx, ts.TargetKeyspaceName()); err != nil {
+					return handleError("locks were lost", vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName()))
+				}
+			}
+		}
+
+		if err := sw.freezeTargetVReplication(ctx); err != nil {
+			return handleError(fmt.Sprintf("failed to freeze the workflow in the %s keyspace", lockedTS.TargetKeyspaceName()), err)
+		}
 		return 0, sw.logs(), nil
 	}
 
@@ -951,6 +1024,7 @@ func (wr *Wrangler) buildTrafficSwitcher(ctx context.Context, targetKeyspace, wo
 		sources:         make(map[string]*workflow.MigrationSource),
 		targetKeyspace:  targetKeyspace,
 		frozen:          frozen,
+		allFrozen:       tgtInfo.AllFrozen,
 		optCells:        optCells,
 		optTabletTypes:  optTabletTypes,
 		workflowType:    tgtInfo.WorkflowType,
