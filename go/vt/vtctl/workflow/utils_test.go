@@ -500,8 +500,7 @@ func TestLegacyBuildTargets(t *testing.T) {
 // TestValidateNewWorkflowRejectsEmptyName ensures that an empty workflow name
 // is rejected.
 func TestValidateNewWorkflowRejectsEmptyName(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	ts := memorytopo.NewServer(ctx, "cell1")
 
 	err := validateNewWorkflow(ctx, ts, nil, "ks", "")
