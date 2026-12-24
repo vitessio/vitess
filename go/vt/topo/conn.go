@@ -166,6 +166,13 @@ type Conn interface {
 	// ErrInterrupted. It should be safe to cancel the context
 	// multiple times, or after the Watch already errored out.
 	//
+	// Closing the connection ends the watch with a final WatchData result
+	// whose Err is not nil and is not Interrupted: Interrupted means the
+	// caller stopped the watch, and a caller such as srvtopo starts a new
+	// watch on any other error. etcd2topo, consultopo and memorytopo use a
+	// ConnectionClosed error; checkWatchEndsOnClose in topo/test holds every
+	// backend's Watch to this.
+	//
 	// The 'changes' channel may return a record with Err != nil.
 	// In that case, the channel will also be closed right after
 	// that record.  In any case, 'changes' has to be drained of
@@ -203,6 +210,9 @@ type Conn interface {
 	//
 	// Canceling will eventually result in a final WatchDataRecursive result with Err =
 	// ErrInterrupted.
+	//
+	// Closing the connection ends the watch with an error that is not
+	// Interrupted, as for Watch.
 	//
 	// The 'changes' channel may return a record with Err != nil.
 	// In that case, the channel will also be closed right after
@@ -248,7 +258,8 @@ type Conn interface {
 	// not make the current process a candidate for the election.
 	NewLeaderParticipation(name, id string) (LeaderParticipation, error)
 
-	// Close closes the connection to the server.
+	// Close closes the connection to the server. Watches started on it end
+	// with an error that is not Interrupted, see Watch.
 	Close()
 }
 

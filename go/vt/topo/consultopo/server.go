@@ -20,6 +20,7 @@ Package consultopo implements topo.Server with consul as the backend.
 package consultopo
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -120,6 +121,11 @@ type Server struct {
 	lockChecks []string
 	lockTTL    string // This is the default used for all non-named locks
 	lockDelay  time.Duration
+
+	// closed is closed by Close. Watches end on it, and the KV methods
+	// refuse new work once it is closed.
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // lockInstance keeps track of one lock held by this client.
@@ -160,6 +166,7 @@ func NewServer(cell, serverAddr, root string) (*Server, error) {
 		lockChecks: parseConsulLockSessionChecks(consulLockSessionChecks),
 		lockTTL:    consulLockSessionTTL,
 		lockDelay:  consulLockDelay,
+		closed:     make(chan struct{}),
 	}, nil
 }
 
@@ -172,14 +179,47 @@ func parseConsulLockSessionChecks(s string) []string {
 }
 
 // Close implements topo.Server.Close.
-// It will nil out the global and cells fields, so any attempt to
-// re-use this server will panic.
+//
+// It ends the watches started on this server: their long polls are
+// cancelled and each one sends topo.ConnectionClosed before closing its
+// channel. Calls made after Close return topo.ConnectionClosed. The consul
+// client itself stays in place, so a watch that is between two polls when
+// Close runs does not dereference a nil client.
 func (s *Server) Close() {
-	s.client = nil
-	s.kv = nil
+	if s.closed != nil {
+		s.closeOnce.Do(func() { close(s.closed) })
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.locks = nil
+}
+
+// checkClosed returns topo.ConnectionClosed once Close has been called.
+// Watches that were running when Close ran end with the same error. It is
+// deliberately not topo.Interrupted: srvtopo reads Interrupted as the
+// caller's own cancellation and stops watching, whereas a watch that lost
+// its connection should be started again on the connection that replaces
+// it, which is what srvtopo does for any other error.
+func (s *Server) checkClosed(nodePath string) error {
+	select {
+	case <-s.closed:
+		return topo.NewError(topo.ConnectionClosed, nodePath)
+	default:
+		return nil
+	}
+}
+
+// watchEndError picks the error a watch ends with when a poll under pollCtx
+// failed with err: the caller's own cancellation or timeout if there was
+// one, topo.ConnectionClosed if the server was closed under the poll, and
+// the converted poll error otherwise.
+func (s *Server) watchEndError(ctx, pollCtx context.Context, err error, nodePath string) error {
+	if ctx.Err() == nil {
+		if closeErr := s.checkClosed(nodePath); closeErr != nil {
+			return closeErr
+		}
+	}
+	return convertError(pollCtx, err, nodePath)
 }
 
 func init() {

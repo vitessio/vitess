@@ -83,6 +83,9 @@ func (s *Server) TryLock(ctx context.Context, dirPath, contents string) (topo.Lo
 // waiting for the current holder to release the lock.
 func (s *Server) lock(ctx context.Context, dirPath, contents, ttl string, wait bool) (topo.LockDescriptor, error) {
 	lockPath := path.Join(s.root, dirPath, locksFilename)
+	if err := s.checkClosed(lockPath); err != nil {
+		return nil, err
+	}
 
 	lockOpts := &api.LockOptions{
 		Key:   lockPath,
@@ -138,6 +141,12 @@ func (s *Server) lock(ctx context.Context, dirPath, contents, ttl string, wait b
 		// The original locker is gone, try to get it again
 		s.mu.Lock()
 		li, ok = s.locks[lockPath]
+	}
+	if s.locks == nil {
+		// Close ran after the checkClosed above, while this call was
+		// building the lock or waiting for another locker.
+		s.mu.Unlock()
+		return nil, topo.NewError(topo.ConnectionClosed, lockPath)
 	}
 	li = &lockInstance{
 		lock: l,
