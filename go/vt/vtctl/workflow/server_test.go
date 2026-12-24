@@ -3689,6 +3689,9 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		streamIDsChanged bool
 		// dryRun makes the switch a dry run, which must not freeze anything.
 		dryRun bool
+		// lockLost is the keyspace whose keyspace lock is lost during the
+		// reload, as the lock check must report.
+		lockLost string
 		// wantAllFrozen is whether the streams of every target must end up frozen.
 		wantAllFrozen bool
 		wantErr       string
@@ -3726,6 +3729,16 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 		{
 			name:   "dry run does not freeze",
 			dryRun: true,
+		},
+		{
+			name:     "refuses the retry when the source keyspace lock was lost",
+			lockLost: sourceKeyspaceName,
+			wantErr:  "keyspace lock was lost",
+		},
+		{
+			name:     "refuses the retry when the target keyspace lock was lost",
+			lockLost: targetKeyspaceName,
+			wantErr:  "keyspace lock was lost",
 		},
 	}
 	for _, tc := range testcases {
@@ -3767,7 +3780,7 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			}
 			// The freeze only runs when the retry still finds the same partial
 			// freeze under the locks, and a dry run never freezes.
-			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun
+			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun && tc.lockLost == ""
 			if freezeRuns {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
 			}
@@ -3786,6 +3799,12 @@ func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
 			if tc.streamIDsChanged {
 				// Simulate a different migration ID from the reloaded streams.
 				ts.id++
+			}
+			if tc.lockLost != "" {
+				// The keyspace lock is lost during the reload, as a lease that
+				// stopped being renewed would be: the lock check must refuse to
+				// freeze the streams.
+				env.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/"+tc.lockLost+"$", errors.New("lease expired"))
 			}
 
 			_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
