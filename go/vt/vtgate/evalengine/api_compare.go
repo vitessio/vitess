@@ -247,6 +247,9 @@ func (cmp Comparison) tinyWeighters(fields []*querypb.Field) []tinyWeighter {
 }
 
 func (cmp Comparison) ApplyTinyWeights(out *sqltypes.Result) {
+	if len(out.Fields) == 0 {
+		return
+	}
 	weights := cmp.tinyWeighters(out.Fields)
 	if len(weights) == 0 {
 		return

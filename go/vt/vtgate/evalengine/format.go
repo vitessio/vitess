@@ -230,6 +230,10 @@ func (tuple TupleExpr) format(buf *sqlparser.TrackedBuffer) {
 	buf.WriteByte(')')
 }
 
+func (expr *jsonTextExpr) format(buf *sqlparser.TrackedBuffer) {
+	expr.Inner.format(buf)
+}
+
 func (c *CollateExpr) format(buf *sqlparser.TrackedBuffer) {
 	formatExpr(buf, c, c.Inner, true)
 	buf.WriteLiteral(" COLLATE ")

@@ -22,10 +22,13 @@ import (
 	"math"
 	"strings"
 
+	"vitess.io/vitess/go/hack"
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/datetime"
 	"vitess.io/vitess/go/mysql/decimal"
 	"vitess.io/vitess/go/mysql/json"
+	"vitess.io/vitess/go/sqltypes"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -163,10 +166,10 @@ func compareSets(l, r *evalSet) int {
 
 func compareDateAndString(l, r eval) int {
 	if tt, ok := l.(*evalTemporal); ok {
-		return tt.dt.Compare(r.(*evalBytes).toDateBestEffort())
+		return tt.dt.Compare(toDateBestEffort(r))
 	}
 	if tt, ok := r.(*evalTemporal); ok {
-		return l.(*evalBytes).toDateBestEffort().Compare(tt.dt)
+		return toDateBestEffort(l).Compare(tt.dt)
 	}
 	panic("unreachable")
 }
@@ -183,6 +186,105 @@ func compareStrings(l, r eval, env *collations.Environment) (int, error) {
 		return 0, vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "cannot compare strings, collation is unknown or unsupported (collation ID: %d)", col.Collation)
 	}
 	return collation.Collate(l.ToRawBytes(), r.ToRawBytes(), false), nil
+}
+
+// evalJSONToText returns the serialized text form of a JSON value, and any
+// other value unchanged.
+func evalJSONToText(e eval) eval {
+	if j, ok := e.(*evalJSON); ok {
+		return newEvalText(j.ToRawBytes(), collationJSON)
+	}
+	return e
+}
+
+// evalJSONScalarText returns a JSON string or boolean as its serialized text,
+// and any other value unchanged. The text stays a JSON value, so that the
+// comparison still finds a JSON operand in the pair and a CASE around the
+// COALESCE does not convert it.
+func evalJSONScalarText(e eval) eval {
+	if j, ok := e.(*evalJSON); ok && (j.Type() == json.TypeString || j.Type() == json.TypeBoolean) {
+		return newEvalRaw(sqltypes.TypeJSON, j.ToRawBytes(), collationJSON)
+	}
+	return e
+}
+
+// evalIsBinaryString reports whether e is a string in the binary collation.
+func evalIsBinaryString(e eval) bool {
+	b, ok := e.(*evalBytes)
+	return ok && b.col.Collation == collations.CollationBinaryID
+}
+
+// evalCaseJSONText returns an operand of a simple CASE comparison in which a
+// JSON value participates as text. The collation of a string decides that
+// comparison only when the operand was written with a COLLATE clause: a
+// character set introducer that normalization moved onto a bind variable
+// would otherwise count as an explicit collation.
+func evalCaseJSONText(e eval, collated bool) eval {
+	if b, ok := e.(*evalBytes); ok && b.SQLType() == sqltypes.TypeJSON {
+		// The text of a JSON value that a COALESCE handed on.
+		return newEvalText(b.bytes, collationJSON)
+	}
+	if b, ok := e.(*evalBytes); ok && !collated && b.col.Coercibility < collations.CoerceCoercible {
+		col := b.col
+		col.Coercibility = collations.CoerceCoercible
+		return b.withCollation(col)
+	}
+	return evalJSONToText(e)
+}
+
+// evalCompareCaseJSON compares a (base, WHEN) pair of a simple CASE in which
+// a JSON value participates. MySQL never uses the JSON comparator here and
+// takes the comparison from the base: a temporal base reads the serialized
+// text of the JSON value as a value of its own type, a JSON or textual base
+// compares as strings on the serialized text forms with a JSON, textual or
+// temporal WHEN, and any other pair compares as DOUBLE. bc and wc are the
+// classes that the operands declare: a function that returns one of its
+// arguments can return a number where it declares a string.
+func evalCompareCaseJSON(base, when eval, bc, wc cmpClass, op compareCaseEQ, collationEnv *collations.Environment) (int, error) {
+	if evalDoubleOutOfRange(base) || evalDoubleOutOfRange(when) {
+		return 0, errDoubleOutOfRange
+	}
+	switch {
+	case bc.dateLike():
+		if base.SQLType() == sqltypes.Time {
+			// Where a DATETIME is declared, MySQL adds the current date to
+			// a TIME, which has none of its own to compare.
+			return 1, nil
+		}
+		return compareDateAndString(base, when), nil
+	case bc == classTime:
+		t, _, state := datetime.ParseTime(hack.String(when.ToRawBytes()), -1)
+		if state != datetime.TimeOK {
+			return 1, nil
+		}
+		return base.(*evalTemporal).dt.Time.Compare(t), nil
+	case (bc == classJSON || bc.textual()) && (wc == classJSON || wc.textual() || wc == classTime || wc.dateLike()):
+		// The text of a JSON value keeps an escape as it was written until
+		// the string is read.
+		for _, e := range [...]eval{base, when} {
+			if j, ok := e.(*evalJSON); ok {
+				j.Resolve()
+			}
+		}
+		if evalIsBinaryString(base) || evalIsBinaryString(when) {
+			// A binary string wins over the JSON text, as a binary column
+			// does in MySQL: the bytes compare and nothing is converted.
+			return bytes.Compare(base.ToRawBytes(), when.ToRawBytes()), nil
+		}
+		return compareStrings(evalCaseJSONText(base, op.collatedBase), evalCaseJSONText(when, op.collatedWhen), collationEnv)
+	}
+	return compareNumeric(evalCaseJSONNumber(base), evalCaseJSONNumber(when))
+}
+
+// evalCaseJSONNumber returns the DOUBLE of an operand of a simple CASE
+// comparison in which a JSON value participates: a BIT column holds the bytes
+// of its number.
+func evalCaseJSONNumber(e eval) *evalFloat {
+	if b, ok := e.(*evalBytes); ok && b.SQLType() == sqltypes.Bit {
+		e, _ = b.toNumericHex()
+	}
+	f, _ := evalToFloat(e)
+	return f
 }
 
 func compareJSON(l, r eval) (int, error) {
