@@ -994,3 +994,60 @@ func TestIsZeroDateTime(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteBinaryRowsNilFields verifies that writeBinaryRows computes the
+// MySQL binary protocol NULL bitmap length from the row width rather than
+// result.Fields. Streaming execution (OLAP) emits subsequent result chunks
+// with Fields == nil; for queries returning more than 6 columns, sizing the
+// bitmap from len(Fields) shrinks it to 1 byte and corrupts the row packet.
+func TestWriteBinaryRowsNilFields(t *testing.T) {
+	listener, sConn, cConn := createSocketPair(t)
+	t.Cleanup(func() {
+		listener.Close()
+		sConn.Close()
+		cConn.Close()
+	})
+
+	fields := []*querypb.Field{
+		{Name: "id", Type: sqltypes.Int64},
+		{Name: "c1", Type: sqltypes.VarChar},
+		{Name: "c2", Type: sqltypes.VarChar},
+		{Name: "c3", Type: sqltypes.VarChar},
+		{Name: "c4", Type: sqltypes.VarChar},
+		{Name: "c5", Type: sqltypes.VarChar},
+		{Name: "c6", Type: sqltypes.VarChar},
+		{Name: "c7", Type: sqltypes.VarChar},
+	}
+	row := []sqltypes.Value{
+		sqltypes.NewInt64(40),
+		sqltypes.NewVarChar("v1"),
+		sqltypes.NewVarChar("v2"),
+		sqltypes.NewVarChar("v3"),
+		sqltypes.NewVarChar("v4"),
+		sqltypes.NewVarChar("v5"),
+		sqltypes.NewVarChar("v6"),
+		sqltypes.NULL,
+	}
+
+	writeAndRead := func(res *sqltypes.Result) []byte {
+		t.Helper()
+		require.NoError(t, sConn.writeBinaryRows(res))
+		pkt, err := cConn.readPacket()
+		require.NoError(t, err)
+		return pkt
+	}
+
+	withFields := writeAndRead(&sqltypes.Result{
+		Fields: fields,
+		Rows:   [][]sqltypes.Value{row},
+	})
+	withoutFields := writeAndRead(&sqltypes.Result{
+		Rows: [][]sqltypes.Value{row},
+	})
+
+	// 8 columns require a 2-byte NULL bitmap: (8 + 7 + 2) / 8 = 2.
+	// Column index 7 is NULL -> bit (7+2)%8 = 1 in bitmap byte (7+2)/8 = 1 -> [0x00, 0x02].
+	require.GreaterOrEqual(t, len(withFields), 3)
+	assert.Equal(t, []byte{0x00, 0x00, 0x02}, withFields[:3])
+	assert.Equal(t, withFields, withoutFields)
+}
