@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/encoding/prototext"
 
@@ -1072,4 +1073,168 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 		o.apply(&options)
 	}
 	return options
+}
+
+// unlockKeyspace releases the lock on keyspace with unlock, for an action that
+// returns *actionErr. If the action succeeded but the release fails, as it does
+// when the lock was lost, it adds a warning to warnings rather than fail the
+// action: the action's work is done, and an error would keep a cancel from
+// deleting the workflow, or make a completed workflow look like it wasn't.
+func unlockKeyspace(
+	unlock func(*error), keyspace string, actionErr *error, warnings *[]string,
+) {
+	err := *actionErr
+	// unlock logs a failed release only if the action failed too.
+	unlock(&err)
+	if *actionErr != nil || err == nil {
+		return
+	}
+	log.Warn("failed to release the keyspace lock",
+		slog.String("keyspace", keyspace),
+		slog.Any("error", err))
+	*warnings = append(*warnings, fmt.Sprintf(
+		"failed to release the %s keyspace lock, which may have been lost while it was held, "+
+			"or may stay held until it expires: %v",
+		keyspace, err))
+}
+
+// keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
+// keyspace locks. It must be well below the lock's lease TTL, which with the
+// etcd topo is --topo-etcd-lease-ttl (30s by default). The topo API doesn't
+// expose that TTL, so the interval can't be derived from it. A fixed 1s still
+// tries to renew a lease about twice per TTL even at etcd's minimum: etcd
+// raises a shorter TTL to 1.5 times its election timeout, rounded up to whole
+// seconds, which is 2s with the default 1s election timeout. It is a variable
+// so that tests can shorten it.
+var keyspaceLockKeepAliveInterval = time.Second
+
+// lockTargetKeyspace locks the target keyspace for dropSources and dropTargets,
+// which already hold the source keyspace lock. The wait for another action to
+// release the target keyspace lock can outlast the source keyspace lock's
+// lease, so it keeps that lock alive while it waits. A dry run holds no locks.
+func lockTargetKeyspace(
+	ctx context.Context, sw iswitcher, ts *trafficSwitcher, action string, dryRun bool,
+) (context.Context, func(*error), error) {
+	if !dryRun {
+		stopKeepAlive, err := keepKeyspaceLocksAlive(ctx, ts.SourceKeyspaceName())
+		if err != nil {
+			return nil, nil, err
+		}
+		defer stopKeepAlive()
+	}
+	return sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), action)
+}
+
+// keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
+// dropTargets take, on the target keyspace and, unless ignoreSourceKeyspace is
+// set, the source keyspace, until the returned stop function is called. See
+// keepKeyspaceLocksAlive.
+func keepWorkflowLocksAlive(
+	ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace bool,
+) (func(), error) {
+	keyspaces := []string{ts.TargetKeyspaceName()}
+	if !ignoreSourceKeyspace && ts.SourceKeyspaceName() != ts.TargetKeyspaceName() {
+		keyspaces = append(keyspaces, ts.SourceKeyspaceName())
+	}
+	return keepKeyspaceLocksAlive(ctx, keyspaces...)
+}
+
+// keepKeyspaceLocksAlive checks the locks that ctx holds on keyspaces every
+// keyspaceLockKeepAliveInterval, until the returned stop function is called or
+// ctx is done. With the etcd topo, a keyspace lock's lease is renewed only when
+// the lock is checked, so without this the lock is lost --topo-etcd-lease-ttl
+// after it is acquired if the holder does slow work, such as dropping tables,
+// without updating the topo in between.
+//
+// It first checks each lock once, and returns the first failure without
+// starting the checks that follow, so that the caller can stop before it
+// changes anything. A lock can be lost before then, such as the source keyspace
+// lock when the checks fail for about a lease TTL while lockTargetKeyspace
+// waits. With the etcd topo, this first check also renews the leases that are
+// still alive.
+//
+// A failed check after that is logged but, on purpose, not acted on. With the
+// etcd topo, the checks continue, so a check that fails only because etcd is
+// briefly unavailable can still renew the lease once etcd is back, and the
+// lease is lost for good only once the checks have failed for about a lease
+// TTL. The action then carries on without the lock: the DROPs in flight, the
+// tables that each shard has still to drop, and its later steps up to the
+// first topo update that checks the lock, such as the denied tables update,
+// which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
+// such update, and their unlock fails instead, which unlockKeyspace reports as
+// a warning.
+//
+// Carrying on isn't always safe. Complete and ReverseTraffic for the same
+// workflow lock different workflow names (<target>/<workflow> and
+// <source>/<workflow>_reverse), so only the keyspace locks keep them apart.
+// Once those are lost, ReverseTraffic can route traffic back to the source
+// while Complete is still dropping the tables there. Cancelling the action
+// once the lease is gone would make that less likely, but wouldn't stop the
+// DROPs in flight, and a Reshard's or a Migrate's cleanup can't be rerun once
+// it has deleted the source shards or the streams, so the action is left to
+// finish.
+//
+// The checks go on while the action waits for another topo lock, such as the
+// target keyspace lock or the routing rules lock, which can also outlast the
+// lease. That needs topo.KeyspaceLockChecker: topo.CheckKeyspaceLocked would
+// wait for that lock.
+//
+// The caller must call stop before it releases the locks. stop cancels an
+// in-flight check rather than wait for it, so that a topo that doesn't answer
+// can't hold up the unlocks, and then waits for the goroutine to return.
+func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), error) {
+	checks := make([]func(context.Context) error, len(keyspaces))
+	for i, keyspace := range keyspaces {
+		check, err := topo.KeyspaceLockChecker(ctx, keyspace)
+		if err == nil {
+			err = checkKeyspaceLock(ctx, check)
+		}
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to check the %s keyspace lock", keyspace)
+		}
+		checks[i] = check
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(keyspaceLockKeepAliveInterval)
+		defer ticker.Stop()
+		// Log a failure only when the previous check of that keyspace passed.
+		failing := make([]bool, len(keyspaces))
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			for i, keyspace := range keyspaces {
+				err := checkKeyspaceLock(ctx, checks[i])
+				if ctx.Err() != nil {
+					// stop was called, or the caller's ctx is done, so the check
+					// may have failed only because it was cancelled.
+					return
+				}
+				if err != nil && !failing[i] {
+					log.Warn("failed to check the keyspace lock",
+						slog.String("keyspace", keyspace),
+						slog.Any("error", err))
+				}
+				failing[i] = err != nil
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-stopped
+	}, nil
+}
+
+// checkKeyspaceLock runs check, which topo.KeyspaceLockChecker returned, within
+// topo.RemoteOperationTimeout. Without the timeout, the etcd topo's check waits
+// for etcd for as long as ctx lasts.
+func checkKeyspaceLock(ctx context.Context, check func(context.Context) error) error {
+	checkCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	return check(checkCtx)
 }
