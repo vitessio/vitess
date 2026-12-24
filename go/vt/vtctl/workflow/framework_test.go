@@ -1077,3 +1077,57 @@ func checkIfTableExistInVSchema(ctx context.Context, t *testing.T, ts *topo.Serv
 	_, ok := vschema.Tables[table]
 	return ok
 }
+
+// hookTMClient overrides selected TabletManagerClient calls and passes the
+// rest to the embedded client.
+type hookTMClient struct {
+	tmclient.TabletManagerClient
+
+	// onReadWorkflow replaces ReadVReplicationWorkflow when set.
+	onReadWorkflow func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error)
+
+	// onVReplicationExec replaces VReplicationExec when set.
+	onVReplicationExec func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error)
+}
+
+func (h *hookTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if h.onReadWorkflow != nil {
+		return h.onReadWorkflow(ctx, tablet, req)
+	}
+	return h.TabletManagerClient.ReadVReplicationWorkflow(ctx, tablet, req)
+}
+
+func (h *hookTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	if h.onVReplicationExec != nil {
+		return h.onVReplicationExec(ctx, tablet, query)
+	}
+	return h.TabletManagerClient.VReplicationExec(ctx, tablet, query)
+}
+
+// makeWorkflowResponse returns a MoveTables workflow with one stream per
+// source shard, each copying tables from sourceKeyspace.
+func makeWorkflowResponse(workflow, sourceKeyspace string, sourceShards, tables []string) *tabletmanagerdatapb.ReadVReplicationWorkflowResponse {
+	rules := make([]*binlogdatapb.Rule, len(tables))
+	for i, table := range tables {
+		rules[i] = &binlogdatapb.Rule{
+			Match:  table,
+			Filter: "select * from " + table,
+		}
+	}
+	streams := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream, len(sourceShards))
+	for i, shard := range sourceShards {
+		streams[i] = &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			Id: int32(i + 1),
+			Bls: &binlogdatapb.BinlogSource{
+				Keyspace: sourceKeyspace,
+				Shard:    shard,
+				Filter:   &binlogdatapb.Filter{Rules: rules},
+			},
+		}
+	}
+	return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+		Workflow:     workflow,
+		WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+		Streams:      streams,
+	}
+}
