@@ -2749,16 +2749,16 @@ func TestPreparationSkipsStopsAfterDeadline(t *testing.T) {
 	}
 	db.AddQueryPattern("kill .*", &sqltypes.Result{})
 
-	// The receiver stop consumes the entire preparation budget.
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	db.SetBeforeFunc(stopIOThread, func() { <-ctx.Done() })
-
 	params := db.ConnParams()
 	cp := *params
 	dbc := dbconfigs.NewTestDBConfigs(cp, cp, "fakesqldb")
 	testMysqld := NewMysqld(dbc)
 	defer testMysqld.Close()
+
+	// The receiver stop consumes the entire preparation budget.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	db.SetBeforeFunc(stopIOThread, func() { <-ctx.Done() })
 
 	state, err := testMysqld.prepareReplicaForShutdown(ctx, nil, func(*replicaShutdownState) {})
 	require.NoError(t, err)
