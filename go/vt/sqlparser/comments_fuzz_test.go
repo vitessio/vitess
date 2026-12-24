@@ -168,6 +168,7 @@ func FuzzSplitMarginCommentsSkipsTokenizer(f *testing.F) {
 		"/* a */ select 1",
 		"/* a */ select 1 /* b */",
 		"/* a */ /*!80000 select 1 */",
+		"/* a */ /*M! x */ select 1",
 		"/* a",
 		"/**/#0",
 		"select 1 -- */",

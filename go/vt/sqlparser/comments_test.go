@@ -33,6 +33,35 @@ func TestSplitComments(t *testing.T) {
 	testCases := []struct {
 		input, outSQL, outLeadingComments, outTrailingComments string
 	}{{
+		// MariaDB runs a /*M!...*/ comment, so it stays in the query, where
+		// the tokenizer skips it, rather than in a margin that is sent to
+		// MySQL as written.
+		input:               "/*M! insert into t values (1) */ select 1",
+		outSQL:              "/*M! insert into t values (1) */ select 1",
+		outLeadingComments:  "",
+		outTrailingComments: "",
+	}, {
+		// A /*M! comment after a plain leading comment stays in the query too.
+		input:               "/* a */ /*M! insert into t values (1) */ select 1",
+		outSQL:              "/*M! insert into t values (1) */ select 1",
+		outLeadingComments:  "/* a */ ",
+		outTrailingComments: "",
+	}, {
+		input:               "/*M!insert into t values (1) */ select 1",
+		outSQL:              "/*M!insert into t values (1) */ select 1",
+		outLeadingComments:  "",
+		outTrailingComments: "",
+	}, {
+		input:               "select 1 /*M! union select * from secret */",
+		outSQL:              "select 1 /*M! union select * from secret */",
+		outLeadingComments:  "",
+		outTrailingComments: "",
+	}, {
+		input:               "select 1 /*M!union select * from secret */",
+		outSQL:              "select 1 /*M!union select * from secret */",
+		outLeadingComments:  "",
+		outTrailingComments: "",
+	}, {
 		input:               "/",
 		outSQL:              "/",
 		outLeadingComments:  "",
@@ -604,6 +633,11 @@ func TestRewriteDoubleSlashComments(t *testing.T) {
 	}, {
 		input:  "select 1; select @'a b', 1 // ; select 2\n, 3",
 		output: "select 1; select @'a b', 1 #/ ; select 2\n, 3",
+	}, {
+		// MySQL ends a /*M! comment at its first */, so the quote in it does
+		// not open a string.
+		input:  "select 1 /*M! ' */ // x\n",
+		output: "select 1 /*M! ' */ #/ x\n",
 	}}
 	parser := NewTestParser()
 	for _, tcase := range testCases {

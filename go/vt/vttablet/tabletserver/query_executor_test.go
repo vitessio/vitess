@@ -18,10 +18,12 @@ package tabletserver
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +44,7 @@ import (
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/callinfo"
 	"vitess.io/vitess/go/vt/callinfo/fakecallinfo"
+	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/sidecardb"
 	"vitess.io/vitess/go/vt/tableacl"
 	"vitess.io/vitess/go/vt/tableacl/simpleacl"
@@ -58,6 +61,175 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
+
+// TestQueryExecutorRefusesVersionedCommentInClientText checks that VTTablet
+// refuses client text with a versioned comment for each plan that it sends to
+// MySQL as written. The parser and the server can disagree on whether a
+// versioned comment applies, so MySQL could run a statement other than the
+// one VTTablet planned.
+func TestQueryExecutorRefusesVersionedCommentInClientText(t *testing.T) {
+	testcases := []struct {
+		query    string
+		planWant string
+		// inTxOnly is set for plans that only run in a transaction.
+		inTxOnly bool
+		// inTxErr overrides the error expected in a transaction.
+		inTxErr string
+		// streamWant is set for statements that the streaming planner
+		// accepts: it sends this SQL, generated from the AST, instead of the
+		// client's text. The streaming planner refuses the others.
+		streamWant string
+	}{
+		{query: "show /*!99999 select 1 */ grants", planWant: "OtherRead", streamWant: "show grants"},
+		{query: "repair /*!99999 select 1 */ table test_table", planWant: "OtherAdmin"},
+		{query: "alter table test_table /*!99999 select 1 */ foo", planWant: "DDL", inTxErr: "DDL statement executed inside a transaction"},
+		// The parser reads this as a partial DDL, so VTTablet sends it as
+		// written, and only the raw-text check keeps the MariaDB comment from
+		// reaching MySQL.
+		{query: "alter table test_table /*M! rename to secret */ foo", planWant: "DDL", inTxErr: "DDL statement executed inside a transaction"},
+		{query: "load data /*!99999 select 1 */ infile 'x' into table test_table", planWant: "Load"},
+		{query: "unlock /*!99999 select 1 */ tables", planWant: "UnlockTables", inTxOnly: true},
+	}
+	for _, tcase := range testcases {
+		t.Run(tcase.query, func(t *testing.T) {
+			db := setUpQueryExecutorTest(t)
+			t.Cleanup(db.Close)
+			db.AddQuery(tcase.query, &sqltypes.Result{})
+			ctx := t.Context()
+			tsv := newTestTabletServer(ctx, noFlags, db)
+			t.Cleanup(tsv.StopService)
+
+			if !tcase.inTxOnly {
+				qre := newTestQueryExecutor(ctx, tsv, tcase.query, 0)
+				assert.Equal(t, tcase.planWant, qre.plan.PlanID.String())
+				_, err := qre.Execute()
+				require.ErrorContains(t, err, "versioned comments are not supported")
+			}
+			if tcase.streamWant != "" {
+				db.AddQuery(tcase.streamWant, &sqltypes.Result{})
+				qre := newTestQueryExecutorStreaming(ctx, tsv, tcase.query, 0)
+				err := qre.Stream(func(*sqltypes.Result) error { return nil })
+				require.NoError(t, err)
+				assert.Equal(t, 1, db.GetQueryCalledNum(tcase.streamWant), "query log: %s", db.QueryLog())
+			} else {
+				_, err := tsv.qe.GetStreamPlan(ctx, tabletenv.NewLogStats(ctx, "TestQueryExecutorStreaming", streamlog.NewQueryLogConfigForTest()), tcase.query, false)
+				require.ErrorContains(t, err, "not allowed for streaming")
+			}
+
+			target := tsv.sm.Target()
+			state, err := tsv.Begin(ctx, nil, target, nil)
+			require.NoError(t, err)
+			qre := newTestQueryExecutor(ctx, tsv, tcase.query, state.TransactionID)
+			assert.Equal(t, tcase.planWant, qre.plan.PlanID.String())
+			_, err = qre.Execute()
+			inTxErr := tcase.inTxErr
+			if inTxErr == "" {
+				inTxErr = "versioned comments are not supported"
+			}
+			require.ErrorContains(t, err, inTxErr)
+			_, err = tsv.Rollback(ctx, target, state.TransactionID)
+			require.NoError(t, err)
+
+			assert.Zero(t, db.GetQueryCalledNum(tcase.query), "query log: %s", db.QueryLog())
+		})
+	}
+}
+
+// TestQueryExecutorSendsShowEngineAsParsed checks that VTTablet sends SHOW
+// ENGINE as generated from the parsed statement, not as the client wrote it,
+// so that it doesn't refuse the versioned comment in the form that Percona
+// Toolkit and innotop send.
+func TestQueryExecutorSendsShowEngineAsParsed(t *testing.T) {
+	testcases := []struct {
+		query string
+		want  string
+	}{
+		{query: "show /*!40100 ENGINE*/ INNODB STATUS", want: "show engine `INNODB` status"},
+		{query: "show engine innodb /*!99999 select 1 */ status", want: "show engine `innodb` status"},
+		{query: "show engine innodb mutex /*M! , 1 */", want: "show engine `innodb` mutex"},
+	}
+	for _, tcase := range testcases {
+		t.Run(tcase.query, func(t *testing.T) {
+			db := setUpQueryExecutorTest(t)
+			t.Cleanup(db.Close)
+			db.AddQuery(tcase.want, &sqltypes.Result{})
+			ctx := t.Context()
+			tsv := newTestTabletServer(ctx, noFlags, db)
+			t.Cleanup(tsv.StopService)
+
+			qre := newTestQueryExecutor(ctx, tsv, tcase.query, 0)
+			assert.Equal(t, "OtherRead", qre.plan.PlanID.String())
+			_, err := qre.Execute()
+			require.NoError(t, err)
+
+			qre = newTestQueryExecutorStreaming(ctx, tsv, tcase.query, 0)
+			require.NoError(t, qre.Stream(func(*sqltypes.Result) error { return nil }))
+
+			target := tsv.sm.Target()
+			state, err := tsv.Begin(ctx, nil, target, nil)
+			require.NoError(t, err)
+			qre = newTestQueryExecutor(ctx, tsv, tcase.query, state.TransactionID)
+			_, err = qre.Execute()
+			require.NoError(t, err)
+			_, err = tsv.Rollback(ctx, target, state.TransactionID)
+			require.NoError(t, err)
+
+			assert.Equal(t, 3, db.GetQueryCalledNum(tcase.want), "query log: %s", db.QueryLog())
+		})
+	}
+}
+
+// TestCheckForwardedText checks which comment markers make VTTablet refuse
+// text that it would send to MySQL as written.
+func TestCheckForwardedText(t *testing.T) {
+	for sql, refused := range map[string]bool{
+		"show grants":                         false,
+		"show /* plain */ grants":             false,
+		"show /*+ hint */ grants":             false,
+		"show /*!99999 select 1 */ grants":    true,
+		"show /*M! , (select 1) */ grants":    true,
+		"show /*M!, (select 1) */ grants":     true,
+		"show /*M!100000 select 1 */ grants":  true,
+		"load data infile 'x/*!y' into table": true,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			err := checkForwardedText(sql)
+			if !refused {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "versioned comments are not supported")
+			assert.Equal(t, vterrors.NotSupportedYet, vterrors.ErrState(err))
+		})
+	}
+}
+
+// TestQueryExecutorOnlineDDLBeforeForwardedTextCheck checks that execDDL hands
+// an online DDL statement to the online DDL branch before it checks the
+// statement's text for versioned comments: a migration is submitted from the
+// parsed statement, never sent to MySQL as written. With online DDL disabled
+// here, the statement gets online DDL's own error rather than the versioned
+// comment refusal. (With online DDL enabled, SubmitMigration would refuse this
+// partially parsed statement anyway.)
+func TestQueryExecutorOnlineDDLBeforeForwardedTextCheck(t *testing.T) {
+	db := setUpQueryExecutorTest(t)
+	t.Cleanup(db.Close)
+	ctx := t.Context()
+	tsv := newTestTabletServer(ctx, disableOnlineDDL, db)
+	t.Cleanup(tsv.StopService)
+
+	uuid, err := schema.CreateOnlineDDLUUID()
+	require.NoError(t, err)
+	directive := func(value string) string {
+		return strconv.Quote(hex.EncodeToString([]byte(value)))
+	}
+	query := fmt.Sprintf("alter /*vt+ uuid=%s context=%s table=%s strategy=%s options=%s */ table test_table /*!99999 select 1 */ foo",
+		directive(uuid), directive("test"), directive("test_table"), directive("vitess"), directive(""))
+	qre := newTestQueryExecutor(ctx, tsv, query, 0)
+	assert.Equal(t, "DDL", qre.plan.PlanID.String())
+	_, err = qre.Execute()
+	require.EqualError(t, err, "online DDL is disabled")
+}
 
 func TestQueryExecutorPlans(t *testing.T) {
 	type dbResponse struct {
@@ -256,25 +428,49 @@ func TestQueryExecutorPlans(t *testing.T) {
 			onlyInTxErr: true,
 			errorWant:   "DDL statement executed inside a transaction",
 		}, {
-			input: "ROLLBACK work to SAVEPOINT a",
+			// Savepoint statements are sent as Vitess parsed them, so a
+			// comment that MySQL would lex differently never reaches it.
+			input: "savepoint /*!99999 select 1 */ a",
 			dbResponses: []dbResponse{{
-				query:  "ROLLBACK work to SAVEPOINT a",
+				query:  "savepoint a",
+				result: emptyResult,
+			}},
+			resultWant: emptyResult,
+			planWant:   "Savepoint",
+			logWant:    "savepoint a",
+			inTxWant:   "savepoint a",
+		}, {
+			input: "ROLLBACK work to SAVEPOINT /*!99999 select 1 */ a",
+			dbResponses: []dbResponse{{
+				query:  "rollback to a",
 				result: emptyResult,
 			}},
 			resultWant: emptyResult,
 			planWant:   "RollbackSavepoint",
-			logWant:    "ROLLBACK work to SAVEPOINT a",
-			inTxWant:   "ROLLBACK work to SAVEPOINT a",
+			logWant:    "rollback to a",
+			inTxWant:   "rollback to a",
 		}, {
-			input: "RELEASE savepoint a",
+			input: "RELEASE savepoint /*!99999 select 1 */ a",
 			dbResponses: []dbResponse{{
-				query:  "RELEASE savepoint a",
+				query:  "release savepoint a",
 				result: emptyResult,
 			}},
 			resultWant: emptyResult,
 			planWant:   "Release",
-			logWant:    "RELEASE savepoint a",
-			inTxWant:   "RELEASE savepoint a",
+			logWant:    "release savepoint a",
+			inTxWant:   "release savepoint a",
+		}, {
+			// FLUSH is sent as generated from the AST, as on the streaming
+			// path, so a versioned comment in the client's text is fine.
+			input: "flush /*!99999 select 1 */ tables test_table",
+			dbResponses: []dbResponse{{
+				query:  "flush tables test_table",
+				result: emptyResult,
+			}},
+			resultWant: emptyResult,
+			planWant:   "Flush",
+			logWant:    "flush tables test_table",
+			inTxWant:   "flush tables test_table",
 		}, {
 			input: "show create database db_name",
 			dbResponses: []dbResponse{{

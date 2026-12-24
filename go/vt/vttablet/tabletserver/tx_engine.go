@@ -649,6 +649,11 @@ func rewriteDoubleSlashComments(parser *sqlparser.Parser, queries []string) []st
 // executed directly on the reserved connection, see
 // planbuilder.ValidateSettingsSQLMode.
 func (te *TxEngine) validateSettings(preQueries []string) error {
+	for _, query := range preQueries {
+		if err := checkForwardedText(query); err != nil {
+			return err
+		}
+	}
 	parser := te.env.Environment().Parser()
 	cfg := te.env.Config()
 	rejectSubqueries := settingsRejectSubqueries(preQueries, parser, cfg.StrictTableACL, cfg.EnableTableACLDryRun, cfg.SanitizeLogMessages)

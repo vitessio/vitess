@@ -169,6 +169,14 @@ func analyzeShow(show *sqlparser.Show, dbName string) (plan *Plan, err error) {
 			PlanID:    PlanShow,
 			FullQuery: GenerateFullQuery(show),
 		}, nil
+	case *sqlparser.ShowEngine:
+		// The parser reads the whole statement, so MySQL runs the statement
+		// that VTTablet parsed, not the client's text, which may carry a
+		// versioned comment.
+		return &Plan{
+			PlanID:    PlanOtherRead,
+			FullQuery: GenerateFullQuery(show),
+		}, nil
 	}
 	return &Plan{PlanID: PlanOtherRead}, nil
 }

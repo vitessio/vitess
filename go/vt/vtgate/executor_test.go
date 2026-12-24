@@ -2680,6 +2680,79 @@ func TestExecutorSavepointInTxWithReservedConn(t *testing.T) {
 	testQueryLog(t, executor, logChan, "TestExecute", "COMMIT", "commit", 2)
 }
 
+// TestExecutorSavepointSendsParsedStatement checks that savepoint statements
+// reach the tablets as VTGate parsed them, both when stored and replayed after
+// a shard's BEGIN and when sent to an open shard transaction. A comment that
+// MySQL lexes differently, such as a versioned comment for a version between
+// the parser's and the server's, must not reach MySQL.
+//
+// The transaction reaches a second shard last, so that shard replays the
+// savepoints that VTGate stored both before and after it sent them to the
+// first shard.
+func TestExecutorSavepointSendsParsedStatement(t *testing.T) {
+	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: false, TargetString: "@primary"})
+	for _, query := range []string{
+		"savepoint /*!99999 select 1 */ a",
+		"select id from user where id = 1",
+		"savepoint /*!99999 select 1 */ b",
+		"rollback work to savepoint /*!99999 select 1 */ b",
+		"release savepoint /*!99999 select 1 */ a",
+		"select id from user where id = 3",
+	} {
+		_, err := exec(executor, session, query)
+		require.NoError(t, err, query)
+	}
+
+	assert.Equal(t, []string{
+		"savepoint a",
+		"select id from `user` where id = 1",
+		"savepoint b",
+		"rollback to b",
+		"release savepoint a",
+	}, sbc1.StringQueries())
+	assert.Equal(t, []string{
+		"savepoint a",
+		"savepoint b",
+		"rollback to b",
+		"release savepoint a",
+		"select id from `user` where id = 3",
+	}, sbc2.StringQueries())
+}
+
+// TestExecutorSavepointKeepsNameBytes checks that VTGate sends savepoint names
+// that hold latin1 bytes as the client wrote them, both on an open transaction
+// and when it replays a stored savepoint, so that two names stay different.
+func TestExecutorSavepointKeepsNameBytes(t *testing.T) {
+	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
+
+	session := econtext.NewSafeSession(&vtgatepb.Session{Autocommit: false, TargetString: "@primary"})
+	for _, query := range []string{
+		"savepoint `a\xe9`",
+		"select id from user where id = 1",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+		"select id from user where id = 3",
+	} {
+		_, err := exec(executor, session, query)
+		require.NoError(t, err, "%q", query)
+	}
+
+	assert.Equal(t, []string{
+		"savepoint `a\xe9`",
+		"select id from `user` where id = 1",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+	}, sbc1.StringQueries())
+	assert.Equal(t, []string{
+		"savepoint `a\xe9`",
+		"savepoint `a\xf1`",
+		"rollback to `a\xe9`",
+		"select id from `user` where id = 3",
+	}, sbc2.StringQueries())
+}
+
 func TestExecutorSavepointWithoutTx(t *testing.T) {
 	executor, sbc1, sbc2, _, _ := createExecutorEnv(t)
 

@@ -98,7 +98,9 @@ func leadingCommentEnd(text string) (end int) {
 
 		// Found visible characters. Look for '/*' at the beginning
 		// and '*/' somewhere after that.
-		if len(remainingText) < 4 || remainingText[:2] != "/*" || remainingText[2] == '!' {
+		// A /*!...*/ or MariaDB /*M!...*/ comment is SQL, not a margin: leave
+		// it to the tokenizer.
+		if len(remainingText) < 4 || remainingText[:2] != "/*" || remainingText[2] == '!' || remainingText[2:4] == "M!" {
 			break
 		}
 		commentLength := 4 + strings.Index(remainingText[2:], "*/")
@@ -157,10 +159,11 @@ func (p *Parser) marginBounds(sql string) (start, end int, newlineFirst bool) {
 //
 // Only block comment tokens and the spaces around them are margin. Everything
 // else the tokenizer reads is statement: every other token, a line comment up
-// to its newline, and the bytes of a /*!...*/ comment that Scan steps over
-// without returning a token, which show up between two tokens. MySQL can run
-// what is inside a /*!...*/ comment, even one whose version does not apply to
-// this parser, so it must never land in a margin.
+// to its newline, and the bytes of a /*!...*/ or /*M!...*/ comment that Scan
+// steps over without returning a token, which show up between two tokens.
+// MySQL can run what is inside a /*!...*/ comment, even one whose version does
+// not apply to this parser, and MariaDB runs what is inside a /*M!...*/
+// comment, so neither must ever land in a margin.
 func (p *Parser) tokenizedMarginBounds(sql string) (start, end int, newlineFirst, ok bool) {
 	tkn := p.NewStringTokenizer(sql)
 	start = -1
@@ -180,7 +183,7 @@ func (p *Parser) tokenizedMarginBounds(sql string) (start, end int, newlineFirst
 			return 0, len(sql), false, false
 		}
 		// Bytes other than spaces between two tokens belong to a /*!...*/
-		// comment that Scan stepped over.
+		// or /*M!...*/ comment that Scan stepped over.
 		from, to := before, tkn.currStart
 		for from < to && IsSQLSpace(sql[from]) {
 			from++
