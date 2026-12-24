@@ -76,7 +76,11 @@ type (
 		Ready  bool
 		Values []evalengine.Expr
 		// Columns that we have seen so far. Used only for multi-column vindexes so that we can track how many Columns part of the vindex we have seen
-		ColsSeen    map[string]any
+		ColsSeen map[string]any
+		// ValueExprs holds the value expression for each vindex column, in the order of the vindex
+		// columns, like Values. Merging compares it position by position, so it must not depend on
+		// the order in which the predicates were written. An entry is nil when the value has no
+		// expression, and nil entries never compare equal.
 		ValueExprs  []sqlparser.Expr
 		Predicates  []sqlparser.Expr
 		OpCode      engine.Opcode
@@ -202,11 +206,13 @@ func createOption(
 	vfunc func(*vindexes.ColumnVindex) vindexes.Vindex,
 ) *VindexOption {
 	values := make([]evalengine.Expr, len(colVindex.Columns))
+	valueExprs := make([]sqlparser.Expr, len(colVindex.Columns))
 	predicates := make([]sqlparser.Expr, len(colVindex.Columns))
 	vindex := vfunc(colVindex)
 
 	return &VindexOption{
 		Values:      values,
+		ValueExprs:  valueExprs,
 		Predicates:  predicates,
 		ColsSeen:    map[string]any{},
 		FoundVindex: vindex,
@@ -245,9 +251,7 @@ func (option *VindexOption) updateWithNewColumn(
 	opcode func(*vindexes.ColumnVindex) engine.Opcode,
 ) bool {
 	option.ColsSeen[colLoweredName] = true
-	if valueExpr != nil {
-		option.ValueExprs = append(option.ValueExprs, valueExpr)
-	}
+	option.ValueExprs[indexOfCol] = valueExpr
 	option.Values[indexOfCol] = value
 	option.Predicates[indexOfCol] = node
 	option.Ready = len(option.ColsSeen) == len(colVindex.Columns)
