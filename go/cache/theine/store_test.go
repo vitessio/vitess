@@ -19,7 +19,9 @@ package theine
 
 import (
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,6 +71,121 @@ func TestProcessDeque(t *testing.T) {
 		keys = append(keys, e.key)
 	}
 	require.Equal(t, []keyint{3, 4, 123}, keys)
+}
+
+// TestCloseResetsPolicy reproduces a vttablet plan cache that stayed at about one
+// entry per shard after its query engine was closed and reopened: Close emptied the
+// hashmaps but left the policy full of entries no lookup could reach, so new entries
+// for the same hot keys were rejected in favor of their own stale copies.
+func TestCloseResetsPolicy(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	const hotKeys = 1000
+	nextCold := keyint(hotKeys)
+	runRound := func() int {
+		hits := 0
+		for k := range keyint(hotKeys) {
+			if _, ok := store.Get(k, 0); ok {
+				hits++
+			} else {
+				store.Set(k, cachedint(k), 0, 0)
+			}
+		}
+		for range 2000 {
+			if _, ok := store.Get(nextCold, 0); !ok {
+				store.Set(nextCold, cachedint(nextCold), 0, 0)
+			}
+			nextCold++
+		}
+		return hits
+	}
+	warmHits := func() int {
+		hits := 0
+		for range 30 {
+			hits = runRound()
+		}
+		return hits
+	}
+
+	before := warmHits()
+	require.Greater(t, before, hotKeys*8/10, "hot keys should be cached before Close")
+
+	store.Close()
+	store.EnsureOpen()
+
+	after := warmHits()
+	require.Greater(t, after, hotKeys*8/10, "hot keys should be cached again after Close and EnsureOpen")
+}
+
+// TestCloseDetachesStaleEntries simulates reads and writes that picked up an entry
+// before Close cleared the hashmaps but reached the policy only after EnsureOpen.
+// Those operations must not touch the new policy, or its SLRU lists get corrupted.
+func TestCloseDetachesStaleEntries(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	for k := range keyint(4000) {
+		store.Set(k, cachedint(k), 0, 0)
+	}
+
+	var stale []*Entry[keyint, cachedint]
+	require.Eventually(t, func() bool {
+		store.mlock.Lock()
+		defer store.mlock.Unlock()
+		stale = stale[:0]
+		for e := store.policy.slru.probation.Front(); e != nil && len(stale) < 10; e = e.Next() {
+			stale = append(stale, e)
+		}
+		return len(stale) == 10
+	}, 30*time.Second, 10*time.Millisecond, "entries should reach the SLRU")
+
+	store.Close()
+	store.EnsureOpen()
+
+	for _, e := range stale {
+		h, _ := store.index(e.key)
+		store.readbuf.Push(ReadBufItem[keyint, cachedint]{entry: e, hash: h})
+	}
+	store.drainRead()
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: stale[0], code: UPDATE, costChange: 5})
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: stale[1], code: NEW})
+
+	store.mlock.Lock()
+	defer store.mlock.Unlock()
+	slru := store.policy.slru
+	assert.Zero(t, slru.probation.Len())
+	assert.Zero(t, slru.protected.Len())
+	assert.Nil(t, slru.probation.Front())
+	assert.Nil(t, slru.protected.Front())
+}
+
+// TestDelayedNewForDeletedEntryIsIgnored covers a Set whose NEW reaches the policy
+// only after a Delete removed the entry from the hashmap and Close/EnsureOpen ran,
+// with the Delete's REMOVE still pending. The deleted entry must not be admitted.
+func TestDelayedNewForDeletedEntryIsIgnored(t *testing.T) {
+	store := NewStore[keyint, cachedint](2000, false)
+	t.Cleanup(store.Close)
+
+	const key = keyint(1)
+	store.Set(key, cachedint(key), 0, 0)
+	_, index := store.index(key)
+	shard := store.shards[index]
+	shard.mu.Lock()
+	entry, ok := shard.get(key)
+	require.True(t, ok)
+	require.True(t, shard.delete(entry))
+	shard.mu.Unlock()
+
+	store.Close()
+	store.EnsureOpen()
+
+	store.maintenanceItem(WriteBufItem[keyint, cachedint]{entry: entry, code: NEW})
+
+	store.mlock.Lock()
+	defer store.mlock.Unlock()
+	assert.Zero(t, store.policy.slru.probation.Len())
+	assert.Nil(t, store.policy.slru.probation.Front())
 }
 
 func TestDoorKeeperDynamicSize(t *testing.T) {
