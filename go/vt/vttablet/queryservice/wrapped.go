@@ -19,6 +19,7 @@ package queryservice
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 
 	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -283,10 +284,20 @@ func (ws *wrappedService) BeginExecute(ctx context.Context, session Session, tar
 func (ws *wrappedService) BeginStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state TransactionState, err error) {
 	inDedicatedConn := reservedID != 0
 	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
+
+	var rowsDelivered atomic.Bool
+
+	wrappedCallback := func(reply *sqltypes.Result) error {
+		if reply != nil && len(reply.Rows) > 0 {
+			rowsDelivered.Store(true)
+		}
+		return callback(reply)
+	}
+
 	err = ws.wrapper(ctx, target, ws.impl, "BeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
-		state, innerErr = conn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
-		return canRetry(ctx, innerErr) && !inDedicatedConn, innerErr
+		state, innerErr = conn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, wrappedCallback)
+		return canRetry(ctx, innerErr) && !rowsDelivered.Load() && !inDedicatedConn, innerErr
 	})
 	return state, wrapFatalTxErrorInVTError(err, true, vterrors.VT15001)
 }
@@ -376,11 +387,22 @@ func (ws *wrappedService) ReserveBeginExecute(ctx context.Context, session Sessi
 // ReserveBeginStreamExecute implements the QueryService interface
 func (ws *wrappedService) ReserveBeginStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state ReservedTransactionState, err error) {
 	opts := WrapOpts{InTransaction: false, Session: session}
+
+	var rowsDelivered atomic.Bool
+
+	wrappedCallback := func(reply *sqltypes.Result) error {
+		if reply != nil && len(reply.Rows) > 0 {
+			rowsDelivered.Store(true)
+		}
+		return callback(reply)
+	}
+
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveBeginStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
-		state, innerErr = conn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
-		return canRetry(ctx, innerErr), innerErr
+		state, innerErr = conn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, wrappedCallback)
+		return canRetry(ctx, innerErr) && !rowsDelivered.Load(), innerErr
 	})
+
 	return state, err
 }
 
@@ -401,11 +423,22 @@ func (ws *wrappedService) ReserveExecute(ctx context.Context, session Session, t
 func (ws *wrappedService) ReserveStreamExecute(ctx context.Context, session Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (state ReservedState, err error) {
 	inDedicatedConn := transactionID != 0
 	opts := WrapOpts{InTransaction: inDedicatedConn, Session: session}
+
+	var rowsDelivered atomic.Bool
+
+	wrappedCallback := func(reply *sqltypes.Result) error {
+		if reply != nil && len(reply.Rows) > 0 {
+			rowsDelivered.Store(true)
+		}
+		return callback(reply)
+	}
+
 	err = ws.wrapper(ctx, target, ws.impl, "ReserveStreamExecute", opts, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
-		state, innerErr = conn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
-		return canRetry(ctx, innerErr) && !inDedicatedConn, innerErr
+		state, innerErr = conn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, wrappedCallback)
+		return canRetry(ctx, innerErr) && !inDedicatedConn && !rowsDelivered.Load(), innerErr
 	})
+
 	return state, err
 }
 
