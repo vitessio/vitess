@@ -58,6 +58,19 @@ type applyWorker struct {
 	commit func() error
 }
 
+// parallelWaitTimeout is the wait_timeout of the parallel applier's
+// connections, in seconds: a year, the most that MySQL accepts.
+const parallelWaitTimeout = 365 * 24 * 60 * 60
+
+// setParallelWaitTimeout keeps MySQL from closing a connection of the parallel
+// applier that has nothing to run for longer than the server's wait_timeout (8
+// hours by default), which would make the stream fail and restart.
+func setParallelWaitTimeout(dbClient binlogplayer.DBClient) error {
+	query := fmt.Sprintf("set @@session.wait_timeout = %d", parallelWaitTimeout)
+	_, err := dbClient.ExecuteFetch(query, 1)
+	return err
+}
+
 // createWorkerConn creates a single configured vdbClient for a worker.
 func createWorkerConn(ctx context.Context, vr *vreplicator) (*vdbClient, error) {
 	dbClient := vr.vre.dbClientFactoryFiltered()
@@ -121,6 +134,11 @@ func createWorkerConn(ctx context.Context, vr *vreplicator) (*vdbClient, error) 
 	// writing that table waits behind the DDL: the same cycle, through
 	// metadata locks, which lock_wait_timeout bounds.
 	if _, err := dbClient.ExecuteFetch(fmt.Sprintf("set @@session.lock_wait_timeout = %d", workerLockWaitTimeout), 1); err != nil {
+		dbClient.Close()
+		return nil, err
+	}
+	// A worker connection is idle for as long as the stream is quiet.
+	if err := setParallelWaitTimeout(dbClient); err != nil {
 		dbClient.Close()
 		return nil, err
 	}

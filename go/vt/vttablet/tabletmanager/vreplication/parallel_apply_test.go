@@ -654,6 +654,7 @@ func TestApplyEventsParallelReturnsScheduleError(t *testing.T) {
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -708,6 +709,7 @@ func TestApplyEventsParallelCommitsScheduledPrefixBeforeScheduleError(t *testing
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -767,6 +769,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopPosEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -833,6 +836,7 @@ func TestApplyEventsParallelReturnsNilAfterEmptyTxnStopPosEvenIfLaterScheduleFai
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -900,6 +904,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopDDLEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -967,6 +972,7 @@ func TestApplyEventsParallelReturnsNilAfterScheduledRelevantJournalEvenIfLaterSc
 	mockDB.AddInvariant("set session transaction isolation level read committed", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.innodb_lock_wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.lock_wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("select @@session.binlog_format", &sqltypes.Result{})
 	mockDB.AddInvariant("set names 'binary'", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.net_read_timeout", &sqltypes.Result{})
@@ -1077,6 +1083,8 @@ func TestApplyEventsParallelReturnsWorkerErrorEvenIfCancellationLooksLikeEOF(t *
 			vp.tablePlans["t1"] = vp.replicatorPlan.TablePlans["t1"]
 			vp.tablePlansVersion.Store(1)
 
+			// The main connection can be idle while the workers are busy.
+			mockDB.ExpectRequest("set @@session.wait_timeout = 31536000", &sqltypes.Result{}, nil)
 			mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
 			mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 			mockDB.AddInvariant("select count(distinct table_name) from _vt.copy_state where vrepl_id=1", sqltypes.MakeTestResult(
@@ -1133,6 +1141,7 @@ func TestApplyEventsParallelReturnsWorkerErrorEvenIfCancellationLooksLikeEOF(t *
 			// The e2e tests rely on this record to know the parallel path ran.
 			started := logs.Record(t, "Parallel applier started")
 			assert.EqualValues(t, 2, started["workers"])
+			mockDB.Wait()
 		})
 	}
 }

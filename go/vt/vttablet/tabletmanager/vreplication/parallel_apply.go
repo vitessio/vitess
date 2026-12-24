@@ -917,6 +917,12 @@ func (vp *vplayer) applyEventsParallel(ctx context.Context, relay *relayLog) err
 		return err
 	}
 
+	// The workers save the positions of their transactions themselves, so the
+	// stream's main connection can be idle for as long as the stream is busy.
+	if err := setParallelWaitTimeout(vp.vr.dbClient); err != nil {
+		return err
+	}
+
 	scheduler := newApplyScheduler(ctx)
 	// Buffer 4x worker count to decouple worker throughput from commit
 	// latency. Workers block when commitCh is full, stalling the pipeline.
