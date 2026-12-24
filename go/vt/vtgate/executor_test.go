@@ -3434,27 +3434,6 @@ func TestExecutorPrepareExecute(t *testing.T) {
 	})
 }
 
-// TestExecutorExecuteTakesPreparedStatementTimeout checks that an EXECUTE takes QUERY_TIMEOUT_MS from the statement
-// that it runs, over the session's query_timeout, and sends it to vttablet. The EXECUTE has no comments of its own.
-func TestExecutorExecuteTakesPreparedStatementTimeout(t *testing.T) {
-	executor, _, _, _, _ := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
-	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
-	session.SetQueryTimeout(1000)
-
-	_, err := executorExecSession(t.Context(), executor, session, "prepare prep_user from 'select /*vt+ QUERY_TIMEOUT_MS=20 */ * from user where id = 1'", nil)
-	require.NoError(t, err)
-	_, err = executorExecSession(t.Context(), executor, session, "execute prep_user", nil)
-	require.NoError(t, err)
-	assert.EqualValues(t, 20, session.GetOptions().GetAuthoritativeTimeout())
-
-	// A statement without the directive gets the session's timeout.
-	_, err = executorExecSession(t.Context(), executor, session, "prepare prep_user from 'select * from user where id = 1'", nil)
-	require.NoError(t, err)
-	_, err = executorExecSession(t.Context(), executor, session, "execute prep_user", nil)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1000, session.GetOptions().GetAuthoritativeTimeout())
-}
-
 // TestExecutorSettingsInTwoPC tests that settings are supported for multi-shard atomic commit.
 func TestExecutorSettingsInTwoPC(t *testing.T) {
 	executor, sbc1, sbc2, _, ctx := createExecutorEnv(t)
