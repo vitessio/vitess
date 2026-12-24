@@ -16,9 +16,11 @@ limitations under the License.
 package fastparse
 
 import (
+	"fmt"
 	"math"
 	"math/big"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -720,6 +722,19 @@ func TestParseFloat64(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParseFloat64UnparsedTailAllocations checks that the error for an
+// unparsed tail is all that is allocated, however long the input is, and
+// that its message is complete once it is read.
+func TestParseFloat64UnparsedTailAllocations(t *testing.T) {
+	input := "1.5" + strings.Repeat("x", 1<<16)
+	var err error
+	allocs := testing.AllocsPerRun(100, func() {
+		_, err = ParseFloat64(input)
+	})
+	require.EqualValues(t, 1, allocs)
+	require.EqualError(t, err, fmt.Sprintf("unparsed tail left after parsing float64 from %q: %q", input, input[3:]))
 }
 
 func TestParseStringToFloat(t *testing.T) {
