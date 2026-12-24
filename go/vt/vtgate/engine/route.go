@@ -603,8 +603,19 @@ func RemoveForUpdateLocks(sel sqlparser.SelectStatement) (string, bool) {
 		return "", false
 	}
 
-	clonedSel := sqlparser.CloneSelectStatement(sel)
-	clonedSel.SetLock(sqlparser.NoLock)
+	// Copy only the root: rendering reads the children, and the lock is a field of the root.
+	var unlocked sqlparser.SelectStatement
+	switch sel := sel.(type) {
+	case *sqlparser.Select:
+		cp := *sel
+		unlocked = &cp
+	case *sqlparser.Union:
+		cp := *sel
+		unlocked = &cp
+	default:
+		return "", false
+	}
+	unlocked.SetLock(sqlparser.NoLock)
 
-	return sqlparser.String(clonedSel), true
+	return sqlparser.String(unlocked), true
 }
