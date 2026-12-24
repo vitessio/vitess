@@ -725,7 +725,12 @@ func buildRowColValues(left [][]sqltypes.Value, right []sqltypes.Value) [][]sqlt
 	allCombinations := make([][]sqltypes.Value, 0, len(left)*len(right))
 	for _, firstPart := range left {
 		for _, secondPart := range right {
-			allCombinations = append(allCombinations, append(firstPart, secondPart))
+			// Each combination needs its own backing array: appending to
+			// firstPart would let combinations overwrite each other's last value.
+			combination := make([]sqltypes.Value, len(firstPart)+1)
+			copy(combination, firstPart)
+			combination[len(firstPart)] = secondPart
+			allCombinations = append(allCombinations, combination)
 		}
 	}
 	return allCombinations
