@@ -40,8 +40,11 @@ jobs:
       # Reopening the PR of someone else takes write access, so then a maintainer
       # has accepted it. Authors can reopen a PR that they closed themselves, so
       # that does not count.
+      #
+      # The list is only for vitessio/vitess, so forks accept every PR.
       accepted: >-
-        ${{ steps.check_author.outputs.vouched == 'true' ||
+        ${{ github.repository != 'vitessio/vitess' ||
+        steps.check_author.outputs.vouched == 'true' ||
         (github.event.action == 'reopened' && github.event.sender.login != github.event.pull_request.user.login) }}
       author: ${{ github.event.pull_request.user.login || steps.pull_request.outputs.author }}
 
@@ -72,6 +75,7 @@ jobs:
 
       - name: Check if the author is vouched
         id: check_author
+        if: github.repository == 'vitessio/vitess'
         env:
           AUTHOR: ${{ github.event.pull_request.user.login || steps.pull_request.outputs.author }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type || steps.pull_request.outputs.author_type }}
