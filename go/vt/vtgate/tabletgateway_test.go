@@ -35,6 +35,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
@@ -429,4 +430,27 @@ func TestGetStatsAggregatorDoesNotBlockOnGatewayLock(t *testing.T) {
 	require.True(t, returned)
 	assert.Same(t, aggr, got)
 	assert.Equal(t, "ks/-80/REPLICA", got.Name)
+}
+
+// TestTabletGatewayBufferDryRunOnly starts a gateway with only
+// --enable-buffer-dry-run set (the documented dry-run configuration) and checks
+// that the gateway still initializes its failover buffer and keyspace event
+// watcher. Without them, withRetry never calls the buffer, so dry-run mode
+// never detects or logs a failover.
+func TestTabletGatewayBufferDryRunOnly(t *testing.T) {
+	fs := servenv.GetFlagSetFor("vtgate")
+	require.NoError(t, fs.Parse([]string{"--enable-buffer-dry-run"}))
+	t.Cleanup(func() {
+		require.NoError(t, fs.Parse([]string{"--enable-buffer-dry-run=false"}))
+	})
+
+	ctx := t.Context()
+	tg := NewTabletGateway(ctx, discovery.NewFakeHealthCheck(nil), &econtext.FakeTopoServer{}, "cell")
+	t.Cleanup(func() { _ = tg.Close(ctx) })
+
+	require.NotNil(t, tg.buffer, "gateway buffer = nil; want a dry-run buffer")
+	cfg := tg.buffer.GetConfig()
+	assert.False(t, cfg.Enabled, "buffer config Enabled = true; want false")
+	assert.True(t, cfg.DryRun, "buffer config DryRun = false; want true")
+	assert.NotNil(t, tg.kev, "keyspace event watcher = nil; want one for failover detection")
 }
