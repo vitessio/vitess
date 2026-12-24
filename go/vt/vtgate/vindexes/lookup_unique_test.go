@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/key"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -171,4 +172,125 @@ func TestLookupUniqueUpdate(t *testing.T) {
 	err := lookupUnique.(Lookup).Update(t.Context(), vc, []sqltypes.Value{sqltypes.NewInt64(1)}, []byte("test"), []sqltypes.Value{sqltypes.NewInt64(2)})
 	require.NoError(t, err)
 	assert.Len(t, vc.queries, 2, "vc.queries length")
+}
+
+func createLookupUniqueIgnoreNulls(t *testing.T, fromCols string) Lookup {
+	t.Helper()
+	lookupUnique, err := CreateVindex("lookup_unique", "lookup_unique", map[string]string{
+		"table":        "t",
+		"from":         fromCols,
+		"to":           "toc",
+		"ignore_nulls": "true",
+	})
+	require.NoError(t, err)
+	require.Empty(t, lookupUnique.(ParamValidating).UnknownParams())
+	return lookupUnique.(Lookup)
+}
+
+// TestLookupUniqueUpdateIgnoreNulls verifies that, with ignore_nulls enabled,
+// updating from NULL skips deleting the absent NULL entry, updating to NULL
+// deletes only the old entry, and NULL-to-NULL issues no queries.
+func TestLookupUniqueUpdateIgnoreNulls(t *testing.T) {
+	lookupUnique := createLookupUniqueIgnoreNulls(t, "fromc")
+
+	t.Run("null to value", func(t *testing.T) {
+		vc := &vcursor{}
+
+		err := lookupUnique.Create(t.Context(), vc, [][]sqltypes.Value{{sqltypes.NULL}}, [][]byte{[]byte("test")}, false /* ignoreMode */)
+		require.NoError(t, err)
+		require.Empty(t, vc.queries)
+
+		err = lookupUnique.Update(t.Context(), vc, []sqltypes.Value{sqltypes.NULL}, []byte("test"), []sqltypes.Value{sqltypes.NewVarBinary("email@example.com")})
+		require.NoError(t, err)
+
+		wantQueries := []*querypb.BoundQuery{{
+			Sql: "insert into t(fromc, toc) values(:fromc_0, :toc_0)",
+			BindVariables: map[string]*querypb.BindVariable{
+				"fromc_0": sqltypes.BytesBindVariable([]byte("email@example.com")),
+				"toc_0":   sqltypes.BytesBindVariable([]byte("test")),
+			},
+		}}
+		utils.MustMatch(t, wantQueries, vc.queries)
+	})
+
+	t.Run("value to null", func(t *testing.T) {
+		vc := &vcursor{}
+
+		err := lookupUnique.Update(t.Context(), vc, []sqltypes.Value{sqltypes.NewVarBinary("email@example.com")}, []byte("test"), []sqltypes.Value{sqltypes.NULL})
+		require.NoError(t, err)
+
+		wantQueries := []*querypb.BoundQuery{{
+			Sql: "delete from t where fromc = :fromc and toc = :toc",
+			BindVariables: map[string]*querypb.BindVariable{
+				"fromc": sqltypes.BytesBindVariable([]byte("email@example.com")),
+				"toc":   sqltypes.BytesBindVariable([]byte("test")),
+			},
+		}}
+		utils.MustMatch(t, wantQueries, vc.queries)
+	})
+
+	t.Run("null to null", func(t *testing.T) {
+		vc := &vcursor{}
+
+		err := lookupUnique.Update(t.Context(), vc, []sqltypes.Value{sqltypes.NULL}, []byte("test"), []sqltypes.Value{sqltypes.NULL})
+		require.NoError(t, err)
+		assert.Empty(t, vc.queries)
+	})
+}
+
+// TestLookupUniqueDeleteIgnoreNulls verifies that, with ignore_nulls enabled,
+// Delete skips rows containing any NULL column while still deleting complete
+// non-NULL rows in single-column and multi-column lookups.
+func TestLookupUniqueDeleteIgnoreNulls(t *testing.T) {
+	t.Run("single null row", func(t *testing.T) {
+		lookupUnique := createLookupUniqueIgnoreNulls(t, "fromc")
+		vc := &vcursor{}
+
+		err := lookupUnique.Delete(t.Context(), vc, [][]sqltypes.Value{{sqltypes.NULL}}, []byte("test"))
+		require.NoError(t, err)
+		assert.Empty(t, vc.queries)
+	})
+
+	t.Run("mixed null and non-null rows", func(t *testing.T) {
+		lookupUnique := createLookupUniqueIgnoreNulls(t, "fromc")
+		vc := &vcursor{}
+
+		err := lookupUnique.Delete(t.Context(), vc, [][]sqltypes.Value{
+			{sqltypes.NULL},
+			{sqltypes.NewVarBinary("keep@example.com")},
+			{sqltypes.NULL},
+		}, []byte("test"))
+		require.NoError(t, err)
+
+		wantQueries := []*querypb.BoundQuery{{
+			Sql: "delete from t where fromc = :fromc and toc = :toc",
+			BindVariables: map[string]*querypb.BindVariable{
+				"fromc": sqltypes.BytesBindVariable([]byte("keep@example.com")),
+				"toc":   sqltypes.BytesBindVariable([]byte("test")),
+			},
+		}}
+		utils.MustMatch(t, wantQueries, vc.queries)
+	})
+
+	t.Run("multi-column partial null rows", func(t *testing.T) {
+		lookupUnique := createLookupUniqueIgnoreNulls(t, "fromc1,fromc2")
+		vc := &vcursor{}
+
+		err := lookupUnique.Delete(t.Context(), vc, [][]sqltypes.Value{
+			{sqltypes.NewInt64(1), sqltypes.NULL},
+			{sqltypes.NULL, sqltypes.NewInt64(2)},
+			{sqltypes.NewInt64(3), sqltypes.NewInt64(4)},
+		}, []byte("test"))
+		require.NoError(t, err)
+
+		wantQueries := []*querypb.BoundQuery{{
+			Sql: "delete from t where fromc1 = :fromc1 and fromc2 = :fromc2 and toc = :toc",
+			BindVariables: map[string]*querypb.BindVariable{
+				"fromc1": sqltypes.Int64BindVariable(3),
+				"fromc2": sqltypes.Int64BindVariable(4),
+				"toc":    sqltypes.BytesBindVariable([]byte("test")),
+			},
+		}}
+		utils.MustMatch(t, wantQueries, vc.queries)
+	})
 }
