@@ -759,6 +759,15 @@ func FnConv(yield Query) {
 			}
 		}
 	}
+
+	bases := append(append([]string{}, radianInputs...), inputBitwise...)
+	for _, num1 := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'", "b'000000000'", "IF(1, 0b0, 0b0)", "COALESCE(b'0')", "CONCAT(0b0)"} {
+		for _, num2 := range bases {
+			for _, num3 := range bases {
+				yield(fmt.Sprintf("CONV(%s, %s, %s)", num1, num2, num3), nil, false)
+			}
+		}
+	}
 }
 
 func FnBin(yield Query) {
@@ -768,6 +777,9 @@ func FnBin(yield Query) {
 	for _, num := range inputBitwise {
 		yield(fmt.Sprintf("BIN(%s)", num), nil, false)
 	}
+	for _, num := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'", "b'000000000'", "IF(1, 0b0, 0b0)", "COALESCE(b'0')", "CONCAT(0b0)"} {
+		yield(fmt.Sprintf("BIN(%s)", num), nil, false)
+	}
 }
 
 func FnOct(yield Query) {
@@ -775,6 +787,9 @@ func FnOct(yield Query) {
 		yield(fmt.Sprintf("OCT(%s)", num), nil, false)
 	}
 	for _, num := range inputBitwise {
+		yield(fmt.Sprintf("OCT(%s)", num), nil, false)
+	}
+	for _, num := range []string{"''", "X''", "0b0", "b'0'", "b'00000000'", "b'000000000'", "IF(1, 0b0, 0b0)", "COALESCE(b'0')", "CONCAT(0b0)"} {
 		yield(fmt.Sprintf("OCT(%s)", num), nil, false)
 	}
 }

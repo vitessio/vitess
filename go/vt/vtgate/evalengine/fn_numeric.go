@@ -1323,12 +1323,20 @@ func (call *builtinConv) eval(env *ExpressionEnv) (eval, error) {
 		return nil, nil
 	}
 
+	// MySQL returns NULL for an empty string (including an empty ENUM or SET
+	// value), which it distinguishes from a string without digits such as ' '.
 	var u uint64
 	if b, ok := n.(*evalBytes); ok && b.isHexOrBitLiteral() {
+		if len(b.bytes) == 0 {
+			return nil, nil
+		}
 		nh, _ := b.toNumericHex()
 		u = nh.u
 	} else {
 		nStr := evalToBinary(n)
+		if len(nStr.bytes) == 0 {
+			return nil, nil
+		}
 		i, err := fastparse.ParseInt64(nStr.string(), int(fromBase))
 		u = uint64(i)
 		if errors.Is(err, fastparse.ErrOverflow) {

@@ -4,6 +4,9 @@
     "hash": {
       "type": "hash"
     },
+    "xxhash": {
+      "type": "xxhash"
+    },
     "unq_vdx": {
       "type": "consistent_lookup_unique",
       "params": {
@@ -74,6 +77,14 @@
         {
           "column": "nonunq_col",
           "name": "hash"
+        }
+      ]
+    },
+    "tbl_vbin": {
+      "column_vindexes": [
+        {
+          "column": "vb",
+          "name": "xxhash"
         }
       ]
     },
