@@ -566,6 +566,18 @@ func TestHavingColumnName(t *testing.T) {
 		expSQL:  "select foo + 2 as foo from t1 having t1.foo + 2 = 42",
 		expDeps: TS0,
 	}, {
+		sql:     "select foo = 2 as two from t1 group by foo having two and two = 1 and true = two and sum(two) > 1 and json_array(two) = json_array(1)",
+		expSQL:  "select foo = 2 as two from t1 group by foo having t1.foo = 2 and t1.foo = 2 = 1 and true = (t1.foo = 2) and sum(t1.foo = 2) > 1 and json_array(cast(t1.foo = 2 as SIGNED)) = json_array(1)",
+		expDeps: TS0,
+	}, {
+		sql:     "select foo = 2 as two, foo is null as nul, foo from t1 having nul = 1 and two in (1) and two = foo",
+		expSQL:  "select foo = 2 as two, foo is null as nul, foo from t1 having cast(t1.foo is null as SIGNED) = 1 and cast(t1.foo = 2 as SIGNED) in (1) and cast(t1.foo = 2 as SIGNED) = t1.foo",
+		expDeps: TS0,
+	}, {
+		sql:     "select true as two, foo from t1 having json_array(two, foo) = json_array(1, 2)",
+		expSQL:  "select true as two, foo from t1 having json_array(cast(true as SIGNED), t1.foo) = json_array(1, 2)",
+		expDeps: TS0,
+	}, {
 		sql:    "select count(*), ename from emp group by ename having comm > 1000",
 		expErr: "Unknown column 'comm' in 'having clause'",
 	}, {

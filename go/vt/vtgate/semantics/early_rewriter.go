@@ -554,19 +554,20 @@ func (r *earlyRewriter) rewriteAliasesInHaving(node sqlparser.Expr, sel *sqlpars
 		}
 
 		item, found := aliases[col.Name.Lowered()]
+		if !found {
+			// if there is no matching alias, there is no rewriting needed
+			return
+		}
+
 		if aggrTrack.insideAggr {
 			// inside aggregations, we want to first look for columns in the FROM clause
 			isColumnOnTable, sure := r.isColumnOnTable(col, currentScope)
 			if isColumnOnTable {
-				if found && sure {
+				if sure {
 					r.warning = fmt.Sprintf("Column '%s' in having clause is ambiguous", sqlparser.String(col))
 				}
 				return
 			}
-		} else if !found {
-			// if outside aggregations, we don't care about FROM columns
-			// if there is no matching alias, there is no rewriting needed
-			return
 		}
 
 		// If we get here, it means we have found an alias and want to use it
@@ -580,9 +581,9 @@ func (r *earlyRewriter) rewriteAliasesInHaving(node sqlparser.Expr, sel *sqlpars
 			return
 		}
 
-		newColName := sqlparser.CopyOnRewrite(item.expr, nil, r.fillInQualifiers, nil)
+		newColName := sqlparser.CopyOnRewrite(item.expr, nil, r.fillInQualifiers, nil).(sqlparser.Expr)
 
-		cursor.Replace(newColName)
+		cursor.Replace(columnValue(newColName, cursor))
 	}, nil)
 
 	expr = output.(sqlparser.Expr)

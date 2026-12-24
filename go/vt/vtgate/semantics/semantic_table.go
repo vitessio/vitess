@@ -746,7 +746,7 @@ func RewriteDerivedTableExpression(expr sqlparser.Expr, vt TableInfo) sqlparser.
 		}
 		exp, err := vt.getExprFor(node.Name.String())
 		if err == nil {
-			cursor.Replace(exp)
+			cursor.Replace(columnValue(exp, cursor))
 			return
 		}
 
@@ -755,6 +755,37 @@ func RewriteDerivedTableExpression(expr sqlparser.Expr, vt TableInfo) sqlparser.
 		col.Qualifier = sqlparser.TableName{}
 		cursor.Replace(&col)
 	}, nil).(sqlparser.Expr)
+}
+
+// columnValue returns the expression to put in place of the column at the cursor, whose definition is expr.
+// To MySQL a predicate is a boolean and the column that holds its result is an integer,
+// and JSON tells the two apart.
+func columnValue(expr sqlparser.Expr, cursor *sqlparser.CopyOnWriteCursor) sqlparser.Expr {
+	switch expr.(type) {
+	case *sqlparser.AndExpr, *sqlparser.OrExpr, *sqlparser.XorExpr, *sqlparser.NotExpr, *sqlparser.ComparisonExpr,
+		*sqlparser.BetweenExpr, *sqlparser.IsExpr, *sqlparser.ExistsExpr, *sqlparser.MemberOfExpr, sqlparser.BoolVal:
+	default:
+		return expr
+	}
+	switch parent := cursor.Parent().(type) {
+	case nil, *sqlparser.AndExpr, *sqlparser.OrExpr, *sqlparser.XorExpr, *sqlparser.NotExpr, *sqlparser.IsExpr:
+		// Only the truth of the column is read.
+		return expr
+	case *sqlparser.JSONArrayAgg, *sqlparser.JSONObjectAgg:
+	case sqlparser.AggrFunc:
+		// The other aggregates read a boolean as an integer.
+		return expr
+	case *sqlparser.ComparisonExpr:
+		// So does a comparison with a literal or a bind variable, and without the cast MySQL can use
+		// a functional index on the predicate. Only for a comparison: before an operator MySQL does
+		// not parse IS TRUE or IS FALSE, nor Vitess MEMBER OF.
+		_, comparison := expr.(*sqlparser.ComparisonExpr)
+		_, scalar := parent.Operator.SwitchSides()
+		if comparison && scalar && (sqlparser.IsLiteral(parent.Left) || sqlparser.IsLiteral(parent.Right)) {
+			return expr
+		}
+	}
+	return &sqlparser.CastExpr{Expr: expr, Type: &sqlparser.ConvertType{Type: "SIGNED"}}
 }
 
 // CopyExprInfo lookups src in the ExprTypes map and, if a key is found, assign
