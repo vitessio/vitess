@@ -1455,6 +1455,29 @@ func TestSelectEqual(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbclookup.Queries)
 }
 
+
+// An integer hash vindex key given as a DECIMAL or as negative text routes
+// to the same shard as the integer, instead of to no shard (where 1 != 1).
+func TestSelectEqualDecimalAndTextKey(t *testing.T) {
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+
+	session := &vtgatepb.Session{
+		TargetString: "@primary",
+	}
+	for _, query := range []string{
+		"select id from user where id = 1.00",
+		"select id from user where id = if(0, 'x', -13)",
+		"select id from user where id = if(1, -13, 1.5)",
+	} {
+		_, err := executorExec(ctx, executor, session, query, nil)
+		require.NoError(t, err, query)
+		require.Len(t, sbc1.Queries, 1, query)
+		assert.NotContains(t, sbc1.Queries[0].Sql, "1 != 1", query)
+		assert.Empty(t, sbc2.Queries, query)
+		sbc1.Queries = nil
+	}
+}
+
 func TestSelectINFromOR(t *testing.T) {
 	executor, sbc1, _, _, ctx := createExecutorEnv(t)
 
