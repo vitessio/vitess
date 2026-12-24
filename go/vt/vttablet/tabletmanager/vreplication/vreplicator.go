@@ -310,7 +310,35 @@ func (vr *vreplicator) validateBinlogRowImage() error {
 	return nil
 }
 
+// waitForPreviousRun waits for a commit that a previous run of the stream left
+// behind to land or roll back, for at most the connection's
+// innodb_lock_wait_timeout. When the connection of the parallel applier is
+// closed during a commit, for example one that waits for a semi-sync
+// acknowledgement, mysqld still finishes that commit. Starting from the
+// position before it would apply its transaction again. That transaction holds
+// the lock on the stream's row since it updated the position. This run may use
+// the serial applier even if the previous one didn't.
+func (vr *vreplicator) waitForPreviousRun(ctx context.Context) error {
+	// ExecuteFetch does not end with the context, so don't start a wait that
+	// would only delay the stop of the stream.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	query := fmt.Sprintf("select pos from _vt.vreplication where id=%d for update", vr.id)
+	if _, err := vr.dbClient.ExecuteFetch(query, 1); err != nil {
+		return vterrors.Wrapf(err, "failed to wait for a commit of the stream's previous run")
+	}
+	return nil
+}
+
 func (vr *vreplicator) replicate(ctx context.Context) error {
+	// This comes before anything reads the position. It also comes before
+	// loadSettings, so an atomic copy retries when the wait times out: once it
+	// has loaded its settings, any error is terminal for it.
+	if err := vr.waitForPreviousRun(ctx); err != nil {
+		return err
+	}
+
 	// Manage SQL_MODE in the same way that mysqldump does.
 	// Save the original sql_mode, set it to a permissive mode,
 	// and then reset it back to the original value at the end.

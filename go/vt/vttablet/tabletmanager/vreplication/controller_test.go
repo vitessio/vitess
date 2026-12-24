@@ -956,7 +956,8 @@ func runControllerSetStateError(t *testing.T, rowValue string, saveErr error) (s
 // TestControllerAtomicCopyRestartFailsOnCopyPhaseError checks that an
 // --atomic-copy workflow that resumes its copy with tables left to copy fails
 // on an error rather than retrying, and that any other workflow in the copy
-// phase still retries. A vreplicator that resumes a copy never records the
+// phase still retries, as does an atomic copy that fails before it has loaded
+// its settings. A vreplicator that resumes a copy never records the
 // Copying state, so only the _vt.copy_state rows show it is in the copy phase.
 func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 	savedDelay := vttablet.DefaultVReplicationConfig.RetryDelay
@@ -966,6 +967,7 @@ func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 	tests := []struct {
 		name       string
 		subType    binlogdatapb.VReplicationWorkflowSubType
+		failWait   bool
 		wantLogMsg string
 	}{
 		{
@@ -976,6 +978,14 @@ func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 		{
 			name:       "other copy retries",
 			subType:    binlogdatapb.VReplicationWorkflowSubType_None,
+			wantLogMsg: "error, will retry",
+		},
+		{
+			// Nothing was copied yet when the wait for a commit of the previous
+			// run times out.
+			name:       "atomic copy retries a failed wait for its previous run",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_AtomicCopy,
+			failWait:   true,
 			wantLogMsg: "error, will retry",
 		},
 	}
@@ -1004,7 +1014,7 @@ func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 			dbClient.AddInvariant("update _vt.vreplication set message=", testDMLResponse)
 			dbClient.AddInvariant("update _vt.vreplication set state='Error'", testDMLResponse)
 			dbClient.AddInvariant("_vt.vreplication_log", testDMLResponse)
-			dbClient.AddInvariant("select pos", settings)
+			dbClient.AddInvariant("select pos, stop_pos", settings)
 			dbClient.AddInvariant("set @@session.", testDMLResponse)
 			dbClient.AddInvariant("set names", testDMLResponse)
 			dbClient.AddInvariant("select rows_copied",
@@ -1015,7 +1025,13 @@ func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 				sqltypes.MakeTestResult(sqltypes.MakeTestFields("count", "int64"), "1"))
 			dbClient.AddInvariant("select @@foreign_key_checks",
 				sqltypes.MakeTestResult(sqltypes.MakeTestFields("@@foreign_key_checks", "int64"), "1"))
-			dbClient.ExpectRequestRE("select @@binlog_row_image", nil, errors.New("zq7copyphaseerror"))
+			failedQuery := "select @@binlog_row_image"
+			if waitQuery := "select pos from _vt.vreplication where id=1 for update"; tc.failWait {
+				failedQuery = waitQuery
+			} else {
+				dbClient.AddInvariant(waitQuery, testDMLResponse)
+			}
+			dbClient.ExpectRequestRE(failedQuery, nil, errors.New("zq7copyphaseerror"))
 
 			dbClientFactory := func() binlogplayer.DBClient { return dbClient }
 			mysqld := &mysqlctl.FakeMysqlDaemon{Schema: &tabletmanagerdatapb.SchemaDefinition{}}
@@ -1031,7 +1047,7 @@ func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
 
 			record := logs.Wait(t, tc.wantLogMsg)
 			assert.Contains(t, record["error"], "zq7copyphaseerror")
-			if tc.subType == binlogdatapb.VReplicationWorkflowSubType_AtomicCopy {
+			if tc.subType == binlogdatapb.VReplicationWorkflowSubType_AtomicCopy && !tc.failWait {
 				assert.Contains(t, record["error"], UnrecoverableErrorIndicator)
 			}
 		})

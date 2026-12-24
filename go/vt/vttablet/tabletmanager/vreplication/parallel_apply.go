@@ -2626,7 +2626,10 @@ var interruptedCommitWaitTimeout = 10 * time.Second
 // until no transaction holds the lock on this stream's row in
 // _vt.vreplication. A transaction that updated the position holds it until
 // it lands or rolls back, so this waits for the commit of a connection the
-// commitLoop closed. It gives up at once if mysqld cannot be reached.
+// commitLoop closed. It gives up at once if mysqld cannot be reached. A commit
+// can take longer, for example while it waits for a semi-sync acknowledgement:
+// the stream's next run then waits for it before it reads the position (see
+// vreplicator.waitForPreviousRun).
 func (vp *vplayer) waitForInterruptedCommit(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interruptedCommitWaitTimeout)
 	defer cancel()
@@ -2648,7 +2651,7 @@ func (vp *vplayer) waitForInterruptedCommit(ctx context.Context) {
 		return err
 	}()
 	if err != nil {
-		log.Warn("Parallel apply: could not wait for an interrupted commit to land or roll back; a restart may apply it again",
+		log.Warn("Parallel apply: could not wait for an interrupted commit to land or roll back; a restarted stream waits for it before it reads its position",
 			vp.vr.logAttrs(slog.Any("error", err))...)
 	}
 }
@@ -2674,7 +2677,8 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 	// away, so the commit can land after the call has returned: a restart
 	// that read the position before then would apply the transaction again.
 	// So once a connection has been closed here, wait for its transaction to
-	// land or roll back before returning.
+	// land or roll back before returning. That wait is bounded, so a restart
+	// waits for the transaction again before it reads the position.
 	var activeCommitClient atomic.Pointer[vdbClient]
 	var closedMidCommit atomic.Bool
 	stopInterrupt := context.AfterFunc(ctx, func() {

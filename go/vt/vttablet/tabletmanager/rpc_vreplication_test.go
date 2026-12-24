@@ -1852,6 +1852,8 @@ func addInvariants(dbClient *binlogplayer.MockDBClient, vreplID, sourceTabletUID
 	dbClient.AddInvariant(setNetWriteTimeout, &sqltypes.Result{})
 
 	// Same for the vreplicator queries.
+	dbClient.AddInvariant(
+		fmt.Sprintf("select pos from _vt.vreplication where id=%d for update", vreplID), &sqltypes.Result{})
 	dbClient.AddInvariant(fmt.Sprintf(getNumCopyStateTable, vreplID), sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields(
 			"count(distinct table_name)",

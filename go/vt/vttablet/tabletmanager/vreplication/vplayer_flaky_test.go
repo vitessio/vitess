@@ -827,6 +827,86 @@ func TestPlayerFieldEventWithoutRows(t *testing.T) {
 	expectData(t, "field_moved", [][]string{{"1", "10", "20"}, {"2", "10", "20"}})
 }
 
+// TestPlayerRestartWaitsForInterruptedCommit checks that a restarted stream
+// doesn't read its position while a commit of its previous run can still land:
+// it would then apply that transaction again, and count its rows twice in an
+// aggregation. An open transaction stands in for the commit, as one that waits
+// for a semi-sync acknowledgement holds the same locks.
+func TestPlayerRestartWaitsForInterruptedCommit(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+	savedRetryDelay := config.RetryDelay
+	t.Cleanup(func() { config.RetryDelay = savedRetryDelay })
+	config.RetryDelay = time.Millisecond
+
+	execStatements(t, []string{
+		"create table restart_src(id int, k int, v int, primary key(id))",
+		fmt.Sprintf("create table %s.restart_sum(k int, v bigint, primary key(k))", vrepldb),
+	})
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table restart_src",
+			fmt.Sprintf("drop table %s.restart_sum", vrepldb),
+		})
+	})
+	cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{
+			Match:  "restart_sum",
+			Filter: "select k, sum(v) as v from restart_src group by k",
+		}}},
+	}, "")
+	defer cancel()
+	execStatements(t, []string{"insert into restart_src values (1, 1, 5)"})
+	expectData(t, "restart_sum", [][]string{{"1", "5"}})
+
+	playerEngine.Close()
+	reopen := sync.OnceFunc(func() { playerEngine.Open(context.WithoutCancel(t.Context())) })
+	defer reopen()
+
+	execStatements(t, []string{"insert into restart_src values (2, 1, 10)"})
+	interrupted, err := env.Mysqld.GetDbaConnection(t.Context())
+	require.NoError(t, err)
+	defer interrupted.Close()
+	for _, query := range []string{
+		"begin",
+		fmt.Sprintf("update %s.restart_sum set v = v + 10 where k = 1", vrepldb),
+		fmt.Sprintf("update _vt.vreplication set pos = '%s' where id = %d", primaryPosition(t), id),
+	} {
+		_, err := interrupted.ExecuteFetch(query, 1, false)
+		require.NoError(t, err)
+	}
+
+	reopen()
+	// Keep the commit from landing until a lock wait has timed out and ended a
+	// run, and the next run waits for the lock: either before it reads the
+	// position or, had it read it without waiting, to set its state.
+	require.Eventually(t, func() bool {
+		globalStats.mu.Lock()
+		defer globalStats.mu.Unlock()
+		ct := globalStats.controllers[int32(id)]
+		return ct != nil && ct.blpStats.ErrorCounts.Counts()["Stream Error"] > 0
+	}, 30*time.Second, 10*time.Millisecond, "the lock wait must time out")
+	require.Eventually(t, func() bool {
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+			"select count(*) from information_schema.processlist where id != connection_id() and "+
+				"(info like 'select pos from%for update' or info like 'update _vt.vreplication set state=%')")
+		return assert.NoError(t, err) && qr.Rows[0][0].ToString() == "1"
+	}, 30*time.Second, 10*time.Millisecond, "the stream must wait for the interrupted commit")
+	_, err = interrupted.ExecuteFetch("commit", 1, false)
+	require.NoError(t, err)
+
+	execStatements(t, []string{"insert into restart_src values (3, 1, 100)"})
+	expectData(t, "restart_sum", [][]string{{"1", "115"}})
+}
+
 // TestPlayerStatementModeWithFilterAndErrorHandling confirms that we get the
 // expected error when using a filter with statement mode. It also tests the
 // general vplayer applyEvent error and log message handling.
