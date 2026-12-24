@@ -23,9 +23,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vtenv"
 	. "vitess.io/vitess/go/vt/vtgate/engine/opcode"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 )
 
 func TestPulloutSubqueryValueGood(t *testing.T) {
@@ -408,4 +412,68 @@ func TestPulloutSubqueryGetFields(t *testing.T) {
 		fmt.Sprintf(`GetFields aa: %v has_values: %v`, sqltypes.Int64BindVariable(1), sqltypes.Int64BindVariable(0)),
 		fmt.Sprintf(`Execute aa: %v has_values: %v true`, sqltypes.Int64BindVariable(1), sqltypes.Int64BindVariable(0)),
 	})
+}
+
+// TestPulloutSubqueryJSONRow verifies that engine-generated Type_JSON bind
+// variables produced by UncorrelatedSubquery preserve JSON comparison semantics
+// when evaluated by an outer Filter (e.g. JSON "abc" equals SQL 'abc').
+func TestPulloutSubqueryJSONRow(t *testing.T) {
+	utf8mb4Bin := collations.MySQL8().LookupByName("utf8mb4_bin")
+
+	sqFields := sqltypes.MakeTestFields("j", "json")
+	outerFields := sqltypes.MakeTestFields("m", "varchar")
+
+	tcases := []struct {
+		name      string
+		opcode    PulloutOpcode
+		predicate sqlparser.Expr
+	}{
+		{
+			name:   "PulloutValue equality",
+			opcode: PulloutValue,
+			predicate: &sqlparser.ComparisonExpr{
+				Operator: sqlparser.EqualOp,
+				Left:     sqlparser.NewColName("m"),
+				Right:    sqlparser.NewArgument("__sq1"),
+			},
+		},
+		{
+			name:   "PulloutIn membership",
+			opcode: PulloutIn,
+			predicate: &sqlparser.ComparisonExpr{
+				Operator: sqlparser.InOp,
+				Left:     sqlparser.NewColName("m"),
+				Right:    sqlparser.ListArg("__sq1"),
+			},
+		},
+	}
+
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqRes := sqltypes.MakeTestResult(sqFields, `"abc"`)
+			outerRes := sqltypes.MakeTestResult(outerFields, "abc", "def")
+
+			pred, err := evalengine.Translate(tc.predicate, &evalengine.Config{
+				Collation:     utf8mb4Bin,
+				ResolveColumn: evalengine.FieldResolver(outerFields).Column,
+				Environment:   vtenv.NewTestEnv(),
+			})
+			require.NoError(t, err)
+
+			ps := &UncorrelatedSubquery{
+				Opcode:         tc.opcode,
+				SubqueryResult: "__sq1",
+				HasValues:      "__sq_has_values",
+				Subquery:       &fakePrimitive{results: []*sqltypes.Result{sqRes}},
+				Outer: &Filter{
+					Predicate: pred,
+					Input:     &fakePrimitive{results: []*sqltypes.Result{outerRes}},
+				},
+			}
+
+			qr, err := ps.TryExecute(t.Context(), &noopVCursor{}, map[string]*querypb.BindVariable{}, false)
+			require.NoError(t, err)
+			require.Equal(t, `[[VARCHAR("abc")]]`, fmt.Sprintf("%v", qr.Rows))
+		})
+	}
 }

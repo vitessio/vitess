@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/internal/ingress"
@@ -610,6 +612,7 @@ func (vtg *VTGate) Execute(
 	if bvErr := sqltypes.ValidateBindVariables(bindVariables); bvErr != nil {
 		err = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "%v", bvErr)
 	} else {
+		bindVariables = normalizeClientBindVariables(bindVariables)
 		safeSession := econtext.NewSafeSession(session)
 		qr, err = vtg.executor.Execute(ctx, mysqlCtx, "Execute", safeSession, sql, bindVariables, prepared)
 		safeSession.RemoveInternalSavepoint()
@@ -628,6 +631,47 @@ func (vtg *VTGate) Execute(
 	}
 	err = recordAndAnnotateError(err, statsKey, query, vtg.logExecute, vtg.executor.vm.parser)
 	return session, nil, err
+}
+
+// normalizeClientBindVariables converts client-supplied JSON bind variables
+// (including tuple elements) to VARCHAR so VTGate evaluates them as text
+// strings like MySQL, while preserving JSON semantics for engine-generated
+// bind variables from shard rows.
+func normalizeClientBindVariables(bindVars map[string]*querypb.BindVariable) map[string]*querypb.BindVariable {
+	var normalized map[string]*querypb.BindVariable
+	for k, bv := range bindVars {
+		if bv == nil {
+			continue
+		}
+		var updated *querypb.BindVariable
+		switch bv.Type {
+		case querypb.Type_JSON:
+			updated = proto.CloneOf(bv)
+			updated.Type = querypb.Type_VARCHAR
+		case querypb.Type_TUPLE:
+			for i, val := range bv.Values {
+				if val != nil && val.Type == querypb.Type_JSON {
+					updated = proto.CloneOf(bv)
+					for j := i; j < len(updated.Values); j++ {
+						if updated.Values[j] != nil && updated.Values[j].Type == querypb.Type_JSON {
+							updated.Values[j].Type = querypb.Type_VARCHAR
+						}
+					}
+					break
+				}
+			}
+		}
+		if updated != nil {
+			if normalized == nil {
+				normalized = maps.Clone(bindVars)
+			}
+			normalized[k] = updated
+		}
+	}
+	if normalized != nil {
+		return normalized
+	}
+	return bindVars
 }
 
 func queryIngressBytesForStatements(ctx context.Context, mysqlCtx vtgateservice.MySQLConnection, queries []string) []uint64 {
@@ -769,6 +813,7 @@ func (vtg *VTGate) StreamExecute(ctx context.Context, mysqlCtx vtgateservice.MyS
 	if bvErr := sqltypes.ValidateBindVariables(bindVariables); bvErr != nil {
 		err = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "%v", bvErr)
 	} else {
+		bindVariables = normalizeClientBindVariables(bindVariables)
 		err = vtg.executor.StreamExecute(
 			ctx,
 			mysqlCtx,
