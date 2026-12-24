@@ -69,8 +69,8 @@
     <grpc.version>1.86.0</grpc.version>
     <!-- NOTE Netty handler and boring SSL must be kept compatible with grpc
       https://github.com/grpc/grpc-java/blob/master/SECURITY.md#netty -->
-    <netty.handler.version>4.2.21.Final</netty.handler.version>
-    <tcnative.boring.ssl.version>2.0.86.Final</tcnative.boring.ssl.version>
+    <netty.handler.version>4.2.22.Final</netty.handler.version>
+    <tcnative.boring.ssl.version>2.0.87.Final</tcnative.boring.ssl.version>
 
     <protobuf.java.version>4.36.2</protobuf.java.version>
     <protobuf.protoc.version>${protobuf.java.version}</protobuf.protoc.version>
@@ -214,7 +214,7 @@
       <dependency>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
-        <version>3.7.0</version>
+        <version>3.8.0</version>
         <type>maven-plugin</type>
       </dependency>
     </dependencies>
