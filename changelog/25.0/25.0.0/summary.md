@@ -38,6 +38,7 @@
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
         - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
+        - [The tablet selection preference is validated](#vreplication-tablet-selection-preference)
         - [Preserve Materialize target data on cancel by default](#vreplication-materialize-cancel-data-protection)
         - [Online DDL migrations are no longer failed by recoverable vreplication errors](#onlineddl-vrepl-auto-resume)
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
@@ -544,6 +545,12 @@ See [#20870](https://github.com/vitessio/vitess/pull/20870) for details.
 The target tablets must run v25 or later. During an upgrade, a shard whose primary tablet still runs an older version rejects the update with a `FAILED_PRECONDITION` error, while shards with upgraded primaries may already have been updated. Rerun the update once all target primaries are upgraded.
 
 See [#21853](https://github.com/vitessio/vitess/issues/21853) for details.
+
+#### <a id="vreplication-tablet-selection-preference"/>The tablet selection preference is validated</a>
+
+The VReplication RPCs that take a `tablet_selection_preference` now reject a value they cannot use with an `INVALID_ARGUMENT` error, where it used to be silently treated as `ANY`. This applies to `MoveTablesCreate`, `MigrateCreate`, `ReshardCreate`, `MaterializeCreate`, `LookupVindexCreate`, `VDiffCreate`, `VDiffUpdate` and `WorkflowUpdate`. The only values accepted are `ANY` and `INORDER`, and `UNKNOWN` for `WorkflowUpdate`, where it means that the existing preference is kept. `vtctldclient` and VTAdmin only send valid values, so this only affects clients that call the vtctld gRPC API directly. A request that does not set the field is not affected, as that is `ANY`.
+
+See [#22094](https://github.com/vitessio/vitess/issues/22094) for details.
 
 #### <a id="vreplication-materialize-cancel-data-protection"/>Preserve Materialize target data on cancel by default</a>
 

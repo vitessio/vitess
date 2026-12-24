@@ -86,6 +86,22 @@ func BuildTabletTypesString(tabletTypes []topodatapb.TabletType, tabletSelection
 	return tabletTypesStr
 }
 
+// ValidateTabletSelectionPreference returns an INVALID_ARGUMENT error if the
+// given tablet selection preference cannot be used for a request. Only ANY and
+// INORDER select tablets. UNKNOWN is only valid when allowUnknown is true, for
+// requests where it means that the existing preference should be kept.
+func ValidateTabletSelectionPreference(tabletSelectionPreference tabletmanagerdatapb.TabletSelectionPreference, allowUnknown bool) error {
+	switch tabletSelectionPreference {
+	case tabletmanagerdatapb.TabletSelectionPreference_ANY, tabletmanagerdatapb.TabletSelectionPreference_INORDER:
+		return nil
+	case tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN:
+		if allowUnknown {
+			return nil
+		}
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid tablet selection preference: %v", tabletSelectionPreference)
+}
+
 // GetTabletPickerRetryDelay synchronizes changes to tabletPickerRetryDelay. Used in tests only at the moment
 func GetTabletPickerRetryDelay() time.Duration {
 	muTabletPickerRetryDelay.Lock()
