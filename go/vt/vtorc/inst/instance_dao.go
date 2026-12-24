@@ -488,9 +488,6 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		}
 		if !redactedExecutedGtidSet.Empty() {
 			redactedPrimaryExecutedGtidSet, _ := replication.ParseMysql56GTIDSet(instance.primaryExecutedGtidSet)
-			if sourceSID, err := replication.ParseSID(instance.SourceUUID); err == nil {
-				redactedPrimaryExecutedGtidSet = redactedPrimaryExecutedGtidSet.RemoveUUID(sourceSID)
-			}
 
 			// find errant gtid positions
 			errantGtidSet := redactedExecutedGtidSet.Difference(redactedPrimaryExecutedGtidSet)
