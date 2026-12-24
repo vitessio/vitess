@@ -779,6 +779,14 @@ func (s *Schema) copy() *Schema {
 // apply attempts to apply given list of diffs to this object.
 // These diffs are CREATE/DROP/ALTER TABLE/VIEW.
 func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
+	if err := s.applyDiffs(diffs); err != nil {
+		return err
+	}
+	return s.normalize(hints)
+}
+
+// applyDiffs applies the diffs without validating or normalizing the resulting schema.
+func (s *Schema) applyDiffs(diffs []EntityDiff) error {
 	for _, diff := range diffs {
 		switch diff := diff.(type) {
 		case *CreateTableEntityDiff:
@@ -888,9 +896,6 @@ func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
 			return &UnsupportedApplyOperationError{Statement: diff.CanonicalStatementString()}
 		}
 	}
-	if err := s.normalize(hints); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -903,6 +908,13 @@ func (s *Schema) Apply(diffs []EntityDiff) (*Schema, error) {
 		return nil, err
 	}
 	return dup, nil
+}
+
+// isStrictlyValidAfter reports whether the schema and its foreign keys are valid after applying the diffs.
+func (s *Schema) isStrictlyValidAfter(diffs []EntityDiff, hints *DiffHints) bool {
+	strictHints := *hints
+	strictHints.ForeignKeyCheckStrategy = ForeignKeyCheckStrategyStrict
+	return s.copy().apply(diffs, &strictHints) == nil
 }
 
 // SchemaDiff calculates a rich diff between this schema and the given schema. It builds on top of diff():
@@ -1222,7 +1234,7 @@ func (s *Schema) ValidateViewReferences() error {
 				// we don't want to return errors for these.
 				return nil
 			}
-			return err
+			return &viewQueryError{view: view.Name(), err: err}
 		}
 		errs = errors.Join(errs, formalizeErr(err))
 	}
