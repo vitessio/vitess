@@ -1,6 +1,6 @@
 module vitess.io/vitess/tools/goimports
 
-go 1.27.5
+go 1.28rc1
 
 tool golang.org/x/tools/cmd/goimports
 
