@@ -208,8 +208,17 @@ func (c *compiler) unsupported(expr IR) error {
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
 }
 
+// compileUnread compiles expr for a reader that takes any value: the result
+// of the program, or an argument that an expression hands on whatever it holds.
+func (c *compiler) compileUnread(expr IR) (ctype, error) {
+	if coalesce, ok := expr.(*builtinCoalesce); ok {
+		return coalesce.compileCoalesce(c, false)
+	}
+	return expr.compile(c)
+}
+
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
-	ct, err := expr.compile(c)
+	ct, err := c.compileUnread(expr)
 	if err != nil {
 		return nil, err
 	}

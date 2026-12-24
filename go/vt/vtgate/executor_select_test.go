@@ -1541,6 +1541,41 @@ func TestSelectNormalize(t *testing.T) {
 	sbc2.Queries = nil
 }
 
+func TestSelectEqualCoalesce(t *testing.T) {
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+
+	session := &vtgatepb.Session{
+		TargetString: "@primary",
+	}
+	// The first three keys keep the digits of the integer that COALESCE selects,
+	// the third as text: the hash vindex maps neither the text of -10 nor 2e15.
+	// The fourth is read as the DECIMAL that COALESCE declares.
+	testcases := []struct {
+		sql  string
+		want string
+	}{{
+		sql:  "select id from user where id = coalesce(-10, 'x')",
+		want: "select id from `user` where id = coalesce(-:vtg1 /* INT64 */, :vtg2 /* VARCHAR */)",
+	}, {
+		sql:  "select id from user where id = coalesce(coalesce(-10, 'x'), 'y')",
+		want: "select id from `user` where id = coalesce(coalesce(-:vtg1 /* INT64 */, :vtg2 /* VARCHAR */), :vtg3 /* VARCHAR */)",
+	}, {
+		sql:  "select id from user where id = ifnull(coalesce(2000000000000000, 1e0), 'x')",
+		want: "select id from `user` where id = ifnull(coalesce(:vtg1 /* INT64 */, CAST(:vtg2 AS DOUBLE)), :vtg3 /* VARCHAR */)",
+	}, {
+		sql:  "select id from user where id = coalesce(3, 1.5) + 0",
+		want: "select id from `user` where id = coalesce(:vtg1 /* INT64 */, :vtg2 /* DECIMAL(2,1) */) + :vtg3 /* INT64 */",
+	}}
+	for _, tc := range testcases {
+		_, err := executorExec(ctx, executor, session, tc.sql, nil)
+		require.NoError(t, err)
+		require.Len(t, sbc2.Queries, 1)
+		assert.Equal(t, tc.want, sbc2.Queries[0].Sql)
+		assert.Empty(t, sbc1.Queries)
+		sbc2.Queries = nil
+	}
+}
+
 func TestSelectCaseSensitivity(t *testing.T) {
 	executor, sbc1, sbc2, _, ctx := createExecutorEnv(t)
 
