@@ -300,7 +300,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %left <str> SUBQUERY_AS_EXPR
 %left <str> '(' ',' ')'
 %nonassoc <str> STRING SQL_BUFFER_RESULT
-%token <str> ID AT_ID AT_AT_ID HEX NCHAR_STRING INTEGRAL FLOAT DECIMAL HEXNUM COMMENT COMMENT_KEYWORD BITNUM BIT_LITERAL COMPRESSION
+%token <str> ID AT_ID AT_AT_ID AT_AT_SESSION_ID AT_AT_GLOBAL_ID AT_AT_VITESS_METADATA_ID HEX NCHAR_STRING INTEGRAL FLOAT DECIMAL HEXNUM COMMENT COMMENT_KEYWORD BITNUM BIT_LITERAL COMPRESSION
 %token <str> VALUE_ARG LIST_ARG OFFSET_ARG
 %token <str> JSON_PRETTY JSON_STORAGE_SIZE JSON_STORAGE_FREE JSON_CONTAINS JSON_CONTAINS_PATH JSON_EXTRACT JSON_KEYS JSON_OVERLAPS JSON_SEARCH JSON_VALUE
 %token <str> JSON_ARRAYAGG JSON_OBJECTAGG
@@ -529,7 +529,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %type <namedWindow> named_window
 %type <namedWindows> named_windows_list named_windows_list_opt
 %type <insertAction> insert_or_replace
-%type <str> explain_synonyms
+%type <str> explain_synonyms show_engine_name show_engine_keyword_name show_engine_action
 %type <partitionOption> partitions_options_opt partitions_options_beginning
 %type <partitionDefinitionOptions> partition_definition_attribute_list_opt
 %type <subPartition> subpartition_opt
@@ -1047,6 +1047,18 @@ variable_expr:
 | AT_AT_ID
   {
     $$ = NewVariableExpression(string($1), DoubleAt)
+  }
+| AT_AT_SESSION_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: SessionScope}
+  }
+| AT_AT_GLOBAL_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: GlobalScope}
+  }
+| AT_AT_VITESS_METADATA_ID
+  {
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: VitessMetadataScope}
   }
 
 do_statement:
@@ -1933,6 +1945,16 @@ column_attribute_list_opt:
     $1.OnUpdate = $4
     $$ = $1
   }
+| column_attribute_list_opt SERIAL DEFAULT VALUE
+  {
+    // MySQL rejects an earlier NULL in a primary key, so it is kept.
+    if $1.Null != nil && *$1.Null {
+      $1.Null = nil
+      $1.NullBeforeSerialDefaultValue = true
+    }
+    $1.SerialDefaultValue = true
+    $$ = $1
+  }
 | column_attribute_list_opt AUTO_INCREMENT
   {
     $1.Autoincrement = true
@@ -1945,7 +1967,7 @@ column_attribute_list_opt:
   }
 | column_attribute_list_opt keys
   {
-    $1.KeyOpt = $2
+    $1.KeyOpt = $1.KeyOpt.withInlineKey($2)
     $$ = $1
   }
 | column_attribute_list_opt COLLATE STRING
@@ -2043,7 +2065,7 @@ generated_column_attribute_list_opt:
   }
 | generated_column_attribute_list_opt keys
   {
-    $1.KeyOpt = $2
+    $1.KeyOpt = $1.KeyOpt.withInlineKey($2)
     $$ = $1
   }
 | generated_column_attribute_list_opt SRID INTEGRAL
@@ -4838,13 +4860,17 @@ show_statement:
   {
     $$ = &Show{&ShowBasic{Command: Events, DbName: $3, Filter: $4}}
   }
-| SHOW ENGINE ci_identifier STATUS
+| SHOW ENGINE ALL show_engine_action
   {
-    $$ = &Show{&ShowEngine{EngineName: $3.Lowered(), Action: "status"}}
+    $$ = &Show{&ShowEngine{All: true, Action: $4}}
   }
-| SHOW ENGINE ci_identifier MUTEX
+| SHOW ENGINE show_engine_name show_engine_action
   {
-    $$ = &Show{&ShowEngine{EngineName: $3.Lowered(), Action: "mutex"}}
+    $$ = &Show{&ShowEngine{EngineName: $3, Action: $4}}
+  }
+| SHOW ENGINE STRING show_engine_action
+  {
+    $$ = &Show{&ShowEngine{EngineName: $3, NameIsString: true, Action: $4}}
   }
 | SHOW FUNCTION CODE table_name
   {
@@ -5528,13 +5554,62 @@ local_opt:
     $$ = true
   }
 
+/*
+ * The engine name of SHOW ENGINE written as an identifier: a name, a word that
+ * Vitess doesn't reserve, or one of the keywords below.
+ */
+show_engine_name:
+  sql_id
+  {
+    $$ = $1.String()
+  }
+| show_engine_keyword_name
+
+/*
+ * Words that MySQL accepts as an engine name, but that Vitess reads as a
+ * keyword that sql_id doesn't take, such as function names.
+ */
+show_engine_keyword_name:
+  CAST
+| CURDATE
+| CURTIME
+| ESCAPE
+| EXTRACT
+| JSON_LENGTH
+| NEXT
+| NOW
+| OFF
+| POSTPONE
+| REVERT
+| SAVEPOINT
+| SQL_CACHE
+| SQL_NO_CACHE
+| SQL_TSI_MICROSECOND
+| SUBSTRING
+| SYSDATE
+| VSTREAM
+
+show_engine_action:
+  STATUS
+  {
+    $$ = "status"
+  }
+| MUTEX
+  {
+    $$ = "mutex"
+  }
+| LOGS
+  {
+    $$ = "logs"
+  }
+
 for_channel_opt:
   {
     $$ = ""
   }
-| FOR CHANNEL ci_identifier
+| FOR CHANNEL STRING
   {
-    $$ = " " + string($1) + " " + string($2) + " " + $3.String()
+    $$ = " " + string($1) + " " + string($2) + " " + encodeSQLString($3)
   }
 
 comment_opt:
@@ -8573,7 +8648,7 @@ into_var:
   }
 | ID
   {
-    $$ = &Variable{Name: createIdentifierCI($1), Scope: NoScope}
+    $$ = &Variable{Name: NewIdentifierCI($1), Scope: NoScope}
   }
 
 format_opt:

@@ -257,8 +257,15 @@ func (node *Flush) Format(buf *TrackedBuffer) {
 		}
 	} else {
 		buf.literal(" tables")
-		if len(node.TableNames) != 0 {
-			buf.astPrintf(node, " %v", node.TableNames)
+		prefix := " "
+		for _, tableName := range node.TableNames {
+			buf.literal(prefix)
+			if tableName.Qualifier.NotEmpty() {
+				formatIDForMySQL(buf, tableName.Qualifier.String())
+				buf.literal(".")
+			}
+			formatIDForMySQL(buf, tableName.Name.String())
+			prefix = ", "
 		}
 		if node.ForExport {
 			buf.literal(" for export")
@@ -881,17 +888,26 @@ func (node *SubPartition) Format(buf *TrackedBuffer) {
 // Format formats the node.
 func (ts *TableSpec) Format(buf *TrackedBuffer) {
 	buf.astPrintf(ts, "(\n")
+	indexesBefore, constraintsBefore := ts.keysBefore()
+	indexes, constraints := 0, 0
 	for i, col := range ts.Columns {
 		if i == 0 {
-			buf.astPrintf(ts, "\t%v", col)
+			buf.astPrintf(ts, "\t")
 		} else {
-			buf.astPrintf(ts, ",\n\t%v", col)
+			buf.astPrintf(ts, ",\n\t")
 		}
+		for end := indexesBefore[col.Name.Lowered()]; indexes < end; indexes++ {
+			buf.astPrintf(ts, "%v,\n\t", ts.Indexes[indexes])
+		}
+		for end := constraintsBefore[col.Name.Lowered()]; constraints < end; constraints++ {
+			buf.astPrintf(ts, "%v,\n\t", ts.Constraints[constraints])
+		}
+		buf.astPrintf(ts, "%v", col)
 	}
-	for _, idx := range ts.Indexes {
+	for _, idx := range ts.Indexes[indexes:] {
 		buf.astPrintf(ts, ",\n\t%v", idx)
 	}
-	for _, c := range ts.Constraints {
+	for _, c := range ts.Constraints[constraints:] {
 		buf.astPrintf(ts, ",\n\t%v", c)
 	}
 
@@ -959,6 +975,12 @@ func (ct *ColumnType) Format(buf *TrackedBuffer) {
 	if ct.Options != nil {
 		if ct.Options.Collate != "" {
 			buf.astPrintf(ct, " %s %#s", keywordStrings[COLLATE], encodeSQLName(ct.Options.Collate))
+		}
+		if ct.Options.NullBeforeSerialDefaultValue {
+			buf.astPrintf(ct, " %s", keywordStrings[NULL])
+		}
+		if ct.Options.SerialDefaultValue {
+			buf.astPrintf(ct, " %s %s %s", keywordStrings[SERIAL], keywordStrings[DEFAULT], keywordStrings[VALUE])
 		}
 		if ct.Options.Null != nil && ct.Options.As == nil {
 			if *ct.Options.Null {
@@ -1247,17 +1269,20 @@ func (node *Rollback) Format(buf *TrackedBuffer) {
 
 // Format formats the node.
 func (node *SRollback) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "rollback to %v", node.Name)
+	buf.literal("rollback to ")
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Savepoint) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "savepoint %v", node.Name)
+	buf.literal("savepoint ")
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
 func (node *Release) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "release savepoint %v", node.Name)
+	buf.literal("release savepoint ")
+	formatIDForMySQL(buf, node.Name.String())
 }
 
 // Format formats the node.
@@ -2419,8 +2444,17 @@ func (node *ShowCreate) Format(buf *TrackedBuffer) {
 
 // Format formats the node.
 func (node *ShowEngine) Format(buf *TrackedBuffer) {
-	buf.astPrintf(node, "show engine ")
-	formatID(buf, node.EngineName, NoAt)
+	buf.literal("show engine ")
+	switch {
+	case node.All:
+		buf.literal("all")
+	case node.NameIsString:
+		sqltypes.MakeTrusted(sqltypes.VarChar, []byte(node.EngineName)).EncodeSQL(buf)
+	default:
+		// Always back-quoted: a bare name could be a word that MySQL
+		// reserves, or ALL.
+		writeEscapedString(buf, node.EngineName)
+	}
 	buf.astPrintf(node, " %s", node.Action)
 }
 

@@ -27,7 +27,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 	"time"
 
 	"google.golang.org/protobuf/encoding/prototext"
@@ -1018,6 +1017,10 @@ func (wr *Wrangler) prepareMaterializerStreams(ctx context.Context, ms *vtctldat
 	}
 	insertMap := make(map[string]string, len(mz.targetShards))
 	for _, targetShard := range mz.targetShards {
+		targetPrimary, err := wr.ts.GetTablet(ctx, targetShard.PrimaryAlias)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "GetTablet(%v) failed", targetShard.PrimaryAlias)
+		}
 		sourceShards := mz.filterSourceShards(targetShard)
 		// streamKeyRangesEqual allows us to optimize the stream for the cases
 		// where while the target keyspace may be sharded, the target shard has
@@ -1029,7 +1032,8 @@ func (wr *Wrangler) prepareMaterializerStreams(ctx context.Context, ms *vtctldat
 		if len(sourceShards) == 1 && key.KeyRangeEqual(sourceShards[0].KeyRange, targetShard.KeyRange) {
 			streamKeyRangesEqual = true
 		}
-		inserts, err := mz.generateInserts(ctx, sourceShards, streamKeyRangesEqual)
+		inserts, err := mz.generateInserts(ctx, targetShard, targetPrimary.DbName(), sourceShards,
+			streamKeyRangesEqual)
 		if err != nil {
 			return nil, err
 		}
@@ -1333,8 +1337,15 @@ func stripTableConstraints(ddl string, parser *sqlparser.Parser) (string, error)
 	return newDDL, nil
 }
 
-func (mz *materializer) generateInserts(ctx context.Context, sourceShards []*topo.ShardInfo, keyRangesEqual bool) (string, error) {
-	ig := vreplication.NewInsertGenerator(binlogdatapb.VReplicationWorkflowState_Stopped, "{{.dbname}}")
+// generateInserts returns the statement that creates the streams of
+// targetShard, whose primary's database is dbName. The statement is built
+// with the target's values and is executed as is: the table names and
+// expressions in it can come from the user defined source schema, so it is
+// never interpreted as a template.
+func (mz *materializer) generateInserts(ctx context.Context, targetShard *topo.ShardInfo,
+	dbName string, sourceShards []*topo.ShardInfo, keyRangesEqual bool,
+) (string, error) {
+	ig := vreplication.NewInsertGenerator(binlogdatapb.VReplicationWorkflowState_Stopped, dbName)
 
 	for _, sourceShard := range sourceShards {
 		bls := &binlogdatapb.BinlogSource{
@@ -1399,7 +1410,8 @@ func (mz *materializer) generateInserts(ctx context.Context, sourceShards []*top
 					vindexName = fmt.Sprintf("%s.%s", mz.ms.TargetKeyspace, cv.Name)
 				}
 				subExprs = append(subExprs, sqlparser.NewStrLiteral(vindexName))
-				subExprs = append(subExprs, sqlparser.NewStrLiteral("{{.keyrange}}"))
+				subExprs = append(subExprs,
+					sqlparser.NewStrLiteral(key.KeyRangeString(targetShard.KeyRange)))
 				inKeyRange := sqlparser.NewFuncExpr("in_keyrange", subExprs...)
 				if sel.Where != nil {
 					sel.Where = &sqlparser.Where{
@@ -1509,16 +1521,7 @@ func (mz *materializer) createStreams(ctx context.Context, insertsMap map[string
 		if err != nil {
 			return vterrors.Wrapf(err, "GetTablet(%v) failed", target.PrimaryAlias)
 		}
-		buf := &strings.Builder{}
-		t := template.Must(template.New("").Parse(inserts))
-		input := map[string]string{
-			"keyrange": key.KeyRangeString(target.KeyRange),
-			"dbname":   targetPrimary.DbName(),
-		}
-		if err := t.Execute(buf, input); err != nil {
-			return err
-		}
-		if _, err := mz.wr.TabletManagerClient().VReplicationExec(ctx, targetPrimary.Tablet, buf.String()); err != nil {
+		if _, err := mz.wr.TabletManagerClient().VReplicationExec(ctx, targetPrimary.Tablet, inserts); err != nil {
 			return err
 		}
 		return nil

@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	vttestpb "vitess.io/vitess/go/vt/proto/vttest"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
@@ -60,6 +61,8 @@ func TestConnectUnamanagedMySQLRequiringSSLSuccess(t *testing.T) {
 	tc1.DB.DBName = connParams.DbName
 	tc1.DB.App.User = testUser
 	tc1.DB.App.Password = "password"
+	// As --db-app-use-ssl does by default.
+	tc1.DB.App.UseSSL = true
 	tc1.DB.SslMode = vttls.Required
 	tc1.DB.SslCa = cluster.MySQLTCPConnParams().SslCa
 	tc1.DB.SslCert = cluster.MySQLTCPConnParams().SslCert
@@ -67,6 +70,10 @@ func TestConnectUnamanagedMySQLRequiringSSLSuccess(t *testing.T) {
 
 	err = tc1.Verify()
 	require.NoError(t, err)
+	// VTTablet tests the connection once InitWithSocket resolves its
+	// settings.
+	require.NoError(t, tc1.DB.InitWithSocket("", collations.MySQL8()))
+	require.NoError(t, tc1.VerifyUnmanagedConnection(t.Context()))
 }
 
 func startMySQLWithSSLRequired(t *testing.T, testUser string) (vttest.LocalCluster, func(), error) {

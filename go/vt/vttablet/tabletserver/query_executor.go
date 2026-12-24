@@ -225,8 +225,14 @@ func (qre *QueryExecutor) Execute() (reply *sqltypes.Result, err error) {
 			return nil, err
 		}
 		return qr, nil
-	case p.PlanOtherRead, p.PlanOtherAdmin, p.PlanFlush, p.PlanSavepoint, p.PlanRelease, p.PlanSRollback:
-		return qre.execOther()
+	case p.PlanOtherRead, p.PlanOtherAdmin, p.PlanFlush:
+		sql, err := qre.statementSQL()
+		if err != nil {
+			return nil, err
+		}
+		return qre.execOther(sql)
+	case p.PlanSavepoint, p.PlanRelease, p.PlanSRollback:
+		return qre.execOther(qre.savepointQuery())
 	case p.PlanInsert, p.PlanUpdate, p.PlanDelete, p.PlanInsertMessage, p.PlanLoad:
 		return qre.execAutocommit(qre.txConnExec)
 	case p.PlanDDL:
@@ -330,13 +336,17 @@ func (qre *QueryExecutor) txConnExec(conn *StatefulConnection) (*sqltypes.Result
 	case p.PlanUpdateLimit, p.PlanDeleteLimit:
 		return qre.execDMLLimit(conn)
 	case p.PlanOtherRead, p.PlanOtherAdmin, p.PlanFlush, p.PlanUnlockTables:
-		return qre.execStatefulConn(conn, qre.query, true)
+		sql, err := qre.statementSQL()
+		if err != nil {
+			return nil, err
+		}
+		return qre.execStatefulConn(conn, sql, true)
 	case p.PlanSavepoint:
-		return qre.execSavepointQuery(conn, qre.query, qre.plan.FullStmt)
+		return qre.execSavepointQuery(conn, qre.savepointQuery(), qre.plan.FullStmt)
 	case p.PlanSRollback:
-		return qre.execRollbackToSavepoint(conn, qre.query, qre.plan.FullStmt)
+		return qre.execRollbackToSavepoint(conn, qre.savepointQuery(), qre.plan.FullStmt)
 	case p.PlanRelease:
-		return qre.execTxQuery(conn, qre.query, false)
+		return qre.execTxQuery(conn, qre.savepointQuery(), false)
 	case p.PlanSelectNoLimit:
 		if qre.bindVars[sqltypes.BvReplaceSchemaName] != nil {
 			qre.bindVars[sqltypes.BvSchemaName] = sqltypes.StringBindVariable(qre.tsv.config.DB.DBName)
@@ -527,7 +537,7 @@ func (qre *QueryExecutor) Stream(callback StreamCallback) (err error) {
 		if qre.connID != 0 {
 			result, err = qre.txConnStreamExec()
 		} else {
-			result, err = qre.execOther()
+			result, err = qre.execOther(qre.savepointQuery())
 		}
 	case p.PlanSet:
 		switch {
@@ -596,8 +606,8 @@ func (qre *QueryExecutor) Stream(callback StreamCallback) (err error) {
 
 	// Produce the SQL to send to MySQL. Templated plans (SELECT, SHOW, ...)
 	// carry a ParsedQuery that generateFinalSQL resolves with the bind
-	// variables. Plans without one (FLUSH, OPTIMIZE, ... — statements that
-	// can't carry bind variables and that Execute also sends verbatim via
+	// variables. Plans without one (OPTIMIZE, SHOW GRANTS, ... — statements
+	// that can't carry bind variables and that Execute also sends verbatim via
 	// execOther) fall back to the client's original text. The comment-less
 	// form is the stream consolidator's dedup key, so identical queries
 	// consolidate regardless of their margin comments.
@@ -610,8 +620,12 @@ func (qre *QueryExecutor) Stream(callback StreamCallback) (err error) {
 			return err
 		}
 	} else {
-		sql = qre.query
-		sqlWithoutComments, _ = qre.tsv.env.Parser().SplitMarginComments(qre.query)
+		var err error
+		sql, err = qre.clientText()
+		if err != nil {
+			return err
+		}
+		sqlWithoutComments, _ = qre.tsv.env.Parser().SplitMarginComments(sql)
 	}
 
 	var replaceKeyspace string
@@ -960,17 +974,19 @@ func (qre *QueryExecutor) checkPermissions() error {
 
 	// Fail closed for a statement whose table set the planner could not
 	// determine (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a partially parsed
-	// CREATE TABLE). It is forwarded to MySQL as opaque text and can still
-	// read or modify tables the permissions above do not name, so the
-	// per-table loop alone would let any authenticated caller run it under
-	// strict table ACL. It runs after the loop so that a caller is denied on
-	// a table the planner did derive by name, and a dry run records it. The
-	// planner flags such statements in the one switch that must account for
-	// every statement type (BuildPermissions), so this needs no list of its
-	// own. Two kinds of caller can still run them: one in the exempt ACL
-	// applied above, and one holding every role in a table group that covers
-	// every table ("%"), except for CALL and LOAD DATA, which stay exempt-only
-	// (see checkUndeterminedTableAccess).
+	// CREATE TABLE, ALTER TABLE or CREATE INDEX, and a CREATE or ALTER TABLE
+	// that sets a CONNECTION string). Some or all of it is opaque to the
+	// planner, and it can still read or modify tables the permissions
+	// above do not name, so the per-table loop alone would let any
+	// authenticated caller run it under strict table ACL. It runs after the
+	// loop so that a caller is denied on a table the planner did derive by
+	// name, and a dry run records it. The planner flags such statements in
+	// the one switch that must account for every statement type
+	// (BuildPermissions), so this needs no list of its own. Two kinds of
+	// caller can still run them: one in the exempt ACL applied above, and
+	// one holding every role in a table group that covers every table ("%"),
+	// except for CALL and LOAD DATA, which stay exempt-only (see
+	// checkUndeterminedTableAccess).
 	if qre.plan.TablesUndetermined {
 		return qre.checkUndeterminedTableAccess(callerID)
 	}
@@ -1134,6 +1150,12 @@ func (qre *QueryExecutor) execDDL(conn *StatefulConnection) (result *sqltypes.Re
 	if conn.txProps != nil && !isTemporaryTable {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "DDL statement executed inside a transaction")
 	}
+	// A fully parsed DDL statement is sent as generated from the AST, a
+	// partially parsed one as the client wrote it.
+	sql, err := qre.statementSQL()
+	if err != nil {
+		return nil, err
+	}
 	if !isTemporaryTable {
 		// Temporary tables are limited to the session creating them. There is no need to Reload()
 		// the table because other connections will not be able to see the table anyway.
@@ -1150,16 +1172,6 @@ func (qre *QueryExecutor) execDDL(conn *StatefulConnection) (result *sqltypes.Re
 				log.Error("failed to reload schema", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			}
 		}()
-	}
-	sql := qre.query
-	// If FullQuery is not nil, then the DDL query was fully parsed
-	// and we should use the ast to generate the query instead.
-	if qre.plan.FullQuery != nil {
-		var err error
-		sql, _, err = qre.generateFinalSQL(qre.plan.FullQuery, qre.bindVars)
-		if err != nil {
-			return nil, err
-		}
 	}
 	if createsTemporaryTable {
 		// Capture before the DDL: keeping the connection through a probe
@@ -1249,7 +1261,11 @@ func (qre *QueryExecutor) checkCreateTableLimit() error {
 }
 
 func (qre *QueryExecutor) execLoad(conn *StatefulConnection) (*sqltypes.Result, error) {
-	result, err := qre.execStatefulConn(conn, qre.query, true)
+	sql, err := qre.statementSQL()
+	if err != nil {
+		return nil, err
+	}
+	result, err := qre.execStatefulConn(conn, sql, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1433,13 +1449,64 @@ func (qre *QueryExecutor) verifyRowCount(count, maxrows int64) error {
 	return nil
 }
 
-func (qre *QueryExecutor) execOther() (*sqltypes.Result, error) {
+func (qre *QueryExecutor) execOther(sql string) (*sqltypes.Result, error) {
 	conn, err := qre.getConn()
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Recycle()
-	return qre.execDBConn(conn.Conn, qre.query, true)
+	return qre.execDBConn(conn.Conn, sql, true)
+}
+
+// statementSQL returns the SQL to send to MySQL for a plan that runs as a
+// single statement: the SQL generated from the plan's FullQuery, or, for a
+// plan without one, the client's text. See clientText.
+func (qre *QueryExecutor) statementSQL() (string, error) {
+	if qre.plan.FullQuery != nil {
+		sql, _, err := qre.generateFinalSQL(qre.plan.FullQuery, qre.bindVars)
+		return sql, err
+	}
+	return qre.clientText()
+}
+
+// clientText returns the client's statement text, for a plan that VTTablet
+// forwards to MySQL as written because it has no SQL generated from the
+// parsed statement. See checkForwardedText.
+func (qre *QueryExecutor) clientText() (string, error) {
+	if err := checkForwardedText(qre.query); err != nil {
+		return "", err
+	}
+	return qre.query, nil
+}
+
+// checkForwardedText refuses statement text that VTTablet would forward to
+// MySQL as written if it contains a MySQL versioned comment. VTTablet
+// plans the statement it parsed, and the parser expands or skips a
+// versioned comment by --mysql-server-version, which need not be the
+// server's version. A versioned comment that only one of them expands
+// makes MySQL run a statement other than the one VTTablet planned. The
+// check looks at the raw text rather than at tokens, so it does not depend
+// on Vitess and MySQL lexing the rest of the text alike. It also refuses
+// MariaDB's executable comment, /*M!...*/, which Vitess does not run but
+// MariaDB does.
+//
+// The check also matches these markers inside a quoted string or identifier,
+// where MySQL does not read them as a comment. That fails closed: the client
+// can remove or expand the comment.
+func checkForwardedText(sql string) error {
+	if strings.Contains(sql, "/*!") || strings.Contains(sql, "/*M!") {
+		return vterrors.NewErrorf(vtrpcpb.Code_UNIMPLEMENTED, vterrors.NotSupportedYet, "versioned comments are not supported in a statement that is sent to MySQL as written")
+	}
+	return nil
+}
+
+// savepointQuery returns the SQL for a SAVEPOINT, ROLLBACK TO or RELEASE
+// SAVEPOINT plan, formatted from the parsed statement, so that MySQL runs
+// only the statement that Vitess parsed, even where it lexes a comment in
+// the client's text differently, for example a versioned comment for a
+// version between the parser's and the server's.
+func (qre *QueryExecutor) savepointQuery() string {
+	return sqlparser.String(qre.plan.FullStmt)
 }
 
 func (qre *QueryExecutor) getConn() (*connpool.PooledConn, error) {

@@ -32,7 +32,6 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/log"
-	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/utils"
@@ -64,7 +63,6 @@ var (
 			"{{</ warning>}}\n\n" +
 			"To enable communication with a `vttablet`, the server must be configured to receive gRPC messages on a unix domain socket.",
 		Example: `mysqlctld \
-	--log_dir=${VTDATAROOT}/logs \
 	--tablet-uid=100 \
 	--mysql-port=17100 \
 	--socket-file=/path/to/socket-file`,
@@ -106,8 +104,6 @@ func init() {
 }
 
 func run(cmd *cobra.Command, args []string) error {
-	defer logutil.Flush()
-
 	// We'll register this OnTerm handler before mysqld starts, so we get notified
 	// if mysqld dies on its own without us (or our RPC client) telling it to.
 	mysqldTerminated := make(chan struct{})
@@ -126,7 +122,7 @@ func run(cmd *cobra.Command, args []string) error {
 		mysqld, cnf, err = mysqlctl.CreateMysqldAndMycnf(tabletUID, mysqlSocket, mysqlPort, collationEnv)
 		if err != nil {
 			cancel()
-			return fmt.Errorf("failed to initialize mysql config: %w", err)
+			return fmt.Errorf("failed to initialize mysql config or connection settings: %w", err)
 		}
 		mysqld.OnTerm(onTermFunc)
 
@@ -142,7 +138,7 @@ func run(cmd *cobra.Command, args []string) error {
 		mysqld, cnf, err = mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 		if err != nil {
 			cancel()
-			return fmt.Errorf("failed to find mysql config: %w", err)
+			return fmt.Errorf("failed to load mysql config or connection settings: %w", err)
 		}
 		mysqld.OnTerm(onTermFunc)
 

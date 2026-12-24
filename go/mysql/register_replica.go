@@ -21,7 +21,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-var comRegisterReplicaPacketErr = vterrors.Errorf(vtrpcpb.Code_INTERNAL, "error reading BinlogDumpGTID packet")
+var comRegisterReplicaPacketErr = vterrors.Errorf(vtrpcpb.Code_INTERNAL, "error reading RegisterReplica packet")
 
 func (c *Conn) parseComRegisterReplica(data []byte) (
 	replicaHost string,
@@ -38,24 +38,33 @@ func (c *Conn) parseComRegisterReplica(data []byte) (
 	if !ok {
 		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
 	}
-	replicaHost = string(data[pos : pos+int(hostnameLen)])
-	pos += int(hostnameLen)
+	hostname, pos, ok := readBytes(data, pos, int(hostnameLen))
+	if !ok {
+		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
+	}
+	replicaHost = string(hostname)
 
 	// username
 	usernameLen, pos, ok := readUint8(data, pos)
 	if !ok {
 		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
 	}
-	replicaUser = string(data[pos : pos+int(usernameLen)])
-	pos += int(usernameLen)
+	username, pos, ok := readBytes(data, pos, int(usernameLen))
+	if !ok {
+		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
+	}
+	replicaUser = string(username)
 
 	// password
 	passwordLen, pos, ok := readUint8(data, pos)
 	if !ok {
 		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
 	}
-	replicaPassword = string(data[pos : pos+int(passwordLen)])
-	pos += int(passwordLen)
+	password, pos, ok := readBytes(data, pos, int(passwordLen))
+	if !ok {
+		return replicaHost, replicaPort, replicaUser, replicaPassword, comRegisterReplicaPacketErr
+	}
+	replicaPassword = string(password)
 
 	// port
 	replicaPort, _, ok = readUint16(data, pos)
