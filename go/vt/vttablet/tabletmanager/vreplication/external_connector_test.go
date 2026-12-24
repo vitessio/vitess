@@ -19,13 +19,16 @@ package vreplication
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
+	"vitess.io/vitess/go/vt/dbconfigs"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	qh "vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication/queryhistory"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 )
 
 func TestExternalConnectorCopy(t *testing.T) {
@@ -168,6 +171,60 @@ func TestExternalConnectorPlay(t *testing.T) {
 		"/update _vt.vreplication set pos=",
 		"commit",
 	}, pos)
+}
+
+func TestExternalConnectorConfigPropagation(t *testing.T) {
+	parentConfig := tabletenv.NewDefaultConfig()
+	parentConfig.SchemaReloadInterval = 5 * time.Minute
+	parentConfig.SchemaChangeReloadTimeout = 10 * time.Second
+	parentConfig.SignalWhenSchemaChange = false
+	parentConfig.RowStreamer.MaxInnoDBTrxHistLen = 123
+	parentConfig.RowStreamer.MaxMySQLReplLagSecs = 456
+	parentConfig.TrackSchemaVersions = true
+
+	dbConfig := env.Dbcfgs
+	parentConfig.ExternalConnections = map[string]*dbconfigs.DBConfigs{
+		"external_config_prop": dbConfig,
+	}
+
+	// Create the engine using the parent tablet configuration.
+	vre := NewEngine(env.TabletEnv.Environment(), parentConfig, nil, "", nil, nil)
+	t.Cleanup(vre.ec.Close)
+
+	// verify that Get() propagates the relevant tablet configuration into the connector's env
+	conn, err := vre.ec.Get("external_config_prop")
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+	config := conn.env.Config()
+
+	// external database configuration must be preserved
+	assert.Same(t, dbConfig, config.DB)
+
+	// verify that the relevant tablet configuration is propagated.
+	assert.Equal(t, parentConfig.SchemaReloadInterval, config.SchemaReloadInterval)
+	assert.Equal(t, parentConfig.SchemaChangeReloadTimeout, config.SchemaChangeReloadTimeout)
+	assert.Equal(t, parentConfig.SignalWhenSchemaChange, config.SignalWhenSchemaChange)
+	assert.Equal(t, parentConfig.RowStreamer, config.RowStreamer)
+
+	// TrackSchemaVersions must retain its default value because external
+	// MySQL databases do not necessarily have Vitess schema-version tables
+	defaultConfig := tabletenv.NewDefaultConfig()
+	assert.Equal(t, defaultConfig.TrackSchemaVersions, config.TrackSchemaVersions)
+
+	// Verify that updates to the parent RowStreamer configuration
+	// are visible through an already created external connector
+	// while preserving the external DB configuration.
+	parentConfig.RowStreamer.MaxInnoDBTrxHistLen = 789
+	parentConfig.RowStreamer.MaxMySQLReplLagSecs = 987
+
+	updatedConfig := conn.env.Config()
+	assert.Same(t, dbConfig, updatedConfig.DB)
+	assert.Equal(t, int64(789), updatedConfig.RowStreamer.MaxInnoDBTrxHistLen)
+	assert.Equal(t, int64(987), updatedConfig.RowStreamer.MaxMySQLReplLagSecs)
+
+	_, err = vre.ec.Get("missing")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "external mysqlConnector missing not found")
 }
 
 func expectDBClientAndVreplicationQueries(t *testing.T, queries []string, pos string) {
