@@ -264,6 +264,12 @@ func isStalled(err error, elapsed, minStall time.Duration) bool {
 	return memberGaveUp(err)
 }
 
+// notPrimaryLessor is how a member that believes it is the leader, but can't
+// confirm it, ends a lease keepalive. For example, its disk may be stuck, and the
+// other members may have elected a new leader. etcd sends this error with code
+// Unknown, and rpctypes has no constant for it.
+const notPrimaryLessor = "not a primary lessor"
+
 // memberGaveUp returns whether err is the member's own report that it cannot
 // serve a request.
 func memberGaveUp(err error) bool {
@@ -271,7 +277,8 @@ func memberGaveUp(err error) bool {
 	case errors.Is(err, rpctypes.ErrNoLeader),
 		errors.Is(err, rpctypes.ErrTimeout),
 		errors.Is(err, rpctypes.ErrTimeoutDueToLeaderFail),
-		errors.Is(err, rpctypes.ErrTimeoutDueToConnectionLost):
+		errors.Is(err, rpctypes.ErrTimeoutDueToConnectionLost),
+		rpctypes.ErrorDesc(err) == notPrimaryLessor:
 		return true
 	}
 	return false

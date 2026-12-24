@@ -35,6 +35,7 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -424,8 +425,8 @@ func TestConnResetterDialOptions(t *testing.T) {
 }
 
 // TestReconnectWhenLockCheckFails checks that a lock check, which uses a stream,
-// makes the next call use a new connection when the member has no leader, but not
-// when it fails for another reason.
+// makes the next call use a new connection when the member has no leader or
+// can't confirm that it is the leader, but not when it fails for another reason.
 func TestReconnectWhenLockCheckFails(t *testing.T) {
 	testcases := []struct {
 		name            string
@@ -433,6 +434,7 @@ func TestReconnectWhenLockCheckFails(t *testing.T) {
 		wantConnections int
 	}{
 		{name: "no leader", memberErr: rpctypes.ErrGRPCNoLeader, wantConnections: 2},
+		{name: "stuck leader", memberErr: status.Error(codes.Unknown, "not a primary lessor"), wantConnections: 2},
 		{name: "other error", memberErr: rpctypes.ErrGRPCPermissionDenied, wantConnections: 1},
 	}
 	for _, tc := range testcases {
