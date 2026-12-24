@@ -228,6 +228,25 @@ func rewriteMergedSubqueryExpr(ctx *plancontext.PlanningContext, se SubQueryExpr
 	return expr, rewritten
 }
 
+// outsideSubqueryDeps returns the tables that expr reads outside its subqueries. With withSiblings, it also returns
+// the tables of the outer query that those subqueries read.
+func outsideSubqueryDeps(ctx *plancontext.PlanningContext, expr sqlparser.Expr, withSiblings bool) semantics.TableSet {
+	deps := semantics.EmptyTableSet()
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch node := node.(type) {
+		case *sqlparser.Subquery:
+			if withSiblings {
+				deps = deps.Merge(ctx.SemTable.RecursiveDeps(node).Remove(findTablesContained(ctx, node.Select)))
+			}
+			return false, nil
+		case *sqlparser.ColName:
+			deps = deps.Merge(ctx.SemTable.RecursiveDeps(node))
+		}
+		return true, nil
+	}, expr)
+	return deps
+}
+
 // tryPushSubQueryInJoin attempts to push down a SubQuery into an ApplyJoin
 /*
 For this query:
@@ -278,7 +297,10 @@ func tryPushSubQueryInJoin(
 	// we want to push the subquery as close to its needs
 	// as possible, so that we can potentially merge them together
 	// TODO: we need to check dependencies and break apart all expressions in the subquery, not just the merge predicates
-	deps := semantics.EmptyTableSet()
+	// The predicate that is restored once the subquery is settled needs every table it mentions outside its
+	// subqueries, or it lands on a route that can't see them. For a filter that includes the tables its sibling
+	// subqueries read from the outer query.
+	deps := outsideSubqueryDeps(ctx, inner.Original, !inner.IsArgument)
 	for _, predicate := range inner.GetMergePredicates() {
 		deps = deps.Merge(ctx.SemTable.RecursiveDeps(predicate))
 	}
@@ -367,6 +389,9 @@ func tryMergeWithRHS(ctx *plancontext.PlanningContext, inner *SubQuery, outer *A
 		return nil, nil
 	}
 
+	// The rewrite adds the columns it feeds from the LHS to ExtraLHSVars. Only a successful merge needs them, so a
+	// failed merge drops them again, or the LHS would select columns that nothing reads.
+	varsBefore := len(outer.ExtraLHSVars)
 	newExpr := rewriteOriginalPushedToRHS(ctx, inner.Original, outer)
 	sqm := &subqueryRouteMerger{
 		outer:    outerRoute,
@@ -375,7 +400,13 @@ func tryMergeWithRHS(ctx *plancontext.PlanningContext, inner *SubQuery, outer *A
 	}
 	newOp := mergeSubqueryInputs(ctx, innerRoute, outerRoute, inner.GetMergePredicates(), sqm)
 	if newOp == nil {
+		outer.ExtraLHSVars = outer.ExtraLHSVars[:varsBefore]
 		return nil, nil
+	}
+	if !inner.TopLevel {
+		// The merger only adds the predicate of a top level subquery. When the subquery is part of a
+		// larger predicate, such as `ue.col = 1 or exists (...)`, the merged route must still evaluate it.
+		newOp.Source = newFilter(newOp.Source, newExpr)
 	}
 
 	outer.RHS = newOp
@@ -404,9 +435,26 @@ func addSubQuery(in Operator, inner *SubQuery) Operator {
 // instead of the column names
 func rewriteOriginalPushedToRHS(ctx *plancontext.PlanningContext, expression sqlparser.Expr, outer *ApplyJoin) sqlparser.Expr {
 	outerID := TableID(outer.LHS)
+	expression = rewriteColumnsFedFromLHS(ctx, expression, outer, func(col *sqlparser.ColName) bool {
+		return ctx.SemTable.RecursiveDeps(col) == outerID
+	})
+	// Any column the LHS solves is fed from it, also when the LHS spans several tables. This second pass runs
+	// after the exact match above, so the columns that the first pass handles keep their bind variable order.
+	return rewriteColumnsFedFromLHS(ctx, expression, outer, func(col *sqlparser.ColName) bool {
+		deps := ctx.SemTable.RecursiveDeps(col)
+		return deps.NotEmpty() && deps.IsSolvedBy(outerID)
+	})
+}
+
+func rewriteColumnsFedFromLHS(
+	ctx *plancontext.PlanningContext,
+	expression sqlparser.Expr,
+	outer *ApplyJoin,
+	fedFromLHS func(*sqlparser.ColName) bool,
+) sqlparser.Expr {
 	result := sqlparser.CopyOnRewrite(expression, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
 		col, ok := cursor.Node().(*sqlparser.ColName)
-		if !ok || ctx.SemTable.RecursiveDeps(col) != outerID {
+		if !ok || !fedFromLHS(col) {
 			// we are only interested in columns that are coming from the LHS of the join
 			return
 		}
