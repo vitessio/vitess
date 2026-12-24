@@ -37,6 +37,7 @@ import (
 	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
 
@@ -187,7 +188,7 @@ func TestTemplatize(t *testing.T) {
 				},
 			},
 		}},
-		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t1","filter":"select * from t1 where in_keyrange(c1, 'hash', '{{.}}')"}]}}}]`,
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t1","filter":"select * from t1 where in_keyrange(c1, 'ks.thash', '{{.}}')"}]}}}]`,
 	}, {
 		// Select expresstion with one keyrange value
 		in: []*VReplicationStream{{
@@ -214,6 +215,135 @@ func TestTemplatize(t *testing.T) {
 			},
 		}},
 		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t1","filter":"select * from t1 where in_keyrange(col, vdx, '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with a multi-column vindex keyrange
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '-80')",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, on a multi-column vindex
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select * from t4",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, whose vindex columns
+		// have other names in the source table
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select a as c1, src.b as c2 from src",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select a as c1, src.b as c2 from src where in_keyrange(a, b, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, on a vindex with params
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t5",
+						Filter: "select * from t5",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t5","filter":"select * from t5 where in_keyrange(c1, 'ks.tcfc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, from an external cluster,
+		// on a vindex without params, which is named by its type
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Keyspace:        "extks",
+				ExternalCluster: "ext",
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t1",
+						Filter: "select * from t1",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"keyspace":"extks","filter":{"rules":[{"match":"t1","filter":"select * from t1 where in_keyrange(c1, 'hash', '{{.}}')"}]},"external_cluster":"ext"}}]`,
+	}, {
+		// Select expression with no keyrange value, from an external cluster,
+		// on a vindex with params
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Keyspace:        "extks",
+				ExternalCluster: "ext",
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t5",
+						Filter: "select * from t5",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"keyspace":"extks","filter":{"rules":[{"match":"t5","filter":"select * from t5 where in_keyrange(c1, 'extks.tcfc', '{{.}}')"}]},"external_cluster":"ext"}}]`,
+	}, {
+		// Select expression with no keyrange value, from an external cluster,
+		// on a multi-column vindex
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Keyspace:        "extks",
+				ExternalCluster: "ext",
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select * from t4",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"keyspace":"extks","filter":{"rules":[{"match":"t4","filter":"select * from t4 where in_keyrange(c1, c2, 'extks.tmc', '{{.}}')"}]},"external_cluster":"ext"}}]`,
+	}, {
+		// Select expression with no keyrange value, which selects all of the
+		// table's columns
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t4",
+						Filter: "select t4.* from t4",
+					}},
+				},
+			},
+		}},
+		out: `[{"ID":0,"Workflow":"","BinlogSource":{"filter":{"rules":[{"match":"t4","filter":"select t4.* from t4 where in_keyrange(c1, c2, 'ks.tmc', '{{.}}')"}]}}}]`,
+	}, {
+		// Select expression with no keyrange value, whose vindex column is
+		// computed
+		in: []*VReplicationStream{{
+			BinlogSource: &binlogdatapb.BinlogSource{
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{
+						Match:  "t1",
+						Filter: "select a + 1 as c1 from src",
+					}},
+				},
+			},
+		}},
+		err: "vindex column cannot be a complex expression: a + 1 as c1",
 	}, {
 		// syntax error
 		in: []*VReplicationStream{{
@@ -300,12 +430,12 @@ func TestTemplatize(t *testing.T) {
 				Filter: &binlogdatapb.Filter{
 					Rules: []*binlogdatapb.Rule{{
 						Match:  "t1",
-						Filter: "select `{{.}}` from t1",
+						Filter: "select c1, `{{.}}` from t1",
 					}},
 				},
 			},
 		}},
-		err: "cannot migrate queries that contain '{{' in their string: select `{{.}}` from t1",
+		err: "cannot migrate queries that contain '{{' in their string: select c1, `{{.}}` from t1",
 	}, {
 		// '{{' that only appears once the query is formatted.
 		in: []*VReplicationStream{{
@@ -326,6 +456,14 @@ func TestTemplatize(t *testing.T) {
 			"thash": {
 				Type: "hash",
 			},
+			"tmc": {
+				Type:   "multicol",
+				Params: map[string]string{"column_count": "2"},
+			},
+			"tcfc": {
+				Type:   "cfc",
+				Params: map[string]string{"hash": "md5", "offsets": "[2,4]"},
+			},
 		},
 		Tables: map[string]*vschemapb.Table{
 			"t1": {
@@ -340,6 +478,18 @@ func TestTemplatize(t *testing.T) {
 					Name:    "thash",
 				}},
 			},
+			"t4": {
+				ColumnVindexes: []*vschemapb.ColumnVindex{{
+					Columns: []string{"c1", "c2"},
+					Name:    "tmc",
+				}},
+			},
+			"t5": {
+				ColumnVindexes: []*vschemapb.ColumnVindex{{
+					Columns: []string{"c1"},
+					Name:    "tcfc",
+				}},
+			},
 			"ref": {
 				Type: vindexes.TypeReference,
 			},
@@ -347,8 +497,12 @@ func TestTemplatize(t *testing.T) {
 	}
 	ksschema, err := vindexes.BuildKeyspaceSchema(vs, "ks", sqlparser.NewTestParser())
 	require.NoError(t, err, "could not create test keyspace %+v", vs)
+	topoServer := memorytopo.NewServer(t.Context(), "cell")
+	t.Cleanup(topoServer.Close)
+	require.NoError(t, topoServer.SaveVSchema(t.Context(), &topo.KeyspaceVSchemaInfo{Name: "ks", Keyspace: vs}))
 
 	ts := &testTrafficSwitcher{
+		ws:                   &Server{ts: topoServer},
 		sourceKeyspaceSchema: ksschema,
 	}
 	for _, tt := range tests {
@@ -356,6 +510,8 @@ func TestTemplatize(t *testing.T) {
 		out, err := sm.templatize(t.Context(), tt.in)
 		if tt.err != "" {
 			require.ErrorContains(t, err, tt.err, "templatize(%v)", stringifyVRS(tt.in))
+		} else {
+			require.NoError(t, err, "templatize(%v)", stringifyVRS(tt.in))
 		}
 
 		got := stringifyVRS(out)
