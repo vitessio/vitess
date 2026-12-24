@@ -187,6 +187,12 @@ type TargetInfo struct {
 	WorkflowType    binlogdatapb.VReplicationWorkflowType
 	WorkflowSubType binlogdatapb.VReplicationWorkflowSubType
 	Options         *vtctldatapb.WorkflowOptions
+
+	// shards holds every shard of the target keyspace by name.
+	shards map[string]*topo.ShardInfo
+
+	// primaries holds the primary tablet of every shard in shards by name.
+	primaries map[string]*topo.TabletInfo
 }
 
 // MigrationSource contains the metadata for each migration source.

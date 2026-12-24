@@ -51,6 +51,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
@@ -1078,6 +1079,114 @@ func checkIfTableExistInVSchema(ctx context.Context, t *testing.T, ts *topo.Serv
 	return ok
 }
 
+// recordingTopoFactory wraps a memorytopo factory so tests can count and
+// intercept topo reads.
+type recordingTopoFactory struct {
+	*memorytopo.Factory
+	mu sync.Mutex
+
+	// gets counts the Get calls by file path.
+	gets map[string]int
+
+	// lists counts the List calls by path prefix.
+	lists map[string]int
+
+	// onGet runs before each Get and fails the read if it returns an error.
+	onGet func(ctx context.Context, cell, filePath string) error
+}
+
+// newRecordingTopo returns a topo server backed by a recordingTopoFactory.
+func newRecordingTopo(t *testing.T, ctx context.Context, cells ...string) (*topo.Server, *recordingTopoFactory) {
+	t.Helper()
+	baseTS, memFactory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(baseTS.Close)
+	factory := &recordingTopoFactory{
+		Factory: memFactory,
+		gets:    make(map[string]int),
+		lists:   make(map[string]int),
+	}
+	ts, err := topo.NewWithFactory(factory, "", "")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+	return ts, factory
+}
+
+func (f *recordingTopoFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingTopoConn{
+		Conn:    conn,
+		cell:    cell,
+		factory: f,
+	}, nil
+}
+
+// resetCounts forgets the Get and List calls counted so far.
+func (f *recordingTopoFactory) resetCounts() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.gets)
+	clear(f.lists)
+}
+
+// getCount returns how many times filePath was read with Get.
+func (f *recordingTopoFactory) getCount(filePath string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gets[filePath]
+}
+
+// getCountWithPrefix returns how many Get calls read a path under prefix.
+func (f *recordingTopoFactory) getCountWithPrefix(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total := 0
+	for p, c := range f.gets {
+		if strings.HasPrefix(p, prefix) {
+			total += c
+		}
+	}
+	return total
+}
+
+// listCount returns how many times prefix was read with List.
+func (f *recordingTopoFactory) listCount(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists[prefix]
+}
+
+// recordingTopoConn counts the reads of its factory and routes topo
+// operations through the factory's hooks.
+type recordingTopoConn struct {
+	topo.Conn
+	cell    string
+	factory *recordingTopoFactory
+}
+
+func (c *recordingTopoConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	c.factory.mu.Lock()
+	c.factory.gets[filePath]++
+	hook := c.factory.onGet
+	c.factory.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(ctx, c.cell, filePath); err != nil {
+			return nil, nil, err
+		}
+	}
+	return c.Conn.Get(ctx, filePath)
+}
+
+func (c *recordingTopoConn) List(ctx context.Context, filePathPrefix string) ([]topo.KVInfo, error) {
+	c.factory.mu.Lock()
+	c.factory.lists[filePathPrefix]++
+	c.factory.mu.Unlock()
+	return c.Conn.List(ctx, filePathPrefix)
+}
+
 // hookTMClient overrides selected TabletManagerClient calls and passes the
 // rest to the embedded client.
 type hookTMClient struct {
@@ -1102,6 +1211,57 @@ func (h *hookTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.
 		return h.onVReplicationExec(ctx, tablet, query)
 	}
 	return h.TabletManagerClient.VReplicationExec(ctx, tablet, query)
+}
+
+// createKeyspaceShardsAndPrimaries creates keyspace with one primary tablet
+// per shard, numbered from startUID.
+func createKeyspaceShardsAndPrimaries(
+	t *testing.T,
+	ctx context.Context,
+	ts *topo.Server,
+	cell string,
+	keyspace string,
+	shardNames []string,
+	startUID uint32,
+	serving bool,
+) {
+	t.Helper()
+	err := ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{})
+	if err != nil && !topo.IsErrType(err, topo.NodeExists) {
+		require.NoError(t, err)
+	}
+	require.NoError(t, ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: keyspace,
+		Keyspace: &vschemapb.Keyspace{
+			Sharded: len(shardNames) > 1 || (len(shardNames) == 1 && shardNames[0] != "0" && shardNames[0] != "-"),
+		},
+	}))
+
+	for i, shardName := range shardNames {
+		krs, err := key.ParseShardingSpec(shardName)
+		require.NoError(t, err)
+		require.Len(t, krs, 1)
+
+		tablet := &topodatapb.Tablet{
+			Alias: &topodatapb.TabletAlias{
+				Cell: cell,
+				Uid:  startUID + uint32(i),
+			},
+			Keyspace: keyspace,
+			Shard:    shardName,
+			KeyRange: krs[0],
+			Type:     topodatapb.TabletType_PRIMARY,
+			Hostname: "localhost",
+			PortMap:  map[string]int32{"vt": int32(startUID) + int32(i)},
+		}
+		require.NoError(t, ts.InitTablet(ctx, tablet, false, true, false))
+		_, err = ts.UpdateShardFields(ctx, keyspace, shardName, func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = tablet.Alias
+			si.IsPrimaryServing = serving
+			return nil
+		})
+		require.NoError(t, err)
+	}
 }
 
 // makeWorkflowResponse returns a MoveTables workflow with one stream per
