@@ -351,6 +351,16 @@ func newTabletEnvironment(ddls []sqlparser.DDLStatement, opts *Options, collatio
 				{sqltypes.NewInt64(0)},
 			},
 		},
+		"select @@global.lower_case_table_names": {
+			Fields: []*querypb.Field{{
+				Type:    sqltypes.Int64,
+				Charset: collations.CollationBinaryID,
+				Flags:   uint32(querypb.MySqlFlag_BINARY_FLAG | querypb.MySqlFlag_NUM_FLAG),
+			}},
+			Rows: [][]sqltypes.Value{
+				{sqltypes.NewInt64(0)},
+			},
+		},
 		"set @@session.sql_log_bin = 0": {
 			Fields: []*querypb.Field{{
 				Type:    sqltypes.Uint64,

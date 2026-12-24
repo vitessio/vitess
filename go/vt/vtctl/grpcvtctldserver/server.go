@@ -539,7 +539,7 @@ func (s *VtctldServer) BackupShard(req *vtctldatapb.BackupShardRequest, stream v
 
 	r := &vtctldatapb.BackupRequest{
 		Concurrency:          req.Concurrency,
-		AllowPrimary:         req.AllowPrimary,
+		AllowPrimary:         req.AllowPrimary && backupTablet.Type == topodatapb.TabletType_PRIMARY,
 		IncrementalFromPos:   req.IncrementalFromPos,
 		UpgradeSafe:          req.UpgradeSafe,
 		MysqlShutdownTimeout: req.MysqlShutdownTimeout,

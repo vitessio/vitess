@@ -22,7 +22,7 @@ import "slices"
 type BindVarNeeds struct {
 	NeedFunctionResult,
 	NeedSystemVariable,
-	// NeedUserDefinedVariables keeps track of all user defined variables a query is using
+	// NeedUserDefinedVariables has the lowercase names of all user defined variables a query is using
 	NeedUserDefinedVariables []string
 	otherRewrites int
 }

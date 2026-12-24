@@ -28,7 +28,10 @@ import (
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
@@ -39,17 +42,94 @@ import (
 
 var testWaitReplicasTimeout = 10 * time.Second
 
+// TestTabletExecutorOpen verifies that Open resolves the primary of every
+// shard, serving or not, that Open on an open executor changes nothing, and
+// that Close, called twice, lets the executor open another keyspace.
 func TestTabletExecutorOpen(t *testing.T) {
-	executor := newFakeExecutor(t)
 	ctx := t.Context()
+	executor := newFakeExecutor(t)
+	t.Cleanup(executor.ts.Close)
+	t.Cleanup(executor.Close)
 
-	err := executor.Open(ctx, "test_keyspace")
+	nonServing, err := executor.ts.GetShard(ctx, "test_keyspace", "1")
 	require.NoError(t, err)
+	require.False(t, nonServing.IsPrimaryServing)
 
-	defer executor.Close()
+	require.NoError(t, executor.Open(ctx, "test_keyspace"))
+	require.Len(t, executor.tablets, 3, "include non-serving shards")
+	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
+	assert.Equal(t, "test_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 3)
 
+	executor.Close()
+	executor.Close()
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
+	require.NoError(t, executor.Open(ctx, "unsharded_keyspace"))
+	assert.Equal(t, "unsharded_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 1)
+}
+
+// TestTabletExecutorRetryFailedOpen verifies that a failed Open leaves the
+// executor closed and that a later Open succeeds.
+func TestTabletExecutorRetryFailedOpen(t *testing.T) {
+	ctx := t.Context()
+	executor := newFakeExecutor(t)
+	ts := executor.ts
+	t.Cleanup(ts.Close)
+	t.Cleanup(executor.Close)
+
+	err := executor.Open(ctx, "missing_keyspace")
+	require.ErrorContains(t, err, "unable to get shards for keyspace: missing_keyspace")
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
+
+	require.NoError(t, ts.CreateKeyspace(ctx, "empty", &topodatapb.Keyspace{}))
+	err = executor.Open(ctx, "empty")
+	require.ErrorContains(t, err, "does not contain any primary tablets")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
+
+	alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: 3}
+	primary, err := ts.GetTablet(ctx, alias)
+	require.NoError(t, err)
+	require.NoError(t, ts.DeleteTablet(ctx, alias))
 	err = executor.Open(ctx, "test_keyspace")
-	require.NoError(t, err, "open an opened executor should also succeed")
+	require.ErrorContains(t, err, "test_cell-0000000003")
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.NoNode))
+	require.ErrorContains(t, executor.Validate(ctx, nil), "executor is closed")
+	assert.Equal(t, "executor is closed", executor.Execute(ctx, nil).ExecutorErr)
+
+	require.NoError(t, ts.CreateTablet(ctx, primary.Tablet))
+	require.NoError(t, executor.Open(ctx, "test_keyspace"))
+	assert.Equal(t, "test_keyspace", executor.keyspace)
+	assert.Len(t, executor.tablets, 3)
+}
+
+// TestTabletExecutorOpenReadsCellInfoOnce verifies that Open reads the
+// CellInfo of the primaries' cell once, however many shards the keyspace
+// has.
+func TestTabletExecutorOpenReadsCellInfoOnce(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "test_cell")
+	t.Cleanup(ts.Close)
+	shards := []string{"-40", "40-80", "80-"}
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks", &topodatapb.Keyspace{}))
+	for i, shard := range shards {
+		alias := &topodatapb.TabletAlias{Cell: "test_cell", Uid: uint32(i + 1)}
+		require.NoError(t, ts.CreateShard(ctx, "ks", shard))
+		require.NoError(t, ts.CreateTablet(ctx, &topodatapb.Tablet{Alias: alias, Keyspace: "ks", Shard: shard}))
+		_, err := ts.UpdateShardFields(ctx, "ks", shard, func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = alias
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	executor := NewTabletExecutor(t.Name(), ts, newFakeTabletManagerClient(), logutil.NewConsoleLogger(), testWaitReplicasTimeout, 0, sqlparser.NewTestParser())
+	t.Cleanup(executor.Close)
+
+	factory.GetCallStats().ResetAll()
+	require.NoError(t, executor.Open(ctx, "ks"))
+	assert.EqualValues(t, 1+len(shards), factory.GetCallStats().Counts()["Get"], "one CellInfo read, and one tablet read per shard")
 }
 
 func TestTabletExecutorOpenWithEmptyPrimaryAlias(t *testing.T) {
