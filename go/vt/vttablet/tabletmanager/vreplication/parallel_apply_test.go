@@ -5615,43 +5615,69 @@ func TestScheduleItems_FIELDRollsBackPendingRefreshOnEnqueueError(t *testing.T) 
 	require.Equal(t, 0, count, "pendingFieldRefreshTables[t1] must roll back to 0 when enqueue fails")
 }
 
-func TestScheduleItems_FIELDEventDoesNotForceGlobal(t *testing.T) {
+// TestScheduleItems_FieldEventWithoutRowsWaitsForEarlierRows checks that a
+// transaction with a FIELD event for a table, but no row for it, waits for the
+// earlier transactions on the table: it replaces the plan that they use.
+// vstreamer sends such a transaction when it filters the table's rows out.
+func TestScheduleItems_FieldEventWithoutRowsWaitsForEarlierRows(t *testing.T) {
 	vp, _ := testVPlayer(t)
 	ctx := testCtx(t)
 	scheduler := newApplyScheduler(ctx)
 	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
 
-	vp.tablePlans["t1"] = &TablePlan{
-		TargetName: "t1",
-		Fields:     []*querypb.Field{{Name: "id", Type: querypb.Type_INT64}},
-		PKIndices:  []bool{true},
+	fields := []*querypb.Field{{Name: "id", Type: querypb.Type_INT64}}
+	for _, table := range []string{"t1", "t2"} {
+		vp.tablePlans[table] = &TablePlan{
+			TargetName: table,
+			Fields:     fields,
+			PKIndices:  []bool{true},
+		}
 	}
 	vp.tablePlansVersion.Store(1)
 
+	rowEvent := func(table string) *binlogdatapb.VEvent {
+		return &binlogdatapb.VEvent{
+			Type: binlogdatapb.VEventType_ROW,
+			RowEvent: &binlogdatapb.RowEvent{
+				TableName: table,
+				RowChanges: []*binlogdatapb.RowChange{
+					{After: &querypb.Row{Values: []byte("1"), Lengths: []int64{1}}},
+				},
+			},
+			Timestamp: 100,
+		}
+	}
 	gtidEvent := &binlogdatapb.VEvent{
 		Type: binlogdatapb.VEventType_GTID,
 		Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
 	}
-	// FIELD events are metadata (table definitions). They should NOT force
-	// global serialization — they are harmless for conflict detection and
-	// just need to be applied before the ROW events that follow.
 	fieldEvent := &binlogdatapb.VEvent{
-		Type:      binlogdatapb.VEventType_FIELD,
-		Timestamp: 100,
+		Type:       binlogdatapb.VEventType_FIELD,
+		FieldEvent: &binlogdatapb.FieldEvent{TableName: "t1", Fields: fields},
+		Timestamp:  100,
 	}
-	commitEvent := &binlogdatapb.VEvent{
-		Type: binlogdatapb.VEventType_COMMIT,
-	}
+	commitEvent := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT}
 
-	items := [][]*binlogdatapb.VEvent{{gtidEvent, fieldEvent, commitEvent}}
-	err := vp.scheduleItems(ctx, scheduler, state, items)
-	require.NoError(t, err)
+	// One fetch each, so that they are not merged.
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state,
+		[][]*binlogdatapb.VEvent{{rowEvent("t1"), gtidEvent, commitEvent}}))
+	require.NoError(t, vp.scheduleItems(ctx, scheduler, state,
+		[][]*binlogdatapb.VEvent{{fieldEvent, rowEvent("t2"), gtidEvent, commitEvent}}))
 
-	got, err := scheduler.nextReady(ctx)
+	rows, err := scheduler.nextReady(ctx)
 	require.NoError(t, err)
-	// FIELD events have an explicit handler that does NOT set curRowOnly=false,
-	// so the transaction is scheduled normally with an empty writeset (noConflict).
-	assert.False(t, got.forceGlobal)
+	assert.False(t, rows.forceGlobal)
+
+	scheduler.mu.Lock()
+	early := scheduler.popReadyLocked()
+	scheduler.mu.Unlock()
+	require.Nil(t, early, "the FIELD event must wait for the rows that use the old plan")
+
+	require.NoError(t, scheduler.markCommitted(rows))
+	refresh, err := scheduler.nextReady(ctx)
+	require.NoError(t, err)
+	assert.True(t, refresh.forceGlobal)
+	assert.Len(t, refresh.payload.events, 2)
 }
 
 func TestScheduleItems_ROWSQUERYEventDoesNotForceGlobal(t *testing.T) {
@@ -5980,7 +6006,9 @@ func TestScheduleItems_RowAfterPendingFieldRefreshForKnownTableForcesGlobal(t *t
 
 	fieldReady, err := scheduler.nextReady(ctx)
 	require.NoError(t, err)
-	assert.False(t, fieldReady.forceGlobal)
+	// The FIELD event replaces the table's plan, so it runs alone even without
+	// a row for the table.
+	assert.True(t, fieldReady.forceGlobal)
 	require.Len(t, fieldReady.payload.events, 1)
 	assert.Equal(t, binlogdatapb.VEventType_FIELD, fieldReady.payload.events[0].Type)
 

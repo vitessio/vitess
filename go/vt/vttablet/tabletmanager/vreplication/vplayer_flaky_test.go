@@ -747,6 +747,86 @@ func TestPlayerTargetTriggers(t *testing.T) {
 	}
 }
 
+// TestPlayerFieldEventWithoutRows checks that the parallel applier doesn't
+// replace a table's plan while an earlier transaction still applies rows with
+// it. When a source DDL that the target ignores is followed by a transaction
+// whose only row for the table is filtered out, vstreamer still sends the
+// table's FIELD event, with the new column order. A row lock on the target
+// holds the update from before the DDL until it was rolled back for a lock
+// wait timeout, which gives another worker a second to apply that FIELD event
+// before the update is applied again.
+func TestPlayerFieldEventWithoutRows(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table if exists field_moved, field_other",
+			fmt.Sprintf("drop table if exists %s.field_moved, %s.field_other", vrepldb, vrepldb),
+		})
+	})
+	for _, prefix := range []string{"", vrepldb + "."} {
+		execStatements(t, []string{
+			"create table " + prefix + "field_moved(id int, a int, b int, primary key(id))",
+			"create table " + prefix + "field_other(id int, primary key(id))",
+			"insert into " + prefix + "field_moved values (1, 1, 2), (2, 1, 2)",
+		})
+	}
+	cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
+			{Match: "field_moved", Filter: "select * from field_moved where id < 1000"},
+			{Match: "field_other"},
+		}},
+		OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+	}, "")
+	defer cancel()
+
+	// Give each table a plan first, so that the later FIELD event replaces one.
+	execStatements(t, []string{
+		"insert into field_other values (1)",
+		"update field_moved set a = 5 where id = 1",
+	})
+	expectData(t, "field_moved", [][]string{{"1", "5", "2"}, {"2", "1", "2"}})
+
+	locker, err := env.Mysqld.GetDbaConnection(t.Context())
+	require.NoError(t, err)
+	// Release the lock before the stream stops, or its stop has to wait.
+	defer locker.Close()
+	for _, query := range []string{
+		"begin",
+		fmt.Sprintf("select id from %s.field_moved where id = 2 for update", vrepldb),
+	} {
+		_, err := locker.ExecuteFetch(query, 1, false)
+		require.NoError(t, err)
+	}
+	execStatements(t, []string{
+		"update field_moved set a = 10, b = 20",
+		"alter table field_moved modify column b int after id",
+		"begin",
+		"insert into field_other values (2)",
+		"insert into field_moved(id, a, b) values (1000, 1, 2)",
+		"commit",
+	})
+	require.Eventually(t, func() bool {
+		globalStats.mu.Lock()
+		defer globalStats.mu.Unlock()
+		ct := globalStats.controllers[int32(id)]
+		return ct != nil && ct.blpStats.ErrorCounts.Counts()["CommitOrderDeadlock"] > 0
+	}, 30*time.Second, 10*time.Millisecond, "the update must wait for the lock")
+	locker.Close()
+
+	expectData(t, "field_other", [][]string{{"1"}, {"2"}})
+	expectData(t, "field_moved", [][]string{{"1", "10", "20"}, {"2", "10", "20"}})
+}
+
 // TestPlayerStatementModeWithFilterAndErrorHandling confirms that we get the
 // expected error when using a filter with statement mode. It also tests the
 // general vplayer applyEvent error and log message handling.

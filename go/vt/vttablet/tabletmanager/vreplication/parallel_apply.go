@@ -84,8 +84,8 @@ type applyTxnPayload struct {
 	events []*binlogdatapb.VEvent
 	// rowOnly is true when the transaction contains only ROW and FIELD events
 	// (no DDL, OTHER, or JOURNAL). Row-only transactions can have writesets
-	// computed for parallel conflict detection. FIELD events are pure metadata
-	// and do not affect conflict detection.
+	// computed for parallel conflict detection, unless they have a FIELD
+	// event, which replaces a table's plan: then they run alone.
 	rowOnly bool
 	// commitOnly is true for transactions that are applied by the commitLoop
 	// on the main connection rather than by a worker (DDL, OTHER, JOURNAL,
@@ -791,9 +791,9 @@ func mergeDroppedTables(dst, src map[string]struct{}) map[string]struct{} {
 }
 
 // extractFieldRefreshTables collects the table names refreshed by FIELD
-// events in a txn. Used by txnNeedsFieldRefreshSerialization to detect the
-// same-txn FIELD+ROW case that cannot be parallelized (the row would apply
-// against a plan the same txn is replacing).
+// events in a txn. Used to track the tables whose refresh has not committed
+// yet (see txnTouchesPendingFieldRefresh), and the dropped ones that are live
+// again.
 func extractFieldRefreshTables(events []*binlogdatapb.VEvent) map[string]struct{} {
 	var refreshed map[string]struct{}
 	for _, event := range events {
@@ -806,34 +806,6 @@ func extractFieldRefreshTables(events []*binlogdatapb.VEvent) map[string]struct{
 		refreshed[event.FieldEvent.TableName] = struct{}{}
 	}
 	return refreshed
-}
-
-// Same-txn FIELD+ROW means the worker may build or replace the plan before it
-// applies the row. The scheduler cannot safely compute a writeset from the
-// pre-apply snapshot, so serialize these rare refresh transactions.
-//
-// This guard is also what keeps concurrent plan refreshes ordered: vstreamer
-// emits FIELD in the same transaction as the first ROW for that table, so
-// every plan-storing transaction is forceGlobal and two workers can never
-// store table plans for the same table out of order. A FIELD-only
-// transaction (no ROW for that table) would bypass this; if vstreamer ever
-// emits those, the pendingFieldRefreshTables serialization still covers the
-// ordering of later row transactions, but the plan-store race between two
-// FIELD-only txns would need revisiting.
-func txnNeedsFieldRefreshSerialization(events []*binlogdatapb.VEvent) bool {
-	refreshedTables := extractFieldRefreshTables(events)
-	if len(refreshedTables) == 0 {
-		return false
-	}
-	for _, event := range events {
-		if event.Type != binlogdatapb.VEventType_ROW || event.RowEvent == nil {
-			continue
-		}
-		if _, ok := refreshedTables[event.RowEvent.TableName]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // txnTouchesPendingFieldRefresh reports whether any ROW event in the txn
@@ -1324,9 +1296,8 @@ type parallelScheduleState struct {
 	planHasExtraUniqueSecondary       bool
 	planHasUnsupportedWritesetMapping bool
 	// curHasFieldEvent is true when the current transaction has
-	// accumulated at least one FIELD event. Lets the flush path skip
-	// txnNeedsFieldRefreshSerialization entirely for the common
-	// rowOnly-with-no-FIELDs case.
+	// accumulated at least one FIELD event, which makes it run alone:
+	// applying it replaces the plan of the event's table.
 	curHasFieldEvent bool
 	// batchedCommitCount tracks how many source transactions have been
 	// merged into the current mega-transaction via commit batching.
@@ -1698,7 +1669,13 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			txn.forceGlobal = true
 		} else if len(vp.copyState) != 0 {
 			txn.forceGlobal = true
-		} else if state.curHasFieldEvent && txnNeedsFieldRefreshSerialization(state.curEvents) {
+		} else if state.curHasFieldEvent {
+			// The worker replaces the table's plan when it applies the FIELD
+			// event, so no earlier transaction may still be applying rows with
+			// the old one, and no other transaction may replace it at the same
+			// time. The transaction may have no row for the table: vstreamer
+			// sends the FIELD event when it reads the table map, before it
+			// filters the rows.
 			txn.forceGlobal = true
 		} else if txnTouchesPendingFieldRefresh(state.curEvents, pendingFieldRefreshTables) {
 			txn.forceGlobal = true
@@ -1968,12 +1945,10 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				// (unsavedEvent) instead of being enqueued through the scheduler.
 			case binlogdatapb.VEventType_FIELD:
 				// FIELD events carry table metadata (column definitions) and
-				// must be applied before the ROW events that follow them, but
-				// they are emitted routinely by MySQL at the start of each
-				// transaction — they do not indicate a schema change. The
-				// execution plan only actually changes after DDL, which
-				// already sets forceSerialize. Accumulate FIELD events like
-				// ROW events so they stay in the same applyTxn.
+				// must be applied before the ROW events that follow them, so
+				// they stay in the same applyTxn, which then runs alone (see
+				// curHasFieldEvent). vstreamer sends one only for a first-seen
+				// or remapped table id.
 				state.curEvents = append(state.curEvents, event)
 				state.curHasFieldEvent = true
 			case binlogdatapb.VEventType_INSERT,
