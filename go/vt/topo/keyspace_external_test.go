@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 )
@@ -105,6 +106,22 @@ func TestServerFindAllShardsInKeyspace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestKeyspaceWithoutShardsTopoError checks that an error from looking up a
+// keyspace that has no shards is returned, and not reported as NoNode.
+func TestKeyspaceWithoutShardsTopoError(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx)
+	defer ts.Close()
+
+	require.NoError(t, ts.CreateKeyspace(ctx, "ks", &topodatapb.Keyspace{}))
+	factory.AddOperationError(memorytopo.Get, "keyspaces/ks/Keyspace", topo.NewError(topo.Timeout, "ks"))
+
+	_, err := ts.FindAllShardsInKeyspace(ctx, "ks", nil)
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.Timeout), "FindAllShardsInKeyspace: %v", err)
+	_, err = ts.GetShardNames(ctx, "ks")
+	assert.True(t, topo.IsErrType(vterrors.RootCause(err), topo.Timeout), "GetShardNames: %v", err)
 }
 
 func TestServerGetServingShards(t *testing.T) {

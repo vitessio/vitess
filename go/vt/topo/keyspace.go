@@ -263,7 +263,7 @@ func (ts *Server) FindAllShardsInKeyspace(ctx context.Context, keyspace string, 
 	if IsErrType(err, NoNode) {
 		// The path doesn't exist, let's see if the keyspace exists.
 		if _, kerr := ts.GetKeyspace(ctx, keyspace); kerr != nil {
-			return nil, vterrors.Wrapf(err, "FindAllShardsInKeyspace(%s): List", keyspace)
+			return nil, vterrors.Wrapf(kerr, "FindAllShardsInKeyspace(%s): GetKeyspace", keyspace)
 		}
 		// We simply have no shards.
 		return make(map[string]*ShardInfo, 0), nil
@@ -460,7 +460,7 @@ func (ts *Server) GetShardNames(ctx context.Context, keyspace string) ([]string,
 			// Keyspace is here, means no shards.
 			return nil, nil
 		}
-		return nil, err
+		return nil, kerr
 	}
 	return DirEntriesToStringArray(children), err
 }
