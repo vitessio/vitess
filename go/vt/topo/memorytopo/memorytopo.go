@@ -417,6 +417,14 @@ func (f *Factory) AddOperationError(op Operation, pathPattern string, err error)
 	})
 }
 
+// ClearOperationErrors removes all operation-specific error injections.
+func (f *Factory) ClearOperationErrors() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.operationErrors = make(map[Operation][]errorSpec)
+}
+
 func (f *Factory) getOperationError(op Operation, path string) error {
 	specs := f.operationErrors[op]
 	for _, spec := range specs {

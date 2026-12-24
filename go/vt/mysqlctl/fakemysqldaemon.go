@@ -114,6 +114,9 @@ type FakeMysqlDaemon struct {
 	// PromoteLag is the time for which Promote will stall.
 	PromoteLag time.Duration
 
+	// SetReadOnlyFunc overrides SetReadOnly when it is set.
+	SetReadOnlyFunc func(ctx context.Context, on bool) error
+
 	// PrimaryStatusError is used by PrimaryStatus.
 	PrimaryStatusError error
 
@@ -501,6 +504,9 @@ func (fmd *FakeMysqlDaemon) IsSuperReadOnly(ctx context.Context) (bool, error) {
 
 // SetReadOnly is part of the MysqlDaemon interface.
 func (fmd *FakeMysqlDaemon) SetReadOnly(ctx context.Context, on bool) error {
+	if fmd.SetReadOnlyFunc != nil {
+		return fmd.SetReadOnlyFunc(ctx, on)
+	}
 	fmd.ReadOnly = on
 	return nil
 }
