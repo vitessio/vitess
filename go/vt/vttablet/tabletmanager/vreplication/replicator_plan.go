@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"vitess.io/vitess/go/bytes2"
+	"vitess.io/vitess/go/mysql/binlog"
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
 	"vitess.io/vitess/go/mysql/collations/colldata"
@@ -657,8 +658,8 @@ func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, a
 				tp.clearEmptyPartialJSONDataColumns(rowChange, afterVals)
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, nil))
 			} else {
-				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
-					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(field.Name))))
+				expr := binlog.AppendJSONDiff(nil, afterVals[i].Raw(), []byte(sqlescape.EscapeID(field.Name)))
+				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, expr))
 			}
 		default: // A JSON value (which may be a JSON null literal value)
 			newVal, err = vjson.MarshalSQLValue(afterVals[i].Raw())
@@ -871,7 +872,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 						// For JSON columns when binlog-row-value-options=PARTIAL_JSON is used and the
 						// column is marked as partial, we need to wrap the JSON diff function(s)
 						// around the BEFORE value.
-						diff := afterVals[i].RawStr()
+						diff := afterVals[i].Raw()
 						beforeVal := bindvars["b_"+field.Name].Value
 						buf := bytes.Buffer{}
 						buf.Grow(len(beforeVal) + len(sqlparser.Utf8mb4Str) + 2) // +2 is for the enclosing quotes
@@ -879,8 +880,8 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 						buf.WriteByte('\'')
 						buf.Write(beforeVal)
 						buf.WriteByte('\'')
-						newVal := sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
-							fmt.Appendf(nil, diff, buf.String()))
+						expr := binlog.AppendJSONDiff(nil, diff, buf.Bytes())
+						newVal := sqltypes.MakeTrusted(querypb.Type_EXPRESSION, expr)
 						bv, err := tp.bindFieldVal(field, &newVal)
 						if err != nil {
 							return nil, vterrors.Wrapf(err, "failed to bind field value for %s.%s when building insert query",
