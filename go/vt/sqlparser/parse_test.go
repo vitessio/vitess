@@ -2312,8 +2312,19 @@ var (
 	}, {
 		input: "flush local binary logs, engine logs, error logs, general logs, hosts, logs, privileges, optimizer_costs",
 	}, {
-		input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel s",
-		output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel s",
+		input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel 's'",
+		output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel 's'",
+	}, {
+		input:  "flush relay logs for channel \"channel_1\", status",
+		output: "flush relay logs for channel 'channel_1', status",
+	}, {
+		input: "flush relay logs for channel ''",
+	}, {
+		input:  "flush relay logs for channel ''', privileges'",
+		output: "flush relay logs for channel '\\', privileges'",
+	}, {
+		input:  `flush relay logs for channel 'it''s a \\ "name"'`,
+		output: `flush relay logs for channel 'it\'s a \\ "name"'`,
 	}, {
 		input: "show binary logs",
 	}, {
@@ -2377,8 +2388,78 @@ var (
 		input:  "show schemas like '%'",
 		output: "show databases like '%'",
 	}, {
-		input:  "show engine INNODB",
-		output: "show engine",
+		input:  "show engine INNODB status",
+		output: "show engine `INNODB` status",
+	}, {
+		input:  "show engine innodb mutex",
+		output: "show engine `innodb` mutex",
+	}, {
+		input:  "show engine innodb LOGS",
+		output: "show engine `innodb` logs",
+	}, {
+		input: "show engine all status",
+	}, {
+		input:  "show engine ALL mutex",
+		output: "show engine all mutex",
+	}, {
+		input: "show engine all logs",
+	}, {
+		// MySQL doesn't have this form, but Facebook's MySQL does.
+		input:  "show engine ROCKSDB TRANSACTION STATUS",
+		output: "show engine `ROCKSDB` transaction status",
+	}, {
+		input:  "show engine transaction status",
+		output: "show engine `transaction` status",
+	}, {
+		input:  "show engine transaction transaction status",
+		output: "show engine `transaction` transaction status",
+	}, {
+		input:  "show engine memory status",
+		output: "show engine `memory` status",
+	}, {
+		input:  "show engine status status",
+		output: "show engine `status` status",
+	}, {
+		input:  "show engine logs logs",
+		output: "show engine `logs` logs",
+	}, {
+		input:  "show engine next status",
+		output: "show engine `next` status",
+	}, {
+		// function names, which Vitess reads as keywords
+		input:  "show engine extract status",
+		output: "show engine `extract` status",
+	}, {
+		input:  "show engine SubStr status",
+		output: "show engine `SubStr` status",
+	}, {
+		input:  "show engine now logs",
+		output: "show engine `now` logs",
+	}, {
+		// A quoted all is an engine named all, not every engine.
+		input: "show engine `all` status",
+	}, {
+		input:  "show engine 'all' status",
+		output: "show engine `all` status",
+	}, {
+		input:  "show engine 'innodb' status",
+		output: "show engine `innodb` status",
+	}, {
+		input:  "show engine \"innodb\" status",
+		output: "show engine `innodb` status",
+	}, {
+		input:  "show engine `except` status",
+		output: "show engine `except` status",
+	}, {
+		input: "show engine `innodb ` status",
+	}, {
+		input:  "show engine 'a`b' status",
+		output: "show engine `a``b` status",
+	}, {
+		input: "show engine `innodb; insert into t values (1); -- ` status",
+	}, {
+		input:  "show /*!40100 ENGINE*/ INNODB STATUS",
+		output: "show engine `INNODB` status",
 	}, {
 		input: "show engines",
 	}, {
@@ -4334,6 +4415,33 @@ func TestInvalid(t *testing.T) {
 	}, {
 		input: "show binary `logs; drop table t`",
 		err:   "unknown SHOW command",
+	}, {
+		input: "show engine innodb",
+		err:   "syntax error at position 19",
+	}, {
+		input: "show engine innodb foo",
+		err:   "expected STATUS, MUTEX, LOGS or TRANSACTION STATUS at position 23 near 'foo'",
+	}, {
+		input: "show engine rocksdb transaction",
+		err:   "syntax error at position 32",
+	}, {
+		input: "show engine rocksdb transaction logs",
+		err:   "syntax error at position 37 near 'logs'",
+	}, {
+		input: "show engine all",
+		err:   "syntax error at position 16",
+	}, {
+		input: "show engine '' status",
+		err:   "empty engine name at position 15",
+	}, {
+		input: "show engine select status",
+		err:   "syntax error at position 19 near 'select'",
+	}, {
+		input: "show engine innodb status like 'x'",
+		err:   "syntax error at position 31 near 'like'",
+	}, {
+		input: "show engine innodb.x status",
+		err:   "syntax error at position 20",
 	},
 	}
 
@@ -6611,6 +6719,12 @@ var (
 	}, {
 		input:  "select *, * from t",
 		output: "syntax error at position 12",
+	}, {
+		input:  "flush relay logs for channel channel_1",
+		output: "syntax error at position 39 near 'channel_1'",
+	}, {
+		input:  "flush relay logs for channel `channel_1`",
+		output: "syntax error at position 41 near 'channel_1'",
 	}}
 )
 
