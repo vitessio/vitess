@@ -1038,7 +1038,7 @@ func (cached *Route) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(112)
+		size += int64(128)
 	}
 	// field Query string
 	size += hack.RuntimeAllocSize(int64(len(cached.Query)))
@@ -1057,6 +1057,8 @@ func (cached *Route) CachedSize(alloc bool) int64 {
 	}
 	// field RoutingParameters *vitess.io/vitess/go/vt/vtgate/engine.RoutingParameters
 	size += cached.RoutingParameters.CachedSize(true)
+	// field NoRouteQuery string
+	size += hack.RuntimeAllocSize(int64(len(cached.NoRouteQuery)))
 	return size
 }
 

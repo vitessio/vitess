@@ -569,9 +569,10 @@ func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, h
 	op.Routing.UpdateRoutingParams(ctx, rp)
 
 	e := &engine.Route{
-		RoutingParameters:   rp,
-		TruncateColumnCount: op.ResultColumns,
-		FetchLastInsertID:   ctx.SemTable.ShouldFetchLastInsertID(),
+		RoutingParameters:       rp,
+		TruncateColumnCount:     op.ResultColumns,
+		FetchLastInsertID:       ctx.SemTable.ShouldFetchLastInsertID(),
+		NoRoutesSpecialHandling: op.PreserveReferenceRows,
 	}
 	if hints != nil {
 		e.ScatterErrorsAsWarnings = hints.scatterErrorsAsWarnings
@@ -617,7 +618,8 @@ func getHints(cmt *sqlparser.ParsedComments) *queryHints {
 func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (engine.Primitive, error) {
 	ctx.CollectConditions(op.Conditions)
 
-	stmt, dmlOp, err := operators.ToSQL(ctx, op.Source)
+	var noRouteOn *sqlparser.JoinCondition
+	stmt, dmlOp, err := operators.ToSQLWithNoRouteJoin(ctx, op.Source, &noRouteOn)
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +635,7 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 		if op.Lock != sqlparser.NoLock {
 			stmt.SetLock(op.Lock)
 		}
-		return buildRoutePrimitive(ctx, op, stmt, hints)
+		return buildRoutePrimitive(ctx, op, stmt, hints, noRouteOn)
 	case *sqlparser.Update:
 		return buildUpdatePrimitive(ctx, op, dmlOp, stmt, hints)
 	case *sqlparser.Delete:
@@ -645,7 +647,7 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 	}
 }
 
-func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, stmt sqlparser.SelectStatement, hints *queryHints) (engine.Primitive, error) {
+func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, stmt sqlparser.SelectStatement, hints *queryHints, noRouteOn *sqlparser.JoinCondition) (engine.Primitive, error) {
 	_ = updateSelectedVindexPredicate(op.Routing)
 
 	eroute, err := routeToEngineRoute(ctx, op, hints)
@@ -665,6 +667,19 @@ func buildRoutePrimitive(ctx *plancontext.PlanningContext, op *operators.Route, 
 	}
 
 	prepareTheAST(stmt)
+
+	if op.PreserveReferenceRows {
+		if noRouteOn == nil {
+			return nil, vterrors.VT13001("missing reference LEFT JOIN fallback condition")
+		}
+		// A destination miss is not a SQL predicate: a tablet might coerce
+		// an unmappable bind and match rows on whichever shard was chosen.
+		// Reproduce the independent nullable route's empty result instead.
+		on := noRouteOn.On
+		noRouteOn.On = sqlparser.BoolVal(false)
+		eroute.NoRouteQuery = sqlparser.String(stmt)
+		noRouteOn.On = on
+	}
 
 	res, err := WireupRoute(ctx, eroute, stmt)
 	if err != nil {

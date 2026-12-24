@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -567,4 +568,40 @@ func TestHasInfoSchemaTables(t *testing.T) {
 			assert.Equal(t, tt.expected, hasInfoSchemaTables(tt.op))
 		})
 	}
+}
+
+// TestNullableVindexRequiresNullRejectingPredicate exercises route selection
+// before and after replay independently of filter-pushdown optimizations.
+func TestNullableVindexRequiresNullRejectingPredicate(t *testing.T) {
+	ks := &vindexes.Keyspace{Name: "ks", Sharded: true}
+	id := semantics.SingleTableSet(1)
+	col := sqlparser.NewColName("id")
+	deps := semantics.ExprDependencies{col: id}
+	ctx := &plancontext.PlanningContext{
+		SemTable: &semantics.SemTable{Direct: deps, Recursive: deps},
+		VSchema:  &mockVSchema{},
+	}
+	vdx, err := vindexes.CreateVindex("hash", "hash", nil)
+	require.NoError(t, err)
+	left := &ShardedRouting{keyspace: ks, RouteOpCode: engine.Scatter}
+	right := &ShardedRouting{
+		keyspace: ks, RouteOpCode: engine.Scatter,
+		VindexPreds: []*VindexPlusPredicates{{
+			TableID: id,
+			ColVindex: &vindexes.ColumnVindex{
+				Columns: []sqlparser.IdentifierCI{col.Name}, Vindex: vdx,
+			},
+		}},
+	}
+	earlier := &sqlparser.ComparisonExpr{Operator: sqlparser.EqualOp, Left: col, Right: sqlparser.NewIntLiteral("5")}
+	require.Equal(t, engine.Equal, right.updateRoutingLogic(ctx, earlier).OpCode())
+	merge := newJoinMerge(nil, sqlparser.LeftJoinType)
+	route := merge.mergeShardedRouting(ctx, left, right, &Route{Routing: left}, &Route{Routing: right})
+	require.Equal(t, engine.Scatter, route.Routing.OpCode())
+	isNull := &sqlparser.IsExpr{Left: col, Right: sqlparser.IsNullOp}
+	// Exercise a later IS NULL directly, then replay it through a cloned route.
+	require.Equal(t, engine.Scatter, route.Routing.updateRoutingLogic(ctx, isNull).OpCode())
+	replayed := route.Routing.Clone().resetRoutingLogic(ctx)
+	require.Equal(t, engine.Scatter, replayed.OpCode())
+	require.Equal(t, engine.Equal, replayed.updateRoutingLogic(ctx, earlier).OpCode())
 }

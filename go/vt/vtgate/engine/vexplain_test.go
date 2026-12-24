@@ -73,6 +73,23 @@ func TestVExplainMySQLNoRoutesSpecialHandling(t *testing.T) {
 	require.Contains(t, result.Rows[0][0].ToString(), `"plan": "x"`)
 }
 
+func TestVExplainMySQLReferenceLeftJoinMiss(t *testing.T) {
+	route := NewRoute(None, &vindexes.Keyspace{Name: "ks", Sharded: true}, "select * from r left join u on r.id = u.id", "")
+	route.NoRoutesSpecialHandling = true
+	route.NoRouteQuery = "select * from r left join u on false"
+	vexplain := &VExplain{Input: route, Type: sqlparser.MySQLVExplainType}
+	vc := &loggingVCursor{
+		shards:  []string{"-20", "20-"},
+		results: []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("json", "varchar"), `{"plan":"x"}`)},
+	}
+	_, err := vexplain.TryExecute(t.Context(), vc, nil, false)
+	require.NoError(t, err)
+	vc.ExpectLog(t, []string{
+		"ResolveDestinations ks [] Destinations:DestinationAnyShard()",
+		"ExecuteMultiShardPerShard explain format = json select * from r left join u on false  ks -20",
+	})
+}
+
 // TestVExplainMySQLPushedDownLimit verifies that when a pushed-down scatter limit
 // rewrites its child Route's query to use :__upper_limit, MYSQLPLAN computes that
 // bind variable before running EXPLAIN, mirroring Limit.TryExecute - otherwise the

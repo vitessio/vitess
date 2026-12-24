@@ -26,6 +26,12 @@
     }
   },
   "tables": {
+    "join_22443_user": {
+      "column_vindexes": [{"column": "id", "name": "hash"}]
+    },
+    "join_22443_extra": {
+      "column_vindexes": [{"column": "user_id", "name": "hash"}]
+    },
     "t1": {
       "column_vindexes": [
         {

@@ -40,6 +40,9 @@ var (
 	//go:embed uschema.sql
 	uschemaSQL string
 
+	//go:embed uvschema.json
+	uvschema string
+
 	//go:embed schema.sql
 	schemaSQL string
 
@@ -67,6 +70,7 @@ func TestMain(m *testing.M) {
 		ukeyspace := &cluster.Keyspace{
 			Name:      uks,
 			SchemaSQL: uschemaSQL,
+			VSchema:   uvschema,
 		}
 		err = clusterInstance.StartUnshardedKeyspace(*ukeyspace, 0, false, cell)
 		if err != nil {

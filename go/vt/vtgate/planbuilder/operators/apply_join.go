@@ -40,6 +40,10 @@ type (
 		// NormalJoinType, StraightJoinType and LeftJoinType.
 		JoinType sqlparser.JoinType
 
+		// NoRouteNullExtend marks the single join whose ON must be false
+		// when the selected route to its nullable input resolves no shard.
+		NoRouteNullExtend bool
+
 		// JoinColumns keeps track of what AST expression is represented in the Columns array
 		JoinColumns *applyJoinColumns
 
