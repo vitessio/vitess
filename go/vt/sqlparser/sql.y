@@ -526,7 +526,7 @@ func markBindVariable(yylex yyLexer, bvar string) {
 %type <namedWindow> named_window
 %type <namedWindows> named_windows_list named_windows_list_opt
 %type <insertAction> insert_or_replace
-%type <str> explain_synonyms
+%type <str> explain_synonyms show_engine_name show_engine_keyword_name show_engine_action
 %type <partitionOption> partitions_options_opt partitions_options_beginning
 %type <partitionDefinitionOptions> partition_definition_attribute_list_opt
 %type <subPartition> subpartition_opt
@@ -4717,9 +4717,9 @@ show_statement:
   {
     $$ = &Show{&ShowOther{Command: string($2) + " " + string($3)}}
   }
-| SHOW ENGINE ddl_skip_to_end
+| SHOW ENGINE show_engine_name show_engine_action
   {
-    $$ = &Show{&ShowOther{Command: string($2)}}
+    $$ = &Show{&ShowOther{Command: showEngineCommand + " " + $3 + " " + $4}}
   }
 | SHOW FUNCTION CODE table_name
   {
@@ -5231,13 +5231,87 @@ local_opt:
     $$ = true
   }
 
+/*
+ * The engine name of SHOW ENGINE, formatted for the SQL that VTTablet sends
+ * to MySQL: ALL, or a name, always back-quoted.
+ */
+show_engine_name:
+  sql_id
+  {
+    $$ = formatShowEngineName($1.String())
+  }
+| STRING
+  {
+    if $1 == "" {
+      yylex.Error("empty engine name")
+      return 1
+    }
+    $$ = formatShowEngineName($1)
+  }
+| ALL
+  {
+    $$ = "all"
+  }
+| show_engine_keyword_name
+  {
+    $$ = formatShowEngineName($1)
+  }
+
+/*
+ * Words that MySQL accepts as an engine name, but that Vitess reads as a
+ * keyword that sql_id doesn't take, such as function names.
+ */
+show_engine_keyword_name:
+  CAST
+| CURDATE
+| CURTIME
+| ESCAPE
+| EXTRACT
+| JSON_LENGTH
+| NEXT
+| NOW
+| OFF
+| POSTPONE
+| REVERT
+| SAVEPOINT
+| SQL_CACHE
+| SQL_NO_CACHE
+| SQL_TSI_MICROSECOND
+| SUBSTRING
+| SYSDATE
+| VSTREAM
+
+show_engine_action:
+  STATUS
+  {
+    $$ = "status"
+  }
+| LOGS
+  {
+    $$ = "logs"
+  }
+| ci_identifier
+  {
+    if !$1.EqualString("mutex") {
+      yylex.Error("expected STATUS, MUTEX, LOGS or TRANSACTION STATUS")
+      return 1
+    }
+    $$ = "mutex"
+  }
+| TRANSACTION STATUS
+  {
+    // Not in MySQL. Facebook's MySQL has it, for
+    // SHOW ENGINE ROCKSDB TRANSACTION STATUS.
+    $$ = "transaction status"
+  }
+
 for_channel_opt:
   {
     $$ = ""
   }
-| FOR CHANNEL ci_identifier
+| FOR CHANNEL STRING
   {
-    $$ = " " + string($1) + " " + string($2) + " " + $3.String()
+    $$ = " " + string($1) + " " + string($2) + " " + encodeSQLString($3)
   }
 
 comment_opt:
