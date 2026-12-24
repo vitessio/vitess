@@ -945,14 +945,22 @@ func (ts *trafficSwitcher) createReverseVReplication(ctx context.Context) error 
 	if err := ts.deleteReverseVReplication(ctx); err != nil {
 		return err
 	}
+	var message string
+	if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+		// We are reversing traffic, so the reverse workflow is the original one.
+		// Its writes stay switched until the journal is created, so we create it
+		// frozen: if the keyspace locks are lost before then, we can no longer
+		// safely freeze it.
+		message = Frozen
+	}
 	err := ts.ForAllUIDs(func(target *MigrationTarget, uid int32) error {
 		source := ts.Sources()[target.Sources[uid].Shard]
 		reverseBls := reverseBlses[target][uid]
 		ts.Logger().Infof("Creating reverse workflow vreplication stream on tablet %s: workflow %s, startPos %s",
 			source.GetPrimary().GetAlias(), ts.ReverseWorkflowName(), target.Position)
 		_, err := ts.VReplicationExec(ctx, source.GetPrimary().GetAlias(),
-			binlogplayer.CreateVReplicationState(ts.ReverseWorkflowName(), reverseBls, target.Position,
-				binlogdatapb.VReplicationWorkflowState_Stopped, source.GetPrimary().DbName(), ts.workflowType, ts.workflowSubType))
+			binlogplayer.CreateVReplicationStateWithMessage(ts.ReverseWorkflowName(), reverseBls, target.Position,
+				binlogdatapb.VReplicationWorkflowState_Stopped, source.GetPrimary().DbName(), ts.workflowType, ts.workflowSubType, message))
 		if err != nil {
 			return err
 		}
@@ -1319,6 +1327,17 @@ func (ts *trafficSwitcher) restoreReverseVReplication(ctx context.Context) error
 func (ts *trafficSwitcher) freezeReverseVReplication(ctx context.Context) error {
 	return ts.ForAllSources(func(source *MigrationSource) error {
 		query := fmt.Sprintf("update _vt.vreplication set message = %s where db_name=%s and workflow=%s", encodeString(Frozen),
+			encodeString(source.GetPrimary().DbName()), encodeString(ts.reverseWorkflow))
+		_, err := ts.TabletManagerClient().VReplicationExec(ctx, source.GetPrimary().Tablet, query)
+		return err
+	})
+}
+
+// unfreezeReverseVReplication clears the reverse workflow's frozen marker,
+// without starting its streams.
+func (ts *trafficSwitcher) unfreezeReverseVReplication(ctx context.Context) error {
+	return ts.ForAllSources(func(source *MigrationSource) error {
+		query := fmt.Sprintf("update _vt.vreplication set message = '' where db_name=%s and workflow=%s",
 			encodeString(source.GetPrimary().DbName()), encodeString(ts.reverseWorkflow))
 		_, err := ts.TabletManagerClient().VReplicationExec(ctx, source.GetPrimary().Tablet, query)
 		return err
