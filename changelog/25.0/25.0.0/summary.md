@@ -8,6 +8,7 @@
     - **[Security](#security)**
         - [Legacy vtctld HTTP API removed](#vtctld-http-api-removed)
         - [VTAdmin VExplain modes that can run the statement require the `execute` action](#vtadmin-vexplain-execute-action)
+        - [TLS 1.3 required](#tls13-required)
     - **[New Support](#new-support)**
         - [VTOrc failover of an unreachable primary `vttablet` via replica quorum](#vtorc-quorum-unreachable-primary)
         - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
@@ -26,10 +27,12 @@
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
         - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
+        - [Versioned comments in statements sent to MySQL as written are refused](#vttablet-forwarded-versioned-comments)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
         - [`//` comments](#deprecated-double-slash-comments)
+        - [`TLSv1.2` as a minimal TLS version](#deprecated-tls12-min-version)
 - **[Minor Changes](#minor-changes)**
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
@@ -55,7 +58,6 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
-        - [The plan cache charges plans their own size](#vtgate-plan-cache-shared-size)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -80,10 +82,12 @@
         - [Table ACL: statements whose tables cannot be determined are denied under strict table ACL](#vttablet-table-acl-undetermined-table-set)
         - [Table ACL: reads embedded in non-SELECT statements are now checked](#vttablet-table-acl-embedded-reads)
         - [Tablets outside `--throttle-tablet-types` keep their on-demand heartbeats running](#vttablet-throttler-unprobed-heartbeats)
+        - [Throttler rules can target VTGate VStreams separately from VReplication workflows](#vttablet-throttler-vtgate-vstream-app)
         - [Shard-wide topo reads read each cell's `CellInfo` once](#topo-shard-reads-cell-info-once)
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
+        - [Warning for MySQL servers with `lower_case_table_names` other than 0](#vttablet-lower-case-table-names-warning)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -128,6 +132,43 @@ VTAdmin's VExplain API was authorized with the `get` action, but `VEXPLAIN QUERI
 **Migration**: grant the `execute` action on `VExplain` to the actors that should run `VEXPLAIN QUERIES`, `ALL`, `TRACE` or `MYSQLPLAN`. Rules that grant all actions (`*`) and `--no-rbac` already include it.
 
 **Impact**: an actor with only `get` on `VExplain` gets an `unauthorized` error from `VEXPLAIN QUERIES`, `ALL`, `TRACE` and `MYSQLPLAN`.
+
+#### <a id="tls13-required"/>TLS 1.3 required</a>
+
+Every TLS connection that Vitess configures now requires TLS 1.3 by default, and gRPC between Vitess components requires it without exception. In December 2026, after AI labs disclosed new cryptographic discoveries made with AI, the NSA [advised](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) owners, operators and vendors of U.S. national security systems to adopt post-quantum cryptography immediately and to move TLS services to TLS 1.3. Go, which Vitess is built with, offers hybrid post-quantum key exchange (`X25519MLKEM768`) by default, but only in TLS 1.3. The hybrid combines classical X25519 with ML-KEM, so its session keys stay secret unless both are broken. TLS 1.2 has only classical key exchange, so it can't follow that advice. This covers:
+
+- gRPC between Vitess components, and gRPC clients such as `vtctldclient`
+- VTGate's MySQL protocol listener
+- connections to MySQL
+- the LDAP authentication server
+- the etcd and ZooKeeper topo clients
+- the S3 backup storage client
+- VTAdmin's experimental passthrough to tablets' `/debug/vars`, whose `--http-tablet-url-tmpl` uses `https` by default
+- MySQL replication over TLS, which Vitess now configures with `SOURCE_TLS_VERSION = 'TLSv1.3'` (`MASTER_TLS_VERSION` before MySQL 8.0.26)
+- mysqld: the bundled my.cnf files for MySQL 8.0.26 and later set `tls_version = TLSv1.3`, which covers every TLS connection to mysqld over TCP, replicas' included. An existing tablet's mysqld gets it when the v25 `mysqlctld` starts, since `mysqlctld` regenerates my.cnf from its bundled template before it starts mysqld, unless `--mysqlctl-mycnf-template` or a `make_mycnf` hook supplies the template. `mysqlctl reinit_config` also regenerates my.cnf, with a new `server_id`, and the change takes effect when mysqld next restarts
+
+`--mysql-server-tls-min-version`, `--db-tls-min-version`, `tlsMinVersion` in VTTablet's config file (including each external connection's) and the LDAP configuration's `LdapTLSMinVersion` now default to `TLSv1.3`. `TLSv1.0` and `TLSv1.1` are errors: VTGate fails to start when its MySQL listener uses TLS or its LDAP configuration names one, and VTTablet, VTCombo, VTBackup, `mysqlctl` and `mysqlctld` fail to start when `--db-tls-min-version` names one and their MySQL connection settings enable TLS, or, for VTTablet, when `tlsMinVersion` names one for a connection that uses TLS. A clone over TLS (`--db-clone-use-ssl`, on by default) fails when the setting names one, checked before the clone touches the recipient's mysqld, since the donor connection can use TLS when no other connection does.
+
+**Deprecated TLS 1.2 opt-out**: for peers that can't use TLS 1.3 yet, those four settings still accept `TLSv1.2` in v25. It is [deprecated](#deprecated-tls12-min-version), and v26 removes it. It lowers the floor only for the connections that its setting covers: VTGate's MySQL listener, Vitess's MySQL connections, external connections included (for example a VReplication import from a MySQL 5.7 server built with OpenSSL, which Vitess still supports), and VTGate's connections to the LDAP server (for example Active Directory on Windows Server 2019, whose TLS stack lacks TLS 1.3). A peer that supports TLS 1.3 still negotiates TLS 1.3, and the post-quantum key exchange when it supports ML-KEM; only a peer without TLS 1.3 falls back to TLS 1.2 and its classical key exchange. Each process logs a deprecation warning at startup when a setting it uses with TLS asks for `TLSv1.2`, VTGate logs one when it loads the LDAP configuration, and VTTablet and VTBackup log one when they clone over TLS. When the repl user's connection uses TLS, each process that checks `--db-tls-min-version` at startup also warns that the setting doesn't apply to replication. The opt-out doesn't apply to gRPC, the topo clients, the S3 client, VTAdmin's passthrough or MySQL replication, whose `SOURCE_TLS_VERSION` stays `'TLSv1.3'`, and doesn't change the bundled my.cnf files' `tls_version`: operators control both ends of those connections.
+
+Not covered: the GCS, Azure Blob, Ceph and Consul clients, the Vault clients behind `--db-credentials-vault-*` and `--mysql-auth-vault-*`, the OpenTelemetry trace exporter and the OpenTSDB stats client keep their libraries' TLS settings, which allow TLS 1.2; MariaDB replication has no per-channel TLS version option; `CLONE INSTANCE ... REQUIRE SSL` uses whatever the donor's `tls_version` allows; and the bundled my.cnf files for MySQL 5.7, MySQL 8.0 before 8.0.26 and MariaDB leave `tls_version` unset, because those versions may lack TLS 1.3. A TLS 1.3 connection to a peer without ML-KEM, such as a mysqld linked against OpenSSL older than 3.5, uses classical key exchange.
+
+**Migration**: remove `TLSv1.0` and `TLSv1.1` from those settings, and check that every TLS peer supports TLS 1.3 and has it enabled. Where a MySQL or LDAP peer can't use TLS 1.3 yet, set the setting that covers its connections to `TLSv1.2` until the peer moves to TLS 1.3, which has to happen before upgrading to v26:
+
+- MySQL clients of VTGate. Before upgrading, watch the `MysqlServerConnCountByTLSVer` gauge (`vtgate_mysql_server_conn_count_by_tls_ver` in Prometheus), which v24 also exports, on every VTGate and over a period that covers periodic jobs. It counts open MySQL connections by TLS version, and VTGate supports TLS 1.3, so clients whose connections appear under `TLS10`, `TLS11` or `TLS12` don't use TLS 1.3. Those under `TLS10` or `TLS11` will fail to connect; those under `TLS12` need `--mysql-server-tls-min-version=TLSv1.2` until they move to TLS 1.3.
+- MySQL servers that Vitess connects to, including unmanaged ones, and the replicas' own mysqld for replication over TLS. MySQL 5.7, MySQL 8.0 before 8.0.16 and any MySQL built against OpenSSL older than 1.1.1 lack TLS 1.3: Vitess connects to them over TLS only with `--db-tls-min-version=TLSv1.2`, or an external connection's `tlsMinVersion: TLSv1.2`, and replication over TLS fails when the source or the replica runs one of them, since the opt-out doesn't cover replication. VTTablet sets `SOURCE_TLS_VERSION` whenever it configures replication: at a reparent or a VTOrc repair, after a restore or clone, and each time a replica's VTTablet starts (unless `--disable-active-reparents` is set), even when the source hasn't changed (with `--restore-from-backup` or `--restore-with-clone`, a tablet that starts with its data and replication already configured leaves replication as it is). VTTablet starts normally; the replica's IO thread reports the handshake error. So where replication uses TLS and such a mysqld is involved, replicas can stop replicating as their VTTablets are upgraded, and with semi-sync, the primary's writes block once too few replicas are left to acknowledge them, since the bundled my.cnf files keep the primary waiting for acknowledgements with practically no timeout. Move those servers to TLS 1.3 before upgrading VTTablet.
+- Clients and replicas that connect directly to a mysqld that uses the bundled my.cnf over TCP, including ones that never configured TLS: mysqld enables TLS by default, and a client in its default `PREFERRED` mode doesn't fall back to an unencrypted connection when the handshake fails.
+- The LDAP server (or set `LdapTLSMinVersion` to `TLSv1.2`), S3-compatible object stores, and any HTTPS endpoint that VTAdmin's `--http-tablet-url-tmpl` points at.
+- The STS or SSO endpoint behind S3 web-identity, AssumeRole or SSO credentials: the AWS SDK reaches it through the S3 client's transport, so an endpoint without TLS 1.3 fails the credential fetch before S3 sees a request.
+- Proxies with an `https://` URL in `HTTPS_PROXY` or `HTTP_PROXY` that the S3 client or VTAdmin's passthrough use: the TLS connection to the proxy uses the same settings.
+- etcd: a server started with `--tls-max-version=TLS1.2` can't accept TLS 1.3.
+- ZooKeeper: before 3.9 it enables only TLS 1.2 by default, so set `ssl.protocol=TLSv1.3`, or add `TLSv1.3` to `ssl.enabledProtocols`, before upgrading Vitess.
+
+A MySQL 8.0.26 or later server built against OpenSSL older than 1.1.1 lacks TLS 1.3, so with the bundled `tls_version` it offers no TLS at all: MySQL clients other than Vitess in `preferred` mode connect unencrypted, but Vitess's own TCP connections in `preferred` mode still ask for TLS and fail, as do clients that require TLS. Set `tls_version` for it in a file named in `EXTRA_MY_CNF`.
+
+**Impact**: a peer that can't negotiate TLS 1.3 fails the TLS handshake, for example a MySQL driver whose TLS library lacks TLS 1.3, such as OpenSSL 1.0.x or the TLS stack of Windows Server 2019, unless the deprecated `TLSv1.2` opt-out covers the connection. The `preferred` SSL mode doesn't fall back to an unencrypted connection when that handshake fails, so a tablet that connects to such a MySQL server over TCP with `--db-ssl-mode=preferred` can no longer connect. A replica keeps `SOURCE_TLS_VERSION = 'TLSv1.3'` after a downgrade to v24, which doesn't set it. To clear it, stop the replica's IO thread, then run `CHANGE REPLICATION SOURCE TO SOURCE_TLS_VERSION = ''` (`CHANGE MASTER TO MASTER_TLS_VERSION = ''` before MySQL 8.0.23). For anyone who builds on the Go packages, `vttls.ClientConfig` and `vttls.ServerConfig` no longer take a minimum version and return configs that require TLS 1.3, `vttls.TLSVersionToNumber` returns TLS 1.3 for an empty value, and refuses `TLSv1.0` and `TLSv1.1`, returning TLS 1.3 rather than TLS 1.2 along with the error, `dbconfigs.DBConfigs.InitWithSocket` returns an error, `mysqlctl.CloneFromDonor` takes the minimal TLS version for the donor connection, and `tabletenv.TabletConfig.Verify` no longer tests an unmanaged tablet's connection: `TabletConfig.VerifyUnmanagedConnection` does, after `InitWithSocket`, with the settings that the tablet's config file can change.
+
+See [#22343](https://github.com/vitessio/vitess/issues/22343).
 
 ### <a id="new-support"/>New Support</a>
 
@@ -397,6 +438,20 @@ The execute options that the `WORKLOAD_NAME`, `PRIORITY`, `CONSOLIDATOR` and `QU
 
 See [#22008](https://github.com/vitessio/vitess/pull/22008) for details.
 
+#### <a id="vttablet-forwarded-versioned-comments"/>Versioned comments in statements sent to MySQL as written are refused</a>
+
+VTTablet now refuses a statement that it sends to MySQL as the client wrote it when its text contains a versioned comment (`/*!` or `/*M!`), with `versioned comments are not supported in a statement that is sent to MySQL as written` (error 1235). VTGate and VTTablet expand or skip a versioned comment by `--mysql-server-version`, not by the server's actual version, so MySQL could run a different statement from the one Vitess planned. Savepoint, `FLUSH` and `SHOW ENGINE` statements are now sent as Vitess parsed them, and a versioned comment that applies now fails to parse when it is nested inside another one that applies.
+
+**Impact**:
+
+- These statements fail when they contain `/*!` or `/*M!`, even inside a quoted string or identifier: the `SHOW` forms that VTTablet sends as written, such as `SHOW GRANTS`; `OPTIMIZE` and `REPAIR`, for example with `/*!40000 NO_WRITE_TO_BINLOG */`; `DO`; `LOAD DATA`; DDL that Vitess parses only partially; `UNLOCK TABLES` sent straight to VTTablet; and reserved-connection settings that a gRPC client writes itself.
+- Statements that Vitess sends as SQL generated from the parse are unaffected, including the `SHOW /*!40100 ENGINE*/ INNODB STATUS` that Percona Toolkit and innotop send, and most versioned comments in mysqldump output (`/*!40000 ALTER TABLE … DISABLE KEYS */`, `/*!50001 CREATE … VIEW … */`, `/*!50100 PARTITION BY … */`, `SELECT /*!40001 SQL_NO_CACHE */` and `/*!40101 SET … */`). A column's `/*!50606 STORAGE DISK */` or `/*!50606 STORAGE MEMORY */` is an exception: Vitess parses such a `CREATE TABLE` only partially, so VTTablet refuses it.
+- While only some VTTablets are upgraded, a direct DDL that Vitess parses only partially and that contains a versioned comment runs on the shards whose VTTablet isn't upgraded yet and is refused on the others. VTGate sends such a DDL to every shard as written and doesn't undo it on the shards where it ran, so the shards' schemas can differ.
+
+**Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. Remove it from direct DDL that Vitess parses only partially before you upgrade the first VTTablet. The refusal is in VTTablet and takes effect once VTTablet is upgraded. The parser changes take effect in each of VTGate and VTTablet as soon as it is upgraded.
+
+See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
+
 ### <a id="deprecations"/>Deprecations</a>
 
 #### <a id="deprecated-cli-flags"/>CLI Flags</a>
@@ -447,6 +502,12 @@ Vitess accepts `//` line comments, which are not part of MySQL's syntax. For MyS
 VTGate counts each executed statement that uses a `//` comment under the `DoubleSlashComment` type of the `VtGateWarnings` metric, and logs a throttled warning. The client gets a MySQL warning (`ER_WARN_DEPRECATED_SYNTAX`, 1287) for the statement, which `SHOW WARNINGS` and many drivers show.
 
 **Impact**: Replace `//` comments in queries with `-- `, `#` or `/* */` comments. Use the `VtGateWarnings` metric, the VTGate log, and the warnings that clients receive to find the remaining uses.
+
+#### <a id="deprecated-tls12-min-version"/>`TLSv1.2` as a minimal TLS version</a>
+
+`TLSv1.2` in `--mysql-server-tls-min-version`, `--db-tls-min-version`, `tlsMinVersion` in VTTablet's config file and the LDAP configuration's `LdapTLSMinVersion` is deprecated: v25 still accepts it as an opt-out from [requiring TLS 1.3](#tls13-required) for MySQL and LDAP peers that can't use TLS 1.3 yet, and warns at startup when the setting is used with TLS (VTGate warns when it loads the LDAP configuration, and VTTablet and VTBackup when they clone over TLS). v26 removes it: those settings will then accept only `TLSv1.3`, and a process that still sets `TLSv1.2` for a connection that uses TLS will fail to start, or, for a clone over TLS, to clone, as one that sets `TLSv1.1` does in v25.
+
+**Impact**: move those peers to TLS 1.3, then set the settings to `TLSv1.3` or remove them, before upgrading to v26.
 
 ## <a id="minor-changes"/>Minor Changes</a>
 
@@ -730,10 +791,6 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
 
-#### <a id="vtgate-plan-cache-shared-size"/>The plan cache charges plans their own size</a>
-
-VTGate weighs each cached plan against `--gate-query-cache-memory`. It used to charge a plan about 58 KB for each reference to the process-wide collation environment, which the plan doesn't own. Plans with ordering, grouping, aggregation, hash joins, or `COLLATE` or `CONVERT` expressions hold such references, so for many workloads the cache filled up, and evicted plans, while the memory it actually used stayed well below the limit. Plans are now charged only for what they own, so the same limit holds many more plans, and the memory that the cache uses can grow up to the configured value, as intended. It can go slightly past it, because a plan is weighed once, when it is stored, and expressions compiled for new argument types afterwards add to it. If you raised `--gate-query-cache-memory` to make up for a low plan cache hit ratio, check that VTGate's memory limits leave room for a cache of that size before upgrading, or lower the flag.
-
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
 #### <a id="ers-lagging-relay-log-wait"/>`EmergencyReparentShard` no longer waits on replicas that cannot win the election</a>
@@ -1011,6 +1068,21 @@ Each tablet decides from its own `--throttle-tablet-types` whether the primary p
 
 See [#20248](https://github.com/vitessio/vitess/issues/20248) for details.
 
+#### <a id="vttablet-throttler-vtgate-vstream-app"/>Throttler rules can target VTGate VStreams separately from VReplication workflows</a>
+
+VTGate VStreams and VReplication workflows (MoveTables, Reshard, Materialize, Online DDL) used to check the source tablet's throttler under the same app names, `vstreamer` and `rowstreamer`, so a rule for those names applied to both. VTGate VStreams now check as `vstreamer:vtgate-vstream` and `rowstreamer:vtgate-vstream`, so a rule for the new `vtgate-vstream` app applies to them alone. For example, to exempt them while workflows stay throttled:
+
+```sh
+vtctldclient UpdateThrottlerConfig --throttle-app vtgate-vstream --throttle-app-exempt --throttle-app-duration 8760h <keyspace>
+```
+
+Existing rules for `vstreamer` and `rowstreamer` still apply to VTGate VStreams. Things to be aware of:
+
+- A fractional `--throttle-app-ratio` rule for `vstreamer` or `rowstreamer` now denies fewer VTGate VStream checks: about 50% instead of about 75% at ratio 0.5. The default ratio of 1 is unaffected.
+- VTGate VStreams exempted through `vtgate-vstream` no longer keep on-demand heartbeats running, and no longer appear in `GetThrottlerStatus`.
+- The new names are used only once both VTGate and the source VTTablet include this change.
+
+See [#21673](https://github.com/vitessio/vitess/issues/21673) and [#21872](https://github.com/vitessio/vitess/pull/21872) for details.
 
 #### <a id="topo-shard-reads-cell-info-once"/>Shard-wide topo reads read each cell's `CellInfo` once</a>
 
@@ -1042,6 +1114,23 @@ See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
 A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
 
 See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
+
+#### <a id="vttablet-lower-case-table-names-warning"/>Warning for MySQL servers with `lower_case_table_names` other than 0</a>
+
+Toward its clients, Vitess behaves like a MySQL server that runs with `lower_case_table_names=0`: it matches database names, table names and table aliases exactly. Toward its own MySQL servers, it assumes that they run with `0` as well. `0`, MySQL's default on Linux, is the only setting that Vitess supports in production, and every MySQL server in a production Vitess cluster has to use it.
+
+VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find those tablets; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups run with `1` or `2`, such as local clusters on macOS, where `2` is MySQL's default and MySQL refuses to initialize a data directory with `0` on a case-insensitive volume.
+
+If a MySQL server behind Vitess runs with `1` or `2` instead, Vitess's behavior is undefined, on any cluster. For example, DDL that spells a table name in a different case can alter the table when it should fail, and table ACLs and query rules written for a table may not apply to a query that spells its name in a different case. A cluster in that state may appear to work. It happens most often by accident on a development cluster, such as a local cluster on macOS. Make every change, whether to Vitess or to an application and its schema, for `0`, and don't rely on how a cluster with `1` or `2` behaves.
+
+To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
+
+**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this requires a dump and a reload into a new server. A server that runs with `1` stores database and table names in lowercase, and they stay lowercase after the reload. Before you start VTTablet on the new server:
+
+- Make sure that the database has the exact name that VTTablet expects: `vt_` followed by the keyspace name, or the value of `--init-db-name-override`. For a keyspace called `Commerce`, that is `vt_Commerce`, not `vt_commerce`. If VTTablet doesn't find its database, it can create an empty one and serve from it or, with `--restore-from-backup`, delete the reloaded data and restore the latest backup.
+- Use the lowercase table names in applications, the VSchema, routing rules, table ACLs and query rules.
+
+See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 
