@@ -41,6 +41,7 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/test"
 
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -527,6 +528,77 @@ func newLeaselessServer(t *testing.T, root string, keysOnly bool) *Server {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lock.Unlock(context.Background()) })
 	return s
+}
+
+// TestEtcd2TopoListErrors checks that List reports the etcd client's errors as
+// topo errors, as Get and ListDir do, so that callers can match on the topo
+// error type.
+func TestEtcd2TopoListErrors(t *testing.T) {
+	clientAddr, _ := startEtcd(t, testfiles.GoVtTopoEtcd2topoPort, testfiles.GoVtTopoEtcd2topoPeerPort)
+
+	// Use the etcd2topo connection directly: the topo.Server layer
+	// (StatsConn) returns a done context's own error before it reaches
+	// the backend, which is not what this test is about.
+	conn, err := NewServer(clientAddr, "/test-list-errors")
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	ctx := t.Context()
+	_, err = conn.Create(ctx, "dir/key", []byte("value"))
+	require.NoError(t, err)
+
+	t.Run("cancelled context", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := conn.List(cancelled, "dir")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.Interrupted), "expected topo.Interrupted, got %v", err)
+	})
+
+	t.Run("expired deadline", func(t *testing.T) {
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		t.Cleanup(cancel)
+		_, err := conn.List(expired, "dir")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.Timeout), "expected topo.Timeout, got %v", err)
+	})
+
+	t.Run("missing prefix", func(t *testing.T) {
+		_, err := conn.List(ctx, "missing")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.NoNode), "expected topo.NoNode, got %v", err)
+	})
+
+	// The etcd server's own errors, which a real etcd doesn't return on demand.
+	conn.cli.KV = failingKV{KV: conn.cli.KV, errs: map[string]error{
+		"/test-list-errors/too-many-requests": rpctypes.ErrTooManyRequests,
+		"/test-list-errors/no-leader":         rpctypes.ErrNoLeader,
+	}}
+
+	t.Run("resource exhausted", func(t *testing.T) {
+		_, err := conn.List(ctx, "too-many-requests")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.ResourceExhausted), "expected topo.ResourceExhausted, got %v", err)
+	})
+
+	t.Run("unavailable", func(t *testing.T) {
+		_, err := conn.List(ctx, "no-leader")
+		require.Error(t, err)
+		assert.True(t, topo.IsErrType(err, topo.Timeout), "expected topo.Timeout, got %v", err)
+	})
+}
+
+// failingKV fails the Get of each key in errs with that key's error.
+type failingKV struct {
+	clientv3.KV
+	errs map[string]error
+}
+
+func (kv failingKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	if err, ok := kv.errs[key]; ok {
+		return nil, err
+	}
+	return kv.KV.Get(ctx, key, opts...)
 }
 
 // TestEtcd2TopoListDirEphemeralWithoutKeysOnlyLeases checks that a full

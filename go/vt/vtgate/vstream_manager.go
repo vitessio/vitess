@@ -662,9 +662,7 @@ func (vs *vstream) startOneStream(ctx context.Context, sgtid *binlogdatapb.Shard
 			}
 			attrs = append(attrs, slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			log.Error("Error in vstream", attrs...)
-			// Get the original/base error.
-			uerr := vterrors.UnwrapAll(err)
-			if !errors.Is(uerr, context.Canceled) && !errors.Is(uerr, context.DeadlineExceeded) {
+			if !streamEndedByClient(ctx, err) {
 				// The client did not intentionally end the stream so this was an error in the
 				// vstream itself.
 				vs.vsm.vstreamsEndedWithErrors.Add(labelValues, 1)
@@ -675,6 +673,28 @@ func (vs *vstream) startOneStream(ctx context.Context, sgtid *binlogdatapb.Shard
 			})
 		}
 	})
+}
+
+// streamEndedByClient reports whether err ended a stream because the stream's context ended: Go's own
+// context.Canceled or context.DeadlineExceeded, or the topo error that a topo read in the stream, such as the reshard
+// check, returns for a done context. The topo backends return topo.Interrupted for a cancelled context and
+// topo.Timeout for an expired one. They return the same errors when the backend itself gives up on a request:
+// topo.Timeout for a server-side timeout, topo.Interrupted when the server or a proxy cancels the request. Those are
+// errors in the stream. So a topo error counts as the client's only when ctx ended the same way: topo.Interrupted
+// when it was cancelled, topo.Timeout when it expired.
+func streamEndedByClient(ctx context.Context, err error) bool {
+	// Get the original/base error.
+	uerr := vterrors.UnwrapAll(err)
+	switch {
+	case errors.Is(uerr, context.Canceled), errors.Is(uerr, context.DeadlineExceeded):
+		return true
+	case topo.IsErrType(uerr, topo.Interrupted):
+		return errors.Is(ctx.Err(), context.Canceled)
+	case topo.IsErrType(uerr, topo.Timeout):
+		return errors.Is(ctx.Err(), context.DeadlineExceeded)
+	default:
+		return false
+	}
 }
 
 // MaxSkew is the threshold for a skew to be detected. Since MySQL timestamps are in seconds we account for
