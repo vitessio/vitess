@@ -20,6 +20,53 @@
 # TESTS_TOTAL is set by gotestsum and counts skipped tests too, so a shard
 # whose tests all t.Skip does not trip this.
 if [[ "${TESTS_TOTAL:-0}" -eq 0 ]]; then
-	echo "ERROR: gotestsum ran 0 tests for $PACKAGES: flag ordering or -run filtering may have broken package selection"
+	echo "ERROR: gotestsum ran 0 tests for $PACKAGES: flag ordering or -run filtering may have broken package selection, or TestMain failed"
+	# When gotestsum reported no failures, the console format did not print
+	# any package output, so dump every attempt's output from the JSON log.
+	if [[ "${TESTS_FAILED:-0}" -eq 0 && -r "${GOTESTSUM_JSONFILE:-}" ]]; then
+		echo "Output of every attempt, from $GOTESTSUM_JSONFILE:"
+		if command -v jq >/dev/null; then
+			jq -rj 'select(.Action == "output") | .Output' "$GOTESTSUM_JSONFILE"
+		else
+			grep '"Action":"output"' "$GOTESTSUM_JSONFILE"
+		fi
+	fi
 	exit 1
+fi
+
+# When TestMain fails and a rerun subsequently passes (or fails in an
+# individual test), gotestsum drops the failed TestMain attempt's output from
+# both the live github-actions output and the final summary. Print any such
+# dropped attempt from the JSON log so startup failures remain visible.
+if [[ -r "${GOTESTSUM_JSONFILE:-}" ]] && command -v jq >/dev/null; then
+	jq -rs '
+		reduce .[] as $e ({};
+			($e.Package // "") as $pkg |
+			if $pkg == "" then .
+			elif ($e.Test // "") != "" then
+				if $e.Action == "fail" then
+					.[$pkg].test_failed = true |
+					.[$pkg].any_test_failed = true
+				else . end
+			elif $e.Action == "output" then
+				.[$pkg].buf += ($e.Output // "")
+			elif $e.Action == "fail" then
+				(if (.[$pkg].test_failed // false) | not then
+					.[$pkg].dropped += [(.[$pkg].buf // "")]
+				else . end) |
+				.[$pkg].buf = "" |
+				.[$pkg].test_failed = false |
+				.[$pkg].last = "fail"
+			elif $e.Action == "pass" or $e.Action == "skip" then
+				.[$pkg].buf = "" |
+				.[$pkg].test_failed = false |
+				.[$pkg].last = $e.Action
+			else . end
+		) |
+		to_entries[] |
+		select((.value.last != "fail" or (.value.any_test_failed // false)) and ((.value.dropped // []) | length) > 0) |
+		.key as $pkg |
+		.value.dropped[] |
+		"::group::Failed TestMain attempt output for \($pkg)\n" + (if endswith("\n") then . else . + "\n" end) + "::endgroup::"
+	' "$GOTESTSUM_JSONFILE"
 fi
