@@ -14,3 +14,9 @@ VTTablet now refuses a statement that it sends to MySQL as the client wrote it w
 - While only some VTTablets are upgraded, a direct DDL that Vitess parses only partially and that contains a versioned comment runs on the shards whose VTTablet isn't upgraded yet and is refused on the others. VTGate sends such a DDL to every shard as written and doesn't undo it on the shards where it ran, so the shards' schemas can differ. Remove the comment from such DDL before you upgrade the first VTTablet.
 
 See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
+
+### Variable names with special characters
+
+VTGate now reads a user variable under its own name if the name contains special characters or starts with a digit, such as `@a.b`, `@1a` or `` @`a b` ``. Before, such a variable could read as `NULL` or as the value of another variable, so queries that use these names can now match different rows. A scope inside the quotes, as in ``@@`global.x` ``, is now part of the name. Both match MySQL.
+
+See [#22594](https://github.com/vitessio/vitess/pull/22594) for details.

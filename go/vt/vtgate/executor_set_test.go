@@ -107,7 +107,7 @@ func TestExecutorSet(t *testing.T) {
 		out: &vtgatepb.Session{Autocommit: true, Options: &querypb.ExecuteOptions{}},
 	}, {
 		in:  "set global @@session.client_found_rows = 1",
-		err: "syntax error at position 39 near 'session.client_found_rows'",
+		err: "syntax error at position 39 near 'client_found_rows'",
 	}, {
 		in:  "set client_found_rows = 'aa'",
 		err: "variable 'client_found_rows' can't be set to the value: 'aa' is not a boolean",
@@ -689,4 +689,26 @@ func TestExecutorTimeZone(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.False(t, qr.Rows[0][0].Equal(qrWith.Rows[0][0]), "%v vs %v", qr.Rows[0][0].ToString(), qrWith.Rows[0][0].ToString())
+}
+
+// TestSetAndReadVariableNames checks that a user variable has the value that was set for its
+// own name, and not the value of a variable with a similar name.
+func TestSetAndReadVariableNames(t *testing.T) {
+	executor, _, _, _, ctx := createExecutorEnv(t)
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{})
+
+	names := []string{"@a", "@```a```", "@_", "@````", "@a_b", "@`a b`", "@`a.b`", "@`café`", "@caf_", "@1a", "@_a"}
+	for i, name := range names {
+		_, err := executorExecSession(ctx, executor, session, fmt.Sprintf("set %s = %d", name, i), nil)
+		require.NoError(t, err)
+	}
+	for i, name := range names {
+		qr, err := executorExecSession(ctx, executor, session, "select "+name+" from dual", nil)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("[[INT64(%d)]]", i), fmt.Sprintf("%v", qr.Rows), name)
+	}
+
+	qr, err := executorExecSession(ctx, executor, session, "select @`a b`, @a_b, @A.B from dual", nil)
+	require.NoError(t, err)
+	require.Equal(t, "[[INT64(5) INT64(4) INT64(6)]]", fmt.Sprintf("%v", qr.Rows))
 }
