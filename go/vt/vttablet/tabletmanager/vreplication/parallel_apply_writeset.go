@@ -18,6 +18,7 @@ package vreplication
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -31,6 +32,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/vterrors"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -1348,23 +1350,28 @@ func fkRuleMayModifyChildRows(rule string) bool {
 }
 
 // queryTriggers returns the names of the triggers on each table in the given
-// database, by table name. information_schema.TRIGGERS leaves out, without an
-// error, the triggers on tables that the user has no TRIGGER privilege for.
-func queryTriggers(dbClient *vdbClient, dbName string) (map[string][]string, error) {
-	query := "SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME FROM information_schema.TRIGGERS " +
-		"WHERE EVENT_OBJECT_SCHEMA = " + encodeString(dbName) +
-		" ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME"
-	qr, err := dbClient.ExecuteFetch(query, -1)
+// database, by table name. It reads them as the DBA user, because
+// information_schema.TRIGGERS leaves out, without an error, the triggers on
+// tables that the user has no TRIGGER privilege for. FetchSuperQuery fails past
+// 10,000 rows, so the query returns one row per table, like the query that lists
+// the target's tables when the stream starts. MySQL cuts the names off at
+// group_concat_max_len, 1,024 bytes by default, but they are only logged. The
+// cast keeps MySQL 5.7, whose information_schema compares names without case,
+// from grouping tables whose names differ only in case.
+func queryTriggers(
+	ctx context.Context, mysqld mysqlctl.MysqlDaemon, dbName string,
+) (map[string]string, error) {
+	query := "SELECT CAST(EVENT_OBJECT_TABLE AS BINARY) AS table_name, " +
+		"GROUP_CONCAT(TRIGGER_NAME ORDER BY TRIGGER_NAME SEPARATOR ', ') " +
+		"FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = " + encodeString(dbName) +
+		" GROUP BY table_name"
+	qr, err := mysqld.FetchSuperQuery(ctx, query)
 	if err != nil {
 		return nil, vterrors.Wrapf(err, "queryTriggers")
 	}
-	if len(qr.Rows) == 0 {
-		return nil, nil
-	}
-	triggers := make(map[string][]string)
+	triggers := make(map[string]string, len(qr.Rows))
 	for _, row := range qr.Rows {
-		table := row[0].ToString()
-		triggers[table] = append(triggers[table], row[1].ToString())
+		triggers[row[0].ToString()] = row[1].ToString()
 	}
 	return triggers, nil
 }
@@ -1372,13 +1379,13 @@ func queryTriggers(dbClient *vdbClient, dbName string) (map[string][]string, err
 // loadCrossTableDependencies reads the target's foreign keys and triggers,
 // which make a change to one table depend on, or change, the rows of another.
 // It leaves the fields it sets alone on an error.
-func (vp *vplayer) loadCrossTableDependencies() error {
+func (vp *vplayer) loadCrossTableDependencies(ctx context.Context) error {
 	dbClient := vp.vr.dbClient
 	fkRefs, err := queryFKRefs(dbClient, dbClient.DBName())
 	if err != nil {
 		return err
 	}
-	triggers, err := queryTriggers(dbClient, dbClient.DBName())
+	triggers, err := queryTriggers(ctx, vp.vr.mysqld, dbClient.DBName())
 	if err != nil {
 		return err
 	}
@@ -1420,7 +1427,7 @@ func (vp *vplayer) loadCrossTableDependencies() error {
 // transaction alone also orders it against transactions on the tables that the
 // trigger uses, whether or not those tables are unsafe themselves.
 func buildCascadeUnsafeTables(
-	fkRefs map[string][]fkConstraintRef, triggers map[string][]string,
+	fkRefs map[string][]fkConstraintRef, triggers map[string]string,
 ) map[string]string {
 	unsafeTables := make(map[string]string, len(triggers))
 	for childTable, refs := range fkRefs {
@@ -1435,7 +1442,7 @@ func buildCascadeUnsafeTables(
 		}
 	}
 	for table, names := range triggers {
-		reason := writesetReasonTriggers + strings.Join(names, ", ")
+		reason := writesetReasonTriggers + names
 		if fkReason, ok := unsafeTables[table]; ok {
 			reason = fkReason + "; " + reason
 		}

@@ -710,7 +710,7 @@ func TestBuildCascadeUnsafeTables(t *testing.T) {
 	tcases := []struct {
 		name     string
 		fkRefs   map[string][]fkConstraintRef
-		triggers map[string][]string
+		triggers map[string]string
 		want     []string
 		// wantReasons is why tables serialize when it isn't only a foreign key.
 		wantReasons map[string]string
@@ -725,7 +725,7 @@ func TestBuildCascadeUnsafeTables(t *testing.T) {
 			fkRefs: map[string][]fkConstraintRef{
 				"b": {edge("a", "NO ACTION", "RESTRICT")},
 			},
-			triggers:    map[string][]string{"a": {"a_ad", "a_ai"}},
+			triggers:    map[string]string{"a": "a_ad, a_ai"},
 			want:        []string{"a"},
 			wantReasons: map[string]string{"a": writesetReasonTriggers + "a_ad, a_ai"},
 		},
@@ -734,7 +734,7 @@ func TestBuildCascadeUnsafeTables(t *testing.T) {
 			fkRefs: map[string][]fkConstraintRef{
 				"b": {edge("a", "CASCADE", "NO ACTION")},
 			},
-			triggers: map[string][]string{"a": {"a_ad"}, "c": {"c_bu"}},
+			triggers: map[string]string{"a": "a_ad", "c": "c_bu"},
 			want:     []string{"a", "c"},
 			wantReasons: map[string]string{
 				"a": writesetReasonCascadeUnsafe + "; " + writesetReasonTriggers + "a_ad",
@@ -867,13 +867,12 @@ func TestLoadCrossTableDependenciesTriggerError(t *testing.T) {
 	vp.fkRefs = oldRefs
 	vp.cascadeUnsafeTables = oldUnsafe
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.ExpectRequestRE("information_schema\\.TRIGGERS", nil, assert.AnError)
+	vp.vr.mysqld = &stubMysqld{triggersErr: assert.AnError}
 
-	err := vp.loadCrossTableDependencies()
+	err := vp.loadCrossTableDependencies(t.Context())
 	require.EqualError(t, err, "queryTriggers: "+assert.AnError.Error())
 	assert.Equal(t, oldRefs, vp.fkRefs)
 	assert.Equal(t, oldUnsafe, vp.cascadeUnsafeTables)
-	mockDB.Wait()
 }
 
 type maxRowsAssertingDBClient struct {

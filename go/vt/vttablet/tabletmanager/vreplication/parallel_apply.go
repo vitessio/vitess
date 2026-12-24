@@ -966,9 +966,12 @@ func (vp *vplayer) applyEventsParallel(ctx context.Context, relay *relayLog) err
 	// ordering. Continuing with fkRefs=nil would silently degrade to
 	// PK-only writeset scheduling and could reorder parent/child
 	// transactions. Return the error so the workflow retries via the normal
-	// retry path. A missing TRIGGER privilege is not an error, though (see
-	// queryTriggers).
-	if err := vp.loadCrossTableDependencies(); err != nil {
+	// retry path.
+	if err := vp.loadCrossTableDependencies(ctx); err != nil {
+		if ctx.Err() != nil {
+			// The stream stopped, which is not an error (see below).
+			return nil
+		}
 		return vterrors.Wrapf(err, "parallel apply: failed to query FK and trigger metadata from %q", vp.vr.dbClient.DBName())
 	}
 	if len(vp.fkRefs) > 0 {
@@ -2987,7 +2990,11 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 		// Fail fast on refresh errors: stale metadata after a schema change
 		// would silently compromise conflict detection.
 		if event.Type == binlogdatapb.VEventType_DDL && (ddlExecuted || vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE) {
-			if err := vp.loadCrossTableDependencies(); err != nil {
+			if err := vp.loadCrossTableDependencies(ctx); err != nil {
+				if ctx.Err() != nil {
+					// The applier stopped after it saved the DDL's position.
+					return ctx.Err()
+				}
 				return vterrors.Wrapf(err, "failed to refresh FK and trigger metadata after DDL")
 			}
 		}

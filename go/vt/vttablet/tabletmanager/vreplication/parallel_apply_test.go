@@ -47,6 +47,7 @@ import (
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/mysqlctl"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -418,7 +419,7 @@ func testVPlayer(t *testing.T) (*vplayer, *binlogplayer.MockDBClient) {
 		id:             1,
 		stats:          stats,
 		dbClient:       newVDBClient(mockDB, stats, config.RelayLogMaxItems),
-		mysqld:         unreachableMysqld{},
+		mysqld:         &stubMysqld{},
 		workflowConfig: config,
 		vre:            &Engine{},
 		source:         &binlogdatapb.BinlogSource{OnDdl: binlogdatapb.OnDDLAction_IGNORE},
@@ -445,14 +446,41 @@ func testVPlayer(t *testing.T) (*vplayer, *binlogplayer.MockDBClient) {
 	return vp, mockDB
 }
 
-// unreachableMysqld is a mysqld that cannot be connected to, as when it is
-// down. Its other methods are not implemented.
-type unreachableMysqld struct {
+// stubMysqld is a mysqld that cannot be connected to, as when it is down, but
+// that returns the given triggers, or error, for queryTriggers. Its other
+// methods are not implemented.
+type stubMysqld struct {
 	mysqlctl.MysqlDaemon
+	triggers    *sqltypes.Result
+	triggersErr error
+	// onTriggers is called, if set, when the triggers are read.
+	onTriggers func()
 }
 
-func (unreachableMysqld) GetDbaConnection(ctx context.Context) (*dbconnpool.DBConnection, error) {
+func (*stubMysqld) GetDbaConnection(ctx context.Context) (*dbconnpool.DBConnection, error) {
 	return nil, errors.New("mysqld is unreachable")
+}
+
+func (*stubMysqld) GetSchema(
+	ctx context.Context, dbName string, request *tabletmanagerdatapb.GetSchemaRequest,
+) (*tabletmanagerdatapb.SchemaDefinition, error) {
+	return nil, errors.New("mysqld is unreachable")
+}
+
+func (m *stubMysqld) FetchSuperQuery(ctx context.Context, query string) (*sqltypes.Result, error) {
+	if !strings.Contains(query, "information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = ") {
+		return nil, fmt.Errorf("unexpected query: %s", query)
+	}
+	if m.onTriggers != nil {
+		m.onTriggers()
+	}
+	if m.triggersErr != nil {
+		return nil, m.triggersErr
+	}
+	if m.triggers == nil {
+		return &sqltypes.Result{}, nil
+	}
+	return m.triggers, nil
 }
 
 func TestTestVPlayerDoesNotMutateDefaultWorkflowConfig(t *testing.T) {
@@ -661,7 +689,6 @@ func TestApplyEventsParallelReturnsScheduleError(t *testing.T) {
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -717,7 +744,6 @@ func TestApplyEventsParallelCommitsScheduledPrefixBeforeScheduleError(t *testing
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.foreign_key_checks", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select count(distinct table_name) from _vt.copy_state where vrepl_id=1", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("count(distinct table_name)", "int64"),
@@ -776,7 +802,6 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopPosEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -843,7 +868,6 @@ func TestApplyEventsParallelReturnsNilAfterEmptyTxnStopPosEvenIfLaterScheduleFai
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -911,7 +935,6 @@ func TestApplyEventsParallelReturnsNilAfterScheduledStopDDLEvenIfLaterScheduleFa
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -979,7 +1002,6 @@ func TestApplyEventsParallelReturnsNilAfterScheduledRelevantJournalEvenIfLaterSc
 	mockDB.AddInvariant("set @@session.net_write_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("set @@session.sql_mode", &sqltypes.Result{})
 	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-	mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 	mockDB.AddInvariant("select pos, stop_pos, max_tps, max_replication_lag, state, workflow_type, workflow, workflow_sub_type, defer_secondary_keys, options from _vt.vreplication where id=1", sqlModeWorkflowSettingsResult(binlogdatapb.VReplicationWorkflowType_MoveTables))
 	mockDB.AddInvariant("select @@session.sql_mode as sql_mode", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("sql_mode", "varchar"),
@@ -1086,7 +1108,6 @@ func TestApplyEventsParallelReturnsWorkerErrorEvenIfCancellationLooksLikeEOF(t *
 			// The main connection can be idle while the workers are busy.
 			mockDB.ExpectRequest("set @@session.wait_timeout = 31536000", &sqltypes.Result{}, nil)
 			mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
-			mockDB.AddInvariant("information_schema.triggers", &sqltypes.Result{})
 			mockDB.AddInvariant("select count(distinct table_name) from _vt.copy_state where vrepl_id=1", sqltypes.MakeTestResult(
 				sqltypes.MakeTestFields("count(distinct table_name)", "int64"),
 				"0",
@@ -1651,6 +1672,31 @@ func TestApplyEventsParallelParallelWorkersFailFastOnCanceledContext(t *testing.
 		err = vp.applyEventsParallel(ctx, relay)
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// TestApplyEventsParallelCanceledWhileReadingTriggers checks that a stream that
+// stops while the applier reads the target's triggers does not report the
+// canceled query as an error.
+func TestApplyEventsParallelCanceledWhileReadingTriggers(t *testing.T) {
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+	vp, mockDB := testVPlayer(t)
+	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
+	vp.vr.workflowConfig.ExperimentalFlags = 0
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
+	mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+	mockDB.AddInvariant("from _vt.copy_state", sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields("count(distinct table_name)", "int64"), "0"))
+	vp.vr.vre = &Engine{
+		dbClientFactoryFiltered: func() binlogplayer.DBClient { return &failingDBClient{} },
+	}
+	vp.vr.mysqld = &stubMysqld{
+		triggersErr: vterrors.Wrapf(context.Canceled, "query failed"),
+		onTriggers:  cancel,
+	}
+
+	require.NoError(t, vp.applyEventsParallel(ctx, newRelayLog(ctx, 10, 100, nil)))
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
 func TestScheduleItems_GTIDAndROWAndCOMMIT(t *testing.T) {
@@ -4295,7 +4341,7 @@ func TestScheduleItems_ExtraUniqueSecondaryForceGlobal(t *testing.T) {
 	// A table that becomes serialized without a new plan is logged, here by a
 	// DDL that adds a cascading foreign key, and again when another one adds a
 	// trigger.
-	for i, triggers := range []map[string][]string{nil, {"plain": {"plain_ad", "plain_ai"}}} {
+	for i, triggers := range []map[string]string{nil, {"plain": "plain_ad, plain_ai"}} {
 		vp.cascadeUnsafeTables = buildCascadeUnsafeTables(map[string][]fkConstraintRef{
 			"child": {{ParentTable: "plain", DeleteRule: "CASCADE", UpdateRule: "NO ACTION"}},
 		}, triggers)
@@ -7640,11 +7686,8 @@ func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKAndTriggerMetad
 		nil,
 	)
 	// The refresh reads the triggers too.
-	mockDB.ExpectRequest(
-		"SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = 'db' ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME",
-		sqltypes.MakeTestResult(sqltypes.MakeTestFields("EVENT_OBJECT_TABLE|TRIGGER_NAME", "varchar|varchar"), "parent|parent_ad"),
-		nil,
-	)
+	vp.vr.mysqld = &stubMysqld{triggers: sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields("EVENT_OBJECT_TABLE|names", "varchar|varchar"), "parent|parent_ad")}
 	vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
 		if sql == "alter table child drop foreign key fk_child_parent" {
 			return nil, sqlerror.NewSQLErrorf(sqlerror.ERCantDropFieldOrKey, sqlerror.SSBadFieldError, "Can't DROP 'fk_child_parent'; check that column/key exists")
@@ -7709,6 +7752,48 @@ func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKAndTriggerMetad
 	require.NoError(t, err)
 	assert.Len(t, got.payload.events, 1)
 	assert.False(t, got.forceGlobal)
+}
+
+// TestCommitLoop_DDLMetadataRefreshError checks that the commitLoop fails when
+// it cannot read the foreign keys and triggers again after a DDL, and that a
+// read that ends because the stream stops is not reported as such a failure:
+// the stream would show it as its error.
+func TestCommitLoop_DDLMetadataRefreshError(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped=%v", stopped), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(testCtx(t))
+			defer cancel()
+			vp, mockDB := testVPlayer(t)
+			vp.vr.source.OnDdl = binlogdatapb.OnDDLAction_EXEC
+			vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
+			mockDB.AddInvariant("information_schema.key_column_usage", &sqltypes.Result{})
+			mockDB.AddInvariant("update _vt.vreplication set pos=", &sqltypes.Result{})
+			mysqld := &stubMysqld{triggersErr: assert.AnError}
+			if stopped {
+				mysqld.onTriggers = cancel
+			}
+			vp.vr.mysqld = mysqld
+
+			commitCh := make(chan *applyTxn, 1)
+			commitCh <- &applyTxn{order: 1, forceGlobal: true, payload: &applyTxnPayload{
+				timestamp:  100,
+				commitOnly: true,
+				events: []*binlogdatapb.VEvent{{
+					Type:      binlogdatapb.VEventType_DDL,
+					Statement: "alter table t1 add column c int",
+					Timestamp: 100,
+				}},
+			}}
+			close(commitCh)
+
+			err := vp.commitLoop(ctx, newApplyScheduler(ctx), commitCh)
+			if stopped {
+				require.ErrorIs(t, err, context.Canceled)
+				return
+			}
+			require.ErrorContains(t, err, "failed to refresh FK and trigger metadata after DDL")
+		})
+	}
 }
 
 func TestCommitLoop_EXECIGNOREIdempotentAddUniqueIndexInvalidatesUniqueSecondaryCache(t *testing.T) {
@@ -8029,7 +8114,7 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 				}
 				require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{items}))
 				if tc.noMysqld {
-					vp.vr.mysqld = nil
+					vp.vr.mysqld = &stubMysqld{}
 				}
 				for range next.ddls {
 					ddlTxn, err := scheduler.nextReady(ctx)
