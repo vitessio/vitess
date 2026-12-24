@@ -965,6 +965,14 @@ func (s *VtctldServer) CreateKeyspace(ctx context.Context, req *vtctldatapb.Crea
 		return nil, fmt.Errorf("unknown keyspace type %v", req.Type)
 	}
 
+	// An unregistered durability policy is otherwise only detected later, when
+	// a reparent or VTOrc looks it up, so reject it here just like
+	// SetKeyspaceDurabilityPolicy does.
+	if req.DurabilityPolicy != "" && !policy.CheckDurabilityPolicyExists(req.DurabilityPolicy) {
+		err = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "durability policy <%v> is not a valid policy. Please register it as a policy first", req.DurabilityPolicy)
+		return nil, err
+	}
+
 	ki := &topodatapb.Keyspace{
 		KeyspaceType:     req.Type,
 		BaseKeyspace:     req.BaseKeyspace,

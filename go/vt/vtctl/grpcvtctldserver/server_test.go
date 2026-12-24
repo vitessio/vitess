@@ -3532,6 +3532,30 @@ func TestCreateKeyspace(t *testing.T) {
 	}
 }
 
+// TestCreateKeyspaceRejectsUnregisteredDurabilityPolicy ensures that
+// CreateKeyspace refuses a durability policy that is not registered, as
+// SetKeyspaceDurabilityPolicy does, and creates nothing. No reparent can find
+// such a policy later, so the keyspace could never get a primary.
+func TestCreateKeyspaceRejectsUnregisteredDurabilityPolicy(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "zone1")
+	vtctld := testutil.NewVtctldServerWithTabletManagerClient(t, ts, nil, func(ts *topo.Server) vtctlservicepb.VtctldServer {
+		return NewVtctldServer(vtenv.NewTestEnv(), ts)
+	})
+
+	_, err := vtctld.CreateKeyspace(ctx, &vtctldatapb.CreateKeyspaceRequest{
+		Name:             "testkeyspace",
+		Type:             topodatapb.KeyspaceType_NORMAL,
+		DurabilityPolicy: "non-existent",
+	})
+	require.ErrorContains(t, err, "durability policy <non-existent> is not a valid policy. Please register it as a policy first")
+
+	_, err = ts.GetKeyspace(ctx, "testkeyspace")
+	require.True(t, topo.IsErrType(err, topo.NoNode), "the keyspace must not be created, got: %v", err)
+}
+
 func TestCreateShard(t *testing.T) {
 	t.Parallel()
 
