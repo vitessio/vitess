@@ -21,7 +21,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
 	github.com/aws/smithy-go v1.30.1
 	github.com/bndr/gotabulate v1.1.2
-	github.com/brianvoe/gofakeit/v7 v7.18.11
+	github.com/brianvoe/gofakeit/v7 v7.18.12
 	github.com/buger/jsonparser v1.7.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2
@@ -94,7 +94,7 @@ require (
 	golang.org/x/term v0.49.0
 	golang.org/x/time v0.16.0
 	golang.org/x/tools v0.54.0
-	gonum.org/v1/gonum v0.17.0
+	gonum.org/v1/gonum v0.18.0
 	google.golang.org/api v0.319.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/grpc/examples v0.0.0-20250407062114-b368379ef8f6
