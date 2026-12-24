@@ -517,7 +517,7 @@ func (sizegen *sizegen) sizeStmtForType(fieldName *jen.Statement, field types.Ty
 		}), codeWithUnsafe | keyFlag | valFlag
 
 	case *types.Pointer:
-		if named, ok := node.Elem().(*types.Named); ok && sizegen.shared[named.String()] {
+		if named, ok := types.Unalias(node.Elem()).(*types.Named); ok && sizegen.shared[named.String()] {
 			// The pointee is shared by every holder of the pointer, so it is not
 			// owned by the object being sized. Only the pointer itself, which is
 			// already part of the size of the enclosing struct, is counted.
@@ -609,7 +609,8 @@ var defaultGenTypes = []string{
 
 // defaultSharedTypes are process-wide objects that are referenced, but not owned,
 // by the types we generate size info for. Following pointers to them would charge
-// the full size of the shared object to every holder.
+// the full size of the shared object to every holder. Only pointers whose type is
+// statically known are skipped; one held in a non-empty interface is still sized.
 var defaultSharedTypes = []string{
 	"vitess.io/vitess/go/mysql/collations.Environment",
 	"vitess.io/vitess/go/vt/sqlparser.Parser",
@@ -675,6 +676,8 @@ func VerifyFilesOnDisk(result map[string]*jen.File) (errors []error) {
 
 // GenerateSizeHelpers generates the auxiliary code that implements CachedSize helper methods
 // for all the types listed in typePatterns. Pointers to defaultSharedTypes and to any of the sharedTypes are not followed.
+// This only applies to pointers whose type is statically known to point to a shared type: a pointer held in a
+// non-empty interface is still sized through its CachedSize method, so it can charge the shared object.
 func GenerateSizeHelpers(packagePatterns []string, typePatterns []string, sharedTypes []string) (map[string]*jen.File, error) {
 	loaded, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesSizes | packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports | packages.NeedModule,
@@ -707,7 +710,10 @@ func GenerateSizeHelpers(packagePatterns []string, typePatterns []string, shared
 
 		if typename == "*" {
 			for _, name := range scope.Names() {
-				sizegen.generateKnownType(scope.Lookup(name).Type().(*types.Named))
+				// An alias has no helper of its own: it is generated for the type it names.
+				if named, ok := scope.Lookup(name).Type().(*types.Named); ok {
+					sizegen.generateKnownType(named)
+				}
 			}
 		} else {
 			tt := scope.Lookup(typename)

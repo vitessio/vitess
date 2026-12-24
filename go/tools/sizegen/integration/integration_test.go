@@ -78,6 +78,8 @@ func TestTypeSizes(t *testing.T) {
 		{&HasShared{}, 48},
 		{&HasShared{field1: &Shared{}}, 48},
 		{&HasShared{field2: []*Shared{{}, {}}}, 48 + PtrSize*2},
+		{&HasSharedAlias{}, PtrSize},
+		{&HasSharedAlias{field1: &Shared{}}, PtrSize},
 
 		{&PtrToBasic{}, PtrSize * 3},
 		{&PtrToBasic{field1: new(bool)}, PtrSize*3 + hack.RuntimeAllocSize(1)},

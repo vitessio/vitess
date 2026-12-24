@@ -92,3 +92,10 @@ type HasShared struct {
 	field2 []*Shared
 	field3 uint64
 }
+
+// SharedAlias is another name for Shared, so a pointer to it is still a pointer to a shared type.
+type SharedAlias = Shared
+
+type HasSharedAlias struct {
+	field1 *SharedAlias
+}
