@@ -5467,6 +5467,56 @@ func TestMoveTablesPreventsSourceEqualsTarget(t *testing.T) {
 	require.ErrorContains(t, err, "source and target keyspace must be different for MoveTables workflows")
 }
 
+// TestCreateRejectsEmptyWorkflowName ensures that every workflow create
+// refuses an empty workflow name. The tablet manager rejects an empty name
+// when a workflow is read or deleted, so the vtctldclient commands cannot
+// cancel or delete streams created under it.
+func TestCreateRejectsEmptyWorkflowName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	ts := memorytopo.NewServer(ctx, "cell1")
+	ws := NewServer(vtenv.NewTestEnv(), ts, nil)
+
+	_, err := ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		SourceKeyspace: "ks1",
+		TargetKeyspace: "ks2",
+		AllTables:      true,
+	})
+	require.ErrorContains(t, err, "workflow name cannot be empty", "MoveTables")
+
+	_, err = ws.MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
+		SourceKeyspace: "ks1",
+		TargetKeyspace: "ks2",
+		MountName:      "ext1",
+		AllTables:      true,
+	})
+	require.ErrorContains(t, err, "workflow name cannot be empty", "Migrate")
+
+	_, err = ws.ReshardCreate(ctx, &vtctldatapb.ReshardCreateRequest{
+		Keyspace:     "ks1",
+		SourceShards: []string{"0"},
+		TargetShards: []string{"-80", "80-"},
+	})
+	require.ErrorContains(t, err, "workflow name cannot be empty", "Reshard")
+
+	err = ws.Materialize(ctx, &vtctldatapb.MaterializeSettings{
+		SourceKeyspace: "ks1",
+		TargetKeyspace: "ks2",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	})
+	require.ErrorContains(t, err, "workflow name cannot be empty", "Materialize")
+
+	_, err = ws.LookupVindexCreate(ctx, &vtctldatapb.LookupVindexCreateRequest{
+		Keyspace: "ks1",
+		Vindex:   &vschemapb.Keyspace{},
+	})
+	require.ErrorContains(t, err, "workflow name cannot be empty", "LookupVindex")
+}
+
 func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()

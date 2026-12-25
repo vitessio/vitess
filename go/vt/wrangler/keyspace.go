@@ -32,6 +32,7 @@ import (
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -41,9 +42,13 @@ const (
 
 // keyspace related methods for Wrangler
 
-// validateNewWorkflow ensures that the specified workflow doesn't already exist
-// in the keyspace.
+// validateNewWorkflow ensures that the specified workflow has a name and
+// doesn't already exist in the keyspace. The vtctldclient commands cannot
+// cancel or delete a workflow with an empty name.
 func (wr *Wrangler) validateNewWorkflow(ctx context.Context, keyspace, workflow string) error {
+	if workflow == "" {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "workflow name cannot be empty")
+	}
 	allshards, err := wr.ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
 	if err != nil {
 		return err

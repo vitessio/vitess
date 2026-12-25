@@ -94,9 +94,23 @@ func getTablesInKeyspace(ctx context.Context, ts *topo.Server, tmc tmclient.Tabl
 	return sourceTables, nil
 }
 
-// validateNewWorkflow ensures that the specified workflow doesn't already exist
-// in the keyspace.
+// validateWorkflowName rejects an empty workflow name. The tablet manager
+// refuses to read or delete a workflow with an empty name, so the
+// vtctldclient commands cannot cancel or delete vreplication streams created
+// under it.
+func validateWorkflowName(workflow string) error {
+	if workflow == "" {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "workflow name cannot be empty")
+	}
+	return nil
+}
+
+// validateNewWorkflow ensures that the specified workflow has a usable name
+// and doesn't already exist in the keyspace.
 func validateNewWorkflow(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, keyspace, workflow string) error {
+	if err := validateWorkflowName(workflow); err != nil {
+		return err
+	}
 	allshards, err := ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
 	if err != nil {
 		return err
