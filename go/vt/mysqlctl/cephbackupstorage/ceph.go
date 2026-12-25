@@ -30,7 +30,8 @@ import (
 	"strings"
 	"sync"
 
-	minio "github.com/minio/minio-go"
+	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
@@ -98,7 +99,7 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 		// Give PutObject() the read end of the pipe.
 		object := objName(bh.dir, bh.name, filename)
 		// If filesize is unknown, the caller should pass in -1 and we will pass it through.
-		_, err := bh.client.PutObjectWithContext(ctx, bucket, object, reader, filesize, minio.PutObjectOptions{ContentType: "application/octet-stream"})
+		_, err := bh.client.PutObject(ctx, bucket, object, reader, filesize, minio.PutObjectOptions{ContentType: "application/octet-stream"})
 		if err != nil {
 			// Signal the writer that an error occurred, in case it's not done writing yet.
 			reader.CloseWithError(err)
@@ -141,7 +142,7 @@ func (bh *CephBackupHandle) ReadFile(ctx context.Context, filename string) (io.R
 	// ceph bucket name
 	bucket := alterBucketName(bh.dir)
 	object := objName(bh.dir, bh.name, filename)
-	return bh.client.GetObjectWithContext(ctx, bucket, object, minio.GetObjectOptions{})
+	return bh.client.GetObject(ctx, bucket, object, minio.GetObjectOptions{})
 }
 
 // CephBackupStorage implements BackupStorage for Ceph Cloud Storage.
@@ -166,10 +167,13 @@ func (bs *CephBackupStorage) ListBackups(ctx context.Context, dir string) ([]bac
 	var subdirs []string
 	searchPrefix := objName(dir, "")
 
-	doneCh := make(chan struct{})
-	for object := range c.ListObjects(bucket, searchPrefix, false, doneCh) {
+	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
+		Prefix:    searchPrefix,
+		Recursive: false,
+		UseV1:     true,
+	}) {
 		if object.Err != nil {
-			_, err := c.BucketExists(bucket)
+			_, err := c.BucketExists(ctx, bucket)
 			if err != nil {
 				return nil, nil
 			}
@@ -205,14 +209,14 @@ func (bs *CephBackupStorage) StartBackup(ctx context.Context, dir, name string) 
 	// ceph bucket name
 	bucket := alterBucketName(dir)
 
-	found, err := c.BucketExists(bucket)
+	found, err := c.BucketExists(ctx, bucket)
 	if err != nil {
 		log.Info("Error from BucketExists, quitting", slog.String("bucket", bucket))
 		return nil, errors.New("Error checking whether bucket exists: " + bucket)
 	}
 	if !found {
 		log.Info("Bucket doesn't exist, creating new bucket with the required name", slog.String("bucket", bucket))
-		err = c.MakeBucket(bucket, "")
+		err = c.MakeBucket(ctx, bucket, minio.MakeBucketOptions{})
 		if err != nil {
 			log.Info("Error creating Bucket, quitting", slog.String("bucket", bucket))
 			return nil, errors.New("Error creating new bucket: " + bucket)
@@ -239,16 +243,18 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 
 	fullName := objName(dir, name, "")
 	var arr []string
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-	for object := range c.ListObjects(bucket, fullName, true, doneCh) {
+	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
+		Prefix:    fullName,
+		Recursive: true,
+		UseV1:     true,
+	}) {
 		if object.Err != nil {
 			return object.Err
 		}
 		arr = append(arr, object.Key)
 	}
 	for _, obj := range arr {
-		err = c.RemoveObject(bucket, obj)
+		err = c.RemoveObject(ctx, bucket, obj, minio.RemoveObjectOptions{})
 		if err != nil {
 			return err
 		}
@@ -295,7 +301,10 @@ func (bs *CephBackupStorage) client() (*minio.Client, error) {
 		url := storageConfig.EndPoint
 		useSSL := storageConfig.UseSSL
 
-		client, err := minio.NewV2(url, accessKey, secretKey, useSSL)
+		client, err := minio.New(url, &minio.Options{
+			Creds:  credentials.NewStaticV2(accessKey, secretKey, ""),
+			Secure: useSSL,
+		})
 		if err != nil {
 			return nil, err
 		}
