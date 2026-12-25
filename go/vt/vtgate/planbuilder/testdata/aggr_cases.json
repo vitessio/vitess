@@ -7216,6 +7216,33 @@
     }
   },
   {
+    "comment": "having reads an aggregate over an unknown column next to a select alias that holds a predicate",
+    "query": "select count(*) > 0 as flag from user u join user_extra ue on u.id = ue.user_id where u.id = 5 having sum(m2) > 0 and json_array(flag) = json_array(1)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select count(*) > 0 as flag from user u join user_extra ue on u.id = ue.user_id where u.id = 5 having sum(m2) > 0 and json_array(flag) = json_array(1)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select count(*) > 0 as flag from `user` as u, user_extra as ue where 1 != 1",
+        "Query": "select count(*) > 0 as flag from `user` as u, user_extra as ue where u.id = 5 and u.id = ue.user_id having sum(m2) > 0 and json_array(cast(count(*) > 0 as SIGNED)) = json_array(1)",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "baz in the HAVING clause can't be accessed because of the GROUP BY",
     "query": "select foo, count(bar) as x from user group by foo having baz > avg(baz) order by x",
     "plan": "Unknown column 'baz' in 'having clause'"
