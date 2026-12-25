@@ -276,7 +276,7 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 	bucket := alterBucketName(dir)
 
 	fullName := objName(dir, name, "")
-	manifestKey := objName(dir, name, "MANIFEST")
+	manifestKey := objName(dir, name, backupstorage.ManifestFileName)
 	var manifestFound bool
 	var arr []string
 	var listErr error
