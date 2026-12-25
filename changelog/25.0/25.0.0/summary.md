@@ -10,6 +10,7 @@
         - [VTAdmin VExplain modes that can run the statement require the `execute` action](#vtadmin-vexplain-execute-action)
         - [TLS 1.3 required](#tls13-required)
     - **[New Support](#new-support)**
+        - [Experimental parallel VReplication applier](#vreplication-parallel-applier)
         - [VTOrc failover of an unreachable primary `vttablet` via replica quorum](#vtorc-quorum-unreachable-primary)
         - [Query throttler `TABLET_THROTTLER` strategy](#vttablet-query-throttler-tablet-throttler)
         - [Back up binary logs with full builtin backups](#backup-include-binlogs)
@@ -36,6 +37,8 @@
 - **[Minor Changes](#minor-changes)**
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
+        - [Unknown `on-ddl` actions are now errors in the applier](#vreplication-unknown-event-error)
+        - [Workflow config overrides sent to source tablets are now allowlisted](#vreplication-source-overrides-allowlist)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
         - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
         - [Preserve Materialize target data on cancel by default](#vreplication-materialize-cancel-data-protection)
@@ -171,6 +174,26 @@ A MySQL 8.0.26 or later server built against OpenSSL older than 1.1.1 lacks TLS 
 See [#22343](https://github.com/vitessio/vitess/issues/22343).
 
 ### <a id="new-support"/>New Support</a>
+
+#### <a id="vreplication-parallel-applier"/>Experimental parallel VReplication applier</a>
+
+> [!WARNING]
+> This feature is experimental.
+
+VReplication can now apply binlog events using multiple concurrent MySQL connections instead of a single serial connection. Set `--vreplication-parallel-replication-workers=N` (default `1` = serial, maximum `64`) on `vttablet`, or the `vreplication-parallel-replication-workers` per-workflow config override, to dispatch non-conflicting transactions to `N` worker goroutines during the replication (running) phase. Conflicts are detected with target-side writeset hashing (primary key, unique key, and foreign key values — similar to MySQL's own `WRITESET` dependency tracking), so it works regardless of the source's `binlog_transaction_dependency_tracking` setting. Commits remain strictly ordered, so the workflow position, lag metrics, and `WaitForPos` semantics are unchanged. Transactions the conflict detector cannot reason about (DDL, statement-based events, partial row images, prefix/expression unique indexes, tables without a primary key or equivalent, target tables with triggers, and similar) fall back to serial application.
+
+As with MySQL's own parallel replica, an applied transaction that waits for its turn to commit keeps its locks, and InnoDB can take locks the conflict detector cannot predict (such as gap locks on a unique secondary index). When the earliest uncommitted transaction's lock wait times out, the applier rolls back every later uncommitted transaction, lets the earliest one finish, and applies the later ones again, each once its turn to commit comes. A DDL or `LOCK TABLES` on a table that a waiting transaction wrote can close the same kind of cycle through metadata locks. Worker connections therefore use `innodb_lock_wait_timeout = 1` and `lock_wait_timeout = 1`, and each such abort is counted under `CommitOrderDeadlock` in the `VReplicationErrors` metric. A worker commit that waits more than a second for a global read lock, such as one taken by `FLUSH TABLES WITH READ LOCK` during a backup, fails the same way, and the stream then restarts from its last saved position: nothing is lost or applied twice, but each such wait costs a restart.
+
+The conflict detector may not see a unique key or foreign key added on the target outside the stream right away. If the parallel applier fails with a duplicate-key or foreign key error, the stream therefore retries with the serial applier until it is restarted (for example by a workflow update or a tablet restart), and each such fallback is counted under `ParallelApplyFallback` in the `VReplicationErrors` metric. An error the serial applier then hits is handled as usual. A trigger added on the target outside the stream is likewise only seen once the stream restarts or applies a DDL. Until then it may cause no error, and the rows it writes can differ from what the serial applier would leave, so stop the workflow before adding one, and start it again afterwards.
+
+Note:
+
+- Each worker holds two MySQL connections, so each stream with `N` workers uses `2N+1` connections on its target primary. A target primary runs one stream per source shard whose key range overlaps its own, or per source shard for a `MoveTables` between keyspaces with different primary vindexes: for example, merging 16 shards into one with `N = 8` uses 16 × 17 = 272 connections on that target primary, on top of `vttablet`'s own pools. Size `max_connections` accordingly.
+- Each stream holds at most 128MB of row data in transactions that it has scheduled but not yet committed, like MySQL's default `replica_pending_jobs_size_max`. It also holds at most 128MB of row data for a transaction that is still arriving: past that, once the earlier transactions have committed, it applies the transaction's rows as they arrive on a single connection, as the serial applier does, and keeps only their SQL statements in memory (for a retry) until the transaction commits.
+- Transactions on a table that the conflict detector cannot reason about run one at a time, for example when the table has no primary key or equivalent, a unique index on a prefix or an expression, a key or foreign key column whose type or collation differs between source and target, a foreign key that cascades, or a trigger on the target. The applier merges consecutive source transactions, up to 64 × `N`, into one commit, and a merged transaction that contains one of these runs alone as a whole. So a small share of them can cost most of the speedup: in one test with rows that were expensive to apply, 1 in 250 transactions was enough to make 4 workers about as slow as the serial applier. The stream logs each such table and the reason at the `INFO` level when it builds the table's plan, and logs a transaction that serializes because the conflict detector cannot read its rows, for example a partial row image, at most once an hour for the same reason.
+- A trigger that keeps state in the MySQL session, such as a counter in a user variable, does not work with the parallel applier, because each worker has its own sessions.
+- The `vttablet` flag applies to every workflow on the tablet, including the ones that run Online DDL migrations. When a migration's workflow uses parallel apply, its cut-over waits for the workflow to catch up before it renames the tables, in a new `post-lock: waiting for vreplication to catch up` stage.
+- Only set the `vreplication-parallel-replication-workers` per-workflow override once all of the workflow's source and target tablets run v25 or later: earlier versions reject the unknown key, and the workflow then fails to start. The source tablets matter because `SwitchTraffic` copies the workflow's overrides to the reverse workflow that it creates on them. Remove the override before downgrading a tablet, with a v25 `vtctldclient`: earlier clients reject the unknown key even when removing it.
 
 #### <a id="vtorc-quorum-unreachable-primary"/>VTOrc failover of an unreachable primary `vttablet` via replica quorum</a>
 
@@ -529,6 +552,14 @@ The `--keep-data` flag help text has been updated to note this default explicitl
 
 See [#19906](https://github.com/vitessio/vitess/pull/19906) for details.
 
+#### <a id="vreplication-unknown-event-error"/>Unknown `on-ddl` actions are now errors in the applier</a>
+
+The VReplication applier previously did nothing for a DDL when the workflow's `on-ddl` action was one it did not recognize. It now fails the workflow with an error instead. The applier still skips VStream event types it does not recognize, logging a warning once per type, so that a target keeps replicating from a source on a newer version. The experimental parallel applier is the exception: during the replication phase it fails the workflow on them (the copy phase applies serially and skips them).
+
+#### <a id="vreplication-source-overrides-allowlist"/>Workflow config overrides sent to source tablets are now allowlisted</a>
+
+When a workflow has per-workflow config overrides, the target now sends only the source-relevant subset (packet size, timeouts, experimental flags, memory bounds, and similar) to the source tablet's VStreamer instead of the full override map. This keeps newer target-only override keys from failing workflows whose source tablets run an older version that rejects unknown keys.
+
 #### <a id="vreplication-vdiff-no-samples"/>`vdiff show --no-samples` strips the per-table row-sample report</a>
 
 `vtctldclient vdiff ... show` now accepts a `--no-samples` flag. When set, the per-table diff report has its row-sample arrays (`MismatchedRowsSample`, `ExtraRowsSourceSample`, `ExtraRowsTargetSample`) stripped on the tablet, while the scalar counters and all other summary fields are preserved. This avoids exceeding gRPC message limits when `vdiff show` aggregates large blob/JSON row samples across every target shard. It is exposed as `no_samples` on the `VDiffShowRequest` (vtctld) and `VDiffReportOptions` (tablet) protobuf messages, and is opt-in and backward compatible.
@@ -586,7 +617,7 @@ See [#21749](https://github.com/vitessio/vitess/issues/21749) for details.
 
 The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTables`) reuse one set of rows across packets on both the source and the receiving tablet. Each reused row only ever grew to the largest value it had held, so a long stream retained the sum of those high-water marks until it ended, and its dynamically sized packets had no upper bound. Both ends now drop the reused rows when they retain more than about four times the live packet, and dynamic packet sizing stops growing at 16 times `--vstream-packet-size`.
 
-This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
+This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. The target sends this override, with the workflow's other source-side overrides, to every tablet the workflow streams from, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
 

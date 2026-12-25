@@ -248,7 +248,7 @@ func TestHeartbeatFrequencyFlag(t *testing.T) {
 
 	stats := binlogplayer.NewStats()
 	defer stats.Stop()
-	vp := &vplayer{vr: &vreplicator{
+	vp := &vplayer{tablePlansMu: &sync.RWMutex{}, serialMu: &sync.Mutex{}, vr: &vreplicator{
 		dbClient:       newVDBClient(realDBClientFactory(), stats, vttablet.DefaultVReplicationConfig.RelayLogMaxItems),
 		stats:          stats,
 		workflowConfig: vttablet.DefaultVReplicationConfig,
@@ -625,6 +625,286 @@ func TestPlayerForeignKeyCheck(t *testing.T) {
 		{"2", "100", "child100"},
 	})
 	cancel()
+}
+
+// TestPlayerTargetTriggers checks that the parallel applier leaves the same
+// rows as the serial one when a table on the target has a trigger that writes
+// to another table. The trigger deletes the children of a deleted parent, and
+// is only on the target, so the source's row events never mention those
+// deletes. The child table has no trigger of its own: its transactions must
+// still keep their order with the parent's.
+func TestPlayerTargetTriggers(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers, savedMaxItems := config.ParallelReplicationWorkers, config.RelayLogMaxItems
+	t.Cleanup(func() {
+		config.ParallelReplicationWorkers, config.RelayLogMaxItems = savedWorkers, savedMaxItems
+	})
+	// Small fetches end a batch every few transactions, so that many deletes
+	// of a parent are in the batch after the one that inserts its child.
+	config.RelayLogMaxItems = 20
+
+	// Each round inserts a child, deletes the parent of the child inserted
+	// lag rounds before, and inserts another child of that deleted parent. In
+	// the source's order the delete takes the first child but not the second.
+	const parents, lag = 400, 5
+	parentRows := make([]string, 0, parents)
+	for id := 1; id <= parents; id++ {
+		parentRows = append(parentRows, fmt.Sprintf("(%d)", id))
+	}
+	statements := make([]string, 0, 3*parents)
+	var want [][]string
+	for id := 1; id <= parents; id++ {
+		statements = append(statements, fmt.Sprintf("insert into trigger_child values (%d, %d)", id, id))
+		if id <= lag {
+			continue
+		}
+		statements = append(statements,
+			fmt.Sprintf("delete from trigger_parent where id = %d", id-lag),
+			fmt.Sprintf("insert into trigger_child values (%d, %d)", parents+id, id-lag))
+	}
+	for id := parents - lag + 1; id <= parents; id++ {
+		want = append(want, []string{strconv.Itoa(id), strconv.Itoa(id)})
+	}
+	for id := lag + 1; id <= parents; id++ {
+		want = append(want, []string{strconv.Itoa(parents + id), strconv.Itoa(id - lag)})
+	}
+
+	for _, workers := range []int{1, 8} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			config.ParallelReplicationWorkers = workers
+			t.Cleanup(func() {
+				execStatements(t, []string{
+					"drop table if exists trigger_parent, trigger_child",
+					fmt.Sprintf("drop table if exists %s.trigger_parent, %s.trigger_child", vrepldb, vrepldb),
+				})
+			})
+			for _, prefix := range []string{"", vrepldb + "."} {
+				execStatements(t, []string{
+					"create table " + prefix + "trigger_parent(id int, primary key(id))",
+					"create table " + prefix + "trigger_child(id int, parent_id int, primary key(id), key(parent_id))",
+					"insert into " + prefix + "trigger_parent values " + strings.Join(parentRows, ", "),
+				})
+			}
+			execStatements(t, []string{
+				fmt.Sprintf("create trigger %s.trigger_parent_ad after delete on %s.trigger_parent "+
+					"for each row delete from %s.trigger_child where parent_id = old.id", vrepldb, vrepldb, vrepldb),
+				fmt.Sprintf("create trigger %s.trigger_parent_bi before insert on %s.trigger_parent "+
+					"for each row set new.id = new.id", vrepldb, vrepldb),
+			})
+			logs := logtest.Capture(t, slog.LevelInfo)
+
+			// Start the stream behind the source, so that it has a backlog.
+			startPos := primaryPosition(t)
+			execStatements(t, statements)
+			endPos := primaryPosition(t)
+			cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+				Keyspace: env.KeyspaceName,
+				Shard:    env.ShardName,
+				Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/trigger_.*"}}},
+			}, startPos)
+			defer cancel()
+
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				qr, err := playerEngine.Exec(fmt.Sprintf("select pos from _vt.vreplication where id=%d", id))
+				require.NoError(c, err)
+				require.Len(c, qr.Rows, 1)
+				got, err := binlogplayer.DecodePosition(qr.Rows[0][0].ToString())
+				require.NoError(c, err)
+				target, err := binlogplayer.DecodePosition(endPos)
+				require.NoError(c, err)
+				assert.True(c, got.AtLeast(target))
+			}, 60*time.Second, 20*time.Millisecond)
+
+			qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf("select id, parent_id from %s.trigger_child order by id", vrepldb))
+			require.NoError(t, err)
+			got := make([][]string, 0, len(qr.Rows))
+			for _, row := range qr.Rows {
+				got = append(got, []string{row[0].ToString(), row[1].ToString()})
+			}
+			assert.Equal(t, want, got)
+
+			// The applier serialized only the table that has the trigger, and
+			// didn't fall back to the serial one.
+			reasons := map[any]any{}
+			for _, record := range logs.Records(t) {
+				if record["msg"] == "Parallel apply: transactions on this table will serialize" {
+					reasons[record["table"]] = record["reason"]
+				}
+			}
+			wantReasons := map[any]any{}
+			if workers > 1 {
+				wantReasons["trigger_parent"] = writesetReasonTriggers + "trigger_parent_ad, trigger_parent_bi"
+			}
+			assert.Equal(t, wantReasons, reasons)
+			globalStats.mu.Lock()
+			defer globalStats.mu.Unlock()
+			assert.Zero(t, globalStats.controllers[int32(id)].blpStats.ErrorCounts.Counts()["ParallelApplyFallback"])
+		})
+	}
+}
+
+// TestPlayerFieldEventWithoutRows checks that the parallel applier doesn't
+// replace a table's plan while an earlier transaction still applies rows with
+// it. When a source DDL that the target ignores is followed by a transaction
+// whose only row for the table is filtered out, vstreamer still sends the
+// table's FIELD event, with the new column order. A row lock on the target
+// holds the update from before the DDL until it was rolled back for a lock
+// wait timeout, which gives another worker a second to apply that FIELD event
+// before the update is applied again.
+func TestPlayerFieldEventWithoutRows(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table if exists field_moved, field_other",
+			fmt.Sprintf("drop table if exists %s.field_moved, %s.field_other", vrepldb, vrepldb),
+		})
+	})
+	for _, prefix := range []string{"", vrepldb + "."} {
+		execStatements(t, []string{
+			"create table " + prefix + "field_moved(id int, a int, b int, primary key(id))",
+			"create table " + prefix + "field_other(id int, primary key(id))",
+			"insert into " + prefix + "field_moved values (1, 1, 2), (2, 1, 2)",
+		})
+	}
+	cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
+			{Match: "field_moved", Filter: "select * from field_moved where id < 1000"},
+			{Match: "field_other"},
+		}},
+		OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+	}, "")
+	defer cancel()
+
+	// Give each table a plan first, so that the later FIELD event replaces one.
+	execStatements(t, []string{
+		"insert into field_other values (1)",
+		"update field_moved set a = 5 where id = 1",
+	})
+	expectData(t, "field_moved", [][]string{{"1", "5", "2"}, {"2", "1", "2"}})
+
+	locker, err := env.Mysqld.GetDbaConnection(t.Context())
+	require.NoError(t, err)
+	// Release the lock before the stream stops, or its stop has to wait.
+	defer locker.Close()
+	for _, query := range []string{
+		"begin",
+		fmt.Sprintf("select id from %s.field_moved where id = 2 for update", vrepldb),
+	} {
+		_, err := locker.ExecuteFetch(query, 1, false)
+		require.NoError(t, err)
+	}
+	execStatements(t, []string{
+		"update field_moved set a = 10, b = 20",
+		"alter table field_moved modify column b int after id",
+		"begin",
+		"insert into field_other values (2)",
+		"insert into field_moved(id, a, b) values (1000, 1, 2)",
+		"commit",
+	})
+	require.Eventually(t, func() bool {
+		globalStats.mu.Lock()
+		defer globalStats.mu.Unlock()
+		ct := globalStats.controllers[int32(id)]
+		return ct != nil && ct.blpStats.ErrorCounts.Counts()["CommitOrderDeadlock"] > 0
+	}, 30*time.Second, 10*time.Millisecond, "the update must wait for the lock")
+	locker.Close()
+
+	expectData(t, "field_other", [][]string{{"1"}, {"2"}})
+	expectData(t, "field_moved", [][]string{{"1", "10", "20"}, {"2", "10", "20"}})
+}
+
+// TestPlayerRestartWaitsForInterruptedCommit checks that a restarted stream
+// doesn't read its position while a commit of its previous run can still land:
+// it would then apply that transaction again, and count its rows twice in an
+// aggregation. An open transaction stands in for the commit, as one that waits
+// for a semi-sync acknowledgement holds the same locks.
+func TestPlayerRestartWaitsForInterruptedCommit(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+	savedRetryDelay := config.RetryDelay
+	t.Cleanup(func() { config.RetryDelay = savedRetryDelay })
+	config.RetryDelay = time.Millisecond
+
+	execStatements(t, []string{
+		"create table restart_src(id int, k int, v int, primary key(id))",
+		fmt.Sprintf("create table %s.restart_sum(k int, v bigint, primary key(k))", vrepldb),
+	})
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table restart_src",
+			fmt.Sprintf("drop table %s.restart_sum", vrepldb),
+		})
+	})
+	cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{
+			Match:  "restart_sum",
+			Filter: "select k, sum(v) as v from restart_src group by k",
+		}}},
+	}, "")
+	defer cancel()
+	execStatements(t, []string{"insert into restart_src values (1, 1, 5)"})
+	expectData(t, "restart_sum", [][]string{{"1", "5"}})
+
+	playerEngine.Close()
+	reopen := sync.OnceFunc(func() { playerEngine.Open(context.WithoutCancel(t.Context())) })
+	defer reopen()
+
+	execStatements(t, []string{"insert into restart_src values (2, 1, 10)"})
+	interrupted, err := env.Mysqld.GetDbaConnection(t.Context())
+	require.NoError(t, err)
+	defer interrupted.Close()
+	for _, query := range []string{
+		"begin",
+		fmt.Sprintf("update %s.restart_sum set v = v + 10 where k = 1", vrepldb),
+		fmt.Sprintf("update _vt.vreplication set pos = '%s' where id = %d", primaryPosition(t), id),
+	} {
+		_, err := interrupted.ExecuteFetch(query, 1, false)
+		require.NoError(t, err)
+	}
+
+	reopen()
+	// Keep the commit from landing until a lock wait has timed out and ended a
+	// run, and the next run waits for the lock: either before it reads the
+	// position or, had it read it without waiting, to set its state.
+	require.Eventually(t, func() bool {
+		globalStats.mu.Lock()
+		defer globalStats.mu.Unlock()
+		ct := globalStats.controllers[int32(id)]
+		return ct != nil && ct.blpStats.ErrorCounts.Counts()["Stream Error"] > 0
+	}, 30*time.Second, 10*time.Millisecond, "the lock wait must time out")
+	require.Eventually(t, func() bool {
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+			"select count(*) from information_schema.processlist where id != connection_id() and "+
+				"(info like 'select pos from%for update' or info like 'update _vt.vreplication set state=%')")
+		return assert.NoError(t, err) && qr.Rows[0][0].ToString() == "1"
+	}, 30*time.Second, 10*time.Millisecond, "the stream must wait for the interrupted commit")
+	_, err = interrupted.ExecuteFetch("commit", 1, false)
+	require.NoError(t, err)
+
+	execStatements(t, []string{"insert into restart_src values (3, 1, 100)"})
+	expectData(t, "restart_sum", [][]string{{"1", "115"}})
 }
 
 // TestPlayerStatementModeWithFilterAndErrorHandling confirms that we get the

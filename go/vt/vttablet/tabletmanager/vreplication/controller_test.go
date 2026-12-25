@@ -953,6 +953,180 @@ func runControllerSetStateError(t *testing.T, rowValue string, saveErr error) (s
 	return setMessageRecord, setStateRecord, errorTextRecord
 }
 
+// TestControllerAtomicCopyRestartFailsOnCopyPhaseError checks that an
+// --atomic-copy workflow that resumes its copy with tables left to copy fails
+// on an error rather than retrying, and that any other workflow in the copy
+// phase still retries, as does an atomic copy that fails before it has loaded
+// its settings. A vreplicator that resumes a copy never records the
+// Copying state, so only the _vt.copy_state rows show it is in the copy phase.
+func TestControllerAtomicCopyRestartFailsOnCopyPhaseError(t *testing.T) {
+	savedDelay := vttablet.DefaultVReplicationConfig.RetryDelay
+	t.Cleanup(func() { vttablet.DefaultVReplicationConfig.RetryDelay = savedDelay })
+	vttablet.DefaultVReplicationConfig.RetryDelay = time.Hour
+
+	tests := []struct {
+		name       string
+		subType    binlogdatapb.VReplicationWorkflowSubType
+		failWait   bool
+		wantLogMsg string
+	}{
+		{
+			name:       "atomic copy fails",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_AtomicCopy,
+			wantLogMsg: "going into error state",
+		},
+		{
+			name:       "other copy retries",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_None,
+			wantLogMsg: "error, will retry",
+		},
+		{
+			// Nothing was copied yet when the wait for a commit of the previous
+			// run times out.
+			name:       "atomic copy retries a failed wait for its previous run",
+			subType:    binlogdatapb.VReplicationWorkflowSubType_AtomicCopy,
+			failWait:   true,
+			wantLogMsg: "error, will retry",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tablet := addTablet(100)
+			t.Cleanup(func() { deleteTablet(tablet) })
+
+			params := map[string]string{
+				"id":           "1",
+				"workflow":     "test_workflow",
+				"state":        binlogdatapb.VReplicationWorkflowState_Copying.String(),
+				"source":       fmt.Sprintf(`keyspace:"%s" shard:"0" filter:{rules:{match:"t1"}}`, env.KeyspaceName),
+				"cell":         "",
+				"tablet_types": "replica",
+				"options":      "{}",
+			}
+
+			logs := logtest.Capture(t, slog.LevelInfo)
+
+			settings := testSettingsResponse.Copy()
+			settings.Rows[0][4] = sqltypes.NewVarBinary(binlogdatapb.VReplicationWorkflowState_Copying.String())
+			settings.Rows[0][7] = sqltypes.NewInt64(int64(tc.subType))
+
+			dbClient := binlogplayer.NewMockDBClient(t)
+			dbClient.AddInvariant("update _vt.vreplication set message=", testDMLResponse)
+			dbClient.AddInvariant("update _vt.vreplication set state='Error'", testDMLResponse)
+			dbClient.AddInvariant("_vt.vreplication_log", testDMLResponse)
+			dbClient.AddInvariant("select pos, stop_pos", settings)
+			dbClient.AddInvariant("set @@session.", testDMLResponse)
+			dbClient.AddInvariant("set names", testDMLResponse)
+			dbClient.AddInvariant("select rows_copied",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("rows_copied", "int64"), "0"))
+			// A table is left to copy, and the next query fails with an
+			// error that is retryable for any workflow but an atomic copy.
+			dbClient.AddInvariant("from _vt.copy_state",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("count", "int64"), "1"))
+			dbClient.AddInvariant("select @@foreign_key_checks",
+				sqltypes.MakeTestResult(sqltypes.MakeTestFields("@@foreign_key_checks", "int64"), "1"))
+			failedQuery := "select @@binlog_row_image"
+			if waitQuery := "select pos from _vt.vreplication where id=1 for update"; tc.failWait {
+				failedQuery = waitQuery
+			} else {
+				dbClient.AddInvariant(waitQuery, testDMLResponse)
+			}
+			dbClient.ExpectRequestRE(failedQuery, nil, errors.New("zq7copyphaseerror"))
+
+			dbClientFactory := func() binlogplayer.DBClient { return dbClient }
+			mysqld := &mysqlctl.FakeMysqlDaemon{Schema: &tabletmanagerdatapb.SchemaDefinition{}}
+			mysqld.MysqlPort.Store(3306)
+			vre := NewTestEngine(nil, env.Cells[0], mysqld, dbClientFactory, dbClientFactory, dbClient.DBName(), nil)
+
+			t.Cleanup(setTabletTypesStr("replica"))
+
+			ct, err := newController(t.Context(), params, dbClientFactory, mysqld, env.TopoServ, env.Cells[0], nil, vre,
+				defaultTabletPickerOptions)
+			require.NoError(t, err)
+			t.Cleanup(func() { ct.Stop(true) })
+
+			record := logs.Wait(t, tc.wantLogMsg)
+			assert.Contains(t, record["error"], "zq7copyphaseerror")
+			if tc.subType == binlogdatapb.VReplicationWorkflowSubType_AtomicCopy && !tc.failWait {
+				assert.Contains(t, record["error"], UnrecoverableErrorIndicator)
+			}
+		})
+	}
+}
+
+// TestControllerParallelApplyConflictFallsBackToSerialApply checks that a
+// duplicate-key error from the parallel applier makes the controller retry
+// with the serial applier instead of going into the Error state, that the
+// same error from the serial applier is still terminal, and that a new
+// controller applies in parallel again.
+func TestControllerParallelApplyConflictFallsBackToSerialApply(t *testing.T) {
+	defer deleteTablet(addTablet(100))
+	savedWorkers := vttablet.DefaultVReplicationConfig.ParallelReplicationWorkers
+	savedDelay := vttablet.DefaultVReplicationConfig.RetryDelay
+	t.Cleanup(func() {
+		vttablet.DefaultVReplicationConfig.ParallelReplicationWorkers = savedWorkers
+		vttablet.DefaultVReplicationConfig.RetryDelay = savedDelay
+	})
+	vttablet.DefaultVReplicationConfig.ParallelReplicationWorkers = 2
+	vttablet.DefaultVReplicationConfig.RetryDelay = 10 * time.Millisecond
+
+	execStatements(t, []string{
+		"create table parallel_fallback(id int, val int, primary key(id))",
+		fmt.Sprintf("create table %s.parallel_fallback(id int, val int, primary key(id))", vrepldb),
+		// The stream's insert of the same id fails with a duplicate-key
+		// error, whichever applier runs it.
+		fmt.Sprintf("insert into %s.parallel_fallback values (1, 100)", vrepldb),
+	})
+	t.Cleanup(func() {
+		execStatements(t, []string{"drop table parallel_fallback", fmt.Sprintf("drop table %s.parallel_fallback", vrepldb)})
+	})
+	logs := logtest.Capture(t, slog.LevelInfo)
+
+	cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "parallel_fallback"}}},
+	}, "")
+	defer cancel()
+	defer drainDBQueries()
+	execStatements(t, []string{"insert into parallel_fallback values (1, 1)"})
+
+	const fallbackMsg = "parallel apply failed with a duplicate-key or foreign key error, retrying with the serial applier"
+	fallbacks := func() int64 {
+		globalStats.mu.Lock()
+		defer globalStats.mu.Unlock()
+		return globalStats.controllers[int32(id)].blpStats.ErrorCounts.Counts()["ParallelApplyFallback"]
+	}
+	stateQuery := fmt.Sprintf("select state, message from _vt.vreplication where id=%d", id)
+	waitForTerminalError := func() {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			qr, err := playerEngine.Exec(stateQuery)
+			require.NoError(c, err)
+			require.Len(c, qr.Rows, 1)
+			assert.Equal(c, binlogdatapb.VReplicationWorkflowState_Error.String(), qr.Rows[0][0].ToString())
+			assert.Contains(c, qr.Rows[0][1].ToString(), UnrecoverableErrorIndicator)
+			assert.Contains(c, qr.Rows[0][1].ToString(), "Duplicate entry")
+		}, 30*time.Second, 10*time.Millisecond)
+	}
+
+	// The parallel applier's error falls back once. Had the retry run in
+	// parallel too, it would have fallen back again rather than end the
+	// stream: only the serial applier's error is terminal.
+	waitForTerminalError()
+	assert.EqualValues(t, 1, fallbacks())
+	record := logs.Record(t, fallbackMsg)
+	assert.Equal(t, "WARN", record["level"])
+	assert.EqualValues(t, id, record["stream_id"])
+	assert.Contains(t, record["error"], "Duplicate entry")
+
+	// A new controller applies in parallel again, so it falls back again.
+	_, err := playerEngine.Exec(fmt.Sprintf("update _vt.vreplication set state='Running', message='' where id=%d", id))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return fallbacks() == 2 }, 30*time.Second, 10*time.Millisecond)
+	waitForTerminalError()
+}
+
 // TestTerminalVReplicationError tests the terminal error messages: the
 // unrecoverable class keeps the "terminal error:" prefix the Online DDL
 // executor's history scan matches; the resumable retries-exhausted class

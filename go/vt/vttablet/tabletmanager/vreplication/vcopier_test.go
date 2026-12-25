@@ -18,6 +18,7 @@ package vreplication
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -41,6 +42,7 @@ import (
 	"vitess.io/vitess/go/vt/log/logtest"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	"vitess.io/vitess/go/vt/proto/vtctldata"
 	qh "vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication/queryhistory"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
@@ -265,6 +267,31 @@ func testVcopierTestCases(t *testing.T, test func(*testing.T), cases []vcopierTe
 	}
 }
 
+func copyTestSourceOverrides() map[string]string {
+	return map[string]string{
+		"vstream-dynamic-packet-size": "false",
+		"vstream-packet-size":         "1",
+	}
+}
+
+func createVReplicationStateWithSourceOverrides(t *testing.T, workflow string, bls *binlogdatapb.BinlogSource, state binlogdatapb.VReplicationWorkflowState, dbName string, overrides map[string]string) string {
+	t.Helper()
+
+	query := binlogplayer.CreateVReplicationState(workflow, bls, "", state, dbName, 0, 0)
+	if len(overrides) == 0 {
+		return query
+	}
+
+	options, err := json.Marshal(vtctldata.WorkflowOptions{Config: overrides})
+	require.NoError(t, err)
+
+	emptyOptions := sqltypes.EncodeStringSQL("{}")
+	idx := strings.LastIndex(query, emptyOptions)
+	require.NotEqual(t, -1, idx)
+
+	return query[:idx] + sqltypes.EncodeStringSQL(string(options)) + query[idx+len(emptyOptions):]
+}
+
 func TestPlayerCopyCharPK(t *testing.T) {
 	testVcopierTestCases(t, testPlayerCopyCharPK, commonVcopierTestCases())
 }
@@ -335,7 +362,7 @@ func testPlayerCopyCharPK(t *testing.T) {
 		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
 	}
 
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	query := createVReplicationStateWithSourceOverrides(t, "test", bls, binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, copyTestSourceOverrides())
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
 	defer func() {
@@ -438,7 +465,7 @@ func testPlayerCopyVarcharPKCaseInsensitive(t *testing.T) {
 		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
 	}
 
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	query := createVReplicationStateWithSourceOverrides(t, "test", bls, binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, copyTestSourceOverrides())
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
 	defer func() {
@@ -558,7 +585,7 @@ func testPlayerCopyVarcharCompositePKCaseSensitiveCollation(t *testing.T) {
 		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
 	}
 
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	query := createVReplicationStateWithSourceOverrides(t, "test", bls, binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, copyTestSourceOverrides())
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
 	defer func() {
@@ -954,7 +981,7 @@ func testPlayerCopyBigTable(t *testing.T) {
 		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
 	}
 
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	query := createVReplicationStateWithSourceOverrides(t, "test", bls, binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, copyTestSourceOverrides())
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
 	defer func() {
@@ -1091,7 +1118,7 @@ func testPlayerCopyWildcardRule(t *testing.T) {
 		Filter:   filter,
 		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
 	}
-	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, 0, 0)
+	query := createVReplicationStateWithSourceOverrides(t, "test", bls, binlogdatapb.VReplicationWorkflowState_Init, playerEngine.dbName, copyTestSourceOverrides())
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
 	defer func() {
@@ -2045,21 +2072,17 @@ func testCopyInvisibleColumns(t *testing.T) {
 // arrives in the table's last packet, so the retry commits them only after its
 // last packet arrives.
 func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
+	// An atomic copy does not retry a copy-phase error (see runBlp), so only
+	// a regular copy is covered.
 	t.Run("retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false, false)
+		testPlayerCopyRetryClearsKeptError(t, false)
 	})
 	t.Run("retry succeeds in one packet", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, false, true)
-	})
-	t.Run("atomic retry succeeds", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true, false)
-	})
-	t.Run("atomic retry succeeds in one packet", func(t *testing.T) {
-		testPlayerCopyRetryClearsKeptError(t, true, true)
+		testPlayerCopyRetryClearsKeptError(t, true)
 	})
 }
 
-func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy, onePacket bool) {
+func testPlayerCopyRetryClearsKeptError(t *testing.T, onePacket bool) {
 	defer deleteTablet(addTablet(100))
 
 	// Long enough for the poller to see each error before the next retry.
@@ -2153,33 +2176,10 @@ func testPlayerCopyRetryClearsKeptError(t *testing.T, atomicCopy, onePacket bool
 		}
 	})
 
-	state := binlogdatapb.VReplicationWorkflowState_Init
-	subType := binlogdatapb.VReplicationWorkflowSubType_None
-	if atomicCopy {
-		// An atomic copy streams every table in the source database.
-		qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
-			"select table_name from information_schema.tables"+
-				" where table_schema = '%s' and table_type = 'BASE TABLE'",
-			env.KeyspaceName))
-		require.NoError(t, err)
-		require.Len(t, qr.Rows, 1, "tables in the source database: %v", qr.Rows)
-		// The stream starts once its copy state is in place, below.
-		state = binlogdatapb.VReplicationWorkflowState_Stopped
-		subType = binlogdatapb.VReplicationWorkflowSubType_AtomicCopy
-	}
-	query := binlogplayer.CreateVReplicationState("test", bls, "", state,
-		playerEngine.dbName, 0, subType)
+	query := binlogplayer.CreateVReplicationState("test", bls, "", binlogdatapb.VReplicationWorkflowState_Init,
+		playerEngine.dbName, 0, binlogdatapb.VReplicationWorkflowSubType_None)
 	qr, err := playerEngine.Exec(query)
 	require.NoError(t, err)
-	if atomicCopy {
-		// An atomic copy deletes a table's copy state by the source table's
-		// name, which MoveTables keeps on the target.
-		execStatements(t, []string{fmt.Sprintf(
-			"insert into _vt.copy_state(vrepl_id, table_name) values (%d, 'src')", qr.InsertID)})
-		_, err := playerEngine.Exec(fmt.Sprintf(
-			"update _vt.vreplication set state='Copying' where id = %d", qr.InsertID))
-		require.NoError(t, err)
-	}
 	mu.Lock()
 	id = int64(qr.InsertID)
 	mu.Unlock()
