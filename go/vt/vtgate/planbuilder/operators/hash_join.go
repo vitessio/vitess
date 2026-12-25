@@ -261,9 +261,9 @@ func (hj *HashJoin) AddJoinPredicate(ctx *plancontext.PlanningContext, expr sqlp
 		panic(vterrors.VT12001(fmt.Sprintf("can't use [%s] with hash joins", sqlparser.String(expr))))
 	}
 	lExpr := cmp.Left
-	lDeps := ctx.SemTable.RecursiveDeps(lExpr)
+	lDeps := joinSideDeps(ctx, lExpr)
 	rExpr := cmp.Right
-	rDeps := ctx.SemTable.RecursiveDeps(rExpr)
+	rDeps := joinSideDeps(ctx, rExpr)
 	lID := TableID(hj.LHS)
 	rID := TableID(hj.RHS)
 	if !lDeps.IsSolvedBy(lID) || !rDeps.IsSolvedBy(rID) {
@@ -304,7 +304,7 @@ func (hj *HashJoin) addColumn(ctx *plancontext.PlanningContext, in sqlparser.Exp
 		if !ok {
 			return true
 		}
-		deps := ctx.SemTable.RecursiveDeps(expr)
+		deps := joinSideDeps(ctx, expr)
 		check := func(id semantics.TableSet, op Operator, offsetter func(int) int) int {
 			if !deps.IsSolvedBy(id) {
 				return -1

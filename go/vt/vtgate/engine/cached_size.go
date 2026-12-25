@@ -950,7 +950,7 @@ func (cached *RecurseCTE) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(48)
+		size += int64(64)
 	}
 	// field Seed vitess.io/vitess/go/vt/vtgate/engine.Primitive
 	if cc, ok := cached.Seed.(cachedObject); ok {
@@ -965,6 +965,13 @@ func (cached *RecurseCTE) CachedSize(alloc bool) int64 {
 		size += hack.RuntimeMapSize(cached.Vars)
 		for k := range cached.Vars {
 			size += hack.RuntimeAllocSize(int64(len(k)))
+		}
+	}
+	// field CheckCols []vitess.io/vitess/go/vt/vtgate/engine.CheckCol
+	{
+		size += hack.RuntimeAllocSize(int64(cap(cached.CheckCols)) * int64(48))
+		for _, elem := range cached.CheckCols {
+			size += elem.CachedSize(false)
 		}
 	}
 	return size
