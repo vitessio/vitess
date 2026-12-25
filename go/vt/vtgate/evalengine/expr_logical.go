@@ -687,7 +687,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 			return ctype{}, err
 		}
 
-		then, err := wt.then.compile(c)
+		then, err := c.compileUnread(wt.then)
 		if err != nil {
 			return ctype{}, err
 		}
@@ -699,7 +699,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	}
 
 	if cs.Else != nil {
-		els, err := cs.Else.compile(c)
+		els, err := c.compileUnread(cs.Else)
 		if err != nil {
 			return ctype{}, err
 		}

@@ -995,6 +995,125 @@ func TestCompilerSingle(t *testing.T) {
 			result: `FLOAT64(1)`,
 		},
 		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1, column2) = column1`,
+			values:     []sqltypes.Value{sqltypes.NULL, sqltypes.NewUint64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewDecimal("1.5"), sqltypes.NewFloat64(2.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615), sqltypes.NewInt64(0)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewFloat64(1.5), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("1.5x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewDecimal("1.5"), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("1.5x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("18446744073709551615x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewDate("2020-01-02"), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("2020-01-02x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("foo")), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("foox")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte("foo")), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("foox")`,
+		},
+		{
+			expression: `HEX(WEIGHT_STRING(COALESCE(column0, JSON_UNQUOTE(column1))))`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"é"`)), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"a"`))},
+			result:     `TEXT("0000220000E9000022")`,
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewDate("2020-01-02")},
+			result:     `VARCHAR("1")`,
+			collation:  collations.CollationUtf8mb4ID,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4ID, true, 0, 0, nil),
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.Enum, []byte("foo"))},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarBinary("a")},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: `LTRIM(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"a"`))},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4BinID, true, 0, 0, nil),
+		},
+		{
+			expression: `COALESCE(COALESCE(column0, column1), column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			// Handed on as it is: a temporal argument under a temporal type, a
+			// VECTOR, and the argument that a reader of any value takes.
+			expression: `COALESCE(NULL, column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewTime("10:11:12"), sqltypes.NewDatetime("2020-01-02 00:00:00")},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `HEX(CONCAT(COALESCE(COALESCE(column0, column1), column2), ''))`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Vector, []byte{0, 0, 128, 63}), sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("0000803F")`,
+		},
+		{
+			expression: `COALESCE(NULL, COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a")},
+			result:     `INT64(1)`,
+		},
+		{
+			// An arm is handed on as it is, where MySQL returns 1e15.
+			expression: `IF(COALESCE(column0, column1) > 0, COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1000000000000000), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("1000000000000000")`,
+		},
+		{
+			expression: `IF(COALESCE(column0, column1) < 0, 'x', COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1000000000000000), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("1000000000000000")`,
+		},
+		{
+			// Handed on, a COALESCE of numbers and dates keeps the collation of a number.
+			expression: `CHAR_LENGTH(IFNULL(_latin1 0xC3A9, COALESCE(column0, column1)))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewDate("2020-01-02")},
+			result:     `INT64(2)`,
+		},
+		{
 			expression: `GREATEST(NULL, '2023-10-24')`,
 			result:     `NULL`,
 		},
@@ -1095,6 +1214,7 @@ func TestBindVarLiteral(t *testing.T) {
 		bindType   func(expr sqlparser.Expr)
 		bindVar    *querypb.BindVariable
 		result     string
+		collation  collations.ID
 	}{
 		{
 			expression: `_latin1 :vtg1 /* HEXNUM */`,
@@ -1103,6 +1223,31 @@ func TestBindVarLiteral(t *testing.T) {
 			},
 			bindVar: sqltypes.HexNumBindVariable([]byte("0xFF")),
 			result:  `VARCHAR("ÿ")`,
+		},
+		{
+			expression: `_utf8mb4 :vtg1 /* VARCHAR */ = 'a' collate utf8mb4_bin`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.ComparisonExpr).Left.(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.VarChar
+			},
+			bindVar: sqltypes.StringBindVariable("A"),
+			result:  `INT64(0)`,
+		},
+		{
+			expression: `case when true then _utf8mb4 :vtg1 /* VARCHAR */ else _binary 'a' end`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.CaseExpr).Whens[0].Val.(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.VarChar
+			},
+			bindVar: sqltypes.StringBindVariable("A"),
+			result:  `VARBINARY("A")`,
+		},
+		{
+			expression: `concat(_latin1 :vtg1 /* HEXNUM */, convert('a' using utf8mb4))`,
+			bindType: func(expr sqlparser.Expr) {
+				expr.(*sqlparser.FuncExpr).Exprs[0].(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = sqltypes.HexNum
+			},
+			bindVar:   sqltypes.HexNumBindVariable([]byte("0xFF")),
+			result:    `VARCHAR("ÿa")`,
+			collation: collations.CollationUtf8mb4ID,
 		},
 		{
 			expression: `cast(:vtg1 /* HEXVAL */ as char character set latin1)`,
@@ -1134,8 +1279,6 @@ func TestBindVarLiteral(t *testing.T) {
 			converted, err := evalengine.Translate(expr, cfg)
 			require.NoError(t, err)
 
-			result := `VARCHAR("ÿ")`
-
 			env := evalengine.EmptyExpressionEnv(venv)
 			env.BindVars = map[string]*querypb.BindVariable{
 				"vtg1": tc.bindVar,
@@ -1143,13 +1286,19 @@ func TestBindVarLiteral(t *testing.T) {
 
 			expected, err := env.EvaluateAST(converted)
 			require.NoError(t, err)
-			require.Equalf(t, result, expected.String(), "bad evaluation from eval engine: got %s, want %s", expected.String(), result)
+			require.Equalf(t, tc.result, expected.String(), "bad evaluation from eval engine: got %s, want %s", expected.String(), tc.result)
+			if tc.collation != collations.Unknown {
+				require.Equalf(t, tc.collation, expected.Collation(), "bad collation evaluation from eval engine: got %d, want %d", expected.Collation(), tc.collation)
+			}
 
 			// re-run the same evaluation multiple times to ensure results are always consistent
 			for i := range 8 {
 				res, err := env.EvaluateVM(converted.(*evalengine.CompiledExpr))
 				require.NoError(t, err)
-				assert.Equalf(t, result, res.String(), "bad evaluation from compiler: got %s, want %s (iteration %d)", res, result, i)
+				assert.Equalf(t, tc.result, res.String(), "bad evaluation from compiler: got %s, want %s (iteration %d)", res, tc.result, i)
+				if tc.collation != collations.Unknown {
+					require.Equalf(t, tc.collation, res.Collation(), "bad collation evaluation from compiler: got %d, want %d", res.Collation(), tc.collation)
+				}
 			}
 		})
 	}

@@ -382,8 +382,8 @@ func (ast *astCompiler) translateIntroducerExpr(introduced *sqlparser.Introducer
 			UnaryExpr: UnaryExpr{expr},
 			TypedCollation: collations.TypedCollation{
 				Collation:    collation,
-				Coercibility: collations.CoerceExplicit,
-				Repertoire:   collations.RepertoireUnicode,
+				Coercibility: collations.CoerceCoercible,
+				Repertoire:   collations.RepertoireASCII,
 			},
 			CollationEnv: ast.cfg.Environment.CollationEnv(),
 		}, nil
