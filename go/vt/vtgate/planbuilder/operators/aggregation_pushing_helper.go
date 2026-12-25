@@ -170,7 +170,7 @@ func (ab *aggBuilder) pushThroughRight(aggr Aggr) {
 func (ab *aggBuilder) handlePushThroughAggregation(ctx *plancontext.PlanningContext, aggr Aggr) error {
 	ab.proj.addUnexploredExpr(aggr.Original, aggr.Original.Expr)
 
-	deps := ctx.SemTable.RecursiveDeps(aggr.Original.Expr)
+	deps := joinSideDeps(ctx, aggr.Original.Expr)
 	switch {
 	case deps.IsSolvedBy(ab.lhs.tableID):
 		ab.pushThroughLeft(aggr)
@@ -194,7 +194,7 @@ func (ab *aggBuilder) handleAggrWithCountStarMultiplier(ctx *plancontext.Plannin
 	var lhsAE, rhsAE *sqlparser.AliasedExpr
 	var addCoalesce bool
 
-	deps := ctx.SemTable.RecursiveDeps(aggr.Original.Expr)
+	deps := joinSideDeps(ctx, aggr.Original.Expr)
 	switch {
 	case deps.IsSolvedBy(ab.lhs.tableID):
 		ab.pushThroughLeft(aggr)

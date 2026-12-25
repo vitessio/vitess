@@ -34,7 +34,7 @@ func breakExpressionInLHSandRHS(
 		if !ok || !mustFetchFromInput(ctx, nodeExpr) {
 			return
 		}
-		deps := ctx.SemTable.RecursiveDeps(nodeExpr)
+		deps := joinSideDeps(ctx, nodeExpr)
 		if !deps.IsSolvedBy(lhs) {
 			return
 		}
@@ -58,6 +58,19 @@ func breakExpressionInLHSandRHS(
 	col.RHSExpr = rewrittenExpr
 	col.Original = expr
 	return
+}
+
+// joinSideDeps returns the tables that decide which side of a join evaluates an expression. A column of a
+// derived table that selects only literals depends on no table, so the derived table stands in for it.
+func joinSideDeps(ctx *plancontext.PlanningContext, expr sqlparser.Expr) semantics.TableSet {
+	deps := ctx.SemTable.RecursiveDeps(expr)
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if col, ok := node.(*sqlparser.ColName); ok && ctx.SemTable.RecursiveDeps(col).IsEmpty() {
+			deps = deps.Merge(ctx.SemTable.DirectDeps(col))
+		}
+		return true, nil
+	}, expr)
+	return deps
 }
 
 // nothingNeedsFetching will return true if all the nodes in the expression are constant

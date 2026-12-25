@@ -23,6 +23,7 @@ import (
 
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 )
@@ -93,6 +94,11 @@ func (h *Horizon) AddPredicate(ctx *plancontext.PlanningContext, expr sqlparser.
 			return newFilter(h, expr)
 		}
 		panic(err)
+	}
+
+	if jp, isJP := expr.(*predicates.JoinPredicate); isJP && nothingNeedsFetching(ctx, semantics.RewriteDerivedTableExpression(jp.Current(), tableInfo)) {
+		// a join predicate on literal columns only stays above the derived table, where a merge can restore it
+		return newFilter(h, expr)
 	}
 
 	newExpr := semantics.RewriteDerivedTableExpression(expr, tableInfo)
