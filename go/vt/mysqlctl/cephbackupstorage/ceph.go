@@ -44,7 +44,7 @@ import (
 )
 
 // abortBackupTimeout bounds cleanup performed by AbortBackup when the
-// caller's context has already been canceled.
+// caller's context has been canceled.
 const abortBackupTimeout = 1 * time.Minute
 
 // configFilePath is where the configs/credentials for backups will be stored.
@@ -135,6 +135,12 @@ func (bh *CephBackupHandle) EndBackup(ctx context.Context) error {
 func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	if bh.readOnly {
 		return errors.New("AbortBackup cannot be called on read-only backup")
+	}
+	if ctx.Err() == nil {
+		err := bh.bs.RemoveBackup(ctx, bh.dir, bh.name)
+		if err == nil || ctx.Err() == nil {
+			return err
+		}
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortBackupTimeout)
 	defer cancel()
@@ -230,6 +236,9 @@ func (bs *CephBackupStorage) StartBackup(ctx context.Context, dir, name string) 
 
 	found, err := c.BucketExists(ctx, bucket)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, ctxErr
+		}
 		log.Info("Error from BucketExists, quitting", slog.String("bucket", bucket))
 		return nil, errors.New("Error checking whether bucket exists: " + bucket)
 	}
@@ -237,6 +246,9 @@ func (bs *CephBackupStorage) StartBackup(ctx context.Context, dir, name string) 
 		log.Info("Bucket doesn't exist, creating new bucket with the required name", slog.String("bucket", bucket))
 		err = c.MakeBucket(ctx, bucket, minio.MakeBucketOptions{})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				return nil, ctxErr
+			}
 			log.Info("Error creating Bucket, quitting", slog.String("bucket", bucket))
 			return nil, errors.New("Error creating new bucket: " + bucket)
 		}
