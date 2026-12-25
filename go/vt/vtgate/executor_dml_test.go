@@ -33,6 +33,7 @@ import (
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
 	_ "vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -3093,6 +3094,31 @@ func TestStreamingInsertSelectFromTable(t *testing.T) {
 	// Every chunk's insert ran inside the transaction opened for the
 	// autocommit session, committed once at the end.
 	assert.EqualValues(t, 1, sbc1.CommitCount.Load(), "sbc1 commits")
+	assert.False(t, session.GetInTransaction())
+}
+
+// TestInsertSelectOptimizedPlan checks that a prepared insert-select with an
+// optimized plan runs in a transaction: it commits once, and rolls back when
+// the insert fails.
+func TestInsertSelectOptimizedPlan(t *testing.T) {
+	executor, sbc1, _, _, ctx := createExecutorEnv(t)
+
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+	query := "insert into user_extra(user_id, extra_id) select u2.id, u2.col from `user` u1 join `user` u2 on u1.col = u2.col where u1.id = ? and u2.id = ?"
+	bv := map[string]*querypb.BindVariable{
+		"v1": sqltypes.Int64BindVariable(1),
+		"v2": sqltypes.Int64BindVariable(1),
+	}
+
+	_, err := executor.Execute(ctx, nil, "TestExecute", session, query, bv, true)
+	require.NoError(t, err)
+	assertOptimizedPlanCondition(t, executor, query, engine.Condition{A: "v1", B: "v2"})
+	assert.EqualValues(t, 1, sbc1.CommitCount.Load(), "sbc1 commits")
+
+	sbc1.MustFailExecute[sqlparser.StmtInsert] = 1
+	_, err = executor.Execute(ctx, nil, "TestExecute", session, query, bv, true)
+	require.Error(t, err)
+	assert.EqualValues(t, 1, sbc1.RollbackCount.Load(), "sbc1 rollbacks")
 	assert.False(t, session.GetInTransaction())
 }
 
