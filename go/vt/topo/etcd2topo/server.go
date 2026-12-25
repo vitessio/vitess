@@ -176,6 +176,7 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 	}
 
 	config.TLS = tlscfg
+	config.DialOptions = newConnResetter().dialOptions(config.Endpoints)
 
 	cli, err := clientv3.New(config)
 	if err != nil {

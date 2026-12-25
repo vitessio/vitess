@@ -51,6 +51,8 @@ func registerEtcd2TopoLockFlags(fs *pflag.FlagSet) {
 
 // newUniqueEphemeralKV creates a new file in the provided directory.
 // It is linked to the Lease.
+// If it returns an error, etcd may still have created the file, so the caller
+// must revoke the lease.
 // Errors returned are converted to topo errors.
 func (s *Server) newUniqueEphemeralKV(ctx context.Context, cli *clientv3.Client, leaseID clientv3.LeaseID, nodePath string, contents string) (string, int64, error) {
 	// Use the lease ID as the file name, so it's guaranteed unique.
@@ -64,19 +66,6 @@ func (s *Server) newUniqueEphemeralKV(ctx context.Context, cli *clientv3.Client,
 		Then(clientv3.OpPut(newKey, contents, clientv3.WithLease(leaseID))).
 		Commit()
 	if err != nil {
-		if err == context.Canceled || err == context.DeadlineExceeded {
-			// Our context was canceled as we were sending
-			// a creation request. We don't know if it
-			// succeeded or not. In any case, let's try to
-			// delete the node, so we don't leave an orphan
-			// node behind for *leaseTTL time.
-
-			deleteCtx, deleteCancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
-			defer deleteCancel()
-			if _, err := cli.Delete(deleteCtx, newKey); err != nil {
-				log.Error("cli.Delete failed", slog.String("path", newKey), slog.Any("error", err))
-			}
-		}
 		return "", 0, convertError(err, newKey)
 	}
 	if !txnresp.Succeeded {
@@ -202,13 +191,15 @@ func (s *Server) LockName(ctx context.Context, dirPath, contents string) (topo.L
 // waiting for older lock files to go away.
 func (s *Server) lock(ctx context.Context, dirPath, contents string, ttl int, wait bool) (topo.LockDescriptor, error) {
 	nodePath := path.Join(s.root, dirPath, locksPath)
+	// Close sets s.cli to nil, and we still need the client to clean up.
+	cli := s.cli
 
 	// Get a lease, set its KeepAlive.
-	lease, err := s.cli.Grant(ctx, int64(ttl))
+	lease, err := cli.Grant(ctx, int64(ttl))
 	if err != nil {
 		return nil, convertError(err, nodePath)
 	}
-	leaseKA, err := s.cli.KeepAlive(ctx, lease.ID)
+	leaseKA, err := cli.KeepAlive(ctx, lease.ID)
 	if err != nil {
 		return nil, convertError(err, nodePath)
 	}
@@ -220,22 +211,22 @@ func (s *Server) lock(ctx context.Context, dirPath, contents string, ttl int, wa
 	}()
 
 	// Create an ephemeral node in the locks directory.
-	key, revision, err := s.newUniqueEphemeralKV(ctx, s.cli, lease.ID, nodePath, contents)
+	key, revision, err := s.newUniqueEphemeralKV(ctx, cli, lease.ID, nodePath, contents)
 	if err != nil {
+		// We don't know if etcd created the file, for example because we lost the
+		// connection. If it did, nobody owns the file, and it would block the lock
+		// until the lease expires.
+		revokeLease(ctx, cli, lease.ID, nodePath)
 		return nil, err
 	}
 
 	// Wait until all older nodes in the locks directory are gone.
 	for {
-		done, err := s.waitOnLastRev(ctx, s.cli, nodePath, revision, wait)
+		done, err := s.waitOnLastRev(ctx, cli, nodePath, revision, wait)
 		if err != nil {
 			// We had an error waiting on the last node.
 			// Revoke our lease, this will delete the file.
-			revokeCtx, revokeCancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
-			if _, rerr := s.cli.Revoke(revokeCtx, lease.ID); rerr != nil {
-				log.Warn("Revoke failed, may have left the key behind", slog.Int64("lease_id", int64(lease.ID)), slog.String("path", key), slog.Any("error", rerr))
-			}
-			revokeCancel()
+			revokeLease(ctx, cli, lease.ID, key)
 			if err == errLockHeld {
 				return nil, topo.NewError(topo.NodeExists, "lock already exists at path "+dirPath)
 			}
@@ -248,6 +239,18 @@ func (s *Server) lock(ctx context.Context, dirPath, contents string, ttl int, wa
 				leaseID: lease.ID,
 			}, nil
 		}
+	}
+}
+
+// revokeLease revokes the lease of a lock that we failed to get, which deletes
+// its file if there is one, even after the caller's context has ended. If etcd
+// has yet to create the file, it won't do so without the lease. lockPath is only
+// for the log.
+func revokeLease(ctx context.Context, cli *clientv3.Client, leaseID clientv3.LeaseID, lockPath string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
+	defer cancel()
+	if _, err := cli.Revoke(ctx, leaseID); err != nil {
+		log.Warn("Revoke failed, may have left the key behind", slog.Int64("lease_id", int64(leaseID)), slog.String("path", lockPath), slog.Any("error", err))
 	}
 }
 
