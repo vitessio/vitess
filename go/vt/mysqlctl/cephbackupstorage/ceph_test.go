@@ -18,6 +18,7 @@ package cephbackupstorage
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -120,6 +121,7 @@ func TestAddFileApproximateSize(t *testing.T) {
 				completedBytes int64
 				completed      bool
 				singlePut      bool
+				gotHash        = sha256.New()
 			)
 
 			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
@@ -131,16 +133,16 @@ func TestAddFileApproximateSize(t *testing.T) {
 					w.Header().Set("Content-Type", "application/xml")
 					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>`))
 				case r.Method == http.MethodPut && !q.Has("partNumber"):
-					n, err := io.Copy(io.Discard, r.Body)
-					if err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
 					mu.Lock()
+					n, err := io.Copy(gotHash, r.Body)
 					completedBytes = n
 					completed = true
 					singlePut = true
 					mu.Unlock()
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
 					w.Header().Set("ETag", `"single"`)
 					w.WriteHeader(http.StatusOK)
 				case r.Method == http.MethodPut && q.Has("partNumber"):
@@ -149,14 +151,21 @@ func TestAddFileApproximateSize(t *testing.T) {
 						http.Error(w, err.Error(), http.StatusBadRequest)
 						return
 					}
-					n, err := io.Copy(io.Discard, r.Body)
+					mu.Lock()
+					expectedPart := len(partSizes) + 1
+					n, err := io.Copy(gotHash, r.Body)
+					if err == nil && partNum == expectedPart {
+						partSizes[partNum] = n
+					}
+					mu.Unlock()
 					if err != nil {
 						http.Error(w, err.Error(), http.StatusInternalServerError)
 						return
 					}
-					mu.Lock()
-					partSizes[partNum] = n
-					mu.Unlock()
+					if partNum != expectedPart {
+						http.Error(w, fmt.Sprintf("unexpected part order: got %d, want %d", partNum, expectedPart), http.StatusBadRequest)
+						return
+					}
 					w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, partNum))
 					w.WriteHeader(http.StatusOK)
 				case r.Method == http.MethodPost && q.Has("uploadId"):
@@ -207,12 +216,19 @@ func TestAddFileApproximateSize(t *testing.T) {
 			})
 			defer stop()
 
+			wantHash := sha256.New()
 			remaining := tt.actual
+			var mibIdx byte
 			for remaining > 0 {
 				toWrite := min(remaining, int64(len(chunk)))
+				for i := range chunk[:toWrite] {
+					chunk[i] = mibIdx + byte(i%251)
+				}
 				n, writeErr := wc.Write(chunk[:toWrite])
 				require.NoError(t, writeErr)
+				_, _ = wantHash.Write(chunk[:n])
 				remaining -= int64(n)
+				mibIdx++
 			}
 			require.NoError(t, wc.Close())
 			require.NoError(t, bh.EndBackup(ctx))
@@ -221,9 +237,26 @@ func TestAddFileApproximateSize(t *testing.T) {
 			assert.True(t, completed)
 			assert.Equal(t, tt.actual, completedBytes)
 			assert.Equal(t, tt.actual <= singlePutThreshold, singlePut)
+			assert.Equal(t, wantHash.Sum(nil), gotHash.Sum(nil))
 			mu.Unlock()
 		})
 	}
+}
+
+// TestAddFileCancelUnblocksPrefixRead checks that canceling ctx unblocks an idle prefix read.
+func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
+	bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	})
+	bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	wc, err := bh.AddFile(ctx, "data", 10*testMiB)
+	require.NoError(t, err)
+	defer wc.Close()
+
+	cancel()
+	require.ErrorContains(t, bh.EndBackup(ctx), context.Canceled.Error())
 }
 
 // TestClientUsesSigV2AndListObjectsV1 checks request signing and listing version via client().
