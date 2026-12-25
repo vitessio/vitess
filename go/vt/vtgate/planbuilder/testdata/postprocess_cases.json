@@ -1493,6 +1493,35 @@
     }
   },
   {
+    "comment": "limit with an offset over a COALESCE of a number and a date",
+    "query": "select id from user limit 5 offset concat(coalesce(1, curdate()))",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select id from user limit 5 offset concat(coalesce(1, curdate()))",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "5",
+        "Offset": "concat(coalesce(1, curdate()))",
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id from `user` where 1 != 1",
+            "Query": "select id from `user` limit :__upper_limit"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "order by column alias",
     "query": "select id as foo from music order by foo",
     "plan": {

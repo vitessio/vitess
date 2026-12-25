@@ -18,6 +18,8 @@ package evalengine
 
 import (
 	"bytes"
+	"slices"
+	"time"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/charset"
@@ -61,28 +63,80 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 }
 
 func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
+	return b.compileCoalesce(c, true)
+}
+
+func (b *builtinCoalesce) compileCoalesce(c *compiler, read bool) (ctype, error) {
 	var (
 		ta typeAggregation
 		ca collationAggregation
 	)
 
 	f := flagNullable
+	kinds := make([]evalKind, 0, len(b.Arguments))
 	for _, arg := range b.Arguments {
-		tt, err := arg.compile(c)
+		var tt ctype
+		var err error
+		if read {
+			tt, err = arg.compile(c)
+		} else {
+			tt, err = c.compileUnread(arg)
+		}
 		if err != nil {
 			return ctype{}, err
 		}
 		if !tt.nullable() {
 			f = 0
 		}
+		kinds = append(kinds, kindOf(tt.Type))
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
 	}
 
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
 	args := len(b.Arguments)
 	c.asm.adjustStack(-(args - 1))
+	if read {
+		if ct.Type == sqltypes.VarChar && ta.char+ta.binary+ta.json == 0 && c.collation != collations.Unknown {
+			// Numbers and dates have no character set: the string that they
+			// combine to has the one of the connection.
+			ct.Col = typedCoercionCollation(sqltypes.VarChar, c.collation)
+		}
+		kind := kindOf(ct.Type)
+		convert := make([]bool, args)
+		for i, k := range kinds {
+			convert[i] = k != kind
+		}
+		if slices.Contains(convert, true) {
+			// The instruction that reads the result is compiled for its type,
+			// which a selected argument of another kind has to be converted to.
+			tt := ct.Type
+			if tt == sqltypes.Blob {
+				// evalCoerce has no conversion to a BLOB.
+				tt = sqltypes.VarChar
+			}
+			c.asm.emit(func(env *ExpressionEnv) int {
+				for i, sp := 0, env.vm.sp-args; i < args; i++ {
+					if arg := env.vm.stack[sp+i]; arg != nil {
+						// Bytes stay as they are, whatever the argument declares: a string keeps its own
+						// type and collation, and a VECTOR does not count for the type of the result.
+						if _, raw := arg.(*evalBytes); convert[i] && !raw {
+							// Nothing is converted to a temporal type, so no conversion
+							// here takes a size or the time.
+							arg, env.vm.err = evalCoerce(arg, tt, 0, 0, ct.Col.Collation, time.Time{}, false)
+						}
+						env.vm.stack[sp] = arg
+						break
+					}
+				}
+				env.vm.sp -= args - 1
+				return 1
+			}, "COALESCE (SP-%d) ... (SP-1), %s", args, tt)
+			return ct, nil
+		}
+	}
 	c.asm.emit(func(env *ExpressionEnv) int {
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
 			if env.vm.stack[sp] != nil {
@@ -94,7 +148,46 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	return ct, nil
+}
+
+// evalKind is the kind of value that the compiled program holds for a type:
+// an instruction compiled for one kind cannot read another.
+type evalKind int8
+
+const (
+	kindBytes evalKind = iota
+	kindInt64
+	kindUint64
+	kindFloat
+	kindDecimal
+	kindTemporal
+	kindJSON
+	kindEnum
+	kindSet
+)
+
+func kindOf(tt sqltypes.Type) evalKind {
+	switch {
+	case sqltypes.IsSigned(tt):
+		return kindInt64
+	case sqltypes.IsUnsigned(tt):
+		return kindUint64
+	case sqltypes.IsFloat(tt):
+		return kindFloat
+	case sqltypes.IsDecimal(tt):
+		return kindDecimal
+	case sqltypes.IsDateOrTime(tt):
+		return kindTemporal
+	case tt == sqltypes.TypeJSON:
+		return kindJSON
+	case tt == sqltypes.Enum:
+		return kindEnum
+	case tt == sqltypes.Set:
+		return kindSet
+	default:
+		return kindBytes
+	}
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {

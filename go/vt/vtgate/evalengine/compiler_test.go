@@ -995,6 +995,125 @@ func TestCompilerSingle(t *testing.T) {
 			result: `FLOAT64(1)`,
 		},
 		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1, column2) = column1`,
+			values:     []sqltypes.Value{sqltypes.NULL, sqltypes.NewUint64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewDecimal("1.5"), sqltypes.NewFloat64(2.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `COALESCE(column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615), sqltypes.NewInt64(0)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewFloat64(1.5), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("1.5x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewDecimal("1.5"), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("1.5x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewUint64(18446744073709551615), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("18446744073709551615x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewDate("2020-01-02"), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("2020-01-02x")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Enum, []byte("foo")), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("foox")`,
+		},
+		{
+			expression: `CONCAT(COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Set, []byte("foo")), sqltypes.NewVarChar("a")},
+			result:     `VARCHAR("foox")`,
+		},
+		{
+			expression: `HEX(WEIGHT_STRING(COALESCE(column0, JSON_UNQUOTE(column1))))`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"é"`)), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"a"`))},
+			result:     `TEXT("0000220000E9000022")`,
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewDate("2020-01-02")},
+			result:     `VARCHAR("1")`,
+			collation:  collations.CollationUtf8mb4ID,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4ID, true, 0, 0, nil),
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.Enum, []byte("foo"))},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: `UPPER(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarBinary("a")},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: `LTRIM(COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"a"`))},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4BinID, true, 0, 0, nil),
+		},
+		{
+			expression: `COALESCE(COALESCE(column0, column1), column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `INT64(1)`,
+		},
+		{
+			// Handed on as it is: a temporal argument under a temporal type, a
+			// VECTOR, and the argument that a reader of any value takes.
+			expression: `COALESCE(NULL, column0, column1) = column0`,
+			values:     []sqltypes.Value{sqltypes.NewTime("10:11:12"), sqltypes.NewDatetime("2020-01-02 00:00:00")},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `HEX(CONCAT(COALESCE(COALESCE(column0, column1), column2), ''))`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.Vector, []byte{0, 0, 128, 63}), sqltypes.NewInt64(1), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("0000803F")`,
+		},
+		{
+			expression: `COALESCE(NULL, COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewVarChar("a")},
+			result:     `INT64(1)`,
+		},
+		{
+			// An arm is handed on as it is, where MySQL returns 1e15.
+			expression: `IF(COALESCE(column0, column1) > 0, COALESCE(column0, column1), 'x')`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1000000000000000), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("1000000000000000")`,
+		},
+		{
+			expression: `IF(COALESCE(column0, column1) < 0, 'x', COALESCE(column0, column1))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1000000000000000), sqltypes.NewFloat64(1.5)},
+			result:     `VARCHAR("1000000000000000")`,
+		},
+		{
+			// Handed on, a COALESCE of numbers and dates keeps the collation of a number.
+			expression: `CHAR_LENGTH(IFNULL(_latin1 0xC3A9, COALESCE(column0, column1)))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewDate("2020-01-02")},
+			result:     `INT64(2)`,
+		},
+		{
 			expression: `GREATEST(NULL, '2023-10-24')`,
 			result:     `NULL`,
 		},
