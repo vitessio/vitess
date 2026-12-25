@@ -30,6 +30,9 @@ import (
 	"vitess.io/vitess/go/vt/utils"
 )
 
+// ManifestFileName is the name of the manifest file within a backup.
+const ManifestFileName = "MANIFEST"
+
 var (
 	// BackupStorageImplementation is the implementation to use
 	// for BackupStorage. Exported for test purposes.
