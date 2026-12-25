@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
@@ -182,11 +183,15 @@ func (oa *OrderedAggregate) executeStreamGroupBy(ctx context.Context, vcursor VC
 		return callback(qr.Truncate(oa.TruncateColumnCount))
 	}
 
+	var mu sync.Mutex
 	var fields []*querypb.Field
 	var currentKey []sqltypes.Value
 	var lastRow sqltypes.Row
 
 	visitor := func(qr *sqltypes.Result) error {
+		mu.Lock()
+		defer mu.Unlock()
+
 		var err error
 		if fields == nil && len(qr.Fields) > 0 {
 			fields = qr.Fields
@@ -239,11 +244,17 @@ func (oa *OrderedAggregate) TryStreamExecute(ctx context.Context, vcursor VCurso
 		return callback(qr.Truncate(oa.TruncateColumnCount))
 	}
 
+	var mu sync.Mutex
 	var agg *aggregationState
 	var fields []*querypb.Field
 	var currentKey []sqltypes.Value
 
 	visitor := func(qr *sqltypes.Result) error {
+		// Without a grouping, or with the literal one the planner adds, the
+		// input has no ordering and may call back from one goroutine per shard.
+		mu.Lock()
+		defer mu.Unlock()
+
 		var err error
 
 		if agg == nil && len(qr.Fields) != 0 {
