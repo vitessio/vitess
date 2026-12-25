@@ -56,6 +56,14 @@ const maxWriteWait = 7 * time.Second
 // on that member for as long as the member has no leader. A new connection gives
 // the load balancer the chance to choose another member.
 //
+// The client doesn't check whether a new connection is any better. If no member has
+// a leader, or if the address always leads to the same leaderless member, it isn't,
+// and closing the connection makes writes in flight fail that could have succeeded
+// once the member had a leader again. While no member has a leader, a client that
+// has ever tried to take a lock also reconnects to each endpoint about every
+// minStall, without backoff, because the etcd client keeps reopening its lease
+// keepalive stream, even after the lock is released.
+//
 // Only the network connection is closed, not the etcd client: the client then
 // resumes its watches and lease keepalives over the new connection.
 type connResetter struct {
@@ -310,8 +318,10 @@ func (cr *connResetter) markServed(p *peer.Peer) {
 //
 // If the caller gave up, the member may only be slow, and closing the connection
 // would make writes in flight fail that etcd may still commit. Those get up to
-// maxWriteWait to finish first. If the member gave up, waiting would only make more
-// calls hang, including retries. The caller must hold cr.mu.
+// maxWriteWait to finish first. If the member gave up, writes in flight could also
+// still succeed, if the member recovers soon. But if it doesn't, waiting makes more
+// calls hang, including retries, that might succeed on a new connection. So the
+// connection is closed at once. The caller must hold cr.mu.
 func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, gaveUp bool, method string, err error) {
 	addr, conn := cr.find(p)
 	if conn == nil || conn.lastServed.After(start) {
