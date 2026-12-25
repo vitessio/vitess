@@ -253,10 +253,26 @@ func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	wc, err := bh.AddFile(ctx, "data", 10*testMiB)
 	require.NoError(t, err)
-	defer wc.Close()
+	t.Cleanup(func() { _ = wc.Close() })
+
+	// Writing one byte blocks until the prefix read has started consuming the pipe.
+	_, err = wc.Write([]byte{1})
+	require.NoError(t, err)
 
 	cancel()
-	require.ErrorContains(t, bh.EndBackup(ctx), context.Canceled.Error())
+	done := make(chan error, 1)
+	go func() {
+		done <- bh.EndBackup(ctx)
+	}()
+
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	select {
+	case endErr := <-done:
+		require.ErrorContains(t, endErr, context.Canceled.Error())
+	case <-timer.C:
+		t.Fatal("EndBackup did not unblock after context cancellation")
+	}
 }
 
 // TestClientUsesSigV2AndListObjectsV1 checks request signing and listing version via client().
