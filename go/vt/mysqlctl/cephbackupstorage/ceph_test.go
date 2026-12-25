@@ -255,23 +255,25 @@ func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = wc.Close() })
 
-	// Writing one byte blocks until the prefix read has started consuming the pipe.
-	_, err = wc.Write([]byte{1})
-	require.NoError(t, err)
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 
-	cancel()
 	done := make(chan error, 1)
 	go func() {
+		// Writing one byte blocks until the prefix read has started consuming the pipe.
+		if _, writeErr := wc.Write([]byte{1}); writeErr != nil {
+			done <- writeErr
+			return
+		}
+		cancel()
 		done <- bh.EndBackup(ctx)
 	}()
 
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
 	select {
 	case endErr := <-done:
 		require.ErrorContains(t, endErr, context.Canceled.Error())
 	case <-timer.C:
-		t.Fatal("EndBackup did not unblock after context cancellation")
+		t.Fatal("AddFile did not unblock after context cancellation")
 	}
 }
 
