@@ -262,6 +262,16 @@
               "name": "textcol2",
               "type": "VARCHAR",
               "collation_name": "big5_bin"
+            },
+            {
+              "name": "textcol3",
+              "type": "VARCHAR",
+              "collation_name": "utf8mb4_general_ci"
+            },
+            {
+              "name": "textcol4",
+              "type": "VARCHAR",
+              "collation_name": "utf8mb4_bin"
             }
           ]
         },
@@ -516,7 +526,7 @@
         "costly_map": {
           "column_vindexes": [
             {
-              "column": "name",
+              "column": "costly",
               "name": "user_md5_index"
             }
           ]

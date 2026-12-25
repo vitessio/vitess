@@ -630,6 +630,10 @@ func transformRoutePlan(ctx *plancontext.PlanningContext, op *operators.Route) (
 	hints := getHints(op.Comments)
 	switch stmt := stmt.(type) {
 	case sqlparser.SelectStatement:
+		stmt, err = operators.BindRecursionColumns(ctx, stmt)
+		if err != nil {
+			return nil, err
+		}
 		if op.Lock != sqlparser.NoLock {
 			stmt.SetLock(op.Lock)
 		}
@@ -1076,14 +1080,27 @@ func transformRecurseCTE(ctx *plancontext.PlanningContext, op *operators.Recurse
 	if err != nil {
 		return nil, err
 	}
+	if len(op.Def.Columns) > 0 {
+		// the fields of the result are the seed's
+		names := slice.Map(op.Def.Columns, sqlparser.IdentifierCI.String)
+		indices := make([]int, len(names))
+		for i := range indices {
+			indices[i] = i
+		}
+		seed = &engine.RenameFields{Cols: names, Indices: indices, Input: seed}
+	}
 	term, err := transformToPrimitive(ctx, op.Term())
 	if err != nil {
 		return nil, err
 	}
+	if err := op.AddArguments(ctx); err != nil {
+		return nil, err
+	}
 	return &engine.RecurseCTE{
-		Seed: seed,
-		Term: term,
-		Vars: op.Vars,
+		Seed:      seed,
+		Term:      term,
+		Vars:      op.Vars,
+		CheckCols: op.CheckCols,
 	}, nil
 }
 

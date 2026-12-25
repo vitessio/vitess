@@ -4508,6 +4508,80 @@
     "skip_e2e": true
   },
   {
+    "comment": "subquery compared with a literal column of a derived table on the right side of the join",
+    "query": "select u.id from user u join (select 42 as c, user_id from music) t on u.col = t.user_id where t.c in (select col from user_extra)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.id from user u join (select 42 as c, user_id from music) t on u.col = t.user_id where t.c in (select col from user_extra)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from user_extra where 1 != 1",
+            "Query": "select col from user_extra"
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Filter",
+            "Predicate": ":__sq_has_values and t.c in ::__sq1",
+            "ResultColumns": 1,
+            "Inputs": [
+              {
+                "OperatorType": "Join",
+                "Variant": "Join",
+                "JoinColumnIndexes": "L:0,R:0",
+                "JoinVars": {
+                  "u_col": 1
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select u.id, u.col from `user` as u where 1 != 1",
+                    "Query": "select u.id, u.col from `user` as u"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select t.c, t.user_id from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1",
+                    "Query": "select t.c, t.user_id from (select 42 as c, user_id from music where user_id = :u_col /* INT16 */) as t"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    },
+    "skip_e2e": true
+  },
+  {
     "comment": "push filter under aggregation",
     "query": "select count(*) from user left join user_extra on user.id = user_extra.bar where IFNULL(user_extra.collections_status, 'NOTSET') != 'collections_lock'",
     "plan": {
