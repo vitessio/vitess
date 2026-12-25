@@ -54,7 +54,7 @@ func (b *builtinCoalesce) eval(env *ExpressionEnv) (eval, error) {
 	}
 	for _, arg := range args {
 		if arg != nil {
-			return arg, nil
+			return evalBooleanToNumber(arg), nil
 		}
 	}
 	return nil, nil
@@ -67,6 +67,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 	)
 
 	f := flagNullable
+	var binary bool
 	for _, arg := range b.Arguments {
 		tt, err := arg.compile(c)
 		if err != nil {
@@ -76,6 +77,7 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 			f = 0
 		}
 		ta.add(tt.Type, tt.Flag, tt.Size, tt.Scale)
+		binary = binary || tt.isBinaryString()
 		if err := ca.add(tt.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
@@ -94,7 +96,11 @@ func (b *builtinCoalesce) compile(c *compiler) (ctype, error) {
 		return 1
 	}, "COALESCE (SP-%d) ... (SP-1)", args)
 
-	return ctype{Type: ta.result(), Flag: f, Col: ca.result()}, nil
+	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result()}
+	if binary && ct.Type == sqltypes.Blob {
+		ct.Flag |= flagBinaryArgument
+	}
+	return ct, nil
 }
 
 func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiComparisonFunc {
@@ -243,14 +249,14 @@ func (call *builtinMultiComparison) getMultiComparisonFunc(args []eval) multiCom
 			return compareAllBinary
 		}
 	} else {
+		if json > 0 {
+			return compareAllText
+		}
 		if floats > 0 {
 			return compareAllFloat
 		}
 		if decimals > 0 {
 			return compareAllDecimal
-		}
-		if json > 0 {
-			return compareAllText
 		}
 	}
 	panic("unexpected argument type")
@@ -361,7 +367,7 @@ func compareAllInteger_i(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error
 			x = y
 		}
 	}
-	return x, nil
+	return evalBooleanToNumber(x), nil
 }
 
 func compareAllFloat(_ *ExpressionEnv, args []eval, cmp, _ int) (eval, error) {
@@ -577,7 +583,7 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		case sqltypes.Null:
 			nullable = true
 		default:
-			panic("unexpected argument type")
+			return ctype{}, vterrors.Errorf(vtrpc.Code_INTERNAL, "unsupported argument of %s type for GREATEST/LEAST", tt.Type)
 		}
 	}
 
@@ -663,6 +669,11 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		c.asm.jumpDestination(jumps...)
 		return ctype{Type: sqltypes.VarBinary, Flag: f, Col: collationBinary}, nil
 	} else {
+		if json > 0 {
+			c.asm.Fn_MULTICMP_c(len(args), call.cmp < 0, collationJSON)
+			c.asm.jumpDestination(jumps...)
+			return ctype{Type: sqltypes.VarChar, Flag: f, Col: collationJSON}, nil
+		}
 		if floats > 0 {
 			for i, tt := range args {
 				c.compileToFloat(tt, len(args)-i)
@@ -673,11 +684,6 @@ func (call *builtinMultiComparison) compile(c *compiler) (ctype, error) {
 		}
 		if decimals > 0 {
 			return call.compile_d(c, args, jumps)
-		}
-		if json > 0 {
-			c.asm.Fn_MULTICMP_c(len(args), call.cmp < 0, collationJSON)
-			c.asm.jumpDestination(jumps...)
-			return ctype{Type: sqltypes.Text, Flag: f, Col: collationJSON}, nil
 		}
 
 		// The next case only gets hit if we already know at least one of the inputs

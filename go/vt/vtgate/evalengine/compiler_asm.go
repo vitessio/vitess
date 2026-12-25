@@ -737,6 +737,17 @@ func (asm *assembler) CmpJSON() {
 	}, "CMP JSON(SP-2), JSON(SP-1)")
 }
 
+func (asm *assembler) CmpCaseJSON(op compareCaseEQ, bc, wc cmpClass, collationEnv *collations.Environment) {
+	asm.adjustStack(-2)
+	asm.emit(func(env *ExpressionEnv) int {
+		l := env.vm.stack[env.vm.sp-2]
+		r := env.vm.stack[env.vm.sp-1]
+		env.vm.sp -= 2
+		env.vm.flags.cmp, env.vm.err = evalCompareCaseJSON(l, r, bc, wc, op, collationEnv)
+		return 1
+	}, "CMP CASE (SP-2), (SP-1)")
+}
+
 func (asm *assembler) CmpTuple(collationEnv *collations.Environment, fullEquality bool) {
 	asm.adjustStack(-2)
 	asm.emit(func(env *ExpressionEnv) int {
@@ -2185,7 +2196,11 @@ func (asm *assembler) Fn_JSON_ARRAY(args int) {
 	asm.emit(func(env *ExpressionEnv) int {
 		ary := make([]*json.Value, 0, args)
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp++ {
-			ary = append(ary, env.vm.stack[sp].(*json.Value))
+			val, ok := env.vm.stack[sp].(*json.Value)
+			if !ok {
+				val = json.ValueNull
+			}
+			ary = append(ary, val)
 		}
 		env.vm.stack[env.vm.sp-args] = json.NewArray(ary)
 		env.vm.sp -= args - 1
@@ -2368,14 +2383,14 @@ func (asm *assembler) Fn_JSON_OBJECT(args int) {
 		var obj json.Object
 		for sp := env.vm.sp - args; sp < env.vm.sp; sp += 2 {
 			key := env.vm.stack[sp]
-			val := env.vm.stack[sp+1]
-
 			if key == nil {
 				env.vm.err = errJSONKeyIsNil
 				return 0
 			}
 
-			obj.Set(key.(*evalBytes).string(), val.(*evalJSON), json.Set)
+			// Set stores a missing value as a JSON null.
+			val, _ := env.vm.stack[sp+1].(*evalJSON)
+			obj.Set(key.(*evalBytes).string(), val, json.Set)
 		}
 		env.vm.stack[env.vm.sp-args] = json.NewObject(obj)
 		env.vm.sp -= args - 1
@@ -3241,16 +3256,17 @@ func (asm *assembler) In_table(not bool, table map[vthash.Hash]struct{}) {
 	}
 }
 
-func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
+func (asm *assembler) In_slow(collationsEnv *collations.Environment, expr *InExpr, plan inJSONDomain, classes []cmpClass) {
 	asm.adjustStack(-1)
 
-	if not {
+	if expr.Negate {
 		asm.emit(func(env *ExpressionEnv) int {
 			lhs := env.vm.stack[env.vm.sp-2]
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			declared := declaredLookup{env: env, ops: expr, classes: classes, resolved: expr.declared}
+			in, env.vm.err = expr.compareList(collationsEnv, &declared, lhs, rhs, plan)
 
 			env.vm.stack[env.vm.sp-2] = in.not().eval()
 			env.vm.sp -= 1
@@ -3262,7 +3278,8 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			rhs := env.vm.stack[env.vm.sp-1].(*evalTuple)
 
 			var in boolean
-			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
+			declared := declaredLookup{env: env, ops: expr, classes: classes, resolved: expr.declared}
+			in, env.vm.err = expr.compareList(collationsEnv, &declared, lhs, rhs, plan)
 
 			env.vm.stack[env.vm.sp-2] = in.eval()
 			env.vm.sp -= 1
