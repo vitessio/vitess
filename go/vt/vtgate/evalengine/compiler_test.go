@@ -516,6 +516,28 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `TIME("-24:00:00.00")`,
 		},
 		{
+			expression: `CAST(9223372036854775808.5 AS UNSIGNED)`,
+			result:     `UINT64(9223372036854775809)`,
+		},
+		{
+			expression: `CAST(18446744073709551616.0 AS UNSIGNED)`,
+			result:     `UINT64(18446744073709551615)`,
+		},
+		{
+			expression: `CAST('18446744073709551615' AS UNSIGNED)`,
+			result:     `UINT64(18446744073709551615)`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.Uint64, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: `CAST('9223372036854775808abc' AS UNSIGNED)`,
+			result:     `UINT64(9223372036854775808)`,
+		},
+		{
+			expression: `CAST('18446744073709551615' AS SIGNED)`,
+			result:     `INT64(-1)`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.Int64, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
 			expression: `WEEK('2000-01-02', 6)`,
 			result:     `INT64(1)`,
 		},

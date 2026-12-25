@@ -365,6 +365,28 @@ func evalToInt64(e eval) *evalInt64 {
 	}
 }
 
+// evalCastToInt64 converts e for CAST(e AS SIGNED). Where evalToInt64 stops at
+// the signed maximum, MySQL reads a number in a string up to the unsigned
+// maximum there and keeps its 64 bits: CAST('18446744073709551615' AS SIGNED)
+// is -1.
+func evalCastToInt64(e eval) *evalInt64 {
+	i := evalToInt64(e)
+	if b, ok := e.(*evalBytes); ok && i.i == math.MaxInt64 && !b.isHexOrBitLiteral() {
+		u, _ := fastparse.ParseUint64(b.string(), 10)
+		return newEvalInt64(int64(u))
+	}
+	return i
+}
+
+// evalCastToUint64 converts e for CAST(e AS UNSIGNED), which also keeps the
+// unsigned range of a decimal that is not negative.
+func evalCastToUint64(e eval) *evalUint64 {
+	if d, ok := e.(*evalDecimal); ok && d.dec.Sign() >= 0 {
+		return d.toUint64()
+	}
+	return evalCastToInt64(e).toUint64()
+}
+
 func (e *evalInt64) Hash(h *vthash.Hasher) {
 	if e.i < 0 {
 		h.Write16(hashPrefixIntegralNegative)
