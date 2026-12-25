@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -41,6 +42,10 @@ import (
 	errorsbackup "vitess.io/vitess/go/vt/mysqlctl/errors"
 	"vitess.io/vitess/go/vt/servenv"
 )
+
+// abortBackupTimeout bounds cleanup performed by AbortBackup when the
+// caller's context has already been canceled.
+const abortBackupTimeout = 1 * time.Minute
 
 // configFilePath is where the configs/credentials for backups will be stored.
 var configFilePath string
@@ -131,7 +136,9 @@ func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	if bh.readOnly {
 		return errors.New("AbortBackup cannot be called on read-only backup")
 	}
-	return bh.bs.RemoveBackup(ctx, bh.dir, bh.name)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortBackupTimeout)
+	defer cancel()
+	return bh.bs.RemoveBackup(cleanupCtx, bh.dir, bh.name)
 }
 
 // ReadFile implements BackupHandle.
@@ -167,21 +174,33 @@ func (bs *CephBackupStorage) ListBackups(ctx context.Context, dir string) ([]bac
 	var subdirs []string
 	searchPrefix := objName(dir, "")
 
+	var listErr error
 	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
 		Prefix:    searchPrefix,
 		Recursive: false,
 		UseV1:     true,
 	}) {
 		if object.Err != nil {
-			_, err := c.BucketExists(ctx, bucket)
-			if err != nil {
-				return nil, nil
+			if listErr == nil {
+				listErr = object.Err
 			}
-			return nil, object.Err
+			continue
+		}
+		if listErr != nil {
+			continue
 		}
 		subdir := strings.TrimPrefix(object.Key, searchPrefix)
 		subdir = strings.TrimSuffix(subdir, "/")
 		subdirs = append(subdirs, subdir)
+	}
+	if listErr != nil {
+		if ctx.Err() == nil && minio.ToErrorResponse(listErr).Code == minio.NoSuchBucket {
+			return nil, nil
+		}
+		return nil, listErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Backups must be returned in order, oldest first.
@@ -243,15 +262,28 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 
 	fullName := objName(dir, name, "")
 	var arr []string
+	var listErr error
 	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
 		Prefix:    fullName,
 		Recursive: true,
 		UseV1:     true,
 	}) {
 		if object.Err != nil {
-			return object.Err
+			if listErr == nil {
+				listErr = object.Err
+			}
+			continue
+		}
+		if listErr != nil {
+			continue
 		}
 		arr = append(arr, object.Key)
+	}
+	if listErr != nil {
+		return listErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	for _, obj := range arr {
 		err = c.RemoveObject(ctx, bucket, obj, minio.RemoveObjectOptions{})
