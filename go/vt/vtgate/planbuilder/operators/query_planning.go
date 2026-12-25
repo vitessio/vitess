@@ -579,24 +579,45 @@ func setUpperLimit(in *Limit) (Operator, *ApplyResult) {
 	orderToPush := findOrderingInSourceChain(in.Source)
 
 	var result *ApplyResult
+	pushUnderRoute := func(route *Route) {
+		ast := &sqlparser.Limit{Rowcount: sqlparser.NewArgument(engine.UpperLimitStr)}
+		src := route.Source
+		if len(orderToPush) > 0 {
+			src = newOrdering(src, orderToPush)
+		}
+		route.Source = newLimit(src, ast, false)
+		result = result.Merge(Rewrote("push upper limit under route"))
+	}
 	shouldVisit := func(op Operator) VisitRule {
 		switch op := op.(type) {
-		case *Join, *ApplyJoin, *SubQueryContainer, *SubQuery:
+		case *Join, *ApplyJoin, *HashJoin, *SubQueryContainer, *SubQuery:
 			// we can't push limits down on either side
 			return SkipChildren
-		case *Aggregator:
-			if len(op.Grouping) > 0 {
-				// we can't push limits down if we have a group by
+		case *Aggregator, *Filter:
+			// we can't push limits down below an operator that needs all of its input
+			return SkipChildren
+		case *Ordering:
+			if len(orderToPush) == 0 {
+				// we can't push limits down below a sort unless the ordering goes with them
+				return SkipChildren
+			}
+		case *Distinct:
+			if _, isRoute := op.Source.(*Route); !isRoute && !op.PushedPerformance {
+				// we can't push limits down if the routes don't remove the duplicates first
+				return SkipChildren
+			}
+		case *Union:
+			if op.distinct {
+				// only a route removes its duplicates before the limit
+				for _, source := range op.Sources {
+					if route, isRoute := source.(*Route); isRoute {
+						pushUnderRoute(route)
+					}
+				}
 				return SkipChildren
 			}
 		case *Route:
-			ast := &sqlparser.Limit{Rowcount: sqlparser.NewArgument(engine.UpperLimitStr)}
-			src := op.Source
-			if len(orderToPush) > 0 {
-				src = newOrdering(src, orderToPush)
-			}
-			op.Source = newLimit(src, ast, false)
-			result = result.Merge(Rewrote("push upper limit under route"))
+			pushUnderRoute(op)
 			return SkipChildren
 		}
 		return VisitChildren
@@ -608,11 +629,13 @@ func setUpperLimit(in *Limit) (Operator, *ApplyResult) {
 }
 
 // findOrderingInSourceChain walks down unary operators for an Ordering above a
-// Window, so it can be pushed into the route with the limit. Window queries need
+// Window, or for one with nothing but DISTINCT between the limit and a route, so
+// it can be pushed into the route with the limit. Window and UNION queries need
 // this because DISTINCT stays (not converted to GROUP BY), leaving Ordering unpushed.
 // Resolved upfront to avoid leaking across branches during the TopDown walk.
 func findOrderingInSourceChain(op Operator) []OrderBy {
 	var order []OrderBy
+	onlyDistinct := true
 	for {
 		switch src := op.(type) {
 		case *Ordering:
@@ -620,8 +643,14 @@ func findOrderingInSourceChain(op Operator) []OrderBy {
 			order = append([]OrderBy(nil), src.Order...)
 		case *Window:
 			return order
+		case *Distinct:
 		case *Route:
+			if onlyDistinct {
+				return order
+			}
 			return nil
+		default:
+			onlyDistinct = false
 		}
 		inputs := op.Inputs()
 		if len(inputs) != 1 {

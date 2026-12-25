@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 
@@ -546,8 +547,26 @@ func buildAggregation(op *Aggregator, qb *queryBuilder) {
 func buildOrdering(op *Ordering, qb *queryBuilder) {
 	buildQuery(op.Source, qb)
 
+	src := op.Source
+	for {
+		// when two limits merge, the ordering is pushed again, over what the first push left on the UNION
+		switch src.(type) {
+		case *Limit, *Ordering, *Distinct:
+			src = src.Inputs()[0]
+			continue
+		}
+		break
+	}
+	union, isUnion := src.(*Union)
 	for _, order := range op.Order {
-		qb.asOrderAndLimit().AddOrder(order.Inner)
+		inner := order.Inner
+		if isUnion {
+			// MySQL names the column after the expression as we format it, so only a position always matches
+			if offset := union.FindCol(qb.ctx, order.SimplifiedExpr, false); offset >= 0 {
+				inner = &sqlparser.Order{Expr: sqlparser.NewIntLiteral(strconv.Itoa(offset + 1)), Direction: inner.Direction}
+			}
+		}
+		qb.asOrderAndLimit().AddOrder(inner)
 	}
 }
 

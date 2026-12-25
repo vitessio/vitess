@@ -530,6 +530,50 @@
     }
   },
   {
+    "comment": "count with distinct no unique vindex and no group by does not limit its rows before counting them",
+    "query": "select count(distinct col2) + 1 from user limit 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select count(distinct col2) + 1 from user limit 1",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "1",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              "count(distinct col2) + 1 as count(distinct col2) + 1"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Aggregate",
+                "Variant": "Scalar",
+                "Aggregates": "count_distinct(0|2) AS count(distinct col2), constant_aggr(1) AS 1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select col2, 1, weight_string(col2) from `user` where 1 != 1 group by col2, weight_string(col2)",
+                    "OrderBy": "(0|2) ASC",
+                    "Query": "select col2, 1, weight_string(col2) from `user` group by col2, weight_string(col2) order by col2 asc"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "WITH ROLLUP on unsharded keyspaces",
     "query": "select a, b, count(*) from unsharded group by a, b with rollup",
     "plan": {
@@ -5738,9 +5782,9 @@
                               "Name": "user",
                               "Sharded": true
                             },
-                            "FieldQuery": "select dt.c0 as id, dt.c1 as a, weight_string(dt.c0), weight_string(dt.c0) from (select id, count(*) as a from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
-                            "OrderBy": "1 ASC, (0|3) ASC",
-                            "Query": "select dt.c0 as id, dt.c1 as a, weight_string(dt.c0), weight_string(dt.c0) from (select id, count(*) as a from `user` order by count(*) asc, id asc) as dt(c0, c1)"
+                            "FieldQuery": "select dt.c0 as id, dt.c1 as a, weight_string(dt.c0) from (select id, count(*) as a from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                            "OrderBy": "1 ASC, (0|2) ASC",
+                            "Query": "select dt.c0 as id, dt.c1 as a, weight_string(dt.c0) from (select id, count(*) as a from `user` order by count(*) asc, id asc) as dt(c0, c1)"
                           }
                         ]
                       }
