@@ -103,6 +103,11 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 	}
 	reader, writer := io.Pipe()
 	bh.waitGroup.Go(func() {
+		stop := context.AfterFunc(ctx, func() {
+			reader.CloseWithError(ctx.Err())
+		})
+		defer stop()
+
 		// ceph bucket name is where the backups will go
 		// backup handle dir field contains keyspace/shard value
 		bucket := alterBucketName(bh.dir)
@@ -127,6 +132,9 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 			}
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, io.ErrClosedPipe) {
+				err = ctxErr
+			}
 			// Signal the writer that an error occurred, in case it's not done writing yet.
 			reader.CloseWithError(err)
 			// In case the error happened after the writer finished, we need to remember it.
