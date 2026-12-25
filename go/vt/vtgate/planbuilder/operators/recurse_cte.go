@@ -22,9 +22,14 @@ import (
 	"slices"
 	"strings"
 
+	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/slice"
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine"
+	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 )
@@ -58,6 +63,10 @@ type RecurseCTE struct {
 
 	// Distinct is used to determine if the result set should be distinct
 	Distinct bool
+
+	// CheckCols are the columns that the rows of a Distinct CTE are compared by
+	// It's filled in at offset planning time
+	CheckCols []engine.CheckCol
 }
 
 var _ Operator = (*RecurseCTE)(nil)
@@ -190,7 +199,79 @@ func (r *RecurseCTE) planOffsets(ctx *plancontext.PlanningContext) Operator {
 			panic(vterrors.VT13001("couldn't find column"))
 		}
 	}
+	if r.Distinct {
+		r.CheckCols = r.checkCols(ctx)
+	}
 	return r
+}
+
+// checkCols returns the columns of the CTE with the types of its seed, which are the types that
+// MySQL gives them. The engine compares the rows as they are, without storing their values as
+// these types first, so the CTE is refused unless every type allows that.
+func (r *RecurseCTE) checkCols(ctx *plancontext.PlanningContext) []engine.CheckCol {
+	union := r.Def.Query.(*sqlparser.Union)
+	if union.Limit != nil {
+		// The LIMIT is not planned. A CTE that loses it can recurse until it is aborted, but would
+		// end, with too many rows, once duplicates are dropped.
+		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and a LIMIT on the UNION"))
+	}
+	seed, isSelect := union.Left.(*sqlparser.Select)
+	if !isSelect {
+		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and more than one non-recursive SELECT"))
+	}
+	if term, isSelect := union.Right.(*sqlparser.Select); isSelect && term.Where != nil && ctx.SemTable.DirectDeps(term.Where.Expr).IsOverlapping(r.LeftID) {
+		// Only the predicates of a JOIN ... ON are bound to the rows of the CTE. A term that loses
+		// the others recurses until it is aborted, but would end, with the wrong rows, once duplicates are dropped.
+		panic(vterrors.VT12001("cross-shard recursive CTE with UNION DISTINCT and a WHERE clause that uses the CTE"))
+	}
+
+	collationEnv := ctx.VSchema.Environment().CollationEnv()
+	columns := seed.GetColumns()
+	cols := make([]engine.CheckCol, 0, len(columns))
+	for offset, column := range columns {
+		var typ evalengine.Type
+		ae, isAliased := column.(*sqlparser.AliasedExpr)
+		if isAliased {
+			typ, _ = ctx.TypeForExpr(ae.Expr)
+		}
+		var unsupported string
+		switch {
+		case typ.Type() == sqltypes.Unknown:
+			unsupported = "a column of unknown type"
+		case engine.RecurseCTEKind(typ.Type()) == sqltypes.Unknown:
+			unsupported = "a column of type " + typ.Type().String()
+		case sqltypes.IsText(typ.Type()):
+			typ, unsupported = textCheckType(ctx, ae.Expr, typ)
+		}
+		if unsupported != "" {
+			panic(vterrors.VT12001(fmt.Sprintf("cross-shard recursive CTE with UNION DISTINCT on %s: %s", unsupported, sqlparser.String(column))))
+		}
+		cols = append(cols, engine.CheckCol{Col: offset, Type: typ, CollationEnv: collationEnv})
+	}
+	return cols
+}
+
+// textCheckType returns the type that the text of a seed column is compared by, or why it cannot be compared.
+func textCheckType(ctx *plancontext.PlanningContext, expr sqlparser.Expr, typ evalengine.Type) (evalengine.Type, string) {
+	// The collation of any other expression is not reliable: one that mixes a column
+	// with a literal, an aggregate and a window function are typed with the wrong one.
+	_, isCol := expr.(*sqlparser.ColName)
+	table, err := ctx.SemTable.TableInfoForExpr(expr)
+	if !isCol || err != nil || table.GetVindexTable() == nil {
+		return typ, "a text column that is not a column of a table"
+	}
+
+	// Text arrives in the character set of the connection, which a collation of another one misreads.
+	collationEnv := ctx.VSchema.Environment().CollationEnv()
+	collation := colldata.Lookup(typ.Collation())
+	if collation == nil || collation.Charset().Name() != colldata.Lookup(collationEnv.DefaultConnectionCharset()).Charset().Name() {
+		return typ, "a text column that is not in the character set of the connection"
+	}
+	if collation.IsBinary() {
+		// MySQL returns it as a binary string
+		return evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID), ""
+	}
+	return typ, ""
 }
 
 func (r *RecurseCTE) introducesTableID() semantics.TableSet {

@@ -2493,6 +2493,310 @@
     }
   },
   {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged compares text by its collation, and text in a binary collation as the binary string it is returned as",
+    "query": "with recursive cte as (select col, textcol3, textcol4 from user union select e.intcol, e.textcol3, e.textcol4 from cte join user e on e.col = cte.col where e.intcol > 5) select col, textcol3, textcol4 from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3, textcol4 from user union select e.intcol, e.textcol3, e.textcol4 from cte join user e on e.col = cte.col where e.intcol > 5) select col, textcol3, textcol4 from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0",
+          "1: utf8mb4_general_ci",
+          "2"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col, textcol3, textcol4 from `user` where 1 != 1",
+            "Query": "select col, textcol3, textcol4 from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.intcol, e.textcol3, e.textcol4 from `user` as e where 1 != 1",
+            "Query": "select e.intcol, e.textcol3, e.textcol4 from `user` as e where e.col = :cte_col and e.intcol > 5"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged does not compare the weight string that ORDER BY adds",
+    "query": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col from cte order by textcol3",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col from cte order by textcol3",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(1|2) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1: utf8mb4_general_ci"
+            ],
+            "JoinVars": {
+              "cte_col": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as col, dt.c1 as textcol3, weight_string(dt.c1) from (select col, textcol3 from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as col, dt.c1 as textcol3, weight_string(dt.c1) from (select col, textcol3 from `user`) as dt(c0, c1)"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.intcol, e.textcol3, weight_string(e.textcol3) from `user` as e where 1 != 1",
+                "Query": "select e.intcol, e.textcol3, weight_string(e.textcol3) from `user` as e where e.col = :cte_col"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged does not limit its rows before removing duplicates",
+    "query": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, textcol3 from cte limit 10",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, textcol3 from cte limit 10",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "10",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1: utf8mb4_general_ci"
+            ],
+            "JoinVars": {
+              "cte_col": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, textcol3 from `user` where 1 != 1",
+                "Query": "select col, textcol3 from `user`"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.intcol, e.textcol3 from `user` as e where 1 != 1",
+                "Query": "select e.intcol, e.textcol3 from `user` as e where e.col = :cte_col"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged as the source of an insert, where its offsets are planned twice",
+    "query": "insert into user_extra(user_id, col) with recursive cte as (select col, intcol from user union select e.col, e.intcol from cte join user e on e.col = cte.intcol) select col, intcol from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "INSERT",
+      "Original": "insert into user_extra(user_id, col) with recursive cte as (select col, intcol from user union select e.col, e.intcol from cte join user e on e.col = cte.intcol) select col, intcol from cte",
+      "Instructions": {
+        "OperatorType": "Insert",
+        "Variant": "Select",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "AutoIncrement": "select next :n /* INT64 */ values from seq:Offset(2)",
+        "VindexOffsetFromSelect": {
+          "user_index": "[0]"
+        },
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1"
+            ],
+            "JoinVars": {
+              "cte_intcol": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, intcol from `user` where 1 != 1",
+                "Query": "select col, intcol from `user` lock in share mode"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.col, e.intcol from `user` as e where 1 != 1",
+                "Query": "select e.col, e.intcol from `user` as e where e.col = :cte_intcol lock in share mode"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on an aggregate that is not text",
+    "query": "with recursive cte as (select col, count(*) as c from user group by col union select e.intcol, e.col from cte join user e on e.col = cte.col) select col, c from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, count(*) as c from user group by col union select e.intcol, e.col from cte join user e on e.col = cte.col) select col, c from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0",
+          "1"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Ordered",
+            "Aggregates": "sum_count_star(1) AS c",
+            "GroupBy": "0",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, count(*) as c from `user` where 1 != 1 group by col",
+                "OrderBy": "0 ASC",
+                "Query": "select col, count(*) as c from `user` group by col order by col asc"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.intcol, e.col from `user` as e where 1 != 1",
+            "Query": "select e.intcol, e.col from `user` as e where e.col = :cte_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a column of unknown type",
+    "query": "with recursive cte as (select id, col from user union select e.id, e.col from cte join user e on e.col = cte.col) select id, col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a column of unknown type: id"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a column of a type that cannot be compared",
+    "query": "with recursive cte as (select col, null as parent from user union select e.col, cte.col from cte join user e on e.col = cte.col) select col, parent from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a column of type NULL_TYPE: null as parent"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text expression, whose collation is not reliable",
+    "query": "with recursive cte as (select col, concat(textcol3, 'x') as t from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, t from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not a column of a table: concat(textcol3, 'x') as t"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column of a derived table, whose collation is not reliable",
+    "query": "with recursive cte as (select col, t from (select col, max(textcol3) as t from user group by col) as dt union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, t from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not a column of a table: t"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column in another character set than the connection's",
+    "query": "with recursive cte as (select col, textcol1 from user union select e.intcol, e.textcol1 from cte join user e on e.col = cte.col) select col, textcol1 from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not in the character set of the connection: textcol1"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column in an unsupported collation",
+    "query": "with recursive cte as (select col, textcol2 from user union select e.col, e.name from cte join user e on e.col = cte.col) select col, textcol2 from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not in the character set of the connection: textcol2"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a LIMIT on its UNION",
+    "query": "with recursive cte as (select col from user union select e.col from cte join user_extra e on e.col = cte.col limit 10) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT and a LIMIT on the UNION"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a UNION as its seed",
+    "query": "with recursive cte as (select col from user union all select col from user_extra union select e.intcol from cte join music e on e.intcol = cte.col) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT and more than one non-recursive SELECT"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a predicate on the CTE in the WHERE clause of its term",
+    "query": "with recursive cte as (select col from user union select e.col from cte, user_extra e where e.col = cte.col + 1) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT and a WHERE clause that uses the CTE"
+  },
+  {
     "comment": "Query that caused planner to stack overflow",
     "query": "SELECT * FROM (SELECT 1 UNION ALL SELECT 2) AS dt(a) WHERE EXISTS(WITH RECURSIVE qn AS (SELECT a * 0 AS b UNION ALL SELECT b + 1 FROM qn WHERE b = 0) SELECT * FROM qn WHERE b = a)",
     "plan": {
