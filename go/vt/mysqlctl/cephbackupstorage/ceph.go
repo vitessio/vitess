@@ -19,6 +19,7 @@ limitations under the License.
 package cephbackupstorage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ const (
 	abortBackupTimeout = 1 * time.Minute
 	minUploadPartSize  = 64 * 1024 * 1024       // 64MiB
 	maxUploadPartSize  = 5 * 1024 * 1024 * 1024 // 5GiB
+	singlePutThreshold = 5 * 1024 * 1024        // 5MiB
 	targetUploadParts  = 5000                   // 2x headroom below S3's 10,000-part limit
 )
 
@@ -107,12 +109,23 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 
 		// Give PutObject() the read end of the pipe.
 		object := objName(bh.dir, bh.name, filename)
-		// Pass -1 because filesize is only an estimate; v7 otherwise enforces exact
-		// length for >=16MiB uploads. PartSize avoids v7's ~537MiB default buffer.
-		_, err := bh.client.PutObject(ctx, bucket, object, reader, -1, minio.PutObjectOptions{
-			ContentType: "application/octet-stream",
-			PartSize:    calculatePartSize(filesize),
-		})
+		var buf bytes.Buffer
+		n, err := io.Copy(&buf, io.LimitReader(reader, singlePutThreshold+1))
+		if err == nil {
+			if n <= singlePutThreshold {
+				_, err = bh.client.PutObject(ctx, bucket, object, bytes.NewReader(buf.Bytes()), n, minio.PutObjectOptions{
+					ContentType: "application/octet-stream",
+				})
+			} else {
+				// Pass -1 because filesize is only an estimate; v7 otherwise enforces exact
+				// length for >=16MiB uploads. PartSize avoids v7's ~537MiB default buffer.
+				stream := io.MultiReader(bytes.NewReader(buf.Bytes()), reader)
+				_, err = bh.client.PutObject(ctx, bucket, object, stream, -1, minio.PutObjectOptions{
+					ContentType: "application/octet-stream",
+					PartSize:    calculatePartSize(filesize),
+				})
+			}
+		}
 		if err != nil {
 			// Signal the writer that an error occurred, in case it's not done writing yet.
 			reader.CloseWithError(err)
