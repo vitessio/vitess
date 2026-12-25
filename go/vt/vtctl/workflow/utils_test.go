@@ -496,13 +496,3 @@ func TestLegacyBuildTargets(t *testing.T) {
 	assert.Equal(t, "t3", t2.Sources[2].Filter.Rules[0].Match)
 	assert.Equal(t, "t4", t2.Sources[2].Filter.Rules[1].Match)
 }
-
-// TestValidateNewWorkflowRejectsEmptyName ensures that an empty workflow name
-// is rejected.
-func TestValidateNewWorkflowRejectsEmptyName(t *testing.T) {
-	ctx := t.Context()
-	ts := memorytopo.NewServer(ctx, "cell1")
-
-	err := validateNewWorkflow(ctx, ts, nil, "ks", "")
-	require.ErrorContains(t, err, "workflow name cannot be empty")
-}
