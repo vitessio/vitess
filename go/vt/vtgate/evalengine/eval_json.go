@@ -79,8 +79,14 @@ func evalConvert_bj(e *evalBytes) *evalJSON {
 // produce one raises this error instead.
 var errDoubleOutOfRange = vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.DataOutOfRange, "DOUBLE value is out of range")
 
+// evalDoubleOutOfRange reports whether e is a double that MySQL cannot hold.
+func evalDoubleOutOfRange(e eval) bool {
+	f, ok := e.(*evalFloat)
+	return ok && (math.IsNaN(f.f) || math.IsInf(f.f, 0))
+}
+
 func evalConvert_fj(e *evalFloat) (*evalJSON, error) {
-	if math.IsNaN(e.f) || math.IsInf(e.f, 0) {
+	if evalDoubleOutOfRange(e) {
 		return nil, errDoubleOutOfRange
 	}
 	f := e.ToRawBytes()
@@ -120,7 +126,11 @@ func evalConvert_cj(e *evalBytes) (*evalJSON, error) {
 }
 
 func evalConvertArg_cj(e *evalBytes) (*evalJSON, error) {
-	jsonText, err := charset.Convert(nil, charset.Charset_utf8mb4{}, e.bytes, colldata.Lookup(e.col.Collation).Charset())
+	collation := colldata.Lookup(e.col.Collation)
+	if collation == nil {
+		return nil, vterrors.Errorf(vtrpcpb.Code_UNKNOWN, "cannot convert string to JSON, collation is unknown or unsupported (collation ID: %d)", e.col.Collation)
+	}
+	jsonText, err := charset.Convert(nil, charset.Charset_utf8mb4{}, e.bytes, collation.Charset())
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +167,9 @@ func argToJSON(e eval) (*evalJSON, error) {
 		return e, nil
 	case *evalFloat:
 		return evalConvert_fj(e)
+	case *evalYear:
+		// A YEAR converts to an unsigned JSON integer, as in MySQL.
+		return json.NewNumber(hack.String(e.ToRawBytes()), json.NumberTypeUnsigned), nil
 	case evalNumeric:
 		return evalConvert_nj(e), nil
 	case *evalBytes:
@@ -164,6 +177,12 @@ func argToJSON(e eval) (*evalJSON, error) {
 			return evalConvert_bj(e), nil
 		}
 		return evalConvertArg_cj(e)
+	case *evalEnum:
+		// An ENUM converts to a JSON string of its textual value, not its ordinal.
+		return json.NewString(e.string), nil
+	case *evalSet:
+		// A SET converts to a JSON string of its textual value, not its bitmask.
+		return json.NewString(e.string), nil
 	case *evalTemporal:
 		return e.toJSON(), nil
 	default:

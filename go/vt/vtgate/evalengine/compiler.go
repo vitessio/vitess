@@ -39,6 +39,64 @@ type compiler struct {
 	asm          assembler
 	sqlmode      SQLMode
 	env          *vtenv.Environment
+	// typeEnv makes this a type-only compile deriving an operand's declared
+	// result type: untyped Column and BindVariable leaves resolve from the
+	// evaluation environment, shapes the VM cannot emit still return their
+	// known result type, and the program is never published for execution.
+	typeEnv *ExpressionEnv
+	// probe makes this a probe of an operand's type on behalf of a
+	// translation: it holds the result of every comparison node the
+	// translation has probed, so that nesting them does not compile a
+	// subtree once per level; untyped leaves fail without describing
+	// themselves.
+	probe map[IR]probedType
+}
+
+// probedType is the outcome of compiling a comparison node in a probe.
+type probedType struct {
+	typ ctype
+	err error
+}
+
+// errProbeUntyped fails the probe of an operand with an untyped leaf.
+var errProbeUntyped = vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "untyped operand")
+
+// typeOnly reports whether the program is discarded once the type is known.
+func (c *compiler) typeOnly() bool {
+	return c.probe != nil || c.typeEnv != nil
+}
+
+// probeOnce compiles a comparison node the first time the probes of one
+// translation reach it, and stands in for compiling it afterwards.
+func (c *compiler) probeOnce(expr IR, compile func(*compiler) (ctype, error)) (ctype, error) {
+	res, ok := c.probe[expr]
+	if !ok {
+		res.typ, res.err = compile(c)
+		c.probe[expr] = res
+		return res.typ, res.err
+	}
+	if res.err == nil {
+		c.asm.adjustStack(1)
+	}
+	return res.typ, res.err
+}
+
+// comparisonType stands in for compiling a BETWEEN, an IN or a simple CASE
+// comparison when only its type is wanted: an integer, whatever its operands
+// are.
+func (c *compiler) comparisonType() ctype {
+	c.asm.adjustStack(1)
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric, Flag: flagIsBoolean | flagNullable}
+}
+
+// typeOnlyCollation is the numeric collation where only a type is wanted,
+// and none in a program that runs, which keeps a COALESCE over the function
+// from compiling: it would return the argument unconverted.
+func (c *compiler) typeOnlyCollation() collations.TypedCollation {
+	if c.typeEnv != nil || c.probe != nil {
+		return collationNumeric
+	}
+	return collations.TypedCollation{}
 }
 
 type CompilerLog interface {
@@ -198,6 +256,15 @@ func (ct *ctype) isTextual() bool {
 	return sqltypes.IsTextOrBinary(ct.Type)
 }
 
+// isBinaryString reports whether the type is a binary string. A function can
+// hand flagBinaryArgument on to a result that is not one.
+func (ct *ctype) isBinaryString() bool {
+	if ct.Flag&flagBinaryArgument != 0 {
+		return sqltypes.IsBinary(ct.Type) || ct.isTextual() && ct.Col.Collation == collations.CollationBinaryID
+	}
+	return sqltypes.IsBinary(ct.Type) && ct.Col.Collation == collations.CollationBinaryID && !ct.isHexOrBitLiteral()
+}
+
 func (ct *ctype) isHexOrBitLiteral() bool {
 	return ct.Flag&flagBit != 0 || ct.Flag&flagHex != 0
 }
@@ -206,6 +273,19 @@ func (c *compiler) unsupported(expr IR) error {
 	buf := sqlparser.NewTrackedBuffer(nil)
 	expr.format(buf)
 	return vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "unsupported compilation for IR '%s'", buf.String())
+}
+
+// typeOnlyCall completes a type-only compile of a call whose shape the VM
+// cannot emit: the uncompiled arguments still compile so the stack model
+// stays coherent, and the call contributes its known result type.
+func (c *compiler) typeOnlyCall(args []IR, compiled int, result ctype) (ctype, error) {
+	for _, arg := range args[compiled:] {
+		if _, err := arg.compile(c); err != nil {
+			return ctype{}, err
+		}
+	}
+	c.asm.adjustStack(1 - len(args))
+	return result, nil
 }
 
 func (c *compiler) compile(expr IR) (*CompiledExpr, error) {
@@ -593,14 +673,14 @@ func (c *compiler) compileParseJSON(fn string, doct ctype, offset int) (ctype, e
 	return ctype{Type: sqltypes.TypeJSON, Flag: doct.Flag, Col: collationJSON}, nil
 }
 
-func (c *compiler) compileToJSON(doct ctype, offset int) (ctype, error) {
+func (c *compiler) compileToJSON(expr IR, doct ctype, offset int) (ctype, error) {
 	switch doct.Type {
 	case sqltypes.TypeJSON:
 		return doct, nil
 	case sqltypes.Float64:
 		c.asm.Convert_fj(offset)
 	case sqltypes.Int64:
-		c.asm.Convert_ij(offset, doct.Flag&flagIsBoolean != 0)
+		c.asm.Convert_ij(offset, isBoolean(expr))
 	case sqltypes.Uint64:
 		c.asm.Convert_uj(offset)
 	case sqltypes.Decimal:
@@ -619,14 +699,14 @@ func (c *compiler) compileToJSON(doct ctype, offset int) (ctype, error) {
 	return ctype{Type: sqltypes.TypeJSON, Col: collationJSON}, nil
 }
 
-func (c *compiler) compileArgToJSON(doct ctype, offset int) (ctype, error) {
+func (c *compiler) compileArgToJSON(expr IR, doct ctype, offset int) (ctype, error) {
 	switch doct.Type {
 	case sqltypes.TypeJSON:
 		return doct, nil
 	case sqltypes.Float64:
 		c.asm.Convert_fj(offset)
 	case sqltypes.Int64:
-		c.asm.Convert_ij(offset, doct.Flag&flagIsBoolean != 0)
+		c.asm.Convert_ij(offset, isBoolean(expr))
 	case sqltypes.Uint64:
 		c.asm.Convert_uj(offset)
 	case sqltypes.Decimal:
@@ -655,7 +735,9 @@ func (c *compiler) compileToJSONKey(key ctype) error {
 	if key.Type == sqltypes.VarBinary {
 		return nil
 	}
+	skip := c.compileNullCheck1(key)
 	c.asm.Convert_xc(1, sqltypes.VarChar, c.collation, nil)
+	c.asm.jumpDestination(skip)
 	return nil
 }
 
@@ -684,13 +766,13 @@ func (c *compiler) jsonExtractOneOrAll(fname string, expr IR) (jsonMatch, error)
 	return intoOneOrAll(fname, b.string())
 }
 
-func (c *compiler) compareAsJSON(lt ctype, rt ctype) error {
-	_, err := c.compileArgToJSON(lt, 2)
+func (c *compiler) compareAsJSON(expr *ComparisonExpr, lt ctype, rt ctype) error {
+	_, err := c.compileArgToJSON(expr.Left, lt, 2)
 	if err != nil {
 		return err
 	}
 
-	_, err = c.compileArgToJSON(rt, 1)
+	_, err = c.compileArgToJSON(expr.Right, rt, 1)
 	if err != nil {
 		return err
 	}

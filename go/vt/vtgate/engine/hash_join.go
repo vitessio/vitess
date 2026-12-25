@@ -112,8 +112,9 @@ func (hj *HashJoin) TryExecute(ctx context.Context, vcursor VCursor, bindVars ma
 		return nil, err
 	}
 
-	result := &sqltypes.Result{
-		Fields: joinFields(lresult.Fields, rresult.Fields, hj.Cols),
+	result := &sqltypes.Result{}
+	if wantfields {
+		result.Fields = joinFields(lresult.Fields, rresult.Fields, hj.Cols)
 	}
 
 	for _, currentRHSRow := range rresult.Rows {

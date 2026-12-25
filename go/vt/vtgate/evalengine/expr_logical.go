@@ -64,6 +64,8 @@ type (
 	CaseExpr struct {
 		cases []WhenThen
 		Else  IR
+		// ifNull marks the rewrite of an IFNULL.
+		ifNull bool
 	}
 )
 
@@ -345,7 +347,7 @@ func (n *NotExpr) eval(env *ExpressionEnv) (eval, error) {
 func (expr *NotExpr) compile(c *compiler) (ctype, error) {
 	arg, err := expr.Inner.compile(c)
 	if err != nil {
-		return ctype{}, nil
+		return ctype{}, err
 	}
 
 	skip := c.compileNullCheck1(arg)
@@ -633,7 +635,7 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	if !matched {
 		return nil, nil
 	}
-	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
+	return evalCoerce(evalBooleanToNumber(result), ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
 }
 
 func (c *CaseExpr) constant() bool {
@@ -651,6 +653,18 @@ func (c *CaseExpr) constant() bool {
 		}
 	}
 
+	return true
+}
+
+func (c *CaseExpr) constForExecution() bool {
+	if c.Else != nil && !c.Else.constForExecution() {
+		return false
+	}
+	for _, then := range c.cases {
+		if !then.when.constForExecution() || !then.then.constForExecution() {
+			return false
+		}
+	}
 	return true
 }
 
@@ -676,6 +690,7 @@ func (c *CaseExpr) simplify(env *ExpressionEnv) error {
 func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 	var ca collationAggregation
 	var ta typeAggregation
+	var binary bool
 
 	for _, wt := range cs.cases {
 		when, err := wt.when.compile(c)
@@ -693,6 +708,7 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		}
 
 		ta.add(then.Type, then.Flag, then.Size, then.Scale)
+		binary = binary || then.isBinaryString()
 		if err := ca.add(then.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
@@ -705,14 +721,19 @@ func (cs *CaseExpr) compile(c *compiler) (ctype, error) {
 		}
 
 		ta.add(els.Type, els.Flag, els.Size, els.Scale)
+		binary = binary || els.isBinaryString()
 		if err := ca.add(els.Col, c.env.CollationEnv()); err != nil {
 			return ctype{}, err
 		}
 	}
 
 	var f typeFlag
-	if ta.nullable {
+	// Without an ELSE, a CASE that matches no WHEN is NULL.
+	if ta.nullable || cs.Else == nil {
 		f |= flagNullable
+	}
+	if binary {
+		f |= flagBinaryArgument
 	}
 	ct := ctype{Type: ta.result(), Flag: f, Col: ca.result(), Scale: ta.scale, Size: ta.size}
 	c.asm.CmpCase(len(cs.cases), cs.Else != nil, ct.Type, ct.Size, ct.Scale, ct.Col, c.sqlmode.AllowZeroDate())

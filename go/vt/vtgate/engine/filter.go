@@ -41,11 +41,12 @@ type Filter struct {
 
 // TryExecute satisfies the Primitive interface.
 func (f *Filter) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
-	result, err := vcursor.ExecutePrimitive(ctx, f.Input, bindVars, wantfields)
+	result, err := vcursor.ExecutePrimitive(ctx, f.Input, bindVars, wantfields || readsFields(f.Predicate))
 	if err != nil {
 		return nil, err
 	}
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
+	env.Fields = result.Fields
 	var rows [][]sqltypes.Value
 	for _, row := range result.Rows {
 		env.Row = row
@@ -72,6 +73,9 @@ func (f *Filter) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars
 
 		mu.Lock()
 		defer mu.Unlock()
+		if env.Fields == nil {
+			env.Fields = results.Fields
+		}
 		for _, row := range results.Rows {
 			env.Row = row
 			evalResult, err := env.Evaluate(f.Predicate)
@@ -86,7 +90,7 @@ func (f *Filter) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars
 		return callback(results.Truncate(f.Truncate))
 	}
 
-	return vcursor.StreamExecutePrimitive(ctx, f.Input, bindVars, wantfields, filter)
+	return vcursor.StreamExecutePrimitive(ctx, f.Input, bindVars, wantfields || readsFields(f.Predicate), filter)
 }
 
 // GetFields implements the Primitive interface.

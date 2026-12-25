@@ -273,6 +273,10 @@ func (call *builtinSysdate) constant() bool {
 	return false
 }
 
+func (call *builtinSysdate) constForExecution() bool {
+	return false
+}
+
 func (call *builtinCurdate) eval(env *ExpressionEnv) (eval, error) {
 	now := env.time(false)
 	return newEvalDate(now.Date, false), nil
@@ -1317,7 +1321,7 @@ func (call *builtinLastDay) compile(c *compiler) (ctype, error) {
 	}
 	c.asm.Fn_LAST_DAY()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Date, Flag: arg.Flag | flagNullable}, nil
+	return ctype{Type: sqltypes.Date, Col: c.typeOnlyCollation(), Flag: arg.Flag | flagNullable}, nil
 }
 
 func (b *builtinToDays) eval(env *ExpressionEnv) (eval, error) {
@@ -1389,7 +1393,7 @@ func (call *builtinFromDays) compile(c *compiler) (ctype, error) {
 
 	c.asm.Fn_FROM_DAYS()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Date, Flag: arg.Flag | flagNullable}, nil
+	return ctype{Type: sqltypes.Date, Col: c.typeOnlyCollation(), Flag: arg.Flag | flagNullable}, nil
 }
 
 func (b *builtinSecToTime) eval(env *ExpressionEnv) (eval, error) {
@@ -1453,7 +1457,7 @@ func (call *builtinSecToTime) compile(c *compiler) (ctype, error) {
 	}
 
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Time, Flag: arg.Flag}, nil
+	return ctype{Type: sqltypes.Time, Col: c.typeOnlyCollation(), Flag: arg.Flag}, nil
 }
 
 func (b *builtinTimeToSec) eval(env *ExpressionEnv) (eval, error) {
@@ -2025,7 +2029,7 @@ func (call *builtinPeriodAdd) compile(c *compiler) (ctype, error) {
 
 	c.asm.Fn_PERIOD_ADD()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Int64, Flag: period.Flag | months.Flag | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: c.typeOnlyCollation(), Flag: period.Flag | months.Flag | flagNullable}, nil
 }
 
 func periodDiff(period1, period2 int64) (*evalInt64, error) {
@@ -2075,7 +2079,7 @@ func (call *builtinPeriodDiff) compile(c *compiler) (ctype, error) {
 
 	c.asm.Fn_PERIOD_DIFF()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Int64, Flag: period1.Flag | period2.Flag | flagNullable}, nil
+	return ctype{Type: sqltypes.Int64, Col: c.typeOnlyCollation(), Flag: period1.Flag | period2.Flag | flagNullable}, nil
 }
 
 func evalToInterval(itv eval, unit datetime.IntervalType, negate bool) *datetime.Interval {
@@ -2125,10 +2129,11 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 	}
 
 	// TODO: constant propagation
-	_, err = call.Arguments[1].compile(c)
+	interval, err := call.Arguments[1].compile(c)
 	if err != nil {
 		return ctype{}, err
 	}
+	skip := c.compileNullCheck2(date, interval)
 
 	var ret ctype
 	ret.Flag = date.Flag | flagNullable
@@ -2149,5 +2154,6 @@ func (call *builtinDateMath) compile(c *compiler) (ctype, error) {
 		ret.Col = typedCoercionCollation(sqltypes.Char, c.collation)
 		c.asm.Fn_DATEADD_s(call.unit, call.sub, ret.Col.Collation)
 	}
+	c.asm.jumpDestination(skip)
 	return ret, nil
 }

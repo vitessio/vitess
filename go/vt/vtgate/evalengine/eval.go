@@ -61,6 +61,11 @@ const (
 	// and cannot be computed accurately
 	flagAmbiguousType typeFlag = 1 << 11
 
+	// flagBinaryArgument marks a CASE with a binary string among its branches,
+	// and a COALESCE with one among its arguments that declares a BLOB: to
+	// MySQL the result is a binary string
+	flagBinaryArgument typeFlag = 1 << 12
+
 	// flagIntegerRange are the flags that mark overflow/underflow in integers
 	flagIntegerRange = flagIntegerOvf | flagIntegerCap | flagIntegerUdf
 )
