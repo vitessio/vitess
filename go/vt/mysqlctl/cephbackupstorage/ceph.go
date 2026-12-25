@@ -203,7 +203,11 @@ func (bs *CephBackupStorage) ListBackups(ctx context.Context, dir string) ([]bac
 		subdirs = append(subdirs, subdir)
 	}
 	if listErr != nil {
-		if ctx.Err() == nil && minio.ToErrorResponse(listErr).Code == minio.NoSuchBucket {
+		// Only treat an explicit S3/Ceph XML NoSuchBucket error as an empty
+		// backup list; minio-go synthesizes NoSuchBucket from a plain HTTP 404
+		// (e.g. a proxy routing failure) with an empty XMLName.
+		errResp := minio.ToErrorResponse(listErr)
+		if ctx.Err() == nil && errResp.XMLName.Local == "Error" && errResp.Code == minio.NoSuchBucket {
 			return nil, nil
 		}
 		return nil, listErr
