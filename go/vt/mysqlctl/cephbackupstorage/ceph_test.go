@@ -1,0 +1,465 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cephbackupstorage
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
+)
+
+const testMiB = 1024 * 1024
+
+func newTestCephStorage(t *testing.T, handler http.HandlerFunc) *CephBackupStorage {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV2("test-access", "test-secret", ""),
+		Secure: false,
+	})
+	require.NoError(t, err)
+	return &CephBackupStorage{_client: client}
+}
+
+func writeLocationResponse(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint>us-east-1</LocationConstraint>`))
+}
+
+func writeListBucketResult(w http.ResponseWriter, bucket, prefix string, keys []string) {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>`)
+	fmt.Fprintf(&b, `<Name>%s</Name><Prefix>%s</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>`, bucket, prefix)
+	for _, key := range keys {
+		fmt.Fprintf(&b, `<Contents><Key>%s</Key><LastModified>2026-12-25T00:00:00.000Z</LastModified><ETag>"abc"</ETag><Size>12</Size></Contents>`, key)
+	}
+	b.WriteString(`</ListBucketResult>`)
+	w.Header().Set("Content-Type", "application/xml")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+// TestCalculatePartSize checks part size scaling and clamping.
+func TestCalculatePartSize(t *testing.T) {
+	const testGiB = 1024 * testMiB
+	const testTiB = 1024 * testGiB
+
+	tests := []struct {
+		name     string
+		filesize int64
+		want     uint64
+	}{
+		{name: "unknown negative", filesize: -1, want: minUploadPartSize},
+		{name: "zero", filesize: 0, want: minUploadPartSize},
+		{name: "small file", filesize: 10 * testMiB, want: minUploadPartSize},
+		{name: "100MiB estimate", filesize: 100 * testMiB, want: minUploadPartSize},
+		{name: "1TiB estimate", filesize: testTiB, want: uint64((testTiB + targetUploadParts - 1) / targetUploadParts)},
+		{name: "clamped at 5GiB", filesize: 50 * testTiB, want: maxUploadPartSize},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, calculatePartSize(tt.filesize))
+		})
+	}
+}
+
+// TestAddFileApproximateSize checks uploads that are shorter or longer than
+// the estimated filesize, including multiples of 16MiB.
+func TestAddFileApproximateSize(t *testing.T) {
+	tests := []struct {
+		name     string
+		declared int64
+		actual   int64
+	}{
+		{name: "100MiB declared, 40MiB actual", declared: 100 * testMiB, actual: 40 * testMiB},
+		{name: "100MiB declared, 103MiB actual", declared: 100 * testMiB, actual: 103 * testMiB},
+		{name: "128MiB declared, 130MiB actual", declared: 128 * testMiB, actual: 130 * testMiB},
+		{name: "10MiB declared, 5MiB actual", declared: 10 * testMiB, actual: 5 * testMiB},
+	}
+
+	chunk := make([]byte, testMiB)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				partSizes      = map[int]int64{}
+				completedBytes int64
+				completed      bool
+			)
+
+			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch {
+				case r.Method == http.MethodGet && q.Has("location"):
+					writeLocationResponse(w)
+				case r.Method == http.MethodPost && q.Has("uploads"):
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>`))
+				case r.Method == http.MethodPut && q.Has("partNumber"):
+					partNum, err := strconv.Atoi(q.Get("partNumber"))
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					n, err := io.Copy(io.Discard, r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					mu.Lock()
+					partSizes[partNum] = n
+					mu.Unlock()
+					w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, partNum))
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodPost && q.Has("uploadId"):
+					var req struct {
+						Parts []struct {
+							PartNumber int `xml:"PartNumber"`
+						} `xml:"Part"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					var total int64
+					for _, p := range req.Parts {
+						total += partSizes[p.PartNumber]
+					}
+					completedBytes = total
+					completed = true
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`))
+				case r.Method == http.MethodDelete && q.Has("uploadId"):
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.Error(w, "unexpected request: "+r.Method+" "+r.URL.String(), http.StatusInternalServerError)
+				}
+			})
+
+			bh := &CephBackupHandle{
+				client: bs._client,
+				bs:     bs,
+				dir:    "keyspace/0",
+				name:   "backup1",
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			wc, err := bh.AddFile(ctx, "data", tt.declared)
+			require.NoError(t, err)
+
+			remaining := tt.actual
+			for remaining > 0 {
+				toWrite := min(remaining, int64(len(chunk)))
+				n, writeErr := wc.Write(chunk[:toWrite])
+				require.NoError(t, writeErr)
+				remaining -= int64(n)
+			}
+			require.NoError(t, wc.Close())
+			require.NoError(t, bh.EndBackup(ctx))
+
+			mu.Lock()
+			assert.True(t, completed)
+			assert.Equal(t, tt.actual, completedBytes)
+			mu.Unlock()
+		})
+	}
+}
+
+// TestListBackupsErrorHandling checks that only XML NoSuchBucket returns empty.
+func TestListBackupsErrorHandling(t *testing.T) {
+	t.Run("XML NoSuchBucket returns empty result", func(t *testing.T) {
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") {
+				writeLocationResponse(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><BucketName>keyspace</BucketName><RequestId>req</RequestId></Error>`))
+		})
+
+		bhs, err := bs.ListBackups(t.Context(), "keyspace/0")
+		require.NoError(t, err)
+		assert.Empty(t, bhs)
+	})
+
+	t.Run("plain HTTP 404 returns error", func(t *testing.T) {
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") {
+				writeLocationResponse(w)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+
+		bhs, err := bs.ListBackups(t.Context(), "keyspace/0")
+		require.Error(t, err)
+		assert.Nil(t, bhs)
+	})
+
+	t.Run("HTTP 403 returns error", func(t *testing.T) {
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") {
+				writeLocationResponse(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message><BucketName>keyspace</BucketName><RequestId>req</RequestId></Error>`))
+		})
+
+		bhs, err := bs.ListBackups(t.Context(), "keyspace/0")
+		require.Error(t, err)
+		assert.Equal(t, "AccessDenied", minio.ToErrorResponse(err).Code)
+		assert.Nil(t, bhs)
+	})
+
+	t.Run("canceled context returns error", func(t *testing.T) {
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		bhs, err := bs.ListBackups(ctx, "keyspace/0")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, bhs)
+	})
+}
+
+// TestAbortBackupCanceledContext checks detached retry on cancellation.
+func TestAbortBackupCanceledContext(t *testing.T) {
+	manifestKey := objName("keyspace/0", "backup1", backupstorage.ManifestFileName)
+	payloadKey := objName("keyspace/0", "backup1", "001")
+
+	t.Run("already canceled context still deletes objects", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			deleted []string
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				writeListBucketResult(w, "keyspace", "keyspace/0/backup1/", []string{payloadKey, manifestKey})
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				deleted = append(deleted, r.URL.Path)
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+
+		bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		require.NoError(t, bh.AbortBackup(ctx))
+		mu.Lock()
+		assert.Equal(t, []string{"/keyspace/" + manifestKey, "/keyspace/" + payloadKey}, deleted)
+		mu.Unlock()
+	})
+
+	t.Run("canceled mid-cleanup retries with detached context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var (
+			mu      sync.Mutex
+			deleted []string
+			listed  int
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				mu.Lock()
+				listed++
+				attempt := listed
+				mu.Unlock()
+				if attempt == 1 {
+					writeListBucketResult(w, "keyspace", "keyspace/0/backup1/", []string{manifestKey, payloadKey})
+				} else {
+					writeListBucketResult(w, "keyspace", "keyspace/0/backup1/", []string{payloadKey})
+				}
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				deleted = append(deleted, r.URL.Path)
+				mu.Unlock()
+				if r.URL.Path == "/keyspace/"+manifestKey {
+					cancel()
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+
+		bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+		require.NoError(t, bh.AbortBackup(ctx))
+		mu.Lock()
+		assert.Equal(t, 2, listed)
+		assert.Equal(t, []string{"/keyspace/" + manifestKey, "/keyspace/" + payloadKey}, deleted)
+		mu.Unlock()
+	})
+
+	t.Run("non-context error is returned without retrying", func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			listed int
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				mu.Lock()
+				listed++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message><BucketName>keyspace</BucketName><RequestId>req</RequestId></Error>`))
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+
+		bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+		err := bh.AbortBackup(t.Context())
+		require.Error(t, err)
+		assert.Equal(t, "AccessDenied", minio.ToErrorResponse(err).Code)
+		mu.Lock()
+		assert.Equal(t, 1, listed)
+		mu.Unlock()
+	})
+}
+
+// TestRemoveBackupDeletesManifestFirst checks MANIFEST-first deletion order.
+func TestRemoveBackupDeletesManifestFirst(t *testing.T) {
+	manifestKey := objName("keyspace/0", "backup1", backupstorage.ManifestFileName)
+	payload1 := objName("keyspace/0", "backup1", "001")
+	payload2 := objName("keyspace/0", "backup1", "002")
+
+	t.Run("deletes MANIFEST before payloads", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			deleted []string
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				writeListBucketResult(w, "keyspace", "keyspace/0/backup1/", []string{payload1, payload2, manifestKey})
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				deleted = append(deleted, r.URL.Path)
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+
+		require.NoError(t, bs.RemoveBackup(t.Context(), "keyspace/0", "backup1"))
+		mu.Lock()
+		assert.Equal(t, []string{
+			"/keyspace/" + manifestKey,
+			"/keyspace/" + payload1,
+			"/keyspace/" + payload2,
+		}, deleted)
+		mu.Unlock()
+	})
+
+	t.Run("stops if MANIFEST delete fails", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			deleted []string
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				writeListBucketResult(w, "keyspace", "keyspace/0/backup1/", []string{payload1, manifestKey})
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				deleted = append(deleted, r.URL.Path)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message><BucketName>keyspace</BucketName><RequestId>req</RequestId></Error>`))
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		})
+
+		err := bs.RemoveBackup(t.Context(), "keyspace/0", "backup1")
+		require.Error(t, err)
+		assert.Equal(t, "AccessDenied", minio.ToErrorResponse(err).Code)
+		mu.Lock()
+		assert.Equal(t, []string{"/keyspace/" + manifestKey}, deleted)
+		mu.Unlock()
+	})
+
+	t.Run("canceled context returns error without deleting", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			deleted []string
+		)
+		bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				mu.Lock()
+				deleted = append(deleted, r.URL.Path)
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := bs.RemoveBackup(ctx, "keyspace/0", "backup1")
+		require.ErrorIs(t, err, context.Canceled)
+		mu.Lock()
+		assert.Empty(t, deleted)
+		mu.Unlock()
+	})
+}

@@ -43,9 +43,13 @@ import (
 	"vitess.io/vitess/go/vt/servenv"
 )
 
-// abortBackupTimeout bounds cleanup performed by AbortBackup when the
-// caller's context has been canceled.
-const abortBackupTimeout = 1 * time.Minute
+const (
+	// abortBackupTimeout bounds AbortBackup cleanup after caller cancellation.
+	abortBackupTimeout = 1 * time.Minute
+	minUploadPartSize  = 64 * 1024 * 1024       // 64MiB
+	maxUploadPartSize  = 5 * 1024 * 1024 * 1024 // 5GiB
+	targetUploadParts  = 5000                   // 2x headroom below S3's 10,000-part limit
+)
 
 // configFilePath is where the configs/credentials for backups will be stored.
 var configFilePath string
@@ -103,8 +107,12 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 
 		// Give PutObject() the read end of the pipe.
 		object := objName(bh.dir, bh.name, filename)
-		// If filesize is unknown, the caller should pass in -1 and we will pass it through.
-		_, err := bh.client.PutObject(ctx, bucket, object, reader, filesize, minio.PutObjectOptions{ContentType: "application/octet-stream"})
+		// Pass -1 because filesize is only an estimate; v7 otherwise enforces exact
+		// length for >=16MiB uploads. PartSize avoids v7's ~537MiB default buffer.
+		_, err := bh.client.PutObject(ctx, bucket, object, reader, -1, minio.PutObjectOptions{
+			ContentType: "application/octet-stream",
+			PartSize:    calculatePartSize(filesize),
+		})
 		if err != nil {
 			// Signal the writer that an error occurred, in case it's not done writing yet.
 			reader.CloseWithError(err)
@@ -379,6 +387,21 @@ func (bs *CephBackupStorage) client() (*minio.Client, error) {
 
 func init() {
 	backupstorage.BackupStorageMap["ceph"] = &CephBackupStorage{}
+}
+
+// calculatePartSize returns a multipart part size clamped to [64MiB, 5GiB].
+func calculatePartSize(filesize int64) uint64 {
+	partSize := int64(minUploadPartSize)
+	if filesize > 0 {
+		estimated := (filesize + targetUploadParts - 1) / targetUploadParts
+		if estimated > partSize {
+			partSize = estimated
+		}
+	}
+	if partSize > maxUploadPartSize {
+		partSize = maxUploadPartSize
+	}
+	return uint64(partSize)
 }
 
 // objName joins path parts into an object name.
