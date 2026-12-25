@@ -51,6 +51,53 @@ func (expr *UnaryExpr) constant() bool {
 	return expr.Inner.constant()
 }
 
+// constForExecution mirrors MySQL's const_for_execution() property: whether
+// the value is stable once execution parameters are assigned. It is distinct
+// from constant(): bind parameters and statement-stable functions such as
+// NOW are constant for one execution without being foldable at translation,
+// while columns and volatile functions are neither.
+
+func (expr *Literal) constForExecution() bool {
+	return true
+}
+
+func (expr *BindVariable) constForExecution() bool {
+	return true
+}
+
+func (expr *TupleBindVariable) constForExecution() bool {
+	return true
+}
+
+func (expr *Column) constForExecution() bool {
+	return false
+}
+
+func (expr *BinaryExpr) constForExecution() bool {
+	return expr.Left.constForExecution() && expr.Right.constForExecution()
+}
+
+func (inexpr *InExpr) constForExecution() bool {
+	if !inexpr.execConstKnown {
+		inexpr.execConst = inexpr.BinaryExpr.constForExecution()
+		inexpr.execConstKnown = true
+	}
+	return inexpr.execConst
+}
+
+func (tuple TupleExpr) constForExecution() bool {
+	for _, subexpr := range tuple {
+		if !subexpr.constForExecution() {
+			return false
+		}
+	}
+	return true
+}
+
+func (expr *UnaryExpr) constForExecution() bool {
+	return expr.Inner.constForExecution()
+}
+
 func (expr *Literal) simplify(_ *ExpressionEnv) error {
 	return nil
 }
@@ -96,15 +143,7 @@ func (expr *LikeExpr) simplify(env *ExpressionEnv) error {
 }
 
 func (inexpr *InExpr) simplify(env *ExpressionEnv) error {
-	if err := inexpr.BinaryExpr.simplify(env); err != nil {
-		return err
-	}
-
-	if err := inexpr.Right.simplify(env); err != nil {
-		return err
-	}
-
-	return nil
+	return inexpr.BinaryExpr.simplify(env)
 }
 
 func (tuple TupleExpr) simplify(env *ExpressionEnv) error {
@@ -126,6 +165,10 @@ func (expr *UnaryExpr) simplify(env *ExpressionEnv) error {
 
 func (c *CallExpr) constant() bool {
 	return c.Arguments.constant()
+}
+
+func (c *CallExpr) constForExecution() bool {
+	return c.Arguments.constForExecution()
 }
 
 func (c *CallExpr) simplify(env *ExpressionEnv) error {

@@ -47,7 +47,7 @@ func (call *builtinCeil) eval(env *ExpressionEnv) (eval, error) {
 
 	switch num := arg.(type) {
 	case *evalInt64, *evalUint64:
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		dec := num.dec
 		dec = dec.Ceil()
@@ -83,7 +83,7 @@ func (call *builtinFloor) eval(env *ExpressionEnv) (eval, error) {
 
 	switch num := arg.(type) {
 	case *evalInt64, *evalUint64:
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		dec := num.dec
 		dec = dec.Floor()
@@ -127,7 +127,7 @@ func (call *builtinAbs) eval(env *ExpressionEnv) (eval, error) {
 			}
 			return newEvalInt64(-num.i), nil
 		}
-		return num, nil
+		return evalBooleanToNumber(num), nil
 	case *evalDecimal:
 		return newEvalDecimalWithPrec(num.dec.Abs(), num.length), nil
 	default:
@@ -538,7 +538,7 @@ func (expr *builtinLog) compile(c *compiler) (ctype, error) {
 	c.compileToFloat(arg2, 1)
 	c.asm.Fn_LOG()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Float64, Col: collationNumeric, Flag: nullableFlags(arg1.Flag | arg2.Flag)}, nil
+	return ctype{Type: sqltypes.Float64, Col: collationNumeric, Flag: nullableFlags(arg1.Flag|arg2.Flag) | flagNullable}, nil
 }
 
 type builtinLog10 struct {
@@ -638,7 +638,7 @@ func (expr *builtinPow) compile(c *compiler) (ctype, error) {
 	c.compileToFloat(arg2, 1)
 	c.asm.Fn_POW()
 	c.asm.jumpDestination(skip)
-	return ctype{Type: sqltypes.Float64, Col: collationNumeric, Flag: nullableFlags(arg1.Flag | arg2.Flag)}, nil
+	return ctype{Type: sqltypes.Float64, Col: collationNumeric, Flag: nullableFlags(arg1.Flag|arg2.Flag) | flagNullable}, nil
 }
 
 type builtinSign struct {
