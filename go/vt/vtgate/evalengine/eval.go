@@ -39,8 +39,6 @@ const (
 	flagNull typeFlag = 1 << 0
 	// flagNullable marks that this value CAN be null
 	flagNullable typeFlag = 1 << 1
-	// flagIsBoolean marks that this value should be interpreted as boolean
-	flagIsBoolean typeFlag = 1 << 2
 
 	// flagIntegerUdf marks that this value is math.MinInt64, and will underflow if negated
 	flagIntegerUdf typeFlag = 1 << 5
@@ -60,6 +58,11 @@ const (
 	// flagAmbiguousType marks that the type of this value depends on the value at runtime
 	// and cannot be computed accurately
 	flagAmbiguousType typeFlag = 1 << 11
+
+	// flagBinaryArgument marks a CASE with a binary string among its branches,
+	// and a COALESCE with one among its arguments that declares a BLOB: to
+	// MySQL the result is a binary string
+	flagBinaryArgument typeFlag = 1 << 12
 
 	// flagIntegerRange are the flags that mark overflow/underflow in integers
 	flagIntegerRange = flagIntegerOvf | flagIntegerCap | flagIntegerUdf

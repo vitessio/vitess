@@ -47,14 +47,17 @@ func (tuple TupleExpr) eval(env *ExpressionEnv) (eval, error) {
 }
 
 func (tuple TupleExpr) compile(c *compiler) (ctype, error) {
+	var f typeFlag
 	for _, arg := range tuple {
-		_, err := arg.compile(c)
+		t, err := arg.compile(c)
 		if err != nil {
 			return ctype{}, err
 		}
+		f |= t.Flag & flagNullable
+		c.compileBoolean(arg, 1)
 	}
 	c.asm.PackTuple(len(tuple))
-	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
+	return ctype{Type: sqltypes.Tuple, Flag: f, Col: collationBinary}, nil
 }
 
 func (tuple TupleExpr) IsExpr() {}
