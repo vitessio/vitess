@@ -276,6 +276,8 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 	bucket := alterBucketName(dir)
 
 	fullName := objName(dir, name, "")
+	manifestKey := objName(dir, name, "MANIFEST")
+	var manifestFound bool
 	var arr []string
 	var listErr error
 	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
@@ -292,6 +294,10 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 		if listErr != nil {
 			continue
 		}
+		if object.Key == manifestKey {
+			manifestFound = true
+			continue
+		}
 		arr = append(arr, object.Key)
 	}
 	if listErr != nil {
@@ -299,6 +305,13 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// Delete MANIFEST first so a canceled or partially failed removal cannot
+	// leave an incomplete backup selectable by FindBackupToRestore.
+	if manifestFound {
+		if err = c.RemoveObject(ctx, bucket, manifestKey, minio.RemoveObjectOptions{}); err != nil {
+			return err
+		}
 	}
 	for _, obj := range arr {
 		err = c.RemoveObject(ctx, bucket, obj, minio.RemoveObjectOptions{})
