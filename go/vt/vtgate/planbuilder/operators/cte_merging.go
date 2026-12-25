@@ -17,7 +17,11 @@ limitations under the License.
 package operators
 
 import (
+	"slices"
+
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtgate/engine"
+	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 )
 
@@ -32,7 +36,7 @@ func tryMergeRecurse(ctx *plancontext.PlanningContext, in *RecurseCTE) (Operator
 
 func tryMergeCTE(ctx *plancontext.PlanningContext, seed, term Operator, in *RecurseCTE) *Route {
 	seedRoute, termRoute, routingA, routingB, a, b, sameKeyspace := prepareInputRoutes(ctx, seed, term)
-	if seedRoute == nil {
+	if seedRoute == nil || routedByRecursion(routingB, in) || pushedIntoDerivedTable(ctx, in) {
 		return nil
 	}
 
@@ -52,6 +56,38 @@ func tryMergeCTE(ctx *plancontext.PlanningContext, seed, term Operator, in *Recu
 	default:
 		return nil
 	}
+}
+
+// routedByRecursion returns whether r takes a routing value from the rows of the CTE, which only a RecurseCTE passes on
+func routedByRecursion(r Routing, in *RecurseCTE) bool {
+	tr, isSharded := r.(*ShardedRouting)
+	if !isSharded {
+		return false
+	}
+	found := false
+	for _, expr := range tr.VindexExpressions() {
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			arg, isArg := node.(*sqlparser.Argument)
+			found = found || isArg && slices.ContainsFunc(in.Predicates, func(pred *plancontext.RecurseExpression) bool {
+				return slices.ContainsFunc(pred.LeftExprs, func(bve plancontext.BindVarExpr) bool { return bve.Name == arg.Name })
+			})
+			return !found, nil
+		}, expr)
+	}
+	return found
+}
+
+// pushedIntoDerivedTable returns whether a predicate on the CTE was pushed into a derived table of the term,
+// where a merged route cannot write it: the columns it was written with are out of scope there
+func pushedIntoDerivedTable(ctx *plancontext.PlanningContext, in *RecurseCTE) bool {
+	return slices.ContainsFunc(in.Predicates, func(pred *plancontext.RecurseExpression) bool {
+		jp, isJP := pred.RightExpr.(*predicates.JoinPredicate)
+		if !isJP || nothingNeedsFetching(ctx, jp.Current()) || ctx.ContainsAggr(jp.Current()) {
+			return false
+		}
+		// inside a derived table the predicate reads what the derived table reads, and no longer the derived table
+		return !ctx.SemTable.DirectDeps(jp.Current()).IsOverlapping(ctx.SemTable.DirectDeps(pred.Original))
+	})
 }
 
 func tryMergeCTESharded(ctx *plancontext.PlanningContext, seed, term *Route, in *RecurseCTE) *Route {

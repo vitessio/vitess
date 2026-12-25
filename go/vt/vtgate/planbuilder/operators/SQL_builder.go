@@ -59,6 +59,28 @@ func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement
 	return q.stmt, q.dmlOperator, nil
 }
 
+// BindRecursionColumns turns the columns of a table that includeTable leaves out of a query into arguments.
+// It is for the query that a route sends: one that is still being planned can be merged with that table.
+func BindRecursionColumns(ctx *plancontext.PlanningContext, stmt sqlparser.SelectStatement) (_ sqlparser.SelectStatement, err error) {
+	defer PanicHandler(&err)
+
+	if ctx.SemTable == nil || !slices.ContainsFunc(ctx.SemTable.Tables, isRecursionTable) {
+		return stmt, nil
+	}
+	return sqlparser.CopyOnRewrite(stmt, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+		col, isCol := cursor.Node().(*sqlparser.ColName)
+		if !isCol || !isRecursionColumn(ctx, col) {
+			return
+		}
+		switch cursor.Parent().(type) {
+		case *sqlparser.Order, *sqlparser.GroupBy, *sqlparser.WindowSpecification, *sqlparser.Limit, *sqlparser.MatchExpr, *sqlparser.ValuesFuncExpr:
+			// a value is not a column here: MySQL reads it as a position, takes it where it takes no column, or does not take it
+			panic(vterrors.VT12001("cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: " + sqlparser.String(col)))
+		}
+		cursor.Replace(sqlparser.NewArgument(ctx.GetReservedArgumentFor(col)))
+	}, nil).(sqlparser.SelectStatement), nil
+}
+
 // includeTable will return false if the table is a CTE, and it is not merged
 // it will return true if the table is not a CTE or if it is a CTE and it is merged
 func (qb *queryBuilder) includeTable(op *Table) bool {
@@ -167,6 +189,11 @@ func (qb *queryBuilder) setWithRollup() {
 }
 
 func (qb *queryBuilder) addProjection(projection sqlparser.SelectExpr) {
+	if qb.stmt == nil {
+		// this would happen if we are selecting from a dual query.
+		// we use this when building recursive CTE queries
+		qb.stmt = &sqlparser.Select{}
+	}
 	switch stmt := qb.stmt.(type) {
 	case *sqlparser.Select:
 		stmt.AddSelectExpr(projection)
@@ -285,6 +312,12 @@ var (
 	_ FromStatement = (*sqlparser.Update)(nil)
 	_ FromStatement = (*sqlparser.Delete)(nil)
 )
+
+// hasTable returns whether the query has a table. A recursive CTE that is not merged is not part of it.
+func (qb *queryBuilder) hasTable() bool {
+	stmt, ok := qb.stmt.(FromStatement)
+	return ok && len(stmt.GetFrom()) > 0
+}
 
 func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr, joinType sqlparser.JoinType) {
 	stmt := qb.stmt.(FromStatement)
@@ -627,14 +660,24 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	qbR := &queryBuilder{ctx: qb.ctx}
 	buildQuery(op.RHS, qbR)
 
+	joinType := op.JoinType
+	if !qb.hasTable() || !qbR.hasTable() {
+		// the side without a table is a recursive CTE whose columns are arguments, so the join with it is a filter
+		if !joinType.IsInner() {
+			panic(vterrors.VT12001("cross-shard recursive CTE with an outer join between the CTE and a table in the same route"))
+		}
+		joinType = sqlparser.NormalJoinType
+	}
+
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
 	case qbR.stmt == nil:
-		// do nothing
+		qb.addPredicate(pred)
 	case qb.stmt == nil:
 		qb.stmt = qbR.stmt
+		qb.addPredicate(pred)
 	default:
-		qb.joinWith(qbR, pred, op.JoinType)
+		qb.joinWith(qbR, pred, joinType)
 	}
 }
 

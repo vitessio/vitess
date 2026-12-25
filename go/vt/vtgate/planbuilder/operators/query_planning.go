@@ -589,6 +589,11 @@ func setUpperLimit(in *Limit) (Operator, *ApplyResult) {
 				// we can't push limits down if we have a group by
 				return SkipChildren
 			}
+		case *RecurseCTE:
+			if op.Distinct {
+				// we can't push limits down below the removal of duplicate rows
+				return SkipChildren
+			}
 		case *Route:
 			ast := &sqlparser.Limit{Rowcount: sqlparser.NewArgument(engine.UpperLimitStr)}
 			src := op.Source
