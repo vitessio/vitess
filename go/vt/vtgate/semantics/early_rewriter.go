@@ -172,8 +172,20 @@ func rewriteNotExpr(cursor *sqlparser.Cursor, node *sqlparser.NotExpr) {
 	if cmp.Operator == sqlparser.NullSafeEqualOp {
 		return
 	}
-	cmp.Operator = cmp.Operator.Inverse()
-	cursor.Replace(cmp)
+	if _, isRoot := cursor.Parent().(*sqlparser.RootNode); isRoot {
+		// lateAnalyze drops a replaced root, so the walk has to stay in the comparison that is kept.
+		return
+	}
+	inverse := *cmp
+	inverse.Operator = cmp.Operator.Inverse()
+	_, lftOK := inverse.Left.(sqlparser.ValTuple)
+	_, rgtOK := inverse.Right.(sqlparser.ValTuple)
+	if inverse.Operator == sqlparser.EqualOp && lftOK && rgtOK {
+		// handleComparisonExpr would expand a revisited copy and lose elements replaced in the tuples it shares.
+		cursor.Replace(&inverse)
+		return
+	}
+	cursor.ReplaceAndRevisit(&inverse)
 }
 
 func (r *earlyRewriter) handleJoinTableExprUp(join *sqlparser.JoinTableExpr) error {
