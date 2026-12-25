@@ -3252,7 +3252,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3264,7 +3264,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")
