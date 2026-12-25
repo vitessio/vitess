@@ -18,11 +18,14 @@ package cephbackupstorage
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +119,7 @@ func TestAddFileApproximateSize(t *testing.T) {
 				partSizes      = map[int]int64{}
 				completedBytes int64
 				completed      bool
+				singlePut      bool
 			)
 
 			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +130,19 @@ func TestAddFileApproximateSize(t *testing.T) {
 				case r.Method == http.MethodPost && q.Has("uploads"):
 					w.Header().Set("Content-Type", "application/xml")
 					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>`))
+				case r.Method == http.MethodPut && !q.Has("partNumber"):
+					n, err := io.Copy(io.Discard, r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					mu.Lock()
+					completedBytes = n
+					completed = true
+					singlePut = true
+					mu.Unlock()
+					w.Header().Set("ETag", `"single"`)
+					w.WriteHeader(http.StatusOK)
 				case r.Method == http.MethodPut && q.Has("partNumber"):
 					partNum, err := strconv.Atoi(q.Get("partNumber"))
 					if err != nil {
@@ -181,6 +198,14 @@ func TestAddFileApproximateSize(t *testing.T) {
 
 			wc, err := bh.AddFile(ctx, "data", tt.declared)
 			require.NoError(t, err)
+			stop := context.AfterFunc(ctx, func() {
+				if pw, ok := wc.(*io.PipeWriter); ok {
+					_ = pw.CloseWithError(ctx.Err())
+				} else {
+					_ = wc.Close()
+				}
+			})
+			defer stop()
 
 			remaining := tt.actual
 			for remaining > 0 {
@@ -195,9 +220,58 @@ func TestAddFileApproximateSize(t *testing.T) {
 			mu.Lock()
 			assert.True(t, completed)
 			assert.Equal(t, tt.actual, completedBytes)
+			assert.Equal(t, tt.actual <= singlePutThreshold, singlePut)
 			mu.Unlock()
 		})
 	}
+}
+
+// TestClientUsesSigV2AndListObjectsV1 checks request signing and listing version via client().
+func TestClientUsesSigV2AndListObjectsV1(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		authHdr string
+		hasV2   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			writeLocationResponse(w)
+			return
+		}
+		mu.Lock()
+		authHdr = r.Header.Get("Authorization")
+		hasV2 = r.URL.Query().Has("list-type")
+		mu.Unlock()
+		writeListBucketResult(w, "keyspace", "keyspace/0/", nil)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgPath := filepath.Join(t.TempDir(), "ceph.json")
+	cfgData, err := json.Marshal(map[string]any{
+		"accessKey": "test-access",
+		"secretKey": "test-secret",
+		"endPoint":  strings.TrimPrefix(srv.URL, "http://"),
+		"useSSL":    false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cfgPath, cfgData, 0o600))
+
+	prevPath := configFilePath
+	prevCfg := storageConfig
+	configFilePath = cfgPath
+	t.Cleanup(func() {
+		configFilePath = prevPath
+		storageConfig = prevCfg
+	})
+
+	bs := &CephBackupStorage{}
+	_, err = bs.ListBackups(t.Context(), "keyspace/0")
+	require.NoError(t, err)
+
+	mu.Lock()
+	assert.True(t, strings.HasPrefix(authHdr, "AWS test-access:"), "expected SigV2 Authorization header, got %q", authHdr)
+	assert.False(t, hasV2, "expected ListObjects V1 without list-type query parameter")
+	mu.Unlock()
 }
 
 // TestListBackupsErrorHandling checks that only XML NoSuchBucket returns empty.
