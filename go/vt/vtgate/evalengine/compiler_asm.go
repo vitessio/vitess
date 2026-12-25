@@ -801,7 +801,7 @@ func (asm *assembler) Convert_bB(offset int) {
 		arg := env.vm.stack[env.vm.sp-offset]
 		var f float64
 		if arg != nil {
-			f, _ = fastparse.ParseFloat64(arg.(*evalBytes).string())
+			f, _ = fastparse.ParseFloat64(arg.(*evalBytes).numericText())
 			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(f != 0.0)
 		}
 		return 1
@@ -2032,10 +2032,11 @@ func (asm *assembler) Fn_CONV_bu(offset int, baseOffset int) {
 		}
 
 		var u uint64
-		i, err := fastparse.ParseInt64(arg.string(), int(base.i))
+		text := arg.convText()
+		i, err := fastparse.ParseInt64(text, int(base.i))
 		u = uint64(i)
 		if errors.Is(err, fastparse.ErrOverflow) {
-			u, _ = fastparse.ParseUint64WithNeg(arg.string(), int(base.i))
+			u, _ = fastparse.ParseUint64WithNeg(text, int(base.i))
 		}
 		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalUint64(u)
 		return 1
@@ -4653,13 +4654,16 @@ func (asm *assembler) Fn_CONCAT(tt querypb.Type, tc collations.TypedCollation, a
 			total += len(env.vm.stack[env.vm.sp-args+i].(*evalBytes).bytes)
 		}
 		buf := make([]byte, 0, total)
+		encoded := true
 		for i := range args {
 			arg := env.vm.stack[env.vm.sp-args+i].(*evalBytes)
 			buf = append(buf, arg.bytes...)
+			encoded = encoded && arg.encoded
 		}
 
 		ret := env.vm.stack[env.vm.sp-args].(*evalBytes)
 		ret.bytes = buf
+		ret.encoded = encoded
 		ret.tt = int16(tt)
 		ret.col = tc
 		env.vm.sp -= args - 1

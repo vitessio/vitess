@@ -1328,11 +1328,16 @@ func (call *builtinConv) eval(env *ExpressionEnv) (eval, error) {
 		nh, _ := b.toNumericHex()
 		u = nh.u
 	} else {
-		nStr := evalToBinary(n)
-		i, err := fastparse.ParseInt64(nStr.string(), int(fromBase))
+		var nStr string
+		if b, ok := n.(*evalBytes); ok {
+			nStr = b.convText()
+		} else {
+			nStr = evalToBinary(n).string()
+		}
+		i, err := fastparse.ParseInt64(nStr, int(fromBase))
 		u = uint64(i)
 		if errors.Is(err, fastparse.ErrOverflow) {
-			u, _ = fastparse.ParseUint64WithNeg(nStr.string(), int(fromBase))
+			u, _ = fastparse.ParseUint64WithNeg(nStr, int(fromBase))
 		}
 	}
 
