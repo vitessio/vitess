@@ -96,6 +96,14 @@ func NewTxPool(env tabletenv.Env, limiter txlimiter.TxLimiter) *TxPool {
 		tempTableIdleKills: env.Exporter().NewCounter("TempTableIdleTimeoutKills",
 			"Number of stateful connections reclaimed by the temp-table idle timer"),
 	}
+	axp.scp.txLost = func(conn *StatefulConnection) {
+		// MySQL already committed each statement of an autocommit transaction.
+		if conn.IsInTransaction() && conn.TxProperties().Autocommit {
+			axp.txComplete(conn, tx.TxCommit)
+			return
+		}
+		axp.txComplete(conn, tx.TxRollback)
+	}
 	// Careful: conns also exports name+"xxx" vars,
 	// but we know it doesn't export Timeout.
 	env.Exporter().NewGaugeDurationFunc("OlapTransactionTimeout", "OLAP transaction timeout", func() time.Duration {
@@ -405,11 +413,18 @@ func (tp *TxPool) RollbackAndRelease(ctx context.Context, txConn *StatefulConnec
 func (tp *TxPool) Rollback(ctx context.Context, txConn *StatefulConnection) error {
 	span, ctx := trace.NewSpan(ctx, "TxPool.Rollback")
 	defer span.Finish()
-	if txConn.IsClosed() || !txConn.IsInTransaction() {
+	if !txConn.IsInTransaction() {
 		return nil
 	}
 	if txConn.TxProperties().Autocommit {
 		tp.txComplete(txConn, tx.TxCommit)
+		return nil
+	}
+	if txConn.IsClosed() {
+		// The connection was lost mid-transaction, so there's nothing to roll
+		// back on MySQL, but the transaction still has to be completed to give
+		// its limiter slot back and reach the transaction log.
+		tp.txComplete(txConn, tx.TxRollback)
 		return nil
 	}
 	defer tp.txComplete(txConn, tx.TxRollback)

@@ -100,6 +100,116 @@ func TestTxPoolExecuteRollback(t *testing.T) {
 	requireLogs(t, db.QueryLog(), "begin", "rollback")
 }
 
+// conclusionCount sums the UserTransactionCount counters recorded with the
+// given conclusion, across callers.
+func conclusionCount(txPool *TxPool, conclusion string) int64 {
+	var total int64
+	for key, count := range txPool.env.Stats().UserTransactionCount.Counts() {
+		if strings.HasSuffix(key, "."+conclusion) {
+			total += count
+		}
+	}
+	return total
+}
+
+func TestTxPoolLostConnectionCompletesTransaction(t *testing.T) {
+	ctx := t.Context()
+
+	db, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{
+		Username: "user",
+	}
+	ef := &vtrpcpb.CallerID{
+		Principal: "principle",
+	}
+	ctxWithCallerID := callerid.NewContext(ctx, ef, im)
+
+	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+
+	// MySQL goes away while the transaction runs a query: the server closes
+	// the connection once it has the query, so the client fails reading the
+	// result and closes its side, as it would against a real server.
+	db.EnableShouldClose()
+	_, err = conn.Exec(ctx, "select 1", 1, false, false)
+	require.Error(t, err)
+	require.True(t, conn.IsClosed())
+
+	// Unlocking the closed connection must complete the transaction, or the
+	// limiter slot is never given back: the connection is unregistered, so
+	// neither a rollback nor the transaction killer can find it afterwards.
+	rollbacks, closes := conclusionCount(txPool, "rollback"), conclusionCount(txPool, "close")
+	conn.Unlock()
+	// MySQL rolls the transaction back when the connection goes away.
+	require.Equal(t, rollbacks+1, conclusionCount(txPool, "rollback"))
+	require.Equal(t, closes, conclusionCount(txPool, "close"))
+	require.Equal(t,
+		[]fakeLimiterEntry{
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: false,
+			},
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: true,
+			},
+		}, limiter.Actions())
+	require.False(t, conn.IsInTransaction())
+	require.Zero(t, txPool.scp.active.Size())
+	require.NoError(t, txPool.Rollback(ctx, conn))
+	require.Len(t, limiter.Actions(), 2)
+}
+
+func TestTxPoolRollbackAndReleaseLostConnectionCompletesTransaction(t *testing.T) {
+	ctx := t.Context()
+
+	db, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{
+		Username: "user",
+	}
+	ef := &vtrpcpb.CallerID{
+		Principal: "principle",
+	}
+	ctxWithCallerID := callerid.NewContext(ctx, ef, im)
+
+	conn, _, _, err := txPool.Begin(ctxWithCallerID, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+
+	db.EnableShouldClose()
+	_, err = conn.Exec(ctx, "select 1", 1, false, false)
+	require.Error(t, err)
+	require.True(t, conn.IsClosed())
+
+	// execAutocommit and execAsTransaction release through
+	// RollbackAndRelease instead of Unlock, so the rollback of a lost
+	// connection must complete the transaction too.
+	rollbacks, closes := conclusionCount(txPool, "rollback"), conclusionCount(txPool, "close")
+	txPool.RollbackAndRelease(ctx, conn)
+	require.Equal(t, rollbacks+1, conclusionCount(txPool, "rollback"))
+	require.Equal(t, closes, conclusionCount(txPool, "close"))
+	require.Equal(t,
+		[]fakeLimiterEntry{
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: false,
+			},
+			{
+				immediate: im,
+				effective: ef,
+				isRelease: true,
+			},
+		}, limiter.Actions())
+	require.False(t, conn.IsInTransaction())
+	require.Zero(t, txPool.scp.active.Size())
+}
+
 func TestTxPoolExecuteRollbackOnClosedConn(t *testing.T) {
 	ctx := t.Context()
 
@@ -159,6 +269,48 @@ func TestTxPoolTransactionIsolation(t *testing.T) {
 	c2.Release(tx.TxClose)
 
 	requireLogs(t, db.QueryLog(), "begin")
+}
+
+func TestTxPoolLostConnectionAutocommitCompletesAsCommit(t *testing.T) {
+	// Unlock goes through txLost, RollbackAndRelease goes through Rollback,
+	// which is the path execAutocommit takes.
+	releases := []struct {
+		name    string
+		release func(ctx context.Context, txPool *TxPool, conn *StatefulConnection)
+	}{{
+		name: "Unlock",
+		release: func(_ context.Context, _ *TxPool, conn *StatefulConnection) {
+			conn.Unlock()
+		},
+	}, {
+		name: "RollbackAndRelease",
+		release: func(ctx context.Context, txPool *TxPool, conn *StatefulConnection) {
+			txPool.RollbackAndRelease(ctx, conn)
+		},
+	}}
+	for _, tc := range releases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			db, txPool, _, closer := setup(t)
+			t.Cleanup(closer)
+
+			conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{TransactionIsolation: querypb.ExecuteOptions_AUTOCOMMIT}, false, 0, nil)
+			require.NoError(t, err)
+
+			db.EnableShouldClose()
+			_, err = conn.Exec(ctx, "select 1", 1, false, false)
+			require.Error(t, err)
+			require.True(t, conn.IsClosed())
+
+			// MySQL committed each statement of an autocommit transaction, so losing
+			// the connection completes it as a commit, not a rollback.
+			commits, rollbacks := conclusionCount(txPool, "commit"), conclusionCount(txPool, "rollback")
+			tc.release(ctx, txPool, conn)
+			require.Equal(t, commits+1, conclusionCount(txPool, "commit"))
+			require.Equal(t, rollbacks, conclusionCount(txPool, "rollback"))
+		})
+	}
 }
 
 func TestTxPoolAutocommit(t *testing.T) {

@@ -284,6 +284,13 @@ func (sc *StatefulConnection) unlock(updateTime bool) {
 		return
 	}
 	if sc.dbConn.Conn.IsClosed() {
+		if sc.IsInTransaction() && sc.pool != nil && sc.pool.txLost != nil {
+			// MySQL rolled the transaction back when it lost the connection.
+			// Complete it here: once the connection is released, neither a
+			// rollback nor the transaction killer can find it to give back
+			// its transaction limiter slot.
+			sc.pool.txLost(sc)
+		}
 		sc.ReleaseString("unlocked closed connection")
 	} else {
 		sc.pool.markAsNotInUse(sc, updateTime)

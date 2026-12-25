@@ -443,7 +443,16 @@ func (c *Conn) ExecuteFetchWithWarningCount(query string, maxrows int, wantfield
 }
 
 // ReadQueryResult gets the result from the last written query.
-func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, bool, uint16, error) {
+func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (_ *sqltypes.Result, _ bool, _ uint16, err error) {
+	// drained is set when we hit the row limit and read the rest of the result,
+	// so the connection is still in sync even though we return an error.
+	drained := false
+	defer func() {
+		if !drained {
+			c.closeIfOutOfSync(err)
+		}
+	}()
+
 	var packetOk PacketOK
 	// Get the result.
 	colNumber, err := c.readComQueryResponse(&packetOk)
@@ -475,13 +484,12 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 		result.Fields[i] = &fields[i]
 
 		if wantfields {
-			if err := c.readColumnDefinition(result.Fields[i], i); err != nil {
-				return nil, false, 0, err
-			}
+			err = c.readColumnDefinition(result.Fields[i], i)
 		} else {
-			if err := c.readColumnDefinitionType(result.Fields[i], i); err != nil {
-				return nil, false, 0, err
-			}
+			err = c.readColumnDefinitionType(result.Fields[i], i)
+		}
+		if err != nil {
+			return nil, false, 0, err
 		}
 	}
 
@@ -498,7 +506,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 			// goto: read row loop
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
-			return nil, false, 0, ParseErrorPacket(data)
+			return nil, false, 0, c.parseServerErrorPacket(data)
 		} else {
 			defer c.recycleReadPacket()
 			return nil, false, 0, vterrors.Errorf(vtrpc.Code_INTERNAL, "unexpected packet after fields: %v", data)
@@ -545,7 +553,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
 			// Error packet.
-			return nil, false, 0, ParseErrorPacket(data)
+			return nil, false, 0, c.parseServerErrorPacket(data)
 		}
 
 		if maxrows == FETCH_NO_ROWS {
@@ -559,6 +567,7 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 			if err := c.drainResults(); err != nil {
 				return nil, false, 0, err
 			}
+			drained = true
 			return nil, false, 0, vterrors.Errorf(vtrpc.Code_ABORTED, "Row count exceeded %d", maxrows)
 		}
 
@@ -573,22 +582,113 @@ func (c *Conn) ReadQueryResult(maxrows int, wantfields bool) (*sqltypes.Result, 
 	}
 }
 
-// drainResults will read all packets for a result set and ignore them.
+// drainResults reads and ignores the rest of the current result set and any
+// result sets that follow it (a CALL, or a multi-statement query), so the
+// connection is in sync once it returns nil.
 func (c *Conn) drainResults() error {
+	more, err := c.drainRows()
+	for err == nil && more {
+		more, err = c.drainResult()
+	}
+	return err
+}
+
+// drainRows reads and ignores rows up to the end of the current result set and
+// reports whether the server said more results follow.
+func (c *Conn) drainRows() (bool, error) {
 	for {
 		data, err := c.readEphemeralPacket()
 		if err != nil {
-			return sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
+			return false, sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
 		}
 		if c.isEOFPacket(data) {
-			c.recycleReadPacket()
-			return nil
+			defer c.recycleReadPacket()
+			statusFlags, err := c.parseTerminator(data)
+			if err != nil {
+				return false, err
+			}
+			return statusFlags&ServerMoreResultsExists != 0, nil
 		} else if isErrorPacket(data) {
 			defer c.recycleReadPacket()
-			return ParseErrorPacket(data)
+			return false, c.parseServerErrorPacket(data)
 		}
 		c.recycleReadPacket()
 	}
+}
+
+// parseTerminator parses the EOF packet, or the OK packet with the EOF header
+// when CLIENT_DEPRECATE_EOF is set, that ends a result set, and returns its
+// status flags.
+func (c *Conn) parseTerminator(data []byte) (uint16, error) {
+	if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
+		_, statusFlags, err := parseEOFPacket(data)
+		return statusFlags, err
+	}
+	var packetEOF PacketOK
+	err := c.parseOKPacket(&packetEOF, data)
+	return packetEOF.statusFlags, err
+}
+
+// drainResult reads and ignores one whole result that follows another one, and
+// reports whether more results follow it.
+func (c *Conn) drainResult() (bool, error) {
+	var packetOk PacketOK
+	colNumber, err := c.readComQueryResponse(&packetOk)
+	if err != nil {
+		return false, err
+	}
+	if colNumber == 0 {
+		return packetOk.statusFlags&ServerMoreResultsExists != 0, nil
+	}
+	var field querypb.Field
+	for i := range colNumber {
+		if err := c.readColumnDefinitionType(&field, i); err != nil {
+			return false, err
+		}
+	}
+	if c.Capabilities&CapabilityClientDeprecateEOF == 0 {
+		data, err := c.readEphemeralPacket()
+		if err != nil {
+			return false, sqlerror.NewSQLErrorf(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "%v", err)
+		}
+		if isErrorPacket(data) {
+			defer c.recycleReadPacket()
+			return false, c.parseServerErrorPacket(data)
+		}
+		if !c.isEOFPacket(data) {
+			defer c.recycleReadPacket()
+			return false, vterrors.Errorf(vtrpc.Code_INTERNAL, "unexpected packet after fields: %v", data)
+		}
+		c.recycleReadPacket()
+	}
+	return c.drainRows()
+}
+
+// closeIfOutOfSync closes the connection after a query response failed with err,
+// unless err came from an ERR packet the server sent, which ends the response.
+// After any other error we can't tell where the response ends, and the next
+// command on this connection would read what's left of it as its own response.
+//
+// The origin is tracked rather than guessed from the error code, because a
+// server (vtgate, for one) can forward a client-range code such as 2013 in a
+// perfectly valid ERR packet.
+func (c *Conn) closeIfOutOfSync(err error) {
+	fromServer := c.serverErr != nil && errors.Is(err, c.serverErr)
+	c.serverErr = nil
+	if err != nil && !fromServer {
+		c.Close()
+	}
+}
+
+// parseServerErrorPacket parses an ERR packet received while reading a query
+// response and, if it decodes cleanly, remembers it as coming from the server.
+// A truncated ERR packet isn't recorded, so closeIfOutOfSync still closes.
+func (c *Conn) parseServerErrorPacket(data []byte) error {
+	err, ok := parseErrorPacket(data)
+	if ok {
+		c.serverErr = err
+	}
+	return err
 }
 
 func (c *Conn) readComQueryResponse(packetOk *PacketOK) (int, error) {
@@ -606,7 +706,7 @@ func (c *Conn) readComQueryResponse(packetOk *PacketOK) (int, error) {
 		return 0, c.parseOKPacket(packetOk, data)
 	case ErrPacket:
 		// Error
-		return 0, ParseErrorPacket(data)
+		return 0, c.parseServerErrorPacket(data)
 	case 0xfb:
 		// Local infile
 		return 0, vterrors.Errorf(vtrpc.Code_UNIMPLEMENTED, "not implemented")
