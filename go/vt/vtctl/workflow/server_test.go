@@ -3774,6 +3774,261 @@ func TestWorkflowSwitchTrafficRejectsNonMigrationWorkflows(t *testing.T) {
 	}
 }
 
+func TestWorkflowSwitchTrafficRejectsReadOnlyForPartialMigration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	const (
+		sourceKsName = "sourceks"
+		targetKsName = "targetks"
+		wfName       = "partial80Dash"
+		tableName    = "t1"
+	)
+	schema := map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{
+					Name:   tableName,
+					Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name           string
+		tabletTypes    []topodatapb.TabletType
+		direction      TrafficSwitchDirection
+		dryRun         bool
+		writesSwitched bool
+	}{
+		{
+			name:        "forward replica only",
+			tabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+			direction:   DirectionForward,
+		},
+		{
+			name:        "forward rdonly only",
+			tabletTypes: []topodatapb.TabletType{topodatapb.TabletType_RDONLY},
+			direction:   DirectionForward,
+		},
+		{
+			name:        "forward replica and rdonly",
+			tabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+			direction:   DirectionForward,
+		},
+		{
+			name:        "forward empty tablet types",
+			tabletTypes: nil,
+			direction:   DirectionForward,
+		},
+		{
+			name:        "forward replica and rdonly dry run",
+			tabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+			direction:   DirectionForward,
+			dryRun:      true,
+		},
+		{
+			name:        "backward replica and rdonly before writes switched",
+			tabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+			direction:   DirectionBackward,
+		},
+		{
+			name:           "backward replica and rdonly after writes switched",
+			tabletTypes:    []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY},
+			direction:      DirectionBackward,
+			writesSwitched: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: sourceKsName, ShardNames: []string{"-80", "80-"}},
+				&testKeyspace{KeyspaceName: targetKsName, ShardNames: []string{"-80", "80-"}},
+			)
+			t.Cleanup(env.close)
+			env.tmc.schema = schema
+
+			for _, tablet := range env.tablets[targetKsName] {
+				var streams []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream
+				if tablet.Shard == "80-" {
+					msg := ""
+					if tc.writesSwitched {
+						msg = Frozen
+					}
+					streams = []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+						{
+							Id:      1,
+							State:   binlogdatapb.VReplicationWorkflowState_Running,
+							Message: msg,
+							Bls: &binlogdatapb.BinlogSource{
+								Keyspace: sourceKsName,
+								Shard:    tablet.Shard,
+								Tables:   []string{tableName},
+								Filter: &binlogdatapb.Filter{
+									Rules: []*binlogdatapb.Rule{
+										{
+											Match:  tableName,
+											Filter: "select * from " + tableName,
+										},
+									},
+								},
+							},
+						},
+					}
+				}
+				env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+						Workflow: wfName,
+					},
+					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+						Workflow:        wfName,
+						WorkflowType:    binlogdatapb.VReplicationWorkflowType_MoveTables,
+						WorkflowSubType: binlogdatapb.VReplicationWorkflowSubType_Partial,
+						Streams:         streams,
+					},
+				})
+			}
+
+			initialShardRules := map[string]string{
+				targetKsName + ".-80": sourceKsName,
+				targetKsName + ".80-": sourceKsName,
+			}
+			if tc.writesSwitched {
+				initialShardRules = map[string]string{
+					targetKsName + ".-80": sourceKsName,
+					sourceKsName + ".80-": targetKsName,
+				}
+			}
+			require.NoError(t, topotools.SaveShardRoutingRules(ctx, env.ts, initialShardRules))
+
+			initialTableRules := map[string][]string{
+				tableName:                      {sourceKsName + "." + tableName},
+				sourceKsName + "." + tableName: {sourceKsName + "." + tableName},
+				targetKsName + "." + tableName: {sourceKsName + "." + tableName},
+			}
+			env.saveRoutingRules(t, initialTableRules)
+
+			initialMirrorRules := map[string]map[string]float32{
+				sourceKsName + "." + tableName + "@replica": {targetKsName + "." + tableName: 50.0},
+				sourceKsName + "." + tableName + "@rdonly":  {targetKsName + "." + tableName: 50.0},
+			}
+			require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, initialMirrorRules))
+
+			resp, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKsName,
+				Workflow:    wfName,
+				TabletTypes: tc.tabletTypes,
+				Direction:   int32(tc.direction),
+				DryRun:      tc.dryRun,
+			})
+			require.Error(t, err)
+			require.Nil(t, resp)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			if len(tc.tabletTypes) == 0 {
+				require.ErrorContains(t, err, "no tablet types specified")
+			} else {
+				require.ErrorContains(t, err, "partial migration")
+				require.ErrorContains(t, err, "must include primary")
+			}
+
+			gotShardRules, err := topotools.GetShardRoutingRules(ctx, env.ts)
+			require.NoError(t, err)
+			require.Equal(t, initialShardRules, gotShardRules)
+
+			gotTableRules, err := topotools.GetRoutingRules(ctx, env.ts)
+			require.NoError(t, err)
+			require.Equal(t, initialTableRules, gotTableRules)
+
+			gotMirrorRules, err := topotools.GetMirrorRules(ctx, env.ts)
+			require.NoError(t, err)
+			require.Equal(t, initialMirrorRules, gotMirrorRules)
+		})
+	}
+}
+
+// TestWorkflowSwitchTrafficRejectsEmptyTabletTypes checks that a SwitchTraffic
+// request that specifies no tablet types is rejected rather than silently
+// succeeding without switching anything.
+func TestWorkflowSwitchTrafficRejectsEmptyTabletTypes(t *testing.T) {
+	const (
+		workflowName       = "wf1"
+		tableName          = "t1"
+		sourceKeyspaceName = "sourceks"
+		targetKeyspaceName = "targetks"
+	)
+
+	testCases := []struct {
+		name      string
+		direction TrafficSwitchDirection
+		dryRun    bool
+	}{
+		{name: "forward", direction: DirectionForward},
+		{name: "forward dry run", direction: DirectionForward, dryRun: true},
+		{name: "backward", direction: DirectionBackward},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := newTestEnv(t, ctx, defaultCellName, &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			}, &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"0"},
+			})
+			t.Cleanup(env.close)
+
+			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+				tableName: {
+					TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+						Name:   tableName,
+						Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+					}},
+				},
+			}
+			env.tmc.expectReadVReplicationWorkflowRequestOnTargetTablets(&readVReplicationWorkflowRequestResponse{
+				req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
+					Workflow: workflowName,
+				},
+				res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+					Workflow:     workflowName,
+					WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+					Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{{
+						Id: 1,
+						Bls: &binlogdatapb.BinlogSource{
+							Keyspace: sourceKeyspaceName,
+							Shard:    "0",
+							Filter: &binlogdatapb.Filter{
+								Rules: []*binlogdatapb.Rule{{
+									Match: tableName,
+								}},
+							},
+						},
+					}},
+				},
+			})
+
+			resp, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:  targetKeyspaceName,
+				Workflow:  workflowName,
+				Direction: int32(tc.direction),
+				DryRun:    tc.dryRun,
+			})
+			require.Error(t, err)
+			require.Nil(t, resp)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			require.ErrorContains(t, err, "no tablet types specified")
+
+			rr, err := env.ts.GetRoutingRules(ctx)
+			require.NoError(t, err)
+			require.Empty(t, rr.Rules, "no routing rules may be written for a rejected request")
+		})
+	}
+}
+
 func TestMoveTablesTrafficSwitchingDryRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()

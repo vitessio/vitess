@@ -519,6 +519,7 @@ func TestMoveTablesUnsharded(t *testing.T) {
 	_, err = ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 		Keyspace:                  targetKs,
 		Workflow:                  wf,
+		TabletTypes:               []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 		Cells:                     tenv.cells,
 		MaxReplicationLagAllowed:  &vttimepb.Duration{Seconds: 922337203},
 		EnableReverseReplication:  true,
@@ -561,6 +562,7 @@ func TestMoveTablesUnsharded(t *testing.T) {
 	_, err = ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 		Keyspace:                 targetKs,
 		Workflow:                 wf,
+		TabletTypes:              []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 		Cells:                    tenv.cells,
 		MaxReplicationLagAllowed: &vttimepb.Duration{Seconds: 922337203},
 		EnableReverseReplication: true,
@@ -788,6 +790,7 @@ func TestMoveTablesSharded(t *testing.T) {
 	_, err = ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 		Keyspace:                  targetKs,
 		Workflow:                  wf,
+		TabletTypes:               []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 		Cells:                     tenv.cells,
 		MaxReplicationLagAllowed:  &vttimepb.Duration{Seconds: 922337203},
 		EnableReverseReplication:  true,
@@ -824,6 +827,7 @@ func TestMoveTablesSharded(t *testing.T) {
 	_, err = ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
 		Keyspace:                 targetKs,
 		Workflow:                 wf,
+		TabletTypes:              []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 		Cells:                    tenv.cells,
 		MaxReplicationLagAllowed: &vttimepb.Duration{Seconds: 922337203},
 		EnableReverseReplication: true,

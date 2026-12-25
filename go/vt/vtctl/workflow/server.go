@@ -2986,6 +2986,15 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	if startState.WorkflowType == TypeMigrate {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for Migrate workflow: SwitchTraffic")
 	}
+	if !switchReplica && !switchRdonly && !switchPrimary {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"no tablet types specified for workflow %s.%s", ts.TargetKeyspaceName(), ts.WorkflowName())
+	}
+	if ts.IsPartialMigration() && !switchPrimary {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"invalid tablet types for partial migration %s.%s: traffic switching is all-or-nothing per shard and must include primary",
+			ts.TargetKeyspaceName(), ts.WorkflowName())
+	}
 
 	if ts.IsMultiTenantMigration() {
 		// Multi-tenant migrations use keyspace routing rules, so we need to update the state

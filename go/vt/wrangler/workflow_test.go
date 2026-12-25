@@ -35,10 +35,12 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var noResult = &sqltypes.Result{}
@@ -594,6 +596,101 @@ func TestPartialMoveTablesCancel(t *testing.T) {
 			if tc.wantSwitched {
 				require.EqualError(t, wf.Cancel(), ErrWorkflowPartiallySwitched)
 			}
+		})
+	}
+}
+
+func TestPartialMoveTablesRejectsReadOnlySwitchTraffic(t *testing.T) {
+	ctx := t.Context()
+	shards := []string{"-80", "80-"}
+	shardsToMove := []string{"-80"}
+	baseParams := VReplicationWorkflowParams{
+		Workflow:                        "test",
+		WorkflowType:                    MoveTablesWorkflow,
+		SourceKeyspace:                  "ks1",
+		SourceShards:                    shardsToMove,
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+		OnDDL:                           binlogdatapb.OnDDLAction_STOP.String(),
+	}
+
+	testCases := []struct {
+		name        string
+		tabletTypes string
+		reverse     bool
+	}{
+		{name: "forward replica only", tabletTypes: "REPLICA"},
+		{name: "forward rdonly only", tabletTypes: "RDONLY"},
+		{name: "forward replica and rdonly", tabletTypes: "REPLICA,RDONLY"},
+		{name: "forward empty tablet types", tabletTypes: ""},
+		{name: "backward replica and rdonly", tabletTypes: "REPLICA,RDONLY", reverse: true},
+		{name: "backward empty tablet types", tabletTypes: "", reverse: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tme := newTestTablePartialMigrater(ctx, t, shards, shardsToMove, "select * %s")
+			defer tme.stopTablets(t)
+
+			p := baseParams
+			p.TabletTypes = tc.tabletTypes
+			wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, &p)
+			require.NoError(t, err)
+			require.True(t, wf.ts.isPartialMigration)
+
+			initialSRR, err := topotools.GetShardRoutingRules(ctx, tme.ts)
+			require.NoError(t, err)
+
+			var res *[]string
+			if tc.reverse {
+				res, err = wf.ReverseTraffic()
+			} else {
+				res, err = wf.SwitchTraffic(workflow.DirectionForward)
+			}
+			require.Error(t, err)
+			require.Nil(t, res)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+			if tc.tabletTypes == "" {
+				require.ErrorContains(t, err, "no tablet types specified")
+			} else {
+				require.ErrorContains(t, err, "partial migration")
+				require.ErrorContains(t, err, "must include primary")
+			}
+
+			gotSRR, err := topotools.GetShardRoutingRules(ctx, tme.ts)
+			require.NoError(t, err)
+			require.Equal(t, initialSRR, gotSRR)
+		})
+	}
+}
+
+// TestSwitchTrafficRejectsEmptyTabletTypes checks that switching traffic with
+// no tablet types specified is rejected rather than silently succeeding
+// without switching anything.
+func TestSwitchTrafficRejectsEmptyTabletTypes(t *testing.T) {
+	testCases := []struct {
+		name    string
+		reverse bool
+	}{
+		{name: "forward"},
+		{name: "reverse", reverse: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wf := getMoveTablesWorkflow(t, "cell1,cell2", "")
+			wf.ws = &workflow.State{}
+
+			var err error
+			if tc.reverse {
+				_, err = wf.ReverseTraffic()
+			} else {
+				_, err = wf.SwitchTraffic(workflow.DirectionForward)
+			}
+			require.ErrorContains(t, err, "no tablet types specified")
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 		})
 	}
 }

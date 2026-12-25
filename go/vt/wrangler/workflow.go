@@ -40,6 +40,7 @@ import (
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 // VReplicationWorkflowType specifies whether workflow is MoveTables or Reshard
@@ -344,6 +345,20 @@ func (vrw *VReplicationWorkflow) SwitchTraffic(direction workflow.TrafficSwitchD
 
 	vrw.params.Direction = direction
 
+	hasReplica, hasRdonly, hasPrimary, err = vrw.parseTabletTypes()
+	if err != nil {
+		return nil, err
+	}
+	if !hasReplica && !hasRdonly && !hasPrimary {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"no tablet types specified for workflow %s.%s", vrw.params.TargetKeyspace, vrw.params.Workflow)
+	}
+	if vrw.ts != nil && vrw.ts.IsPartialMigration() && !hasPrimary {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"invalid tablet types for partial migration %s.%s: traffic switching is all-or-nothing per shard and must include primary",
+			vrw.ts.TargetKeyspaceName(), vrw.ts.WorkflowName())
+	}
+
 	workflowName := vrw.params.Workflow
 	keyspace := vrw.params.TargetKeyspace
 	if vrw.params.Direction == workflow.DirectionBackward {
@@ -357,11 +372,6 @@ func (vrw *VReplicationWorkflow) SwitchTraffic(direction workflow.TrafficSwitchD
 	}
 	if reason != "" {
 		return nil, fmt.Errorf("cannot switch traffic for workflow %s at this time: %s", workflowName, reason)
-	}
-
-	hasReplica, hasRdonly, hasPrimary, err = vrw.parseTabletTypes()
-	if err != nil {
-		return nil, err
 	}
 	if hasReplica || hasRdonly {
 		if rdDryRunResults, err = vrw.switchReads(); err != nil {
