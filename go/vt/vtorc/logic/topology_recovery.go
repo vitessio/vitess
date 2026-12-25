@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,13 +125,10 @@ var (
 	// detectedProblems is used to track the number of detected problems.
 	//
 	// When an issue is active it will be set to 1, when it is no longer active
-	// it will be reset back to 0.
-	detectedProblems = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", []string{
-		"Analysis",
-		"TabletAlias",
-		"Keyspace",
-		"Shard",
-	})
+	// it will be reset back to 0. Series of tablets that leave the cluster are
+	// deleted by reconcileGaugeSeries so they don't accumulate.
+	detectedProblemsLabels = []string{"Analysis", "TabletAlias", "Keyspace", "Shard"}
+	detectedProblems       = stats.NewGaugesWithMultiLabels("DetectedProblems", "Count of the different detected problems", detectedProblemsLabels)
 
 	// shardsLockCounter is a count of in-flight shard locks.
 	shardsLockCounter atomic.Int64
@@ -1447,6 +1445,31 @@ func CheckAndRecover() {
 	// Regardless of if the problem is solved or not we want to monitor active
 	// issues, we use a map of labels and set a counter to `1` for each problem
 	// then we reset any counter that is not present in the current analysis.
+	updateDetectedProblemsGauge(analysisByShard)
+	reconcileGaugeSeries()
+
+	// Shuffle shard keys to ensure random processing order. Randomness helps reduce
+	// global shard lock contention when many VTOrcs watch the same shard(s). Within
+	// each shard, analyses are sorted by priority. Problems that require ordered
+	// execution (shard-wide actions or those with Before/After dependencies) run
+	// sequentially first, then independent problems fan out concurrently.
+	shardKeys := slices.Collect(maps.Keys(analysisByShard))
+	rand.Shuffle(len(shardKeys), func(i, j int) {
+		shardKeys[i], shardKeys[j] = shardKeys[j], shardKeys[i]
+	})
+	for _, key := range shardKeys {
+		go func() {
+			recoverShardAnalyses(analysisByShard[key], executeCheckAndRecoverFunction)
+		}()
+	}
+}
+
+// updateDetectedProblemsGauge publishes the detected-problems gauge: every
+// currently active problem is set to 1, and every other known series is reset
+// to 0 (not deleted, so dashboards matching `== 0` for a resolved problem keep
+// working). Series of tablets that no longer exist in the backend are deleted
+// by reconcileGaugeSeries on every tick.
+func updateDetectedProblemsGauge(analysisByShard map[string][]*inst.DetectionAnalysis) {
 	active := make(map[string]struct{})
 	for _, shardAnalyses := range analysisByShard {
 		for _, e := range shardAnalyses {
@@ -1471,21 +1494,42 @@ func CheckAndRecover() {
 			detectedProblems.ResetKey(key)
 		}
 	}
+}
 
-	// Shuffle shard keys to ensure random processing order. Randomness helps reduce
-	// global shard lock contention when many VTOrcs watch the same shard(s). Within
-	// each shard, analyses are sorted by priority. Problems that require ordered
-	// execution (shard-wide actions or those with Before/After dependencies) run
-	// sequentially first, then independent problems fan out concurrently.
-	shardKeys := slices.Collect(maps.Keys(analysisByShard))
-	rand.Shuffle(len(shardKeys), func(i, j int) {
-		shardKeys[i], shardKeys[j] = shardKeys[j], shardKeys[i]
-	})
-	for _, key := range shardKeys {
-		go func() {
-			recoverShardAnalyses(analysisByShard[key], executeCheckAndRecoverFunction)
-		}()
+// reconcileGaugeSeries deletes gauge series of tablets that no longer have a
+// row in the backend's vitess_tablet table, so tablets that left the cluster
+// don't leave stale series behind. It runs on every CheckAndRecover tick, so a
+// series recreated by a late in-flight poll after a tablet was forgotten is
+// cleaned up on the next tick.
+func reconcileGaugeSeries() {
+	// Snapshot both gauges' series keys before reading the backend, so a series
+	// created while we read is not deleted by mistake. Then read the tablet
+	// aliases once and reconcile both gauges against that one result.
+	problemKeys := slices.Collect(maps.Keys(detectedProblems.Counts()))
+	errantKeys := slices.Collect(maps.Keys(inst.ErrantGTIDGaugeCounts()))
+	present, err := inst.ReadTabletAliasesInBackend()
+	if err != nil {
+		log.Error("Failed to read tablets for gauge series reconciliation", slog.Any("error", err))
+		return
 	}
+
+	// The gauge's keys hold escaped aliases ("." is stored as "_"), while
+	// vitess_tablet stores raw aliases, so compare against the escaped form.
+	escaped := make(map[string]bool, len(present))
+	for alias := range present {
+		escaped[stats.SafeLabel(alias)] = true
+	}
+
+	aliasIndex := slices.Index(detectedProblemsLabels, "TabletAlias")
+	for _, key := range problemKeys {
+		parts := strings.Split(key, ".")
+		if aliasIndex >= len(parts) || escaped[parts[aliasIndex]] {
+			continue
+		}
+		detectedProblems.DeleteKey(key)
+	}
+	// The errant-GTID gauge is single-label, so its keys are the raw aliases.
+	inst.ReconcileErrantGTIDGauge(errantKeys, present)
 }
 
 func postPrsCompletion(topologyRecovery *TopologyRecovery, analysisEntry *inst.DetectionAnalysis, promotedReplica *inst.Instance) {
