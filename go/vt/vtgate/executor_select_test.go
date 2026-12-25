@@ -1455,6 +1455,22 @@ func TestSelectEqual(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbclookup.Queries)
 }
 
+// TestSelectEqualUncompiledKey tests that a query scatters when its vindex key does not compile.
+func TestSelectEqualUncompiledKey(t *testing.T) {
+	executor, sbc1, sbc2, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+
+	session := &vtgatepb.Session{
+		TargetString: "@primary",
+	}
+	_, err := executorExec(ctx, executor, session, "select id from user where id = ('a' collate utf8mb4_bin = 'b' collate utf8mb4_general_ci)", nil)
+	require.NoError(t, err)
+	want := "select id from `user` where id = (:vtg1 /* VARCHAR */ collate utf8mb4_bin = :vtg2 /* VARCHAR */ collate utf8mb4_general_ci)"
+	require.Len(t, sbc1.Queries, 1)
+	assert.Equal(t, want, sbc1.Queries[0].Sql)
+	require.Len(t, sbc2.Queries, 1)
+	assert.Equal(t, want, sbc2.Queries[0].Sql)
+}
+
 func TestSelectINFromOR(t *testing.T) {
 	executor, sbc1, _, _, ctx := createExecutorEnv(t)
 

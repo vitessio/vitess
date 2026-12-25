@@ -600,7 +600,12 @@ func Translate(e sqlparser.Expr, cfg *Config) (Expr, error) {
 
 	if len(ast.untyped) == 0 && !cfg.NoCompilation {
 		comp := compiler{collation: cfg.Collation, env: cfg.Environment, sqlmode: cfg.SQLMode}
-		return comp.compile(expr)
+		compiled, err := comp.compile(expr)
+		if err != nil {
+			// A nil *CompiledExpr is not a nil Expr.
+			return nil, err
+		}
+		return compiled, nil
 	}
 
 	return &UntypedExpr{
