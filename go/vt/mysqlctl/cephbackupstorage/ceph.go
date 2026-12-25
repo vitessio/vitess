@@ -138,7 +138,10 @@ func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	}
 	if ctx.Err() == nil {
 		err := bh.bs.RemoveBackup(ctx, bh.dir, bh.name)
-		if err == nil || ctx.Err() == nil {
+		if err == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr == nil || !errors.Is(err, ctxErr) {
 			return err
 		}
 	}
