@@ -364,6 +364,9 @@ func TestVPlayerForwardsWorkflowOverridesToSourceVStream(t *testing.T) {
 	streamer := &capturingVStreamerClient{err: errors.New("stream failed")}
 	mockDB := binlogplayer.NewMockDBClient(t)
 	mockDB.ExpectRequest("SELECT rows_copied FROM _vt.vreplication WHERE id=1", sqltypes.MakeTestResult(sqltypes.MakeTestFields("rows_copied", "int64"), "0"), nil)
+	// The parallel applier sets it on the stream's connection when it starts,
+	// unless the stream has already failed.
+	mockDB.AddInvariant("set @@session.wait_timeout", &sqltypes.Result{})
 	mockDB.AddInvariant("max_allowed_packet", sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields("max_allowed_packet", "int64"),
 		"4194304",
