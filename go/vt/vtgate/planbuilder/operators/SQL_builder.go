@@ -17,6 +17,7 @@ limitations under the License.
 package operators
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -114,7 +115,7 @@ func (qb *queryBuilder) addTable(db, tableName, alias string, tableID semantics.
 		}
 		cte, isCTE := tblInfo.(*semantics.CTETable)
 		if isCTE {
-			tableName = cte.TableName
+			tableName = cte.CTE.Name
 			db = ""
 		}
 	}
@@ -291,8 +292,9 @@ func (qb *queryBuilder) unionWith(other *queryBuilder, distinct bool) {
 	}
 }
 
-func (qb *queryBuilder) recursiveCteWith(other *queryBuilder, name, alias string, distinct bool, columns sqlparser.Columns) {
+func (qb *queryBuilder) recursiveCteWith(other *queryBuilder, name, alias string, distinct bool, columns sqlparser.Columns, limit *sqlparser.Limit) {
 	cteUnion := &sqlparser.Union{
+		Limit:    limit,
 		Left:     qb.stmt.(sqlparser.TableStatement),
 		Right:    other.stmt.(sqlparser.TableStatement),
 		Distinct: distinct,
@@ -340,6 +342,7 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 		for _, expr := range otherSel.GetColumns() {
 			sel.AddSelectExpr(expr)
 		}
+		sel.With = mergeWith(sel.With, otherSel.With)
 	}
 
 	qb.mergeWhereClauses(stmt, otherStmt)
@@ -356,6 +359,18 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 	}
 
 	stmt.SetFrom(newFromClause)
+}
+
+func mergeWith(with, other *sqlparser.With) *sqlparser.With {
+	if with == nil || other == nil {
+		return cmp.Or(with, other)
+	}
+	for _, cte := range other.CTEs {
+		if !slices.ContainsFunc(with.CTEs, func(c *sqlparser.CommonTableExpr) bool { return c.ID == cte.ID }) {
+			with.CTEs = append(with.CTEs, cte)
+		}
+	}
+	return with
 }
 
 func (qb *queryBuilder) mergeWhereClauses(stmt, otherStmt FromStatement) {
@@ -781,7 +796,7 @@ func buildRecursiveCTE(op *RecurseCTE, qb *queryBuilder) {
 		panic(err)
 	}
 
-	qb.recursiveCteWith(qbR, op.Def.Name, infoFor.GetAliasedTableExpr().As.String(), op.Distinct, op.Def.Columns)
+	qb.recursiveCteWith(qbR, op.Def.Name, infoFor.GetAliasedTableExpr().As.String(), op.Distinct, op.Def.Columns, op.Def.Query.GetLimit())
 }
 
 func mergeHaving(h1, h2 *sqlparser.Where) *sqlparser.Where {
