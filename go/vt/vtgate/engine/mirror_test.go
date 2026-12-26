@@ -83,7 +83,8 @@ func TestMirror(t *testing.T) {
 	targetExecTime := atomic.Pointer[time.Duration]{}
 	targetErr := atomic.Pointer[error]{}
 
-	vc := &loggingVCursor{
+	var vc *loggingVCursor
+	vc = &loggingVCursor{
 		shards: []string{"0"},
 		ksShardMap: map[string][]string{
 			"ks1": {"0"},
@@ -98,6 +99,7 @@ func TestMirror(t *testing.T) {
 			),
 		},
 		onMirrorClonesFn: func(ctx context.Context) VCursor {
+			assert.Empty(t, vc.log)
 			return mirrorVC
 		},
 		onRecordMirrorStatsFn: func(sourceTime time.Duration, targetTime time.Duration, err error) {
