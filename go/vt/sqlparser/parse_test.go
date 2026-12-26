@@ -1920,6 +1920,64 @@ var validSQL = []struct {
 }, {
 	input: "alter table t add column s serial",
 }, {
+	input:  "create table t (id int serial default value)",
+	output: "create table t (\n\tid int serial default value\n)",
+}, {
+	// SERIAL DEFAULT VALUE is kept apart from an inline key
+	input:  "create table t (id int unsigned not null serial default value primary key)",
+	output: "create table t (\n\tid int unsigned serial default value not null primary key\n)",
+}, {
+	// a NULL after SERIAL DEFAULT VALUE makes the column nullable
+	input:  "create table t (id int serial default value null)",
+	output: "create table t (\n\tid int serial default value null\n)",
+}, {
+	// an earlier NULL is kept, since MySQL rejects it in a primary key
+	input:  "create table t (id int null serial default value primary key)",
+	output: "create table t (\n\tid int null serial default value primary key\n)",
+}, {
+	// a UNIQUE after PRIMARY KEY keeps the primary key
+	input:  "create table t (id int serial default value primary key unique)",
+	output: "create table t (\n\tid int serial default value primary key\n)",
+}, {
+	input:  "create table t (id int primary key unique key)",
+	output: "create table t (\n\tid int primary key\n)",
+}, {
+	input:  "create table t (id int key unique)",
+	output: "create table t (\n\tid int key\n)",
+}, {
+	// a PRIMARY KEY after UNIQUE replaces the unique key
+	input:  "create table t (id int unique primary key)",
+	output: "create table t (\n\tid int primary key\n)",
+}, {
+	// a UNIQUE after PRIMARY KEY keeps the primary key of a generated column
+	input:  "create table t (a int, b int as (a) stored primary key unique)",
+	output: "create table t (\n\ta int,\n\tb int as (a) stored primary key\n)",
+}, {
+	// a key before a column keeps its place
+	input:  "create table t (x int, unique key id (x), id int serial default value)",
+	output: "create table t (\n\tx int,\n\tunique key id (x),\n\tid int serial default value\n)",
+}, {
+	input:  "create table t (x int, unique key id (x), id int unique, y int, key y (y), z serial)",
+	output: "create table t (\n\tx int,\n\tunique key id (x),\n\tid int unique,\n\ty int,\n\tkey y (y),\n\tz serial\n)",
+}, {
+	// so does a foreign key, which adds a key
+	input:  "create table t (x int, constraint id foreign key (x) references p (id), id int unique)",
+	output: "create table t (\n\tx int,\n\tconstraint id foreign key (x) references p (id),\n\tid int unique\n)",
+}, {
+	// so do two keys before the same column
+	input:  "create table t (x int, key k (x), key id (x), id int unique)",
+	output: "create table t (\n\tx int,\n\tkey k (x),\n\tkey id (x),\n\tid int unique\n)",
+}, {
+	// and a key before the first column
+	input:  "create table t (check (a > 0), unique key a (b), a int unique, b int)",
+	output: "create table t (\n\tunique key a (b),\n\ta int unique,\n\tb int,\n\tcheck (a > 0)\n)",
+}, {
+	// keys keep their order
+	input:  "create table t (check (a > 0), key (a), a int, b int, unique key k (b), c int unique)",
+	output: "create table t (\n\tkey (a),\n\ta int,\n\tb int,\n\tunique key k (b),\n\tc int unique,\n\tcheck (a > 0)\n)",
+}, {
+	input: "alter table t add column id bigint serial default value",
+}, {
 	input: "alter table t modify column id serial first",
 }, {
 	input:  "create table a (b1 bool not null primary key, b2 boolean not null)",
@@ -2323,8 +2381,19 @@ var validSQL = []struct {
 }, {
 	input: "flush local binary logs, engine logs, error logs, general logs, hosts, logs, privileges, optimizer_costs",
 }, {
-	input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel s",
-	output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel s",
+	input:  "flush no_write_to_binlog slow logs, status, user_resources, relay logs, relay logs for channel 's'",
+	output: "flush local slow logs, status, user_resources, relay logs, relay logs for channel 's'",
+}, {
+	input:  "flush relay logs for channel \"channel_1\", status",
+	output: "flush relay logs for channel 'channel_1', status",
+}, {
+	input: "flush relay logs for channel ''",
+}, {
+	input:  "flush relay logs for channel ''', privileges'",
+	output: "flush relay logs for channel '\\', privileges'",
+}, {
+	input:  `flush relay logs for channel 'it''s a \\ "name"'`,
+	output: `flush relay logs for channel 'it\'s a \\ "name"'`,
 }, {
 	input: "show binary logs",
 }, {
@@ -2411,14 +2480,89 @@ var validSQL = []struct {
 	output: "show databases like '%'",
 }, {
 	input:  "show engine INNODB status",
-	output: "show engine innodb status",
+	output: "show engine `INNODB` status",
 }, {
 	input:  "show engine INNODB mutex",
-	output: "show engine innodb mutex",
+	output: "show engine `INNODB` mutex",
 }, {
-	// an engine name is written as an identifier, so it cannot end the statement
-	input:  "show engine `innodb; insert into t values (1); -- ` status",
-	output: "show engine `innodb; insert into t values (1); -- ` status",
+	input:  "show engine innodb LOGS",
+	output: "show engine `innodb` logs",
+}, {
+	input: "show engine all status",
+}, {
+	input:  "show engine ALL mutex",
+	output: "show engine all mutex",
+}, {
+	input: "show engine all logs",
+}, {
+	input:  "show engine memory status",
+	output: "show engine `memory` status",
+}, {
+	input:  "show engine csv status",
+	output: "show engine `csv` status",
+}, {
+	input:  "show engine status status",
+	output: "show engine `status` status",
+}, {
+	input:  "show engine mutex mutex",
+	output: "show engine `mutex` mutex",
+}, {
+	input:  "show engine logs logs",
+	output: "show engine `logs` logs",
+}, {
+	input:  "show engine next status",
+	output: "show engine `next` status",
+}, {
+	// function names, which Vitess reads as keywords
+	input:  "show engine extract status",
+	output: "show engine `extract` status",
+}, {
+	input:  "show engine SubStr status",
+	output: "show engine `SubStr` status",
+}, {
+	input:  "show engine substring mutex",
+	output: "show engine `substring` mutex",
+}, {
+	input:  "show engine now logs",
+	output: "show engine `now` logs",
+}, {
+	// a quoted all is an engine named all, not every engine
+	input: "show engine `all` status",
+}, {
+	input: "show engine 'all' status",
+}, {
+	// a string stays a string
+	input: "show engine 'innodb' status",
+}, {
+	input:  "show engine \"innodb\" status",
+	output: "show engine 'innodb' status",
+}, {
+	// MySQL reports an unknown engine for an empty name
+	input: "show engine '' status",
+}, {
+	input:  "show engine \"\" mutex",
+	output: "show engine '' mutex",
+}, {
+	input:  "show engine 'inno''db' logs",
+	output: "show engine 'inno\\'db' logs",
+}, {
+	input: "show engine 'innodb\\0' status",
+}, {
+	// A string is written back byte for byte, also if it isn't valid UTF-8.
+	input: "show engine 'innodb\xff' status",
+}, {
+	// MySQL reserves except, so it has to stay quoted
+	input: "show engine `except` status",
+}, {
+	input: "show engine `innodb ` status",
+}, {
+	input: "show engine 'a`b' status",
+}, {
+	input:  "show /*!40100 ENGINE*/ INNODB STATUS",
+	output: "show engine `INNODB` status",
+}, {
+	// a back-quoted engine name stays quoted, so it cannot end the statement
+	input: "show engine `innodb; insert into t values (1); -- ` status",
 }, {
 	input: "show engines",
 }, {
@@ -4353,12 +4497,59 @@ func TestParallelValid(t *testing.T) {
 	wg.Wait()
 }
 
+// TestShowEngineKeywordNames checks that SHOW ENGINE takes every Vitess keyword
+// that MySQL doesn't reserve as an engine name. A keyword that fails here
+// belongs in non_reserved_keyword or, if it can't go there, in
+// show_engine_keyword_name.
+func TestShowEngineKeywordNames(t *testing.T) {
+	mysqlReserved := readMySQLKeywords(t)
+	parser := NewTestParser()
+	for _, kw := range keywords {
+		// The character set introducers, such as _utf8mb4, are not in MySQL's
+		// list, but MySQL doesn't take them as a name either.
+		if mysqlReserved[strings.ToUpper(kw.name)] || strings.HasPrefix(kw.name, "_") {
+			continue
+		}
+		stmt, err := parser.Parse("show engine " + kw.name + " status")
+		if assert.NoErrorf(t, err, "%s is not accepted as an engine name", kw.name) {
+			assert.Equal(t, "show engine `"+kw.name+"` status", String(stmt))
+		}
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	invalidSQL := []struct {
 		input string
 		err   string
 	}{
 		{
+			input: "show engine innodb",
+			err:   "syntax error at position 19",
+		}, {
+			input: "show engine all",
+			err:   "syntax error at position 16",
+		}, {
+			input: "show engine innodb mutexes",
+			err:   "syntax error at position 27 near 'mutexes'",
+		}, {
+			input: "show engine select status",
+			err:   "syntax error at position 19 near 'select'",
+		}, {
+			input: "show engine innodb status like 'x'",
+			err:   "syntax error at position 31 near 'like'",
+		}, {
+			input: "show engine innodb mutex status",
+			err:   "syntax error at position 32 near 'status'",
+		}, {
+			input: "show engine innodb.x status",
+			err:   "syntax error at position 20",
+		}, {
+			input: "show engine N'innodb' status",
+			err:   "syntax error at position 22 near 'innodb'",
+		}, {
+			input: "show engine 'inno' 'db' status",
+			err:   "syntax error at position 24 near 'db'",
+		}, {
 			input: "select a, b from (select * from tbl) sort by a",
 			err:   "syntax error",
 		}, {
@@ -6883,6 +7074,12 @@ var invalidSQL = []struct {
 }, {
 	input:  "select *, * from t",
 	output: "syntax error at position 12",
+}, {
+	input:  "flush relay logs for channel channel_1",
+	output: "syntax error at position 39 near 'channel_1'",
+}, {
+	input:  "flush relay logs for channel `channel_1`",
+	output: "syntax error at position 41 near 'channel_1'",
 }}
 
 func TestErrors(t *testing.T) {

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Run a MiniVitess docker image, with details and credentials for a MySQL replication topology
 #

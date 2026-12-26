@@ -18,6 +18,7 @@ package mysqlctl
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -71,7 +72,12 @@ func registerCloneFlags(fs *pflag.FlagSet) {
 }
 
 // CloneFromDonor clones data from the specified donor tablet using MySQL CLONE REMOTE and returns the GTID position of the cloned data. If mycnf is non-nil, CloneFromDonor may use it to restart mysqld locally when CLONE completes but MySQL cannot restart itself.
-func CloneFromDonor(ctx context.Context, topoServer *topo.Server, mysqld MysqlDaemon, mycnf *Mycnf, keyspace, shard string) (replication.Position, error) {
+// tlsMinVersion is the resolved --db-tls-min-version, or the tablet config
+// file's tlsMinVersion: the connection that validates the donor uses it with TLS.
+func CloneFromDonor(
+	ctx context.Context, topoServer *topo.Server, mysqld MysqlDaemon, mycnf *Mycnf,
+	tlsMinVersion, keyspace, shard string,
+) (replication.Position, error) {
 	var donorAlias *topodatapb.TabletAlias
 	var err error
 
@@ -113,6 +119,19 @@ func CloneFromDonor(ctx context.Context, topoServer *topo.Server, mysqld MysqlDa
 		return replication.Position{}, errors.New("clone user not configured; set --db-clone-user flag")
 	}
 
+	// The donor connection checks the minimal TLS version only when it
+	// connects, and no startup check covers it when only the donor uses TLS.
+	if cloneConfig.UseSSL {
+		version, err := vttls.TLSVersionToNumber(tlsMinVersion)
+		if err != nil {
+			return replication.Position{},
+				vterrors.Wrap(err, "invalid minimal TLS version for the clone donor")
+		}
+		if version < tls.VersionTLS13 {
+			vttls.WarnDeprecatedTLSMinVersion("--db-tls-min-version or tlsMinVersion")
+		}
+	}
+
 	// Create the clone executor.
 	executor := &CloneExecutor{
 		DonorHost:     donorTablet.MysqlHostname,
@@ -120,6 +139,7 @@ func CloneFromDonor(ctx context.Context, topoServer *topo.Server, mysqld MysqlDa
 		DonorUser:     cloneConfig.User,
 		DonorPassword: cloneConfig.Password,
 		UseSSL:        cloneConfig.UseSSL,
+		TLSMinVersion: tlsMinVersion,
 	}
 
 	log.Info("Clone executor configured for donor", slog.String("donor_host", executor.DonorHost), slog.Int("donor_port", executor.DonorPort))
@@ -157,6 +177,10 @@ type CloneExecutor struct {
 	DonorPassword string
 	// UseSSL indicates whether to use SSL for the clone connection.
 	UseSSL bool
+	// TLSMinVersion is the minimal TLS version of the connection that
+	// validates the donor when UseSSL is set. Empty means TLS 1.3; see
+	// vttls.TLSVersionToNumber.
+	TLSMinVersion string
 }
 
 // validateRecipient checks that the recipient MySQL instance meets all prerequisites for cloning.
@@ -263,6 +287,8 @@ func (c *CloneExecutor) donorConnParams() *mysql.ConnParams {
 		Port:  c.DonorPort,
 		Uname: c.DonorUser,
 		Pass:  c.DonorPassword,
+		// It only takes effect with TLS.
+		TLSMinVersion: c.TLSMinVersion,
 	}
 	if c.UseSSL {
 		params.SslMode = vttls.Required

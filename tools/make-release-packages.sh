@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # This script builds and packages a Vitess release suitable for creating a new
 # release on https://github.com/vitessio/vitess/releases.

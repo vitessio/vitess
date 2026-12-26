@@ -40,6 +40,7 @@ import (
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 const (
@@ -120,12 +121,9 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, err
 	}
 
-	// Perform any requested pre backup initialization queries.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
-		return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, vterrors.Wrap(err, "failed to execute backup init SQL queries")
-	}
-
-	// Prevent concurrent backups, and record stats
+	// Prevent concurrent backups, and record stats. The init SQL queries are
+	// part of the backup, so it begins before they run: a backup that is
+	// refused runs none, and the tablet reports the backup while they run.
 	backupMode := backupModeOnline
 	if engine.ShouldDrainForBackup(req) {
 		backupMode = backupModeOffline
@@ -134,6 +132,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 		return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, err
 	}
 	defer tm.endBackup(backupMode)
+
+	// Perform any requested pre backup initialization queries.
+	if err := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams); err != nil {
+		return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	}
 
 	var originalType topodatapb.TabletType
 	if engine.ShouldDrainForBackup(req) {
@@ -147,6 +150,11 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, err
 		}
 		originalType = tablet.Type
+		// The tablet may have been promoted while the backup waited for the lock.
+		if !req.AllowPrimary && (originalType == topodatapb.TabletType_PRIMARY || tm.Tablet().Type == topodatapb.TabletType_PRIMARY) {
+			return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "tablet became PRIMARY while the backup waited for the action lock")
+		}
+		backupParams.TabletType = originalType
 		// No deferral starts while the backup holds the action lock, but the
 		// watcher can end one from a sample taken before the backup: decide the
 		// cleanup now.
