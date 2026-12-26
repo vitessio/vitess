@@ -146,9 +146,12 @@ func TestWarmingReadsSkipsForUpdate(t *testing.T) {
 				tc.query,
 				"dummy_select_field",
 			)
-			// Parse and set QueryStatement to match how Routes are created in production
-			parser, _ := sqlparser.NewTestParser().Parse(tc.query)
-			route.QueryStatement = parser
+			// Set WarmingReadQuery to match how Routes are created in production
+			stmt, parseErr := sqlparser.NewTestParser().Parse(tc.query)
+			require.NoError(t, parseErr)
+			if warmingQuery, ok := RemoveForUpdateLocks(stmt.(sqlparser.SelectStatement)); ok {
+				route.WarmingReadQuery = warmingQuery
+			}
 			route.Vindex = vindex.(vindexes.SingleColumn)
 			route.Values = []evalengine.Expr{
 				evalengine.NewLiteralInt(1),
@@ -232,8 +235,6 @@ func TestWarmingReadsDroppedWhenSemaphoreFull(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -285,8 +286,6 @@ func TestWarmingReadsPriorityWeight(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -365,8 +364,6 @@ func TestWarmingReadsContextTimeout(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -412,8 +409,6 @@ func TestWarmingReadsDroppedOnPriorityError(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -458,8 +453,6 @@ func TestWarmingReadsErrorsOnFindRouteFailure(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -497,8 +490,6 @@ func TestWarmingReadsErrorsOnExecuteMultiShardFailure(t *testing.T) {
 		"SELECT * FROM users WHERE id = 1",
 		"dummy_select_field",
 	)
-	parser, _ := sqlparser.NewTestParser().Parse("SELECT * FROM users WHERE id = 1")
-	route.QueryStatement = parser
 	route.Vindex = vindex.(vindexes.SingleColumn)
 	route.Values = []evalengine.Expr{
 		evalengine.NewLiteralInt(1),
@@ -523,4 +514,36 @@ func TestWarmingReadsErrorsOnExecuteMultiShardFailure(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return replicaWarmingReadsErrors.Counts()["ks.UNKNOWN"] == errorsBefore+1
 	}, time.Second, 10*time.Millisecond, "ReplicaWarmingReadsErrors should be incremented on ExecuteMultiShard failure")
+}
+
+// TestRemoveForUpdateLocks checks that the lock clause is left out of the returned query,
+// and that the statement it was given keeps its lock.
+func TestRemoveForUpdateLocks(t *testing.T) {
+	testCases := []struct {
+		query    string
+		expected string
+		ok       bool
+	}{
+		{"select * from t where id = 1 for update", "select * from t where id = 1", true},
+		{"select * from t where id = 1 for update nowait", "select * from t where id = 1", true},
+		{"select * from t where id = 1 for update skip locked", "select * from t where id = 1", true},
+		{"select id from a union select id from b for update", "select id from a union select id from b", true},
+		{"select * from t where id = 1", "", false},
+		{"select * from t where id = 1 lock in share mode", "", false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.query, func(t *testing.T) {
+			stmt, err := sqlparser.NewTestParser().Parse(tc.query)
+			require.NoError(t, err)
+			sel := stmt.(sqlparser.SelectStatement)
+			lock := sel.GetLock()
+			before := sqlparser.String(sel)
+
+			query, ok := RemoveForUpdateLocks(sel)
+			require.Equal(t, tc.ok, ok)
+			require.Equal(t, tc.expected, query)
+			require.Equal(t, lock, sel.GetLock())
+			require.Equal(t, before, sqlparser.String(sel))
+		})
+	}
 }
