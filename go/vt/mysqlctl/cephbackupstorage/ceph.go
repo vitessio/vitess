@@ -19,6 +19,7 @@ limitations under the License.
 package cephbackupstorage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,8 +30,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
-	minio "github.com/minio/minio-go"
+	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
@@ -39,6 +42,15 @@ import (
 	"vitess.io/vitess/go/vt/log"
 	errorsbackup "vitess.io/vitess/go/vt/mysqlctl/errors"
 	"vitess.io/vitess/go/vt/servenv"
+)
+
+const (
+	// abortBackupTimeout bounds AbortBackup cleanup after caller cancellation.
+	abortBackupTimeout = 1 * time.Minute
+	minUploadPartSize  = 64 * 1024 * 1024       // 64MiB
+	maxUploadPartSize  = 5 * 1024 * 1024 * 1024 // 5GiB
+	singlePutThreshold = 5 * 1024 * 1024        // 5MiB
+	targetUploadParts  = 5000                   // 2x headroom below S3's 10,000-part limit
 )
 
 // configFilePath is where the configs/credentials for backups will be stored.
@@ -91,15 +103,38 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 	}
 	reader, writer := io.Pipe()
 	bh.waitGroup.Go(func() {
+		stop := context.AfterFunc(ctx, func() {
+			reader.CloseWithError(ctx.Err())
+		})
+		defer stop()
+
 		// ceph bucket name is where the backups will go
 		// backup handle dir field contains keyspace/shard value
 		bucket := alterBucketName(bh.dir)
 
 		// Give PutObject() the read end of the pipe.
 		object := objName(bh.dir, bh.name, filename)
-		// If filesize is unknown, the caller should pass in -1 and we will pass it through.
-		_, err := bh.client.PutObjectWithContext(ctx, bucket, object, reader, filesize, minio.PutObjectOptions{ContentType: "application/octet-stream"})
+		var buf bytes.Buffer
+		n, err := io.Copy(&buf, io.LimitReader(reader, singlePutThreshold+1))
+		if err == nil {
+			if n <= singlePutThreshold {
+				_, err = bh.client.PutObject(ctx, bucket, object, bytes.NewReader(buf.Bytes()), n, minio.PutObjectOptions{
+					ContentType: "application/octet-stream",
+				})
+			} else {
+				// Pass -1 because filesize is only an estimate; v7 otherwise enforces exact
+				// length for >=16MiB uploads. PartSize avoids v7's ~537MiB default buffer.
+				stream := io.MultiReader(bytes.NewReader(buf.Bytes()), reader)
+				_, err = bh.client.PutObject(ctx, bucket, object, stream, -1, minio.PutObjectOptions{
+					ContentType: "application/octet-stream",
+					PartSize:    calculatePartSize(filesize),
+				})
+			}
+		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, io.ErrClosedPipe) {
+				err = ctxErr
+			}
 			// Signal the writer that an error occurred, in case it's not done writing yet.
 			reader.CloseWithError(err)
 			// In case the error happened after the writer finished, we need to remember it.
@@ -130,7 +165,24 @@ func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	if bh.readOnly {
 		return errors.New("AbortBackup cannot be called on read-only backup")
 	}
-	return bh.bs.RemoveBackup(ctx, bh.dir, bh.name)
+	return abortWithCleanup(ctx, func(rmCtx context.Context) error {
+		return bh.bs.RemoveBackup(rmCtx, bh.dir, bh.name)
+	})
+}
+
+func abortWithCleanup(ctx context.Context, remove func(context.Context) error) error {
+	if ctx.Err() == nil {
+		err := remove(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr == nil || !errors.Is(err, ctxErr) {
+			return err
+		}
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortBackupTimeout)
+	defer cancel()
+	return remove(cleanupCtx)
 }
 
 // ReadFile implements BackupHandle.
@@ -141,7 +193,7 @@ func (bh *CephBackupHandle) ReadFile(ctx context.Context, filename string) (io.R
 	// ceph bucket name
 	bucket := alterBucketName(bh.dir)
 	object := objName(bh.dir, bh.name, filename)
-	return bh.client.GetObjectWithContext(ctx, bucket, object, minio.GetObjectOptions{})
+	return bh.client.GetObject(ctx, bucket, object, minio.GetObjectOptions{})
 }
 
 // CephBackupStorage implements BackupStorage for Ceph Cloud Storage.
@@ -166,18 +218,37 @@ func (bs *CephBackupStorage) ListBackups(ctx context.Context, dir string) ([]bac
 	var subdirs []string
 	searchPrefix := objName(dir, "")
 
-	doneCh := make(chan struct{})
-	for object := range c.ListObjects(bucket, searchPrefix, false, doneCh) {
+	var listErr error
+	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
+		Prefix:    searchPrefix,
+		Recursive: false,
+		UseV1:     true,
+	}) {
 		if object.Err != nil {
-			_, err := c.BucketExists(bucket)
-			if err != nil {
-				return nil, nil
+			if listErr == nil {
+				listErr = object.Err
 			}
-			return nil, object.Err
+			continue
+		}
+		if listErr != nil {
+			continue
 		}
 		subdir := strings.TrimPrefix(object.Key, searchPrefix)
 		subdir = strings.TrimSuffix(subdir, "/")
 		subdirs = append(subdirs, subdir)
+	}
+	if listErr != nil {
+		// Only treat an explicit S3/Ceph XML NoSuchBucket error as an empty
+		// backup list; minio-go synthesizes NoSuchBucket from a plain HTTP 404
+		// (e.g. a proxy routing failure) with an empty XMLName.
+		errResp := minio.ToErrorResponse(listErr)
+		if ctx.Err() == nil && errResp.XMLName.Local == "Error" && errResp.Code == minio.NoSuchBucket {
+			return nil, nil
+		}
+		return nil, listErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Backups must be returned in order, oldest first.
@@ -205,15 +276,21 @@ func (bs *CephBackupStorage) StartBackup(ctx context.Context, dir, name string) 
 	// ceph bucket name
 	bucket := alterBucketName(dir)
 
-	found, err := c.BucketExists(bucket)
+	found, err := c.BucketExists(ctx, bucket)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, ctxErr
+		}
 		log.Info("Error from BucketExists, quitting", slog.String("bucket", bucket))
 		return nil, errors.New("Error checking whether bucket exists: " + bucket)
 	}
 	if !found {
 		log.Info("Bucket doesn't exist, creating new bucket with the required name", slog.String("bucket", bucket))
-		err = c.MakeBucket(bucket, "")
+		err = c.MakeBucket(ctx, bucket, minio.MakeBucketOptions{})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				return nil, ctxErr
+			}
 			log.Info("Error creating Bucket, quitting", slog.String("bucket", bucket))
 			return nil, errors.New("Error creating new bucket: " + bucket)
 		}
@@ -238,17 +315,45 @@ func (bs *CephBackupStorage) RemoveBackup(ctx context.Context, dir, name string)
 	bucket := alterBucketName(dir)
 
 	fullName := objName(dir, name, "")
+	manifestKey := objName(dir, name, backupstorage.ManifestFileName)
+	var manifestFound bool
 	var arr []string
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-	for object := range c.ListObjects(bucket, fullName, true, doneCh) {
+	var listErr error
+	for object := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{
+		Prefix:    fullName,
+		Recursive: true,
+		UseV1:     true,
+	}) {
 		if object.Err != nil {
-			return object.Err
+			if listErr == nil {
+				listErr = object.Err
+			}
+			continue
+		}
+		if listErr != nil {
+			continue
+		}
+		if object.Key == manifestKey {
+			manifestFound = true
+			continue
 		}
 		arr = append(arr, object.Key)
 	}
+	if listErr != nil {
+		return listErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Delete MANIFEST first so a canceled or partially failed removal cannot
+	// leave an incomplete backup selectable by FindBackupToRestore.
+	if manifestFound {
+		if err = c.RemoveObject(ctx, bucket, manifestKey, minio.RemoveObjectOptions{}); err != nil {
+			return err
+		}
+	}
 	for _, obj := range arr {
-		err = c.RemoveObject(bucket, obj)
+		err = c.RemoveObject(ctx, bucket, obj, minio.RemoveObjectOptions{})
 		if err != nil {
 			return err
 		}
@@ -295,7 +400,10 @@ func (bs *CephBackupStorage) client() (*minio.Client, error) {
 		url := storageConfig.EndPoint
 		useSSL := storageConfig.UseSSL
 
-		client, err := minio.NewV2(url, accessKey, secretKey, useSSL)
+		client, err := minio.New(url, &minio.Options{
+			Creds:  credentials.NewStaticV2(accessKey, secretKey, ""),
+			Secure: useSSL,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -306,6 +414,21 @@ func (bs *CephBackupStorage) client() (*minio.Client, error) {
 
 func init() {
 	backupstorage.BackupStorageMap["ceph"] = &CephBackupStorage{}
+}
+
+// calculatePartSize returns a multipart part size clamped to [64MiB, 5GiB].
+func calculatePartSize(filesize int64) uint64 {
+	partSize := int64(minUploadPartSize)
+	if filesize > 0 {
+		estimated := (filesize + targetUploadParts - 1) / targetUploadParts
+		if estimated > partSize {
+			partSize = estimated
+		}
+	}
+	if partSize > maxUploadPartSize {
+		partSize = maxUploadPartSize
+	}
+	return uint64(partSize)
 }
 
 // objName joins path parts into an object name.
