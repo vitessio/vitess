@@ -46,6 +46,9 @@ import (
 // ExecuteRestore, and RemoveBackup.
 func TestCephBackupAndRestore(t *testing.T) {
 	checkEnvForS3(t)
+	if os.Getenv("GITHUB_ACTIONS") == "" && os.Getenv("VITESS_TEST_CEPH") == "" {
+		t.Skip("skipping Ceph test locally; set VITESS_TEST_CEPH=1 with static SigV2 credentials to run it")
+	}
 	env := s3EnvFromEnvironment()
 
 	u, err := url.Parse(env.endpoint)
@@ -69,9 +72,7 @@ func TestCephBackupAndRestore(t *testing.T) {
 		_ = fs.Set("ceph-backup-storage-config", oldCfgPath)
 	})
 
-	// Use context.Background() because ctx is captured by t.Cleanup callbacks;
-	// t.Context() is canceled before t.Cleanup runs.
-	ctx := context.Background()
+	ctx := t.Context()
 
 	bs := &cephbackupstorage.CephBackupStorage{}
 	t.Cleanup(func() {
@@ -107,7 +108,9 @@ func TestCephBackupAndRestore(t *testing.T) {
 	bh, err := bs.StartBackup(ctx, dir, name)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		require.NoError(t, bs.RemoveBackup(ctx, dir, name))
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		require.NoError(t, bs.RemoveBackup(cleanupCtx, dir, name))
 	})
 
 	fakedb := fakesqldb.New(t)
