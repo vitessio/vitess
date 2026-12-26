@@ -189,6 +189,30 @@ func TestForeignKeysAndDDLModes(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// TestOLAPScatterLimit checks that stopping a cross-shard stream at LIMIT
+// returns the requested row without surfacing the callback's EOF.
+func TestOLAPScatterLimit(t *testing.T) {
+	conf := config
+	defer resetConfig(conf)
+
+	cluster, err := startCluster()
+	require.NoError(t, err)
+	defer cluster.TearDown()
+
+	err = execOnCluster(cluster, "app_customer", func(conn *mysql.Conn) error {
+		// The hash vindex sends id 1 to -80 and id 4 to 80-.
+		_, err := conn.ExecuteFetch("insert into customers (id, name) values (1, 'alice'), (4, 'bob')", 1, false)
+		require.NoError(t, err)
+		_, err = conn.ExecuteFetch("set workload = 'olap'", 1, false)
+		require.NoError(t, err)
+		result, err := conn.ExecuteFetch("select id from customers limit 1", 2, false)
+		require.NoError(t, err)
+		assert.Len(t, result.Rows, 1)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 func TestNoScatter(t *testing.T) {
 	conf := config
 	defer resetConfig(conf)

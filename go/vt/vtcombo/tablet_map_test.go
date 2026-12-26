@@ -506,6 +506,39 @@ func (f *fakeStreamQueryService) MessageStream(_ context.Context, _ *querypb.Tar
 	return nil
 }
 
+func (f *fakeStreamQueryService) GetSchema(_ context.Context, _ *querypb.Target, _ querypb.SchemaTableType, _ []string, callback func(*querypb.GetSchemaResponse) error) error {
+	if f.tabletErr != nil {
+		return f.tabletErr
+	}
+	return callback(&querypb.GetSchemaResponse{})
+}
+
+func requireConvertedTabletError(t *testing.T, err error) {
+	t.Helper()
+	require.EqualError(t, err, "vttablet: rpc error: code = Aborted desc = tablet aborted")
+	assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
+}
+
+// TestInternalTabletConn_GetSchemaCallbackErrors checks the same streaming
+// contract for GetSchema's schema response callback.
+func TestInternalTabletConn_GetSchemaCallbackErrors(t *testing.T) {
+	qs := &fakeStreamQueryService{}
+	itc := &internalTabletConn{tablet: &comboTablet{qsc: &fakeStreamController{qs: qs}}}
+	getSchema := func(callbackErr error) error {
+		return itc.GetSchema(t.Context(), nil, querypb.SchemaTableType_TABLES, nil, func(*querypb.GetSchemaResponse) error {
+			return callbackErr
+		})
+	}
+
+	require.NoError(t, getSchema(io.EOF))
+
+	callbackErr := errors.New("caller callback error")
+	assert.Same(t, callbackErr, getSchema(callbackErr))
+
+	qs.tabletErr = vterrors.New(vtrpcpb.Code_ABORTED, "tablet aborted")
+	requireConvertedTabletError(t, getSchema(nil))
+}
+
 // TestInternalTabletConn_MessageStreamBatchError checks that a failed batch
 // stops the subscription and preserves the caller's error.
 func TestInternalTabletConn_MessageStreamBatchError(t *testing.T) {
@@ -535,8 +568,9 @@ func TestWrapStreamCallbackConcurrentFinish(t *testing.T) {
 		assert.Same(t, io.EOF, wrapped(&sqltypes.Result{}))
 	})
 	<-started
-	assert.NoError(t, finish(nil))
+	err := finish(nil)
 	wg.Wait()
+	require.NoError(t, err)
 }
 
 // TestInternalTabletConn_StreamCallbackErrors checks that callback errors
@@ -603,7 +637,7 @@ func TestInternalTabletConn_StreamCallbackErrors(t *testing.T) {
 				},
 			}
 			err := m.call(itc, func(*sqltypes.Result) error { return callbackSentinel })
-			assert.ErrorIs(t, err, callbackSentinel)
+			assert.Same(t, callbackSentinel, err)
 		})
 
 		t.Run(m.name+"/tablet_error_converted_via_grpc", func(t *testing.T) {
@@ -613,9 +647,7 @@ func TestInternalTabletConn_StreamCallbackErrors(t *testing.T) {
 				},
 			}
 			err := m.call(itc, func(*sqltypes.Result) error { return nil })
-			require.Error(t, err)
-			assert.Equal(t, vtrpcpb.Code_ABORTED, vterrors.Code(err))
-			assert.Contains(t, err.Error(), "tablet aborted")
+			requireConvertedTabletError(t, err)
 		})
 	}
 }
