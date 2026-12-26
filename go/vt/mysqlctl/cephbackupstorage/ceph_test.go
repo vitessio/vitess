@@ -237,6 +237,9 @@ func TestAddFileApproximateSize(t *testing.T) {
 			assert.True(t, completed)
 			assert.Equal(t, tt.actual, completedBytes)
 			assert.Equal(t, tt.actual <= singlePutThreshold, singlePut)
+			if !singlePut {
+				assert.EqualValues(t, min(tt.actual, minUploadPartSize), partSizes[1])
+			}
 			assert.Equal(t, wantHash.Sum(nil), gotHash.Sum(nil))
 			mu.Unlock()
 		})
@@ -494,7 +497,60 @@ func TestAbortBackupCanceledContext(t *testing.T) {
 		assert.Equal(t, 1, listed)
 		mu.Unlock()
 	})
+
+	t.Run("non-context error with concurrent cancellation is returned without retrying", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var (
+			mu     sync.Mutex
+			listed int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+				writeLocationResponse(w)
+			case r.Method == http.MethodGet:
+				mu.Lock()
+				listed++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message><BucketName>keyspace</BucketName><RequestId>req</RequestId></Error>`))
+			default:
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		// Cancel ctx only after the 403 response is received so minio-go parses
+		// AccessDenied rather than aborting the in-flight HTTP call with Canceled.
+		endpoint := strings.TrimPrefix(srv.URL, "http://")
+		client, err := minio.New(endpoint, &minio.Options{
+			Creds:  credentials.NewStaticV2("test-access", "test-secret", ""),
+			Secure: false,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp, rtErr := http.DefaultTransport.RoundTrip(r)
+				if resp != nil && resp.StatusCode == http.StatusForbidden {
+					cancel()
+				}
+				return resp, rtErr
+			}),
+		})
+		require.NoError(t, err)
+		bs := &CephBackupStorage{_client: client}
+
+		bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+		err = bh.AbortBackup(ctx)
+		require.Error(t, err)
+		assert.Equal(t, "AccessDenied", minio.ToErrorResponse(err).Code)
+		mu.Lock()
+		assert.Equal(t, 1, listed)
+		mu.Unlock()
+	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // TestRemoveBackupDeletesManifestFirst checks MANIFEST-first deletion order.
 func TestRemoveBackupDeletesManifestFirst(t *testing.T) {
