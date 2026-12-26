@@ -82,7 +82,8 @@ type Route struct {
 	Query string
 
 	// WarmingReadQuery is Query without its FOR UPDATE lock clause. It is only set
-	// when Query has one, and is used instead of Query for warming replica reads.
+	// when Query has one and the route can warm replicas, and is used instead of
+	// Query for warming replica reads.
 	WarmingReadQuery string
 
 	// FieldQuery specifies the query to be executed for a GetFieldInfo request.
@@ -525,11 +526,19 @@ func orderByToString(in any) string {
 	return obp.String()
 }
 
-func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, queries []*querypb.BoundQuery) {
+// CanWarmReplicaReads returns whether the route's opcode supports warming replica
+// reads, so a warming query is only worth keeping for routes that return true.
+func (route *Route) CanWarmReplicaReads() bool {
 	switch route.Opcode {
 	case Unsharded, Scatter, Equal, EqualUnique, IN, MultiEqual:
-		// no-op
+		return true
 	default:
+		return false
+	}
+}
+
+func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, queries []*querypb.BoundQuery) {
+	if !route.CanWarmReplicaReads() {
 		return
 	}
 

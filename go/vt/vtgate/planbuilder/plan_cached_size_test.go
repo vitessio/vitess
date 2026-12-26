@@ -76,3 +76,21 @@ func TestRoutePlanDoesNotRetainAST(t *testing.T) {
 	assert.Equal(t, "select id from `user` where id = 5", route.WarmingReadQuery)
 	assert.Equal(t, "select id from `user` where id = 5 for update", route.Query)
 }
+
+// TestWarmingReadQueryOnlyForRoutesThatWarm verifies that a route keeps a warming
+// query only if its final opcode warms replicas. A lookup vindex lookup turns the
+// route into a ByDestination one, which never does, so rendering and caching the
+// query for it would only add to the plan's size.
+func TestWarmingReadQueryOnlyForRoutesThatWarm(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	plan, err := TestBuilder("select id from user where name = 'a' for update", vw, vw.CurrentDb())
+	require.NoError(t, err)
+	lookup, ok := plan.Instructions.(*engine.VindexLookup)
+	require.True(t, ok, "expected a VindexLookup, got %T", plan.Instructions)
+	assert.Equal(t, engine.ByDestination, lookup.SendTo.Opcode)
+	assert.Empty(t, lookup.SendTo.WarmingReadQuery)
+}

@@ -29,9 +29,6 @@ import (
 func WireupRoute(ctx *plancontext.PlanningContext, eroute *engine.Route, sel sqlparser.SelectStatement) (engine.Primitive, error) {
 	// prepare the queries we will pass down
 	eroute.Query = sqlparser.String(sel)
-	if warmingQuery, ok := engine.RemoveForUpdateLocks(sel); ok {
-		eroute.WarmingReadQuery = warmingQuery
-	}
 	buffer := sqlparser.NewTrackedBuffer(sqlparser.FormatImpossibleQuery)
 	node := buffer.WriteNode(sel)
 	eroute.FieldQuery = node.ParsedQuery().Query
@@ -39,6 +36,7 @@ func WireupRoute(ctx *plancontext.PlanningContext, eroute *engine.Route, sel sql
 	// if we have a planable vindex lookup, let's extract it into its own primitive
 	planableVindex, ok := eroute.Vindex.(vindexes.LookupPlanable)
 	if !ok {
+		setWarmingReadQuery(eroute, sel)
 		return eroute, nil
 	}
 
@@ -69,6 +67,18 @@ func WireupRoute(ctx *plancontext.PlanningContext, eroute *engine.Route, sel sql
 	eroute.Vindex = nil
 
 	return vdxLookup, nil
+}
+
+// setWarmingReadQuery renders the query without its FOR UPDATE lock for routes that
+// can warm replicas. It must run once the route's opcode is final, because the executor
+// ignores the warming query of any other route.
+func setWarmingReadQuery(eroute *engine.Route, sel sqlparser.SelectStatement) {
+	if !eroute.CanWarmReplicaReads() {
+		return
+	}
+	if warmingQuery, ok := engine.RemoveForUpdateLocks(sel); ok {
+		eroute.WarmingReadQuery = warmingQuery
+	}
 }
 
 // prepareTheAST does minor fixups of the SELECT struct before producing the query string
