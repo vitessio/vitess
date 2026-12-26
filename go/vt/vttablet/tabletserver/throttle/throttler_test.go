@@ -1545,16 +1545,20 @@ func (s *listenerRecorder) WatchSrvKeyspace(ctx context.Context, cell, keyspace 
 	}
 }
 
-// signalingConfigLoader signals on loading, without blocking, each time it loads a config.
+// signalingConfigLoader signals on loading, without blocking, each time it loads a config with the given threshold.
+// Other configs, such as the one that the initial srvtopo callback loads, don't signal.
 type signalingConfigLoader struct {
 	configLoader
-	loading chan struct{}
+	threshold float64
+	loading   chan struct{}
 }
 
 func (l *signalingConfigLoader) loadConfig(srvks *topodatapb.SrvKeyspace) *topodatapb.ThrottlerConfig {
-	select {
-	case l.loading <- struct{}{}:
-	default:
+	if srvks.GetThrottlerConfig().GetThreshold() == l.threshold {
+		select {
+		case l.loading <- struct{}{}:
+		default:
+		}
 	}
 	return l.configLoader.loadConfig(srvks)
 }
@@ -1571,7 +1575,7 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 	recorder := &listenerRecorder{Server: throttler.srvTopoServer, listeners: listeners}
 	throttler.srvTopoServer = recorder
 	loading := make(chan struct{}, 1)
-	throttler.configLoader = &signalingConfigLoader{configLoader: throttler.configLoader, loading: loading}
+	throttler.configLoader = &signalingConfigLoader{configLoader: throttler.configLoader, threshold: 9, loading: loading}
 	srvKeyspace := func(threshold float64) *topodatapb.SrvKeyspace {
 		return &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: threshold}}
 	}
@@ -1618,10 +1622,6 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool { return !throttler.IsOpen() }, 30*time.Second, 10*time.Millisecond)
 	listenerResult := make(chan bool, 1)
-	select {
-	case <-loading:
-	default:
-	}
 	go func() { listenerResult <- listener(srvKeyspace(9), nil) }()
 	// Close cancels the context only once it has the enableMutex, so a listener that loads the config has passed its
 	// first context check, and only the check under initMutex can keep it from applying the change.
