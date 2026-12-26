@@ -165,8 +165,14 @@ func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	if bh.readOnly {
 		return errors.New("AbortBackup cannot be called on read-only backup")
 	}
+	return abortWithCleanup(ctx, func(rmCtx context.Context) error {
+		return bh.bs.RemoveBackup(rmCtx, bh.dir, bh.name)
+	})
+}
+
+func abortWithCleanup(ctx context.Context, remove func(context.Context) error) error {
 	if ctx.Err() == nil {
-		err := bh.bs.RemoveBackup(ctx, bh.dir, bh.name)
+		err := remove(ctx)
 		if err == nil {
 			return nil
 		}
@@ -176,7 +182,7 @@ func (bh *CephBackupHandle) AbortBackup(ctx context.Context) error {
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortBackupTimeout)
 	defer cancel()
-	return bh.bs.RemoveBackup(cleanupCtx, bh.dir, bh.name)
+	return remove(cleanupCtx)
 }
 
 // ReadFile implements BackupHandle.
