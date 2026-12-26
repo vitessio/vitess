@@ -674,6 +674,25 @@ func VerifyFilesOnDisk(result map[string]*jen.File) (errors []error) {
 	return errors
 }
 
+// resolveSharedAliases replaces each shared type name that is an alias with the name of the
+// type it stands for, because pointers are matched against the name of their target type.
+func resolveSharedAliases(scopes map[string]*types.Scope, shared []string) []string {
+	resolved := make([]string, len(shared))
+	for i, name := range shared {
+		resolved[i] = name
+		pkgname, typename, ok := strings.CutLast(name, ".")
+		if !ok || scopes[pkgname] == nil {
+			continue
+		}
+		if obj := scopes[pkgname].Lookup(typename); obj != nil {
+			if named, ok := types.Unalias(obj.Type()).(*types.Named); ok {
+				resolved[i] = named.String()
+			}
+		}
+	}
+	return resolved
+}
+
 // GenerateSizeHelpers generates the auxiliary code that implements CachedSize helper methods
 // for all the types listed in typePatterns. Pointers to defaultSharedTypes and to any of the sharedTypes are not followed.
 // This only applies to pointers whose type is statically known to point to a shared type: a pointer held in a
@@ -690,12 +709,12 @@ func GenerateSizeHelpers(packagePatterns []string, typePatterns []string, shared
 		return nil, err
 	}
 
-	sizegen := newSizegen(loaded[0].Module, loaded[0].TypesSizes, sharedTypes)
-
 	scopes := make(map[string]*types.Scope)
 	for _, pkg := range loaded {
 		scopes[pkg.PkgPath] = pkg.Types.Scope()
 	}
+
+	sizegen := newSizegen(loaded[0].Module, loaded[0].TypesSizes, resolveSharedAliases(scopes, sharedTypes))
 
 	for _, gen := range typePatterns {
 		pkgname, typename, ok := strings.CutLast(gen, ".")

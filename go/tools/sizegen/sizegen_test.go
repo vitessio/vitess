@@ -24,17 +24,22 @@ import (
 )
 
 func TestFullGeneration(t *testing.T) {
-	result, err := GenerateSizeHelpers([]string{"./integration/..."}, []string{"vitess.io/vitess/go/tools/sizegen/integration.*"}, []string{"vitess.io/vitess/go/tools/sizegen/integration.Shared"})
-	require.NoError(t, err)
+	// SharedAlias is another name for Shared, so passing either must generate the same files.
+	for _, shared := range []string{"Shared", "SharedAlias"} {
+		t.Run(shared, func(t *testing.T) {
+			result, err := GenerateSizeHelpers([]string{"./integration/..."}, []string{"vitess.io/vitess/go/tools/sizegen/integration.*"}, []string{"vitess.io/vitess/go/tools/sizegen/integration." + shared})
+			require.NoError(t, err)
 
-	verifyErrors := VerifyFilesOnDisk(result)
-	require.Empty(t, verifyErrors)
+			verifyErrors := VerifyFilesOnDisk(result)
+			require.Empty(t, verifyErrors)
 
-	for _, file := range result {
-		contents := fmt.Sprintf("%#v", file)
-		require.Contains(t, contents, "http://www.apache.org/licenses/LICENSE-2.0")
-		require.Contains(t, contents, "type cachedObject interface")
-		require.Contains(t, contents, "//go:nocheckptr")
+			for _, file := range result {
+				contents := fmt.Sprintf("%#v", file)
+				require.Contains(t, contents, "http://www.apache.org/licenses/LICENSE-2.0")
+				require.Contains(t, contents, "type cachedObject interface")
+				require.Contains(t, contents, "//go:nocheckptr")
+			}
+		})
 	}
 }
 
