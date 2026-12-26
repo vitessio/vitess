@@ -116,6 +116,13 @@ func ElectNewPrimary(
 		candidates = append(candidates, tablet.Tablet)
 	}
 
+	// Unknown replication lag only prevents promotion on the graceful path,
+	// where the candidate would catch up from a current primary. With no
+	// current primary there is no source to catch up from, and the recovery
+	// path compares positions after demoting all tablets. A candidate taking a
+	// backup is still refused on every path.
+	noCurrentPrimary := FindCurrentPrimary(tabletMap, logger) == nil
+
 	validTablets := make([]*topodatapb.Tablet, 0, len(candidates))
 	tabletPositions := make([]*RelayLogPositions, 0, len(candidates))
 
@@ -129,7 +136,7 @@ func ElectNewPrimary(
 			if err == nil && (opts.TolerableReplLag == 0 || opts.TolerableReplLag >= replLag) {
 				if takingBackup {
 					fmt.Fprintf(&reasonsToInvalidate, "\n%v is taking a backup", topoproto.TabletAliasString(tablet.Alias))
-				} else if replUnknown {
+				} else if replUnknown && !noCurrentPrimary {
 					fmt.Fprintf(&reasonsToInvalidate, "\n%v position known but unknown replication status", topoproto.TabletAliasString(tablet.Alias))
 				} else {
 					validTablets = append(validTablets, tb)
@@ -204,7 +211,6 @@ func ElectNewPrimary(
 	//   - Otherwise (a current primary exists, so the graceful path catches the elect up; or
 	//     the shard has never had a primary, so nothing has ever replicated): replication
 	//     position is not a data-safety concern and we prefer a compatible MySQL version.
-	noCurrentPrimary := FindCurrentPrimary(tabletMap, logger) == nil
 	promotesWithoutCatchUp := noCurrentPrimary && shardInfo.PrimaryTermStartTime != nil
 
 	mode := SortByVersion

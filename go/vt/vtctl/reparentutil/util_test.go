@@ -637,6 +637,76 @@ func TestElectNewPrimary(t *testing.T) {
 			},
 		},
 		{
+			name: "new primary alias provided with unknown replication lag and no current primary - no tolerable replication lag",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone1-0000000101": {
+						Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+						ReplicationLagUnknown: true,
+					},
+				},
+			},
+			tolerableReplLag: 0,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone1",
+					Uid:  100,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 1000},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  101,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			newPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  101,
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  101,
+			},
+		},
+		{
+			name: "no current primary with sole replica taking a backup - no tolerable replication lag",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationStatuses: map[string]*replicationdatapb.Status{
+					"zone1-0000000101": {
+						Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1",
+						BackupRunning: true,
+					},
+				},
+			},
+			tolerableReplLag: 0,
+			shardInfo: topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+				PrimaryAlias: &topodatapb.TabletAlias{
+					Cell: "zone1",
+					Uid:  100,
+				},
+				PrimaryTermStartTime: &vttime.Time{Seconds: 1000},
+			}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  101,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			expected:    nil,
+			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
+		},
+		{
 			name: "new primary alias provided - with tolerable replication lag",
 			tmc: &chooseNewPrimaryTestTMClient{
 				// zone1-102 has a tolerable replication lag

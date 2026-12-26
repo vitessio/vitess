@@ -4405,7 +4405,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		},
 		{
 			// Only a primary that is RESTORE is refused. A shard record that names a tablet which no longer exists
-			// is not a restore in progress, and PRS has always been able to recover from it.
+			// is not a restore in progress, and PRS has always been able to recover from it. With the old primary
+			// gone, the replica reports unknown replication lag because it has no source to measure against.
 			name: "success: the tablet that the shard record names as primary was deleted",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
 				ReplicationStatusResults: map[string]struct {
@@ -4414,7 +4415,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 				}{
 					"zone1-0000000200": {
 						Position: &replicationdatapb.Status{
-							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							ReplicationLagUnknown: true,
 						},
 					},
 				},
@@ -4439,6 +4441,47 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
 				assert.Equal(t, []string{"zone1-0000000200"}, tmc.(*callRecordingTMC).promotedAliases())
 			},
+		},
+		{
+			// InitShardPrimary writes the shard's primary alias before the tablet syncs the shard record's
+			// primary term. With no term yet, the shard has never had a primary, so PRS uses initial promotion
+			// and is not refused by the restoring-primary check even when the record names a RESTORE tablet.
+			name: "success: the shard record names a restoring tablet but has no primary term",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200"),
+				InitPrimaryResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000200": {Result: restoreTestDemotePosition}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000200": nil},
+			},
+			shards: []*vtctldatapb.Shard{{
+				Keyspace: "testkeyspace",
+				Name:     "-",
+				Shard: &topodatapb.Shard{
+					IsPrimaryServing: true,
+					PrimaryAlias:     restoreTestAlias(100),
+				},
+			}},
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_RESTORE),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
 		},
 		{
 			// The shard record can lag behind the tablets after a failover: the record still names the old
