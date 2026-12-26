@@ -946,6 +946,7 @@ func backupWithManyChunks(t *testing.T, backupRoot string) (string, uint32) {
 
 	mysqld := newBackupTestMysqld(t)
 
+	var reportedManifest string
 	backupResult, err := be.ExecuteBackup(ctx, BackupParams{
 		Logger: logutil.NewMemoryLogger(),
 		Mysqld: mysqld,
@@ -961,10 +962,14 @@ func backupWithManyChunks(t *testing.T, backupRoot string) (string, uint32) {
 		Keyspace:             keyspace,
 		Shard:                shard,
 		MysqlShutdownTimeout: time.Minute,
+		ManifestOut:          &reportedManifest,
 	}, bh)
 
 	require.NoError(t, err)
 	require.Equal(t, BackupUsable, backupResult)
+	storedManifest, err := os.ReadFile(path.Join(backupRoot, backupManifestFileName))
+	require.NoError(t, err)
+	require.Equal(t, string(storedManifest), reportedManifest, "ManifestOut must be the MANIFEST bytes written to storage")
 	return filePath, originalChecksum
 }
 
