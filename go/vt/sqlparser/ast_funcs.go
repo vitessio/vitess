@@ -1516,9 +1516,9 @@ func (node *Union) GetParsedComments() *ParsedComments {
 func requiresParen(stmt TableStatement) bool {
 	switch node := stmt.(type) {
 	case *Union:
-		return len(node.OrderBy) != 0 || node.Lock != 0 || node.Into != nil || node.Limit != nil
+		return node.With != nil || len(node.OrderBy) != 0 || node.Lock != 0 || node.Into != nil || node.Limit != nil
 	case *Select:
-		return len(node.OrderBy) != 0 || node.Lock != 0 || node.Into != nil || node.Limit != nil
+		return node.With != nil || len(node.OrderBy) != 0 || node.Lock != 0 || node.Into != nil || node.Limit != nil
 	}
 
 	return false

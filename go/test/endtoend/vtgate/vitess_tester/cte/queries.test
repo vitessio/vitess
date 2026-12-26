@@ -96,6 +96,24 @@ SELECT *
 FROM emp_cte
 LIMIT 5;
 
+# Recursive CTE with a limit of its own
+WITH RECURSIVE numbers AS (SELECT 1 AS n
+                           UNION ALL
+                           SELECT n + 1
+                           FROM numbers
+                           LIMIT 10)
+SELECT *
+FROM numbers;
+
+# Recursive CTE that reads itself under an alias
+WITH RECURSIVE numbers AS (SELECT 1 AS n
+                           UNION ALL
+                           SELECT previous.n + 1
+                           FROM numbers AS previous
+                           WHERE previous.n < 5)
+SELECT *
+FROM numbers;
+
 # Recursive CTE using literal values and joined with a real table on the outside
 WITH RECURSIVE literal_cte AS (SELECT 1 AS id, 100 AS value, 1 AS manager_id
                                UNION ALL
@@ -105,6 +123,17 @@ WITH RECURSIVE literal_cte AS (SELECT 1 AS id, 100 AS value, 1 AS manager_id
 SELECT l.id, l.value, l.manager_id, e.name AS employee_name
 FROM literal_cte l
          LEFT JOIN employees e ON l.id = e.id;
+
+# Recursive CTE using literal values on the right side of a join
+WITH RECURSIVE numbers AS (SELECT 1 AS n
+                           UNION ALL
+                           SELECT n + 1
+                           FROM numbers
+                           WHERE n < 5)
+SELECT e.name, numbers.n
+FROM employees e,
+     numbers
+WHERE e.id = numbers.n;
 
 # Recursive CTE with aggregation outside the CTE
 WITH RECURSIVE emp_cte AS (SELECT id, name, manager_id

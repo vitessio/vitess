@@ -4407,6 +4407,12 @@ var validSQL = []struct {
 	input:  "with x as (select 1) ((select 2) union (select 3))",
 	output: "with x as (select 1 from dual) select 2 from dual union select 3 from dual",
 }, {
+	input:  "select 1 union all (with x as (select 2) select * from x)",
+	output: "select 1 from dual union all (with x as (select 2 from dual) select * from x)",
+}, {
+	input:  "select 1 union all (with x as (select 2) select * from x union all select 3)",
+	output: "select 1 from dual union all (with x as (select 2 from dual) select * from x union all select 3 from dual)",
+}, {
 	// A parenthesized query expression is its own scope: when it carries its
 	// own WITH clause, MySQL keeps the inner clause and ignores the outer one.
 	input:  "with x as (select 1) (with y as (select 2) select * from y)",
