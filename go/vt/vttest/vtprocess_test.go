@@ -17,12 +17,118 @@ limitations under the License.
 package vttest
 
 import (
+	"maps"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/topo/zk2topo"
 )
+
+// TestVtcomboProcessZkFlags checks that vtcombo gets each of vttestserver's
+// --topo-zk-auth-file and --topo-zk-tls-* flags that is set when it uses an
+// external topology, so that both authenticate as the same identity and dial
+// ZooKeeper the same way, and that it gets none of them otherwise.
+func TestVtcomboProcessZkFlags(t *testing.T) {
+	authFlags := map[string]string{"topo-zk-auth-file": "/path/to/zk-auth"}
+	tlsFlags := map[string]string{
+		"topo-zk-tls-cert": "/path/to/zk-cert",
+		"topo-zk-tls-key":  "/path/to/zk-key",
+		"topo-zk-tls-ca":   "/path/to/zk-ca",
+	}
+	allFlags := maps.Clone(authFlags)
+	maps.Copy(allFlags, tlsFlags)
+	tests := []struct {
+		name          string
+		zkFlags       map[string]string
+		externalTopo  string
+		wantForwarded bool
+	}{
+		{
+			name:          "external topo with auth file",
+			zkFlags:       authFlags,
+			externalTopo:  "zk2",
+			wantForwarded: true,
+		},
+		{
+			name:          "external topo with TLS",
+			zkFlags:       tlsFlags,
+			externalTopo:  "zk2",
+			wantForwarded: true,
+		},
+		{
+			name:          "external topo with auth file and TLS",
+			zkFlags:       allFlags,
+			externalTopo:  "zk2",
+			wantForwarded: true,
+		},
+		{
+			name:          "external topo with only a TLS cert",
+			zkFlags:       map[string]string{"topo-zk-tls-cert": "/path/to/zk-cert"},
+			externalTopo:  "zk2",
+			wantForwarded: true,
+		},
+		{name: "external topo without zk flags", externalTopo: "zk2"},
+		{name: "zk flags without external topo", zkFlags: allFlags},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setZkFlags(t, tt.zkFlags)
+			env := &LocalTestEnv{BasePort: 1, TmpPath: t.TempDir()}
+			mysqlManager := &Mysqlctl{Directory: env.TmpPath, UID: 1}
+			config := &Config{
+				ExternalTopoImplementation:      tt.externalTopo,
+				ExternalTopoGlobalServerAddress: "localhost:2181",
+				ExternalTopoGlobalRoot:          "/vitess/global",
+			}
+
+			vt, err := VtcomboProcess(env, config, mysqlManager)
+			require.NoError(t, err)
+
+			// Collect every --topo-zk-* flag that vtcombo gets, with the
+			// argument after it as its value.
+			got := map[string]string{}
+			for i, arg := range vt.ExtraArgs {
+				if !strings.HasPrefix(arg, "--topo-zk-") {
+					continue
+				}
+				require.Less(t, i+1, len(vt.ExtraArgs), "vtcombo args: %v", vt.ExtraArgs)
+				got[strings.TrimPrefix(arg, "--")] = vt.ExtraArgs[i+1]
+			}
+			want := map[string]string{}
+			if tt.wantForwarded {
+				want = tt.zkFlags
+			}
+			assert.Equal(t, want, got, "vtcombo args: %v", vt.ExtraArgs)
+		})
+	}
+}
+
+// setZkFlags sets this process's --topo-zk-auth-file and --topo-zk-tls-*
+// flags to the given values, and those not given to "", as vttestserver's
+// flag parsing does, until the test ends.
+func setZkFlags(t *testing.T, values map[string]string) {
+	fs := pflag.NewFlagSet("vtprocess_test", pflag.ContinueOnError)
+	zk2topo.RegisterFlags(fs)
+	names := []string{"topo-zk-auth-file", "topo-zk-tls-cert", "topo-zk-tls-key", "topo-zk-tls-ca"}
+	for name := range values {
+		require.Contains(t, names, name)
+	}
+	for _, name := range names {
+		zkFlag := fs.Lookup(name)
+		require.NotNil(t, zkFlag, name)
+		previous := zkFlag.Value.String()
+		require.NoError(t, fs.Set(name, values[name]))
+		t.Cleanup(func() {
+			assert.NoError(t, fs.Set(name, previous))
+		})
+	}
+}
 
 // TestWaitTerminateAfterPrematureExit verifies that WaitTerminate returns
 // promptly when the underlying process has already exited during WaitStart.

@@ -379,6 +379,11 @@ func GetSQLiteDataFile() string {
 	return sqliteDataFile.Get()
 }
 
+// SetSQLiteDataFile sets the SQLite data file path. This should only be used from tests.
+func SetSQLiteDataFile(v string) {
+	sqliteDataFile.Set(v)
+}
+
 // GetReasonableReplicationLagSeconds gets the reasonable replication lag but in seconds.
 func GetReasonableReplicationLagSeconds() int64 {
 	return int64(reasonableReplicationLag.Get() / time.Second)

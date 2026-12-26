@@ -50,10 +50,10 @@ func TestMirrorRulesRoundTrip(t *testing.T) {
 
 	assert.Equal(t, rules, roundtripRules)
 
-	logs := logtest.Capture(t, slog.Level(-2))
+	logs := logtest.Capture(t, slog.LevelDebug)
 	require.NoError(t, SaveMirrorRules(ctx, ts, nil))
 	record := logs.Record(t, "Saving mirror rules")
-	assert.Equal(t, "INFO", record["level"])
+	assert.Equal(t, "DEBUG", record["level"])
 	assert.Equal(t, map[string]any{}, record["mirror_rules"])
 }
 

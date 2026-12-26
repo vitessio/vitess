@@ -269,6 +269,9 @@ var vstreamRowsHook func(ctx context.Context)
 // vstreamRowsSendHook allows you to do work just before VStreamRows calls send.
 var vstreamRowsSendHook func(ctx context.Context)
 
+// vstreamRowsGtid, when set, replaces the snapshot position that VStreamRows reports.
+var vstreamRowsGtid string
+
 // VStreamRows directly calls into the pre-initialized engine.
 func (ftc *fakeTabletConn) VStreamRows(ctx context.Context, request *binlogdatapb.VStreamRowsRequest, send func(*binlogdatapb.VStreamRowsResponse) error) error {
 	if vstreamRowsHook != nil {
@@ -285,6 +288,9 @@ func (ftc *fakeTabletConn) VStreamRows(ctx context.Context, request *binlogdatap
 	return vdiffenv.vse.StreamRows(ctx, request.Query, row, func(rows *binlogdatapb.VStreamRowsResponse) error {
 		if vstreamRowsSendHook != nil {
 			vstreamRowsSendHook(ctx)
+		}
+		if vstreamRowsGtid != "" && rows.Gtid != "" {
+			rows.Gtid = vstreamRowsGtid
 		}
 		return send(rows)
 	}, nil)
@@ -457,6 +463,10 @@ type fakeTMClient struct {
 	vrpos      map[int]string
 	pos        map[int]string
 	pkeResults map[string]*sqltypes.Result
+
+	// execMu protects execQueries, the queries sent to VReplicationExec.
+	execMu      sync.Mutex
+	execQueries []string
 }
 
 func newFakeTMClient() *fakeTMClient {
@@ -510,6 +520,9 @@ func (tmc *fakeTMClient) setVRResults(tablet *topodatapb.Tablet, query string, r
 }
 
 func (tmc *fakeTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	tmc.execMu.Lock()
+	tmc.execQueries = append(tmc.execQueries, query)
+	tmc.execMu.Unlock()
 	if result, ok := tmc.vrQueries[int(tablet.Alias.Uid)][query]; ok {
 		return result, nil
 	}
@@ -522,6 +535,13 @@ func (tmc *fakeTMClient) VReplicationExec(ctx context.Context, tablet *topodatap
 		}
 	}
 	return nil, fmt.Errorf("query %q not found for tablet %d", query, tablet.Alias.Uid)
+}
+
+// vreplicationExecQueries returns the queries sent to VReplicationExec so far.
+func (tmc *fakeTMClient) vreplicationExecQueries() []string {
+	tmc.execMu.Lock()
+	defer tmc.execMu.Unlock()
+	return slices.Clone(tmc.execQueries)
 }
 
 func (tmc *fakeTMClient) WaitForPosition(ctx context.Context, tablet *topodatapb.Tablet, pos string) error {

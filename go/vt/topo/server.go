@@ -44,6 +44,7 @@ package topo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -299,25 +300,35 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ts.connForCellInfo(cell, ci, true /*replace*/)
+}
 
+// errCellConnReplaced is returned by connForCellInfo when the cell's cached
+// connection points elsewhere than the given CellInfo and replace is false.
+var errCellConnReplaced = errors.New("the cell's connection was replaced since its CellInfo was read")
+
+// connForCellInfo returns the connection to the topo server that ci
+// describes: the cached connection for the cell if it already points at
+// ci's address and root, or a new connection if the cell has none yet. If
+// the cached connection points elsewhere, the cell was re-pointed, and the
+// new connection replaces it when replace is set, as for a CellInfo just
+// read; otherwise ci may be the older of the two, and the caller gets
+// errCellConnReplaced rather than a superseded connection reinstalled.
+func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bool) (Conn, error) {
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	cc, ok := ts.cellConns[cell]
-	if ok {
-		// Client exists in cache.
-		// Let's verify that it is the same cell as we are looking for.
-		// The cell name can be re-used with a different ServerAddress and/or Root
-		// in which case we should get a new connection and update the cache
-		if ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
-			return cc.conn, nil
-		}
-		// Close the cached connection, we don't need it anymore
-		if cc.conn != nil {
-			cc.conn.Close()
-		}
+	cc, cached := ts.cellConns[cell]
+	if cached && ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
+		// Client exists in cache, for the same ServerAddress and Root as the cell has now.
+		return cc.conn, nil
+	}
+	if cached && !replace {
+		return nil, errCellConnReplaced
 	}
 
+	// Either we have no client for the cell yet, or the cell name was re-used with a different ServerAddress
+	// and/or Root, in which case we should get a new connection and update the cache.
 	// Connect to the cell topo server, while holding the lock.
 	// This ensures only one connection is established at any given time.
 	// Create the connection and cache it
@@ -325,14 +336,73 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	switch {
 	case err == nil:
 		cellReadSem := semaphore.NewWeighted(DefaultReadConcurrency)
-		conn = NewStatsConn(cell, conn, cellReadSem)
-		ts.cellConns[cell] = cellConn{ci, conn}
-		return conn, nil
+		statsConn := NewStatsConn(cell, conn, cellReadSem)
+		if globalCellConn, ok := ts.globalCell.(*StatsConn); ok {
+			// The global cell connection and the cell connections share one read-only state, see SetReadOnly.
+			statsConn.readOnly = globalCellConn.readOnly
+		}
+		if cached && cc.conn != nil {
+			// Close the cached connection only now that Create has succeeded. If Create fails, the connection stays
+			// cached: the watches on it keep running, and once the cell is pointed back at the topo server it is
+			// connected to, ConnForCell returns it again rather than a closed connection. Only etcd2topo's Create
+			// reaches the server; consultopo's and zk2topo's don't, so on those a bad address still gets this far.
+			cc.conn.Close()
+		}
+		ts.cellConns[cell] = cellConn{ci, statsConn}
+		return statsConn, nil
 	case IsErrType(err, NoNode):
 		err = vterrors.Wrap(err, fmt.Sprintf("failed to create topo connection to %v, %v", ci.ServerAddress, ci.Root))
 		return nil, NewError(NoNode, err.Error())
 	default:
 		return nil, vterrors.Wrap(err, fmt.Sprintf("failed to create topo connection to %v, %v", ci.ServerAddress, ci.Root))
+	}
+}
+
+// cellReader is the part of a cell's connection that a read that spans
+// cells uses. A connection chosen from a CellInfo read earlier in the same
+// call can read, but not write or lock: the type enforces it.
+type cellReader interface {
+	Get(ctx context.Context, filePath string) ([]byte, Version, error)
+}
+
+// connForCellFunc returns the connection to read a cell with. readerForCell
+// is ConnForCell; connForCellInfos returns one that reads no CellInfo.
+type connForCellFunc func(ctx context.Context, cell string) (cellReader, error)
+
+// readerForCell is ConnForCell as a connForCellFunc.
+func (ts *Server) readerForCell(ctx context.Context, cell string) (cellReader, error) {
+	return ts.ConnForCell(ctx, cell)
+}
+
+// connForCellInfos returns a connForCellFunc that connects to cells from
+// one read of their CellInfo records rather than reading each cell's
+// CellInfo from the global topo server. A read that spans cells, such as
+// the tablets of a shard, reads the records once with readCellInfos and
+// connects to every cell from them, as ConnForCell would from the records
+// it reads. A cell whose record could not be read gets the error of that
+// read, and a cell with no record a NoNode error, as ConnForCell would
+// return.
+func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
+	return func(ctx context.Context, cell string) (cellReader, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cell == GlobalCell {
+			return ts.globalCell, nil
+		}
+		ci, err := cis.get(ctx, cell)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
+		if errors.Is(err, errCellConnReplaced) {
+			// Another caller connected to the cell at another address or
+			// root since the record was read, so ci may be superseded.
+			// Read it again, as ConnForCell does, rather than reinstall
+			// it over the newer connection.
+			return ts.ConnForCell(ctx, cell)
+		}
+		return conn, err
 	}
 }
 
@@ -407,22 +477,15 @@ func (ts *Server) OpenExternalVitessClusterServer(ctx context.Context, clusterNa
 	return externalTopo, nil
 }
 
-// SetReadOnly is initially ONLY implemented by StatsConn and used in ReadOnlyServer
+// SetReadOnly is initially ONLY implemented by StatsConn and used in ReadOnlyServer.
+// The global cell connection and every cell connection ConnForCell creates share one read-only state, so this
+// covers them all, including the cells the Server connects to afterwards.
 func (ts *Server) SetReadOnly(readOnly bool) error {
 	globalCellConn, ok := ts.globalCell.(*StatsConn)
 	if !ok {
 		return fmt.Errorf("invalid global cell connection type, expected StatsConn but found: %T", ts.globalCell)
 	}
 	globalCellConn.SetReadOnly(readOnly)
-
-	for _, cc := range ts.cellConns {
-		localCellConn, ok := cc.conn.(*StatsConn)
-		if !ok {
-			return fmt.Errorf("invalid local cell connection type, expected StatsConn but found: %T", cc.conn)
-		}
-		localCellConn.SetReadOnly(true)
-	}
-
 	return nil
 }
 
@@ -432,21 +495,7 @@ func (ts *Server) IsReadOnly() (bool, error) {
 	if !ok {
 		return false, fmt.Errorf("invalid global cell connection type, expected StatsConn but found: %T", ts.globalCell)
 	}
-	if !globalCellConn.IsReadOnly() {
-		return false, nil
-	}
-
-	for _, cc := range ts.cellConns {
-		localCellConn, ok := cc.conn.(*StatsConn)
-		if !ok {
-			return false, fmt.Errorf("invalid local cell connection type, expected StatsConn but found: %T", cc.conn)
-		}
-		if !localCellConn.IsReadOnly() {
-			return false, nil
-		}
-	}
-
-	return true, nil
+	return globalCellConn.IsReadOnly(), nil
 }
 
 // GetKeyspaceRoutingRulesPath returns the path to the keyspace routing rules file in the topo.

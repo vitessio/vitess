@@ -78,7 +78,9 @@ func CreateMysqldAndMycnf(tabletUID uint32, mysqlSocket string, mysqlPort int) (
 	// use the replication user created by createInitSQLFile: replicating with an
 	// empty username makes the IO thread fail on MySQL 8.0.24+
 	cfg.Repl.User = "vt_repl"
-	cfg.InitWithSocket(mycnf.SocketFile, collations.MySQL8())
+	if err := cfg.InitWithSocket(mycnf.SocketFile, collations.MySQL8()); err != nil {
+		return nil, nil, err
+	}
 	return mysqlctl.NewMysqld(&cfg), mycnf, nil
 }
 

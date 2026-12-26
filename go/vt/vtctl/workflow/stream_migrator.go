@@ -23,7 +23,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"text/template"
 
 	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
@@ -68,6 +67,11 @@ const (
 	StreamTypeSharded
 	StreamTypeReference
 )
+
+// keyRangePlaceholder stands for the target shard's key range in the filters
+// of the streams that a Reshard migrates. createTargetStreams substitutes it
+// literally for each target shard.
+const keyRangePlaceholder = "{{.}}"
 
 // StreamMigrator contains information needed to migrate VReplication
 // streams during Reshard workflows when the keyspace's VReplication
@@ -213,12 +217,16 @@ func (sm *StreamMigrator) CancelStreamMigrations(ctx context.Context) error {
 	}
 
 	// Restart the source streams, but leave the Reshard workflow's reverse
-	// variant stopped.
+	// variant stopped. Online DDL migrations' streams are left alone too: the
+	// migrator never stops them (see readSourceStreams), and restarting the
+	// stopped stream of a complete, failed or cancelled migration would make
+	// it run again until the Online DDL executor collects it.
 	err := sm.ts.ForAllSources(func(source *MigrationSource) error {
 		// We intend to update all but our workflow's reverse streams, so we
 		// indicate that it's safe in this case using the comment diretive.
-		query := fmt.Sprintf("update /*vt+ %s */ _vt.vreplication set state='Running', stop_pos=null, message='' where db_name=%s and workflow != %s",
-			vreplication.AllowUnsafeWriteCommentDirective, encodeString(source.GetPrimary().DbName()), encodeString(sm.ts.ReverseWorkflowName()))
+		query := fmt.Sprintf("update /*vt+ %s */ _vt.vreplication set state='Running', stop_pos=null, message='' where db_name=%s and workflow != %s and workflow_type != %d",
+			vreplication.AllowUnsafeWriteCommentDirective, encodeString(source.GetPrimary().DbName()), encodeString(sm.ts.ReverseWorkflowName()),
+			binlogdatapb.VReplicationWorkflowType_OnlineDDL)
 		_, err := sm.ts.VReplicationExec(ctx, source.GetPrimary().Alias, query)
 		return err
 	})
@@ -561,12 +569,21 @@ func (sm *StreamMigrator) readSourceStreams(ctx context.Context, cancelMigrate b
 				return err
 			}
 
-			if len(stoppedStreams) != 0 {
+			// Online DDL migrations' streams are classified below, from the full
+			// read: a complete, failed or cancelled migration leaves its stream
+			// stopped until the Online DDL executor collects it, and that must
+			// not block the switch.
+			if len(withoutOnlineDDLStreams(stoppedStreams)) != 0 {
 				return fmt.Errorf("cannot migrate until all streams are running: %s: %d", source.GetShard().ShardName(), source.GetPrimary().Alias.Uid)
 			}
 		}
 
 		tabletStreams, err := sm.readTabletStreams(ctx, source.GetPrimary(), nil, nil, false)
+		if err != nil {
+			return err
+		}
+
+		tabletStreams, err = sm.excludeOnlineDDLStreams(ctx, source, tabletStreams)
 		if err != nil {
 			return err
 		}
@@ -639,6 +656,134 @@ func (sm *StreamMigrator) readSourceStreams(ctx context.Context, cancelMigrate b
 	}
 
 	return streams, nil
+}
+
+// withoutOnlineDDLStreams returns the streams that do not belong to an Online DDL migration.
+func withoutOnlineDDLStreams(streams []*VReplicationStream) []*VReplicationStream {
+	kept := make([]*VReplicationStream, 0, len(streams))
+	for _, vrs := range streams {
+		if vrs.WorkflowType != binlogdatapb.VReplicationWorkflowType_OnlineDDL {
+			kept = append(kept, vrs)
+		}
+	}
+	return kept
+}
+
+// excludeOnlineDDLStreams removes the Online DDL migrations' streams from the
+// source shard's streams, as they are never migrated to the target shards. Each
+// migration is classified once, from its status in the shard's schema_migrations
+// table: a complete, failed or cancelled migration leaves its stream stopped
+// until the Online DDL executor collects it, so the stream is dropped and
+// logged; a migration in any other status is still running on the source
+// shard, and resharding under it is refused with an error that names it. Each
+// source shard classifies its own rows: a migration that the executor has
+// already collected on one shard, but not yet on another, is simply absent from
+// the first shard's streams.
+func (sm *StreamMigrator) excludeOnlineDDLStreams(ctx context.Context, source *MigrationSource, tabletStreams []*VReplicationStream) ([]*VReplicationStream, error) {
+	uuids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, vrs := range tabletStreams {
+		if vrs.WorkflowType == binlogdatapb.VReplicationWorkflowType_OnlineDDL && !seen[vrs.Workflow] {
+			seen[vrs.Workflow] = true
+			uuids = append(uuids, vrs.Workflow)
+		}
+	}
+	if len(uuids) == 0 {
+		return tabletStreams, nil
+	}
+
+	shard := source.GetShard().ShardName()
+	migrations, err := sm.readOnlineDDLMigrations(ctx, source.GetPrimary().Tablet, uuids)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to read the status of the Online DDL migrations with vreplication streams on source shard %s", shard)
+	}
+
+	kept := make([]*VReplicationStream, 0, len(tabletStreams))
+	for _, vrs := range tabletStreams {
+		if vrs.WorkflowType != binlogdatapb.VReplicationWorkflowType_OnlineDDL {
+			kept = append(kept, vrs)
+			continue
+		}
+		migration, ok := migrations[vrs.Workflow]
+		switch {
+		case !ok:
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate: vreplication stream %d on source shard %s belongs to Online DDL migration %s, which has no schema_migrations record",
+				vrs.ID, shard, vrs.Workflow)
+		case migration.pendingTabletFailureRetry():
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate while Online DDL migration %s is failed on source shard %s after a tablet failure and about to be retried: wait for the retry to start, then for it to complete (or cancel it once it runs), and retry",
+				vrs.Workflow, shard)
+		case migration.isTerminal():
+			sm.logger.Infof("Not migrating vreplication stream %d on source shard %s: it belongs to Online DDL migration %s, which is %s, and it is waiting to be collected",
+				vrs.ID, shard, vrs.Workflow, migration.status)
+		default:
+			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+				"cannot migrate while Online DDL migration %s is %s on source shard %s: wait for it to complete, or cancel it, and retry",
+				vrs.Workflow, migration.status, shard)
+		}
+	}
+	return kept, nil
+}
+
+// onlineDDLMigration is what the stream migrator reads about an Online DDL
+// migration from a shard's schema_migrations table.
+type onlineDDLMigration struct {
+	status        schema.OnlineDDLStatus
+	tabletFailure bool
+	retries       int64
+}
+
+// isTerminal reports whether the migration is done, successfully or not. These
+// are the statuses whose artifacts, the vreplication stream among them, the
+// Online DDL executor collects.
+func (m onlineDDLMigration) isTerminal() bool {
+	switch m.status {
+	case schema.OnlineDDLStatusComplete, schema.OnlineDDLStatusFailed, schema.OnlineDDLStatusCancelled:
+		return true
+	}
+	return false
+}
+
+// pendingTabletFailureRetry reports whether the migration failed because its
+// tablet failed and has not been retried yet. The Online DDL executor retries
+// such a migration on its next tick (see retryTabletFailureMigrations and
+// sqlWhereTabletFailure), so it is about to run again on this shard, and its
+// stopped stream must be treated like a running migration's.
+func (m onlineDDLMigration) pendingTabletFailureRetry() bool {
+	return m.status == schema.OnlineDDLStatusFailed && m.tabletFailure && m.retries == 0
+}
+
+// readOnlineDDLMigrations reads the given Online DDL migrations from the
+// schema_migrations table on the given tablet, keyed by migration UUID. A
+// migration with no record is absent from the result.
+func (sm *StreamMigrator) readOnlineDDLMigrations(ctx context.Context, tablet *topodatapb.Tablet, uuids []string) (map[string]onlineDDLMigration, error) {
+	sidecarDBName, err := sm.ts.TopoServer().GetSidecarDBName(ctx, tablet.Keyspace)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf("select migration_uuid, migration_status, tablet_failure, retries from %s.schema_migrations where migration_uuid in (%s)",
+		sqlparser.String(sqlparser.NewIdentifierCS(sidecarDBName)), stringListify(uuids))
+	p3qr, err := sm.ts.TabletManagerClient().ExecuteFetchAsDba(ctx, tablet, true, &tabletmanagerdatapb.ExecuteFetchAsDbaRequest{
+		Query:   []byte(query),
+		MaxRows: uint64(len(uuids)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	migrations := make(map[string]onlineDDLMigration, len(uuids))
+	for _, row := range sqltypes.Proto3ToResult(p3qr).Named().Rows {
+		uuid := row.AsString("migration_uuid", "")
+		if uuid == "" {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "unexpected row in schema_migrations: %v", row)
+		}
+		migrations[uuid] = onlineDDLMigration{
+			status:        schema.OnlineDDLStatus(row.AsString("migration_status", "")),
+			tabletFailure: row.AsBool("tablet_failure", false),
+			retries:       row.AsInt64("retries", 0),
+		}
+	}
+	return migrations, nil
 }
 
 // legacyStopSourceStreams stops the source streams using the legacy VReplicationExec
@@ -825,8 +970,8 @@ func (sm *StreamMigrator) syncSourceStreams(ctx context.Context) (map[string]rep
 					// that we're preparing to switch traffic to.
 					comment = fmt.Sprintf("/*vt+ %s=1 */ ", vreplication.IncludeNonServingTabletsCommentDirective)
 				}
-				query := fmt.Sprintf("update %s_vt.vreplication set state='Running', stop_pos='%s', message='synchronizing for cutover' where id=%d",
-					comment, replication.EncodePosition(pos), vrs.ID)
+				query := fmt.Sprintf("update %s_vt.vreplication set state='Running', stop_pos=%s, message='synchronizing for cutover' where id=%d",
+					comment, encodeString(replication.EncodePosition(pos)), vrs.ID)
 				if _, err := sm.ts.TabletManagerClient().VReplicationExec(ctx, primary.Tablet, query); err != nil {
 					allErrors.RecordError(err)
 					return
@@ -987,21 +1132,17 @@ func (sm *StreamMigrator) createTargetStreams(ctx context.Context, tmpl []*VRepl
 		tabletStreams := VReplicationStreams(tmpl).Copy().ToSlice()
 		var err error
 
-		addStreamRow := func(vrs *VReplicationStream) error {
+		keyRange := key.KeyRangeString(target.GetShard().GetKeyRange())
+		addStreamRow := func(vrs *VReplicationStream) {
 			for _, rule := range vrs.BinlogSource.Filter.Rules {
-				buf := &strings.Builder{}
-
-				t := template.Must(template.New("").Parse(rule.Filter))
-				if err := t.Execute(buf, key.KeyRangeString(target.GetShard().GetKeyRange())); err != nil {
-					return err
-				}
-
-				rule.Filter = buf.String()
+				// The filter can contain user defined schema text, such as
+				// table names, so it is never interpreted as a template: only
+				// the placeholder that templatizeRule put in is substituted.
+				rule.Filter = strings.ReplaceAll(rule.Filter, keyRangePlaceholder, keyRange)
 			}
 
 			ig.AddRow(vrs.Workflow, vrs.BinlogSource, replication.EncodePosition(vrs.Position), "", "",
 				vrs.WorkflowType, vrs.WorkflowSubType, vrs.DeferSecondaryKeys, "")
-			return nil
 		}
 
 		var intraKeyspaceStreams map[string]bool
@@ -1036,15 +1177,11 @@ func (sm *StreamMigrator) createTargetStreams(ctx context.Context, tmpl []*VRepl
 						return err
 					}
 					intraKeyspaceStreams[key] = true
-					if err := addStreamRow(&stream); err != nil {
-						return err
-					}
+					addStreamRow(&stream)
 				}
 				continue
 			}
-			if err := addStreamRow(vrs); err != nil {
-				return err
-			}
+			addStreamRow(vrs)
 		}
 
 		_, err = sm.ts.VReplicationExec(ctx, target.GetPrimary().GetAlias(), ig.String())
@@ -1107,8 +1244,8 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 	return shardedStreams, nil
 }
 
-// templatizeRule replaces keyrange values with {{.}}.
-// This can then be used by go's template package to substitute other keyrange values.
+// templatizeRule replaces keyrange values with keyRangePlaceholder, which
+// createTargetStreams then substitutes with each target shard's key range.
 func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb.Rule) (StreamType, error) {
 	vtable, ok := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
 	if !ok && !schema.IsInternalOperationTableName(rule.Match) {
@@ -1123,7 +1260,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	case rule.Filter == "":
 		return StreamTypeUnknown, fmt.Errorf("rule %v does not have a select expression in vreplication", rule)
 	case key.IsValidKeyRange(rule.Filter):
-		rule.Filter = "{{.}}"
+		rule.Filter = keyRangePlaceholder
 		return StreamTypeSharded, nil
 	case rule.Filter == vreplication.ExcludeStr:
 		return StreamTypeUnknown, fmt.Errorf("unexpected rule in vreplication: %v", rule)
@@ -1174,13 +1311,8 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 			return fmt.Errorf("unexpected in_keyrange parameters: %v", sqlparser.String(funcExpr))
 		}
 
-		if strings.Contains(rule.Filter, "{{") {
-			return fmt.Errorf("cannot migrate queries that contain '{{' in their string: %s", rule.Filter)
-		}
-
-		val.Val = "{{.}}"
-		rule.Filter = sqlparser.String(statement)
-		return nil
+		val.Val = keyRangePlaceholder
+		return setTemplatizedFilter(rule, statement)
 	}
 
 	// There was no in_keyrange expression. Create a new one.
@@ -1188,9 +1320,24 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 	inkr := sqlparser.NewFuncExpr("in_keyrange",
 		sqlparser.NewColName(vtable.ColumnVindexes[0].Columns[0].String()),
 		sqlparser.NewStrLiteral(vtable.ColumnVindexes[0].Type),
-		sqlparser.NewStrLiteral("{{.}}"))
+		sqlparser.NewStrLiteral(keyRangePlaceholder))
 	sel.AddWhere(inkr)
-	rule.Filter = sqlparser.String(statement)
+	return setTemplatizedFilter(rule, statement)
+}
+
+// setTemplatizedFilter sets rule's filter to statement, into which exactly one
+// keyRangePlaceholder was put. The filter can contain user defined schema
+// text, such as table names, so it is refused if its final text has any "{{"
+// besides the placeholder's: only the placeholder may be substituted. The
+// final text is checked because formatting can turn an escaped "\{\{" in a
+// string into "{{".
+func setTemplatizedFilter(rule *binlogdatapb.Rule, statement sqlparser.Statement) error {
+	filter := sqlparser.String(statement)
+	if strings.Count(filter, "{{") != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot migrate queries that contain '{{' in their string: %s", rule.Filter)
+	}
+	rule.Filter = filter
 	return nil
 }
 

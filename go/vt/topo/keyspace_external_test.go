@@ -19,6 +19,7 @@ package topo_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -103,6 +104,47 @@ func TestServerFindAllShardsInKeyspace(t *testing.T) {
 			for _, s := range shards {
 				assert.Containsf(t, out, s, "shard %q was not found", s)
 			}
+		})
+	}
+}
+
+// TestServerFindAllShardsInKeyspaceNamedShards verifies that
+// FindAllShardsInKeyspace returns the named shards that exist, and that a shard
+// that is not named cannot make it fail.
+func TestServerFindAllShardsInKeyspaceNamedShards(t *testing.T) {
+	testCases := []struct {
+		name string
+
+		// noList is whether the topo cannot list records.
+		noList bool
+	}{
+		{name: "list"},
+		{name: "shard by shard", noList: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, factory := memorytopo.NewServerAndFactory(t.Context())
+			t.Cleanup(ts.Close)
+			if tc.noList {
+				factory.AddOperationError(memorytopo.List, ".*", topo.NewError(topo.NoImplementation, "List"))
+			}
+			require.NoError(t, ts.CreateKeyspace(t.Context(), "ks", &topodatapb.Keyspace{}))
+			for _, shard := range []string{"-40", "40-80", "80-"} {
+				require.NoError(t, ts.CreateShard(t.Context(), "ks", shard))
+			}
+			conn, err := ts.ConnForCell(t.Context(), topo.GlobalCell)
+			require.NoError(t, err)
+			_, err = conn.Update(t.Context(), "keyspaces/ks/shards/40-80/Shard", []byte("corrupt"), nil)
+			require.NoError(t, err)
+
+			_, err = ts.FindAllShardsInKeyspace(t.Context(), "ks", nil)
+			require.Error(t, err)
+
+			shards, err := ts.FindAllShardsInKeyspace(t.Context(), "ks", &topo.FindAllShardsInKeyspaceOptions{
+				Shards: []string{"80-", "-40", "-20"},
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"-40", "80-"}, slices.Collect(maps.Keys(shards)))
 		})
 	}
 }

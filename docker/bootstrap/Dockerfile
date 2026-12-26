@@ -16,7 +16,7 @@
 # that all flavors share, and each flavor stage adds a database on top of it.
 # Build one image with --target, e.g. --target mysql84.
 
-ARG image=golang:1.27.3-bookworm@sha256:5c3e9b43cfd3bb95c7937462e29d87ada57b481a96fa23ad0eb61778d7a00110
+ARG image=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 
 # The image the flavor stages build on. By default it is the common stage below;
 # set it to build a flavor on a common image built separately.
@@ -176,7 +176,7 @@ RUN for i in $(seq 1 10); do apt-key adv --no-tty --keyserver keyserver.ubuntu.c
     } | debconf-set-selections \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        libperconaserverclient22 \
+        libperconaserverclient24 \
         percona-server-rocksdb \
         percona-server-server \
         percona-xtrabackup-84 \

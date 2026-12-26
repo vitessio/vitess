@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/semisyncmonitor"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vdiff"
@@ -139,7 +141,7 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	// config and mycnf initializations are intertwined.
-	config, mycnf, err := initConfig(tabletAlias, env.CollationEnv())
+	config, mycnf, err := initConfig(ctx, tabletAlias, env.CollationEnv())
 	if err != nil {
 		return err
 	}
@@ -188,13 +190,21 @@ func run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func initConfig(tabletAlias *topodatapb.TabletAlias, collationEnv *collations.Environment) (*tabletenv.TabletConfig, *mysqlctl.Mycnf, error) {
+func initConfig(
+	ctx context.Context, tabletAlias *topodatapb.TabletAlias, collationEnv *collations.Environment,
+) (*tabletenv.TabletConfig, *mysqlctl.Mycnf, error) {
 	tabletenv.Init()
 	// Load current config after tabletenv.Init, because it changes it.
 	config := tabletenv.NewCurrentConfig()
 	if err := config.Verify(); err != nil {
 		return nil, nil, fmt.Errorf("invalid config: %w", err)
 	}
+	// Verify checked the unmanaged settings that the flags give. The
+	// connection test waits until the config file has loaded and
+	// InitWithSocket has resolved the app user's settings, tlsMinVersion
+	// included. Like Verify, it covers only a tablet that the flags make
+	// unmanaged.
+	verifyUnmanagedConnection := config.Unmanaged
 
 	if tabletConfig != "" {
 		bytes, err := os.ReadFile(tabletConfig)
@@ -206,7 +216,11 @@ func initConfig(tabletAlias *topodatapb.TabletAlias, collationEnv *collations.En
 		}
 	}
 	gotBytes, _ := yaml2.Marshal(config)
-	log.Info(fmt.Sprintf("Loaded config file %s successfully:\n%s", tabletConfig, gotBytes))
+	attrs := []slog.Attr{slog.String("config", string(gotBytes))}
+	if tabletConfig != "" {
+		attrs = append(attrs, slog.String("path", tabletConfig))
+	}
+	log.Info("Loaded config file successfully", attrs...)
 
 	var (
 		mycnf      *mysqlctl.Mycnf
@@ -230,9 +244,19 @@ func initConfig(tabletAlias *topodatapb.TabletAlias, collationEnv *collations.En
 	// If connection parameters were specified, socketFile will be empty.
 	// Otherwise, the socketFile (read from mycnf) will be used to initialize
 	// dbconfigs.
-	config.DB.InitWithSocket(socketFile, collationEnv)
-	for _, cfg := range config.ExternalConnections {
-		cfg.InitWithSocket("", collationEnv)
+	if err := config.DB.InitWithSocket(socketFile, collationEnv); err != nil {
+		return nil, nil, err
+	}
+	for name, cfg := range config.ExternalConnections {
+		if err := cfg.InitWithSocket("", collationEnv); err != nil {
+			return nil, nil, vterrors.Wrapf(err, "external connection %s", name)
+		}
+	}
+	if verifyUnmanagedConnection {
+		if err := config.VerifyUnmanagedConnection(ctx); err != nil {
+			return nil, nil, fmt.Errorf(
+				"invalid config: cannot connect to the unmanaged MySQL server as the app user: %w", err)
+		}
 	}
 	return config, mycnf, nil
 }

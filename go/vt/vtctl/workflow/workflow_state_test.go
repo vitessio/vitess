@@ -21,7 +21,12 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vtenv"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/tabletmanagerdata"
@@ -162,6 +167,124 @@ func TestWorkflowStateMoveTables(t *testing.T) {
 			te.updateTableRoutingRules(t, ctx, tc.wf2SwitchedTabletTypes, tables,
 				"source2", "target2", "target2")
 			require.Equal(t, tc.wf1ExpectedState, getStateString("target", "wf1"))
+		})
+	}
+}
+
+// TestGetCellsWithShardReadsSwitched tests that a shard's reads count as
+// switched in a cell only once the shard is no longer referenced in the
+// SrvKeyspace partition, or once its own tablet control has the query service
+// disabled.
+func TestGetCellsWithShardReadsSwitched(t *testing.T) {
+	const (
+		cell     = "zone1"
+		keyspace = "ks"
+		shard    = "-80"
+	)
+
+	shardReferences := func(shards ...string) []*topodatapb.ShardReference {
+		refs := make([]*topodatapb.ShardReference, 0, len(shards))
+		for _, name := range shards {
+			_, keyRange, err := topo.ValidateShardName(name)
+			require.NoError(t, err)
+			refs = append(refs, &topodatapb.ShardReference{Name: name, KeyRange: keyRange})
+		}
+		return refs
+	}
+	tabletControl := func(name string, queryServiceDisabled bool) *topodatapb.ShardTabletControl {
+		_, keyRange, err := topo.ValidateShardName(name)
+		require.NoError(t, err)
+		return &topodatapb.ShardTabletControl{Name: name, KeyRange: keyRange, QueryServiceDisabled: queryServiceDisabled}
+	}
+
+	testCases := []struct {
+		name           string
+		shardRefs      []*topodatapb.ShardReference
+		tabletControls []*topodatapb.ShardTabletControl
+		wantSwitched   bool
+	}{
+		{
+			name:      "shard referenced and no tablet controls",
+			shardRefs: shardReferences("-80", "80-"),
+		},
+		{
+			name:      "shard referenced and its tablet control has the query service enabled",
+			shardRefs: shardReferences("-80", "80-"),
+			tabletControls: []*topodatapb.ShardTabletControl{
+				tabletControl("-80", false),
+			},
+		},
+		{
+			// Another workflow in the keyspace, which splits 80- into 80-c0
+			// and c0-, has switched its reads.
+			name:      "shard referenced and tablet controls for other shards only",
+			shardRefs: shardReferences("-80", "80-c0", "c0-"),
+			tabletControls: []*topodatapb.ShardTabletControl{
+				tabletControl("80-", true),
+				tabletControl("80-c0", false),
+				tabletControl("c0-", false),
+			},
+		},
+		{
+			name:      "shard referenced and its tablet control has the query service disabled",
+			shardRefs: shardReferences("-80", "80-"),
+			tabletControls: []*topodatapb.ShardTabletControl{
+				tabletControl("-80", true),
+				tabletControl("-40", false),
+				tabletControl("40-80", false),
+			},
+			wantSwitched: true,
+		},
+		{
+			name:      "shard not referenced and its tablet control has the query service disabled",
+			shardRefs: shardReferences("-40", "40-80", "80-"),
+			tabletControls: []*topodatapb.ShardTabletControl{
+				tabletControl("-80", true),
+				tabletControl("-40", false),
+				tabletControl("40-80", false),
+			},
+			wantSwitched: true,
+		},
+		{
+			name:         "shard not referenced and no tablet controls",
+			shardRefs:    shardReferences("-40", "40-80", "80-"),
+			wantSwitched: true,
+		},
+	}
+
+	_, keyRange, err := topo.ValidateShardName(shard)
+	require.NoError(t, err)
+	si := topo.NewShardInfo(keyspace, shard, &topodatapb.Shard{KeyRange: keyRange}, nil)
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ts := memorytopo.NewServer(ctx, cell)
+			t.Cleanup(ts.Close)
+			ws := NewServer(vtenv.NewTestEnv(), ts, nil)
+
+			tabletTypes := []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY}
+			srvKeyspace := &topodatapb.SrvKeyspace{}
+			for _, tabletType := range tabletTypes {
+				srvKeyspace.Partitions = append(srvKeyspace.Partitions, &topodatapb.SrvKeyspace_KeyspacePartition{
+					ServedType:          tabletType,
+					ShardReferences:     tc.shardRefs,
+					ShardTabletControls: tc.tabletControls,
+				})
+			}
+			require.NoError(t, ts.UpdateSrvKeyspace(ctx, cell, keyspace, srvKeyspace))
+
+			for _, tabletType := range tabletTypes {
+				cellsSwitched, cellsNotSwitched, err := ws.GetCellsWithShardReadsSwitched(ctx, keyspace, si, tabletType)
+				require.NoError(t, err)
+				if tc.wantSwitched {
+					assert.Equal(t, []string{cell}, cellsSwitched, "cells switched for %s", tabletType)
+					assert.Empty(t, cellsNotSwitched, "cells not switched for %s", tabletType)
+				} else {
+					assert.Empty(t, cellsSwitched, "cells switched for %s", tabletType)
+					assert.Equal(t, []string{cell}, cellsNotSwitched, "cells not switched for %s", tabletType)
+				}
+			}
 		})
 	}
 }

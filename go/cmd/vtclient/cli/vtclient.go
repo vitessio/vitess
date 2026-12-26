@@ -37,7 +37,6 @@ import (
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/grpccommon"
 	"vitess.io/vitess/go/vt/log"
-	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/utils"
@@ -76,7 +75,10 @@ in the form of :v1, :v2, etc.`,
 vtclient --server vtgate:15991 --target '@primary' --bind-variables '[ 12345, 1, "msg 12345" ]' "INSERT INTO messages (page,time_created_ns,message) VALUES (:v1, :v2, :v3)"`,
 		Args:    cobra.ExactArgs(1),
 		Version: servenv.AppVersion.String(),
-		RunE:    run,
+		PreRunE: func(*cobra.Command, []string) error {
+			return log.Init()
+		},
+		RunE: run,
 	}
 )
 
@@ -98,6 +100,7 @@ func InitializeFlags() {
 	Main.Flags().IntVar(&qps, "qps", qps, "queries per second to throttle each thread at.")
 
 	acl.RegisterFlags(Main.Flags())
+	log.RegisterRemovedClientFlags(Main.Flags())
 	grpccommon.RegisterFlags(Main.Flags())
 	servenv.RegisterMySQLServerFlags(Main.Flags())
 
@@ -151,8 +154,6 @@ func newBindvars(fs *pflag.FlagSet, name, usage string) *bindvars {
 }
 
 func run(cmd *cobra.Command, args []string) error {
-	defer logutil.Flush()
-
 	qr, err := _run(cmd, args)
 	if jsonOutput && qr != nil {
 		data, err := json.MarshalIndent(qr, "", "  ")
@@ -168,8 +169,6 @@ func run(cmd *cobra.Command, args []string) error {
 }
 
 func _run(cmd *cobra.Command, args []string) (*results, error) {
-	logutil.PurgeLogs()
-
 	if maxSeqID > minSeqID {
 		go func() {
 			if useRandom {

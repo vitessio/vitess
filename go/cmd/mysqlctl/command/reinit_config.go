@@ -31,7 +31,6 @@ var ReinitConfig = &cobra.Command{
 	Long: "Regenerate new configuration files for an existing `mysqld` instance (generating new server_id and server_uuid values).\n" +
 		"This could be helpful to revert configuration changes, or to pick up changes made to the bundled config in newer Vitess versions.",
 	Example: `mysqlctl \
-	--alsologtostderr \
 	--tablet-uid 101 \
 	--mysql-port 12345 \
 	reinit_config`,
@@ -43,7 +42,7 @@ func commandReinitConfig(cmd *cobra.Command, args []string) error {
 	// There ought to be an existing my.cnf, so use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to find mysql config: %v", err)
+		return fmt.Errorf("failed to load mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 

@@ -587,6 +587,18 @@ func (call *builtinInsert) compile(c *compiler) (ctype, error) {
 	return ctype{Type: sqltypes.VarChar, Col: col, Flag: flagNullable}, nil
 }
 
+// jsonCase changes the case of JSON text, which takes utf8mb4_bin.
+var jsonCase = colldata.Lookup(collationJSON.Collation).(colldata.CaseAwareCollation)
+
+// changeCaseJSON returns j's text with its case changed, as MySQL changes the
+// case of utf8mb4_bin text.
+func changeCaseJSON(j *evalJSON, upcase bool) []byte {
+	if upcase {
+		return jsonCase.ToUpper(nil, j.ToRawBytes())
+	}
+	return jsonCase.ToLower(nil, j.ToRawBytes())
+}
+
 func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 	arg, err := call.arg1(env)
 	if err != nil {
@@ -599,6 +611,9 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 
 	case evalNumeric:
 		return evalToVarchar(e, call.collate, false)
+
+	case *evalJSON:
+		return newEvalText(changeCaseJSON(e, call.upcase), collationJSON), nil
 
 	case *evalBytes:
 		coll := colldata.Lookup(e.col.Collation)
@@ -629,11 +644,21 @@ func (call *builtinChangeCase) compile(c *compiler) (ctype, error) {
 
 	switch {
 	case str.isTextual():
+		c.asm.Fn_LUCASE(call.upcase)
+	case str.Type == sqltypes.TypeJSON:
+		c.asm.Fn_LUCASE_j(call.upcase)
+		str = ctype{Type: sqltypes.VarChar, Flag: nullableFlags(str.Flag), Col: collationJSON}
 	default:
 		c.asm.Convert_xc(1, sqltypes.VarChar, c.collation, nil)
+		c.asm.Fn_LUCASE(call.upcase)
+		col := typedCoercionCollation(sqltypes.VarChar, c.collation)
+		// ENUM and SET text need not be ASCII.
+		if sqltypes.IsNumber(str.Type) || sqltypes.IsDateOrTime(str.Type) {
+			col.Repertoire = collations.RepertoireASCII
+		}
+		str = ctype{Type: sqltypes.VarChar, Flag: nullableFlags(str.Flag), Col: col}
 	}
 
-	c.asm.Fn_LUCASE(call.upcase)
 	c.asm.jumpDestination(skip)
 
 	return str, nil

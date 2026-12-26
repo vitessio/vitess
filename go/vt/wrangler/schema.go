@@ -19,9 +19,8 @@ package wrangler
 import (
 	"context"
 	"fmt"
-	"strings"
+	"log/slog"
 	"sync"
-	"text/template"
 	"time"
 
 	"vitess.io/vitess/go/vt/concurrency"
@@ -43,7 +42,7 @@ import (
 // helper method to asynchronously diff a schema
 func (wr *Wrangler) diffSchema(ctx context.Context, primarySchema *tabletmanagerdatapb.SchemaDefinition, primaryTabletAlias, alias *topodatapb.TabletAlias, excludeTables []string, includeViews bool, wg *sync.WaitGroup, er concurrency.ErrorRecorder) {
 	defer wg.Done()
-	log.Info(fmt.Sprintf("Gathering schema for %v", topoproto.TabletAliasString(alias)))
+	log.Info("Gathering schema", slog.String("tablet", topoproto.TabletAliasString(alias)))
 	req := &tabletmanagerdatapb.GetSchemaRequest{ExcludeTables: excludeTables, IncludeViews: includeViews}
 	replicaSchema, err := schematools.GetSchema(ctx, wr.ts, wr.tmc, alias, req)
 	if err != nil {
@@ -51,7 +50,7 @@ func (wr *Wrangler) diffSchema(ctx context.Context, primarySchema *tabletmanager
 		return
 	}
 
-	log.Info(fmt.Sprintf("Diffing schema for %v", topoproto.TabletAliasString(alias)))
+	log.Info("Diffing schema", slog.String("tablet", topoproto.TabletAliasString(alias)))
 	diffEnv := schemadiff.NewEnv(wr.env, wr.env.CollationEnv().DefaultConnectionCharset())
 	tmutils.DiffSchemaWithEnvironment(
 		diffEnv,
@@ -74,7 +73,7 @@ func (wr *Wrangler) ValidateSchemaShard(ctx context.Context, keyspace, shard str
 	if !si.HasPrimary() {
 		return fmt.Errorf("no primary in shard %v/%v", keyspace, shard)
 	}
-	log.Info(fmt.Sprintf("Gathering schema for primary %v", topoproto.TabletAliasString(si.PrimaryAlias)))
+	log.Info("Gathering schema for primary", slog.String("primary_tablet", topoproto.TabletAliasString(si.PrimaryAlias)))
 	req := &tabletmanagerdatapb.GetSchemaRequest{ExcludeTables: excludeTables, IncludeViews: includeViews}
 	primarySchema, err := schematools.GetSchema(ctx, wr.ts, wr.tmc, si.PrimaryAlias, req)
 	if err != nil {
@@ -296,10 +295,11 @@ func (wr *Wrangler) CopySchemaShard(ctx context.Context, sourceTabletAlias *topo
 // Thus it should be used only for changes that can be applied on a live instance without causing issues;
 // it shouldn't be used for anything that will require a pivot.
 // The SQL statement string is expected to have {{.DatabaseName}} in place of the actual db name.
+// That placeholder is substituted literally: the statement is never interpreted as a template.
 func (wr *Wrangler) applySQLShard(ctx context.Context, tabletInfo *topo.TabletInfo, change string) error {
-	filledChange, err := fillStringTemplate(change, map[string]string{"DatabaseName": tabletInfo.DbName()})
+	filledChange, err := tmutils.FillDatabaseNamePlaceholder(wr.env.Parser(), change, tabletInfo.DbName())
 	if err != nil {
-		return fmt.Errorf("fillStringTemplate failed: %v", err)
+		return fmt.Errorf("failed to fill in the database name: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -311,14 +311,4 @@ func (wr *Wrangler) applySQLShard(ctx context.Context, tabletInfo *topo.TabletIn
 		SQLMode:          vreplication.SQLMode,
 	})
 	return err
-}
-
-// fillStringTemplate returns the string template filled
-func fillStringTemplate(tmpl string, vars any) (string, error) {
-	myTemplate := template.Must(template.New("").Parse(tmpl))
-	var data strings.Builder
-	if err := myTemplate.Execute(&data, vars); err != nil {
-		return "", err
-	}
-	return data.String(), nil
 }

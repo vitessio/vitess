@@ -19,6 +19,7 @@ package tmutils
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ import (
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	"vitess.io/vitess/go/vt/schemadiff"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 var basicTable1 = &tabletmanagerdatapb.TableDefinition{
@@ -744,6 +746,83 @@ func TestFilterTables(t *testing.T) {
 				require.NoError(t, err)
 				assert.Truef(t, proto.Equal(tc.want, got), "wanted: %v, got: %v", tc.want, got)
 			}
+		})
+	}
+}
+
+func TestFillDatabaseNamePlaceholder(t *testing.T) {
+	parser := sqlparser.NewTestParser()
+	// Text such as this can be put in the copied schema by anyone who can run
+	// DDL, e.g. in a table or column comment, a column name or a default value.
+	// It must be copied literally and never be evaluated.
+	tableSQL := "CREATE TABLE `{{.DatabaseName}}`.`t1` (\n" +
+		"  `{{.}}` int DEFAULT NULL COMMENT '{{printf \"%c\" 39}}',\n" +
+		"  `c2` varchar(10) DEFAULT '{{',\n" +
+		"  `c3` varchar(10) DEFAULT '}}{{ end }}',\n" +
+		"  PRIMARY KEY (`{{.}}`)\n" +
+		") ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '"
+	testCases := []struct {
+		name    string
+		sql     string
+		dbName  string
+		want    string
+		wantErr string
+	}{
+		{
+			name:   "create database",
+			sql:    "CREATE DATABASE IF NOT EXISTS `{{.DatabaseName}}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+			dbName: "vt_ks",
+			want:   "CREATE DATABASE IF NOT EXISTS `vt_ks` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+		},
+		{
+			name:   "template syntax in table definition is copied literally",
+			sql:    tableSQL,
+			dbName: "vt_ks",
+			want:   strings.Replace(tableSQL, "{{.DatabaseName}}", "vt_ks", 1),
+		},
+		{
+			name:   "view",
+			sql:    "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW {{.DatabaseName}}.`v1` AS select '{{x' AS `a` from {{.DatabaseName}}.`t1`",
+			dbName: "vt_ks",
+			want:   "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW vt_ks.`v1` AS select '{{x' AS `a` from vt_ks.`t1`",
+		},
+		{
+			name:   "trailing semicolon",
+			sql:    "CREATE TABLE `{{.DatabaseName}}`.`t1` (id int);",
+			dbName: "vt_ks",
+			want:   "CREATE TABLE `vt_ks`.`t1` (id int);",
+		},
+		{
+			name:   "multiple statements are rejected",
+			sql:    "CREATE TABLE `{{.DatabaseName}}`.`t1` (id int) COMMENT=''; SELECT 1; -- '",
+			dbName: "vt_ks",
+			wantErr: "the definition copied from the source must be a single statement" +
+				" but splits into 2 once the database name \"vt_ks\" is filled in;" +
+				" tables on the destination are not the cause," +
+				" check the source's definition and the destination's database name: ",
+		},
+		{
+			// A view's placeholder is not quoted, so the database name, which
+			// --init-db-name-override sets without validation, can split a
+			// statement that is a single one before it is filled in. The check
+			// must run on the filled statement, which is what is applied.
+			name: "database name that splits the filled statement is rejected",
+			sql: "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER" +
+				" VIEW {{.DatabaseName}}.`v1`" +
+				" AS select {{.DatabaseName}}.`t1`.`id` AS `id` from {{.DatabaseName}}.`t1`",
+			dbName:  "vt_ks;x",
+			wantErr: "splits into 4 once the database name \"vt_ks;x\" is filled in",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FillDatabaseNamePlaceholder(parser, tc.sql, tc.dbName)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }

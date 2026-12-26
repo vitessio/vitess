@@ -230,9 +230,35 @@ func (e *DuplicateKeyNameError) Error() string {
 	return fmt.Sprintf("duplicate key %s in table %s", sqlescape.EscapeID(e.Key), sqlescape.EscapeID(e.Table))
 }
 
+type MultipleAutoIncrementColumnsError struct {
+	Table string
+}
+
+func (e *MultipleAutoIncrementColumnsError) Error() string {
+	return fmt.Sprintf("table %s has multiple AUTO_INCREMENT columns, only one is allowed", sqlescape.EscapeID(e.Table))
+}
+
 func (e *InvalidColumnInKeyError) Error() string {
 	return fmt.Sprintf("invalid column %s referenced by key %s in table %s",
 		sqlescape.EscapeID(e.Column), sqlescape.EscapeID(e.Key), sqlescape.EscapeID(e.Table))
+}
+
+type UnsupportedNullableSerialColumnError struct {
+	Table  string
+	Column string
+}
+
+func (e *UnsupportedNullableSerialColumnError) Error() string {
+	return fmt.Sprintf("unsupported nullable SERIAL column %s in table %s", sqlescape.EscapeID(e.Column), sqlescape.EscapeID(e.Table))
+}
+
+type NullablePrimaryKeyColumnError struct {
+	Table  string
+	Column string
+}
+
+func (e *NullablePrimaryKeyColumnError) Error() string {
+	return fmt.Sprintf("primary key column %s in table %s is declared NULL", sqlescape.EscapeID(e.Column), sqlescape.EscapeID(e.Table))
 }
 
 type InvalidColumnInGeneratedColumnError struct {

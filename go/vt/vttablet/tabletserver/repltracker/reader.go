@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -129,6 +130,7 @@ func (r *heartbeatReader) Close() {
 	r.pool.Close()
 
 	currentLagNs.Set(0)
+	replicationLagSeconds.Reset()
 
 	r.isOpen = false
 	log.Info("Heartbeat Reader: closed")
@@ -174,6 +176,7 @@ func (r *heartbeatReader) readHeartbeat() {
 	cumulativeLagNs.Add(lag.Nanoseconds())
 	currentLagNs.Set(lag.Nanoseconds())
 	heartbeatLagNsHistogram.Add(lag.Nanoseconds())
+	replicationLagSeconds.Set(int64(lag.Seconds()))
 	reads.Add(1)
 
 	r.lagMu.Lock()
@@ -232,6 +235,6 @@ func (r *heartbeatReader) recordError(err error) {
 	r.lagMu.Lock()
 	r.lastKnownError = err
 	r.lagMu.Unlock()
-	r.errorLog.Errorf("%v", err)
+	r.errorLog.Error("failed to read heartbeat", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 	readErrors.Add(1)
 }
