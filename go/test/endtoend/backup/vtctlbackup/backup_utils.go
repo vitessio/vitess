@@ -2171,7 +2171,7 @@ func testRestoreDoneHookOnFailure(t *testing.T) {
 
 	hookOutputFile := filepath.Join(localCluster.CurrentVTDATAROOT, "hook_restore_done_output")
 	hookScript := filepath.Join(hookDir, "vttablet_restore_done")
-	hookContent := fmt.Sprintf("#!/bin/bash\nenv > %s\n", hookOutputFile)
+	hookContent := fmt.Sprintf("#!/usr/bin/env bash\nenv > %s\n", hookOutputFile)
 	require.NoError(t, os.WriteFile(hookScript, []byte(hookContent), 0o755))
 	t.Cleanup(func() {
 		os.Remove(hookScript)

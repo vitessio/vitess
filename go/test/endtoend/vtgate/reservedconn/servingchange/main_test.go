@@ -20,6 +20,7 @@ import (
 	"flag"
 	"os"
 	"testing"
+	"time"
 
 	"vitess.io/vitess/go/test/endtoend/utils"
 
@@ -79,6 +80,11 @@ func TestMain(m *testing.M) {
 			SchemaSQL: sqlSchema,
 			VSchema:   vSchema,
 		}
+		// The reserved connection orphaned by the tablet type change is
+		// normally reclaimed by the transaction killer after the transaction
+		// timeout. Keep it comfortably above the 30s polling budget so the
+		// test proves the immediate Release reaches the tablet first.
+		clusterInstance.VtTabletExtraArgs = []string{"--queryserver-config-transaction-timeout", "120s"}
 		if err := clusterInstance.StartKeyspace(*keyspace, []string{"-80", "80-"}, 1, true, clusterInstance.Cell); err != nil {
 			return 1
 		}
@@ -103,11 +109,15 @@ func TestServingChange(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
-	utils.Exec(t, conn, "use @rdonly")
-	utils.Exec(t, conn, "set sql_mode = ''")
+	// Target the shard whose rdonly tablet this test changes, so the reserved
+	// connection is held exactly on the tablet the assertions read.
+	utils.Exec(t, conn, "use `ks:-80@rdonly`")
+	// A temporary table pins a reserved connection on the tablet, unlike a
+	// session system variable, which vtgate can carry in a SET_VAR hint.
+	utils.Exec(t, conn, "create temporary table serving_change_tmp(id bigint)")
 
-	// to see rdonly is available and
-	// also this will create reserved connection on rdonly on -80 and 80- shards.
+	// to see rdonly is available; the select runs on the reserved connection
+	// the temporary table pinned above.
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	for err != nil {
 		_, err = utils.ExecAllowError(t, conn, "select * from test")
@@ -115,6 +125,12 @@ func TestServingChange(t *testing.T) {
 
 	// changing rdonly tablet to spare (non serving).
 	rdonlyTablet := clusterInstance.Keyspaces[0].Shards[0].Rdonly()
+	// Baseline before the type change, so the assertions below cannot be
+	// satisfied by releases from the setup or an earlier attempt.
+	releaseCountBefore := tabletQueryCount(t, rdonlyTablet, "RELEASE")
+	reservedBefore := tabletActiveReservedCount(t, rdonlyTablet)
+	require.Positive(t, reservedBefore, "the setup should have reserved a connection on the old tablet")
+
 	err = clusterInstance.VtctldClientProcess.ExecuteCommand("ChangeTabletType", rdonlyTablet.Alias, "replica")
 	require.NoError(t, err)
 	rdonlyTablet.Type = "replica"
@@ -122,6 +138,21 @@ func TestServingChange(t *testing.T) {
 	// this should fail as there is no rdonly present
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	require.Error(t, err)
+
+	// The failed query dropped the reserved connection on the old tablet,
+	// which changed type to replica. vtgate must release it on the old tablet
+	// before resetting the shard session, and the tablet must accept the
+	// release even though its type changed. Wait for a new RELEASE well before
+	// the reserved connection could time out and the transaction killer would
+	// have to reclaim it (asserted to stay at 0).
+	require.Eventually(t, func() bool {
+		return tabletQueryCount(t, rdonlyTablet, "RELEASE") > releaseCountBefore
+	}, 30*time.Second, 100*time.Millisecond,
+		"the old tablet should have received a Release for the dropped reserved connection")
+	assert.Less(t, tabletActiveReservedCount(t, rdonlyTablet), reservedBefore,
+		"the reserved connection should be closed on the old tablet")
+	assert.Zero(t, tabletKillCounter(t, rdonlyTablet, "ReservedConnection"),
+		"the transaction killer must not have had to kill the reserved connection")
 
 	// changing replica tablet to rdonly to make rdonly available for serving.
 	replicaTablet := clusterInstance.Keyspaces[0].Shards[0].Replica()
@@ -182,4 +213,45 @@ func TestServingChangeStreaming(t *testing.T) {
 	// this should pass now as there is rdonly present
 	_, err = utils.ExecAllowError(t, conn, "select * from test")
 	assert.NoError(t, err)
+}
+
+// tabletQueryCount reads the Count of one plan-type histogram out of the
+// published Queries timing var on the tablet's /debug/vars, e.g. RELEASE.
+func tabletQueryCount(t *testing.T, tablet *cluster.Vttablet, planType string) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	queries, _ := vars["Queries"].(map[string]any)
+	histograms, _ := queries["Histograms"].(map[string]any)
+	entry, _ := histograms[planType].(map[string]any)
+	count, _ := entry["Count"].(float64)
+	return int(count)
+}
+
+// tabletKillCounter reads one query-type counter out of the published Kills
+// var on the tablet's /debug/vars.
+func tabletKillCounter(t *testing.T, tablet *cluster.Vttablet, queryType string) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	kills, _ := vars["Kills"].(map[string]any)
+	count, _ := kills[queryType].(float64)
+	return int(count)
+}
+
+// tabletActiveReservedCount reads the published UserActiveReservedCount var on
+// the tablet, summed over all callers: the reserved connections currently held
+// there, whether or not they are in a transaction.
+func tabletActiveReservedCount(t *testing.T, tablet *cluster.Vttablet) int {
+	t.Helper()
+	vars := tablet.VttabletProcess.GetVars()
+	require.NotNil(t, vars)
+	byCaller, _ := vars["UserActiveReservedCount"].(map[string]any)
+	total := 0
+	for _, count := range byCaller {
+		value, ok := count.(float64)
+		require.True(t, ok, "unexpected UserActiveReservedCount value %v", count)
+		total += int(value)
+	}
+	return total
 }

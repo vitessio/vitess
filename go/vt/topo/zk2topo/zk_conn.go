@@ -488,6 +488,7 @@ func dialZk(ctx context.Context, addr string) (*zk.Conn, <-chan zk.Event, error)
 		clientCertPool.AppendCertsFromPEM(clientCACert)
 
 		tlsConfig := &tls.Config{
+			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{cert},
 			RootCAs:      clientCertPool,
 			ServerName:   serverName,
