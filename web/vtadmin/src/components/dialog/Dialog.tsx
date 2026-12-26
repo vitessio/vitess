@@ -68,7 +68,7 @@ const Dialog: React.FC<DialogProps> = ({
                         leaveFrom="opacity-100"
                         leaveTo="opacity-0"
                     >
-                        <DialogBackdrop className="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" />
+                        <DialogBackdrop className="fixed inset-0 bg-gray-500/75 transition-opacity" />
                     </Transition.Child>
 
                     {/* This element is to trick the browser into centering the modal contents. */}
@@ -85,7 +85,7 @@ const Dialog: React.FC<DialogProps> = ({
                         leaveTo="opacity-0 translate-y-4 sm:translate-y-0 sm:scale-95"
                     >
                         <div
-                            className={`inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full ${className}`}
+                            className={`relative inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full ${className}`}
                         >
                             <div className="bg-white px-4 py-5 sm:py-8 sm:px-6 w-full">
                                 <div className="sm:flex sm:items-start">

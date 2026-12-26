@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Automated PR Analysis Script for Vitess Releases
 # Usage: ./analyze-milestone.sh <milestone-id>

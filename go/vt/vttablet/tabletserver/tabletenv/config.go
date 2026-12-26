@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -141,7 +142,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 	fs.Int64Var(&currentConfig.QueryCacheMemory, "queryserver-config-query-cache-memory", defaultConfig.QueryCacheMemory, "query server query cache size in bytes, maximum amount of memory to be used for caching. vttablet analyzes every incoming query and generate a query plan, these plans are being cached in a lru cache. This config controls the capacity of the lru cache.")
 
 	fs.DurationVar(&currentConfig.SchemaReloadInterval, "queryserver-config-schema-reload-time", defaultConfig.SchemaReloadInterval, "query server schema reload time, how often vttablet reloads schemas from underlying MySQL instance. vttablet keeps table schemas in its own memory and periodically refreshes it from MySQL. This config controls the reload time.")
-	fs.DurationVar(&currentConfig.SchemaChangeReloadTimeout, "schema-change-reload-timeout", defaultConfig.SchemaChangeReloadTimeout, "query server schema change reload timeout, this is how long to wait for the signaled schema reload operation to complete before giving up")
+	fs.DurationVar(&currentConfig.SchemaChangeReloadTimeout, "schema-change-reload-timeout", defaultConfig.SchemaChangeReloadTimeout, "query server schema change reload timeout, this is how long to wait for the signaled schema reload operation to complete before giving up. It also bounds, separately, how long a vstream that reads a schema-changing DDL waits for MySQL to commit it before reloading the schema")
 	fs.BoolVar(&currentConfig.SignalWhenSchemaChange, "queryserver-config-schema-change-signal", defaultConfig.SignalWhenSchemaChange, "query server schema signal, will signal connected vtgates that schema has changed whenever this is detected. VTGates will need to have -schema-change-signal enabled for this to work")
 	fs.DurationVar(&currentConfig.Olap.TxTimeout, "queryserver-config-olap-transaction-timeout", defaultConfig.Olap.TxTimeout, "query server transaction timeout (in seconds), after which a transaction in an OLAP session will be killed")
 	fs.DurationVar(&currentConfig.Oltp.QueryTimeout, "queryserver-config-query-timeout", defaultConfig.Oltp.QueryTimeout, "query server query timeout, this is the query timeout in vttablet side. If a query takes more than this timeout, it will be killed.")
@@ -301,7 +302,7 @@ func Init() {
 	case streamlog.QueryLogFormatText:
 	case streamlog.QueryLogFormatJSON:
 	default:
-		log.Error(fmt.Sprintf("Invalid querylog-format value %v: must be either text or json", logFormat))
+		log.Error("Invalid querylog-format value: must be either text or json", slog.String("querylog_format", logFormat))
 		os.Exit(1)
 	}
 
@@ -976,32 +977,30 @@ func (c *TabletConfig) verifyUnmanagedTabletConfig() error {
 	// Replication fixes should be disabled for Unmanaged tablets.
 	mysqlctl.DisableActiveReparents = true
 
-	return c.checkConnectionForExternalMysql()
+	// VerifyUnmanagedConnection tests the connection once the tablet's
+	// config file and DB.InitWithSocket have resolved its settings.
+	return nil
 }
 
-// Test connectivity of external mysql
-func (c *TabletConfig) checkConnectionForExternalMysql() error {
-	params := mysql.ConnParams{
-		Host:       c.DB.Host,
-		Port:       c.DB.Port,
-		DbName:     c.DB.DBName,
-		Uname:      c.DB.App.User,
-		Pass:       c.DB.App.Password,
-		UnixSocket: c.DB.Socket,
-		SslMode:    c.DB.SslMode,
-		SslCa:      c.DB.SslCa,
-		SslCaPath:  c.DB.SslCaPath,
-		SslCert:    c.DB.SslCert,
-		SslKey:     c.DB.SslKey,
-	}
-
-	conn, err := mysql.Connect(context.Background(), &params)
+// VerifyUnmanagedConnection checks that an unmanaged tablet can reach its
+// MySQL server as the app user. Call it after DB.InitWithSocket, which
+// resolves the app user's connection settings, the minimal TLS version
+// included, from the flags and the tablet's config file. Like the
+// tablet's own connections, it waits as long as --db-connect-timeout-ms
+// allows, without a limit by default.
+func (c *TabletConfig) VerifyUnmanagedConnection(ctx context.Context) error {
+	params, err := c.DB.AppWithDB().MysqlParams()
 	if err != nil {
 		return err
 	}
-
+	// The tablet's connections use the keyspace's database, which the
+	// tablet manager sets later, so connect without one.
+	params.DbName = ""
+	conn, err := mysql.Connect(ctx, params)
+	if err != nil {
+		return err
+	}
 	defer conn.Close()
-
 	return conn.Ping()
 }
 

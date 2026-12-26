@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"testing"
@@ -35,6 +36,7 @@ import (
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
@@ -313,6 +315,47 @@ func TestCloseBackupFilesCancelsOnRealTimeout(t *testing.T) {
 	assert.Error(t, ctx.Err())
 }
 
+// TestExtractFilesLogOmitsXbstreamFlags checks that the xbstream command line
+// that a restore logs leaves out the operator's --xbstream-restore-flags, which
+// can hold an --encrypt-key, and keeps the arguments that Vitess adds, and
+// that xbstream still gets the flags as given.
+func TestExtractFilesLogOmitsXbstreamFlags(t *testing.T) {
+	const secret = "encrypt_key_sentinel_5c1d"
+	oldEnginePath, oldFlags := xtrabackupEnginePath, xbstreamRestoreFlags
+	// The fake xbstream records its arguments, one per line, and fails.
+	xtrabackupEnginePath = t.TempDir()
+	argsFile := path.Join(t.TempDir(), "args")
+	generateTestFile(t, path.Join(xtrabackupEnginePath, xbstream), "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > '"+argsFile+"'\nexit 1")
+	xbstreamRestoreFlags = "--decrypt=AES256 --encrypt-key=" + secret + "1 -k " + secret + "2 -vk" + secret + "3"
+	t.Cleanup(func() { xtrabackupEnginePath, xbstreamRestoreFlags = oldEnginePath, oldFlags })
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	stream := logutil.NewMemoryLogger()
+	bh := &FakeBackupHandle{
+		ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		},
+	}
+	tempDir := t.TempDir()
+	bm := xtraBackupManifest{SkipCompress: true, StreamMode: xbstream, FileName: "backup.xbstream"}
+	err := (&XtrabackupEngine{}).extractFiles(t.Context(), logutil.NewTeeLogger(logutil.NewConsoleLogger(), stream), bh, bm, tempDir)
+	require.ErrorContains(t, err, "xbstream failed")
+
+	args, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	assert.Equal(t, "-C\n"+tempDir+"\n-xv\n--decrypt=AES256\n--encrypt-key="+secret+"1\n-k\n"+secret+"2\n-vk"+secret+"3\n", string(args))
+
+	r := logs.Record(t, "Executing xbstream cmd")
+	assert.Equal(t, "INFO", r["level"])
+	assert.Equal(t, path.Join(xtrabackupEnginePath, xbstream), r["command"])
+	assert.Equal(t, []any{"-C", tempDir, "-xv", "<--xbstream-restore-flags>"}, r["args"])
+	assert.NotContains(t, logs.String(), secret)
+	assert.Contains(t, stream.String(), "<--xbstream-restore-flags>")
+	for _, event := range stream.Events {
+		assert.NotContains(t, event.Value, secret)
+	}
+}
+
 // TestXtrabackupExecuteBackupVerifiesPosition runs a full backup with a fake
 // xtrabackup binary, and checks that the engine verifies the position its
 // MANIFEST records before it writes the MANIFEST, and writes none when that
@@ -326,7 +369,7 @@ func TestXtrabackupExecuteBackupVerifiesPosition(t *testing.T) {
 	// The fake xtrabackup writes xtrabackup_info into --target-dir, where the
 	// engine reads the position, and streams a few bytes as the backup.
 	binDir := t.TempDir()
-	script := fmt.Sprintf(`#!/bin/bash
+	script := fmt.Sprintf(`#!/usr/bin/env bash
 for arg in "$@"; do
   case "$arg" in --target-dir=*) dir="${arg#--target-dir=}" ;; esac
 done
