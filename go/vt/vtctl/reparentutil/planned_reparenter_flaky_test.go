@@ -92,6 +92,16 @@ func TestPlannedReparenter_ReparentShard(t *testing.T) {
 		{
 			name: "success",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				PrimaryPositionResults: map[string]struct {
 					Position string
 					Error    error
@@ -308,6 +318,16 @@ func TestPlannedReparenter_ReparentShard(t *testing.T) {
 		{
 			name: "already locked shard",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				PrimaryPositionResults: map[string]struct {
 					Position string
 					Error    error
@@ -586,6 +606,18 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 	}{
 		{
 			name: "invariants hold",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-2",
+						},
+					},
+				},
+			},
 			ev: &events.Reparent{
 				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
 					PrimaryAlias: &topodatapb.TabletAlias{
@@ -1011,6 +1043,18 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 		},
 		{
 			name: "shard has no current primary",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-2",
+						},
+					},
+				},
+			},
 			ev: &events.Reparent{
 				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
 					PrimaryAlias: nil,
@@ -3331,6 +3375,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "success: current primary cannot be determined", // "Case (1)"
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3425,6 +3479,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "success: current primary is desired primary", // "Case (2)"
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				PrimaryPositionResults: map[string]struct {
 					Position string
 					Error    error
@@ -3514,6 +3578,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "success: graceful promotion", // "Case (3)"
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3884,6 +3958,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "promotion step fails",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				SetReadWriteResults: map[string]error{
 					"zone1-0000000100": assert.AnError,
 				},
@@ -3958,6 +4042,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "lost topology lock",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				GetGlobalStatusVarsResults: map[string]struct {
 					Statuses map[string]string
 					Error    error
@@ -4043,6 +4137,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			name: "failed to reparent tablets",
 			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				PrimaryPositionResults: map[string]struct {
 					Position string
 					Error    error
@@ -4185,6 +4289,17 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			// failover to EmergencyReparentShard.
 			name: "refuses: the shard primary is restoring and there is no clear primary",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							ReplicationLagUnknown: true,
+						},
+					},
+				},
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
 				PromoteReplicaResults: map[string]struct {
@@ -4211,9 +4326,19 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			// Drains with --avoid-primary and VTOrc call PRS without a primary-elect, so the election picks one. The
 			// shard primary is refused in that case too, before any tablet is demoted. The only REPLICA is the single
-			// election candidate, which spares the fake the election's position lookups.
+			// election candidate, whose replication status the election reads.
 			name: "refuses: the shard primary is restoring and no primary-elect is requested",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
 				PromoteReplicaResults: map[string]struct {
@@ -4243,6 +4368,16 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			// restore can take.
 			name: "success: a restoring replica is skipped when there is no clear primary",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000100", "zone1-0000000200"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000100", "zone1-0000000200"),
 				PromoteReplicaResults: map[string]struct {
@@ -4270,9 +4405,21 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		},
 		{
 			// Only a primary that is RESTORE is refused. A shard record that names a tablet which no longer exists
-			// is not a restore in progress, and PRS has always been able to recover from it.
+			// is not a restore in progress, and PRS has always been able to recover from it. With the old primary
+			// gone, the replica reports unknown replication lag because it has no source to measure against.
 			name: "success: the tablet that the shard record names as primary was deleted",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							ReplicationLagUnknown: true,
+						},
+					},
+				},
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
 				PromoteReplicaResults: map[string]struct {
@@ -4293,6 +4440,98 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
 			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
 				assert.Equal(t, []string{"zone1-0000000200"}, tmc.(*callRecordingTMC).promotedAliases())
+			},
+		},
+		{
+			// InitShardPrimary writes the shard's primary alias before the tablet syncs the shard record's
+			// primary term. With no term yet, the shard has never had a primary, so PRS uses initial promotion
+			// and is not refused by the restoring-primary check even when the record names a RESTORE tablet.
+			name: "success: the shard record names a restoring tablet but has no primary term",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200"),
+				InitPrimaryResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000200": {Result: restoreTestDemotePosition}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000200": nil},
+			},
+			shards: []*vtctldatapb.Shard{{
+				Keyspace: "testkeyspace",
+				Name:     "-",
+				Shard: &topodatapb.Shard{
+					IsPrimaryServing: true,
+					PrimaryAlias:     restoreTestAlias(100),
+				},
+			}},
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_RESTORE),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
+		},
+		{
+			// The shard record can lag behind the tablets after a failover: the record still names the old
+			// primary, which has restarted into a restore, while another tablet is already PRIMARY. There is
+			// a healthy primary to demote, so PRS must do a normal graceful reparent instead of refusing.
+			name: "success: the tablet that the shard record names as primary is restoring but another tablet is primary",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000300": {
+						Position: &replicationdatapb.Status{
+							Position: restoreTestDemotePosition,
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
+				PrimaryPositionResults: map[string]struct {
+					Position string
+					Error    error
+				}{"zone1-0000000200": {Position: restoreTestDemotePosition}},
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000200"),
+				SetReplicationSourceResults: map[string]error{
+					"zone1-0000000200": nil,
+					"zone1-0000000300": nil,
+				},
+				WaitForPositionResults: map[string]map[string]error{
+					"zone1-0000000300": {restoreTestDemotePosition: nil},
+				},
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000300": {Result: "reparent journal position"}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000300": nil},
+			}),
+			shards: restoreTestShard(100),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_RESTORE),
+				restoreTestTablet(200, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(300, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts:     PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(300)},
+			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
+				rec := tmc.(*callRecordingTMC)
+				assert.Equal(t, []string{"zone1-0000000200"}, rec.demotedAliases())
+				assert.Equal(t, []string{"zone1-0000000300"}, rec.promotedAliases())
 			},
 		},
 		{
@@ -5471,6 +5710,16 @@ func TestPlannedReparenterStats(t *testing.T) {
 	reparentShardOpTimings.Reset()
 
 	tmc := &testutil.TabletManagerClient{
+		ReplicationStatusResults: map[string]struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{
+			"zone1-0000000100": {
+				Position: &replicationdatapb.Status{
+					Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+				},
+			},
+		},
 		PrimaryPositionResults: map[string]struct {
 			Position string
 			Error    error
