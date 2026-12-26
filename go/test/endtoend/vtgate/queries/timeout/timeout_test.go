@@ -184,7 +184,7 @@ func TestQueryTimeoutWithoutVTGateDefault(t *testing.T) {
 // streamed does. A query that ignores it gets the session's timeout.
 func TestQueryTimeoutStreaming(t *testing.T) {
 	mcmp, closer := start(t)
-	defer closer()
+	t.Cleanup(closer)
 
 	utils.Exec(t, mcmp.VtConn, "insert into t1(id1, id2) values (1,2)")
 	utils.Exec(t, mcmp.VtConn, "set workload = olap")
@@ -206,7 +206,7 @@ func TestQueryTimeoutStreaming(t *testing.T) {
 // over the session's query_timeout, whether the query is streamed or not.
 func TestQueryTimeoutPreparedStatement(t *testing.T) {
 	mcmp, closer := start(t)
-	defer closer()
+	t.Cleanup(closer)
 
 	utils.Exec(t, mcmp.VtConn, "insert into t1(id1, id2) values (1,2)")
 	utils.Exec(t, mcmp.VtConn, "set query_timeout = 100")
