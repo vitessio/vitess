@@ -5000,3 +5000,50 @@ func BenchmarkSelectMirror(b *testing.B) {
 		})
 	}
 }
+
+// TestSelectMirrorInTransaction runs a mirrored select inside a transaction.
+// The primary query opens a shard session on the source keyspace while the
+// mirror goroutine runs against the target keyspace, so cloning the session
+// without holding its mutex races with AppendOrUpdate on ShardSessions.
+func TestSelectMirrorInTransaction(t *testing.T) {
+	currentSandboxMirrorRules := sandboxMirrorRules
+	t.Cleanup(func() {
+		setSandboxMirrorRules(currentSandboxMirrorRules)
+	})
+	setSandboxMirrorRules(fmt.Sprintf(`{
+		"rules": [
+			{
+				"from_table": "%s.user",
+				"to_table": "%s.user",
+				"percent": 100
+			}
+		]
+	}`, KsTestUnsharded, KsTestSharded))
+
+	sql := fmt.Sprintf("select id from %s.user where id = 1", KsTestUnsharded)
+
+	t.Run("execute", func(t *testing.T) {
+		executor, _, _, _, ctx := createExecutorEnv(t)
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+		_, err := executorExecSession(ctx, executor, session, "begin", nil)
+		require.NoError(t, err)
+		_, err = executorExecSession(ctx, executor, session, sql, nil)
+		require.NoError(t, err)
+		require.True(t, session.InTransaction())
+		require.Len(t, session.ShardSessions, 1)
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		executor, _, _, _, ctx := createExecutorEnv(t)
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+		_, err := executorExecSession(ctx, executor, session, "begin", nil)
+		require.NoError(t, err)
+		err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false,
+			func(*sqltypes.Result) error { return nil })
+		require.NoError(t, err)
+		require.True(t, session.InTransaction())
+		require.Len(t, session.ShardSessions, 1)
+	})
+}
