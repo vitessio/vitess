@@ -936,7 +936,7 @@ func prsRefusedWhileReplicaIsTakingBackup(t *testing.T) {
 	defer func() {
 		select {
 		case err := <-backupErrCh:
-			assert.NoError(t, err, "backup on replica1 failed")
+			require.NoError(t, err, "backup on replica1 failed")
 		case <-time.After(timeout):
 			t.Error("timed out waiting for the backup on replica1 to finish")
 		}
