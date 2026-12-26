@@ -17,6 +17,8 @@ limitations under the License.
 package sqlparser
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -144,4 +146,61 @@ func TestRequestDirectivesRestore(t *testing.T) {
 	assert.Equal(t,
 		"select /*vt+ WORKLOAD_NAME=w1 */ 1 union select /*vt+ WORKLOAD_NAME=w1 */ 2",
 		rd.Restore("select /*vt+ VTGATE_REQUEST_DIRECTIVES */ 1 union select /*vt+ VTGATE_REQUEST_DIRECTIVES */ 2"))
+}
+
+// TestRequestDirectivesRestoreOnlyComments checks that Restore replaces the
+// marker blocks that are comments, and leaves the text of a string literal or
+// a quoted identifier that is the same as a marker block as it is.
+func TestRequestDirectivesRestoreOnlyComments(t *testing.T) {
+	stmt, err := NewTestParser().Parse("select /*vt+ WORKLOAD_NAME=w1 */ 1")
+	require.NoError(t, err)
+	rd := ReplaceRequestDirectives(stmt)
+	require.NotNil(t, rd)
+
+	const marker = "/*vt+ VTGATE_REQUEST_DIRECTIVES */"
+	const block = "/*vt+ WORKLOAD_NAME=w1 */"
+	for sql, want := range map[string]string{
+		"select " + marker + " '" + marker + "'":                "select " + block + " '" + marker + "'",
+		"select '" + marker + "' " + marker + " 1":              "select '" + marker + "' " + block + " 1",
+		"select \"" + marker + "\", `" + marker + "` " + marker: "select \"" + marker + "\", `" + marker + "` " + block,
+		// An escaped quote and a doubled quote don't end the literal.
+		"select 'a\\'" + marker + "' " + marker:          "select 'a\\'" + marker + "' " + block,
+		"select 'a''" + marker + "' " + marker:           "select 'a''" + marker + "' " + block,
+		"select 'a\\\\' " + marker + " '" + marker + "'": "select 'a\\\\' " + block + " '" + marker + "'",
+	} {
+		assert.Equal(t, want, rd.Restore(sql), sql)
+	}
+}
+
+// TestRequestDirectivesRestoreManyBlocks checks that Restore puts back every
+// one of a statement's many marker blocks.
+func TestRequestDirectivesRestoreManyBlocks(t *testing.T) {
+	stmt, err := NewTestParser().Parse(manyBlocksQuery(4000))
+	require.NoError(t, err)
+	original := String(stmt)
+	rd := ReplaceRequestDirectives(stmt)
+	require.NotNil(t, rd)
+	assert.Equal(t, original, rd.Restore(String(stmt)))
+}
+
+func manyBlocksQuery(n int) string {
+	var sb strings.Builder
+	sb.WriteString("select ")
+	for i := range n {
+		sb.WriteString("/*vt+ WORKLOAD_NAME=w" + strconv.Itoa(i) + " */ ")
+	}
+	sb.WriteString("1")
+	return sb.String()
+}
+
+func BenchmarkRequestDirectivesRestore(b *testing.B) {
+	stmt, err := NewTestParser().Parse(manyBlocksQuery(4000))
+	require.NoError(b, err)
+	rd := ReplaceRequestDirectives(stmt)
+	require.NotNil(b, rd)
+	sql := String(stmt)
+	b.ReportAllocs()
+	for b.Loop() {
+		rd.Restore(sql)
+	}
 }

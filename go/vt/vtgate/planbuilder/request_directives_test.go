@@ -17,7 +17,9 @@ limitations under the License.
 package planbuilder
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -148,8 +150,8 @@ func (s *planTestSuite) TestRequestDirectivesMarker() {
 					require.NotNil(t, rd, withBlocks)
 					withMarkers := sqlparser.String(stmt)
 
-					want := getPlanOutput(PlanTest{Query: withBlocks}, cfg.vw, false)
-					got := rd.Restore(getPlanOutput(PlanTest{Query: withMarkers}, cfg.vw, false))
+					want := restoreInPlan(nil, getPlanOutput(PlanTest{Query: withBlocks}, cfg.vw, false))
+					got := restoreInPlan(rd, getPlanOutput(PlanTest{Query: withMarkers}, cfg.vw, false))
 					assert.Equal(t, want, got, "query: %s", withBlocks)
 					compared++
 				}
@@ -157,4 +159,73 @@ func (s *planTestSuite) TestRequestDirectivesMarker() {
 			})
 		}
 	}
+}
+
+// TestRequestDirectivesMarkerInGeneratedText checks that Restore leaves a
+// column default that is the same as a marker block as it is when the planner
+// puts the default in a REPLACE's DELETE predicate.
+func (s *planTestSuite) TestRequestDirectivesMarkerInGeneratedText() {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(s.T(), "vschemas/schema.json", true)
+	s.setFks(vschema)
+	def, err := env.Parser().ParseExpr("'/*vt+ VTGATE_REQUEST_DIRECTIVES */'")
+	s.Require().NoError(err)
+	// The unique key of bar and col9 uses bar's default, as the REPLACE doesn't
+	// set bar.
+	for i, col := range vschema.Keyspaces["unsharded_fk_allow"].Tables["u_tbl9"].Columns {
+		if col.Name.EqualString("bar") {
+			vschema.Keyspaces["unsharded_fk_allow"].Tables["u_tbl9"].Columns[i].Default = def
+		}
+	}
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	s.Require().NoError(err)
+	vw.Version = Gen4
+
+	query := "replace /*vt+ WORKLOAD_NAME=w */ into u_tbl9(id, col9) values (1, 10)"
+	want := getPlanOutput(PlanTest{Query: query}, vw, false)
+	s.Require().Contains(want, "'/*vt+ VTGATE_REQUEST_DIRECTIVES */'")
+
+	stmt, err := env.Parser().Parse(query)
+	s.Require().NoError(err)
+	rd := sqlparser.ReplaceRequestDirectives(stmt)
+	s.Require().NotNil(rd)
+	got := restoreInPlan(rd, getPlanOutput(PlanTest{Query: sqlparser.String(stmt)}, vw, false))
+	s.Equal(restoreInPlan(nil, want), got)
+}
+
+// restoreInPlan returns plan, the JSON that getPlanOutput returns, with rd
+// restoring the marker blocks in each of its strings, as VTGate restores them
+// in a query. Restore reads SQL, which the JSON quotes. A nil rd restores
+// nothing, and gives the plan in the same form.
+func restoreInPlan(rd *sqlparser.RequestDirectives, plan string) string {
+	dec := json.NewDecoder(strings.NewReader(plan))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return plan
+	}
+	var restore func(v any) any
+	restore = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			return rd.Restore(v)
+		case []any:
+			for i := range v {
+				v[i] = restore(v[i])
+			}
+		case map[string]any:
+			for k := range v {
+				v[k] = restore(v[k])
+			}
+		}
+		return v
+	}
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(restore(v)); err != nil {
+		return plan
+	}
+	return sb.String()
 }

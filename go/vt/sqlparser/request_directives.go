@@ -39,10 +39,8 @@ var requestOnlyDirectives = map[string]bool{
 // RequestDirectives are the comment directive blocks of a statement that
 // ReplaceRequestDirectives replaced with marker blocks.
 type RequestDirectives struct {
-	// markers are the marker blocks, and originals the blocks that they
-	// replaced.
-	markers   []string
-	originals []string
+	// originals maps each marker block to the block that it replaced.
+	originals map[string]string
 }
 
 // ReplaceRequestDirectives replaces each comment directive block among the
@@ -67,18 +65,17 @@ func ReplaceRequestDirectives(stmt Statement) *RequestDirectives {
 	for i, comment := range comments {
 		n := 0
 		if rd != nil {
-			n = len(rd.markers)
+			n = len(rd.originals)
 		}
 		marker, ok := markerBlock(comment, n)
 		if !ok {
 			continue
 		}
 		if rd == nil {
-			rd = &RequestDirectives{}
+			rd = &RequestDirectives{originals: make(map[string]string)}
 			replaced = append(Comments{}, comments...)
 		}
-		rd.markers = append(rd.markers, marker)
-		rd.originals = append(rd.originals, comment)
+		rd.originals[marker] = comment
 		replaced[i] = marker
 	}
 	// The statement's text, rather than the text that VTGate received, is what
@@ -124,13 +121,60 @@ func markerBlock(comment string, n int) (string, bool) {
 
 // Restore returns sql, a query that VTGate generated from a statement whose
 // request-only directives ReplaceRequestDirectives replaced, with each marker
-// block replaced by the block that it stands in for.
+// block replaced by the block that it stands in for. It reads sql once, and
+// leaves the text of a string literal or a quoted identifier as it is, even if
+// the text is the same as a marker block.
 func (rd *RequestDirectives) Restore(sql string) string {
 	if rd == nil || !strings.Contains(sql, DirectiveRequestDirectives) {
 		return sql
 	}
-	for i, marker := range rd.markers {
-		sql = strings.ReplaceAll(sql, marker, rd.originals[i])
+	var sb strings.Builder
+	copied := 0 // sql[:copied] is in sb, with its markers restored
+	for i := 0; i < len(sql); {
+		switch sql[i] {
+		case '\'', '"', '`':
+			i = endOfQuoted(sql, i)
+		case '/':
+			if i+1 >= len(sql) || sql[i+1] != '*' {
+				i++
+				continue
+			}
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				i = len(sql)
+				continue
+			}
+			end += i + 4
+			if original, ok := rd.originals[sql[i:end]]; ok {
+				sb.WriteString(sql[copied:i])
+				sb.WriteString(original)
+				copied = end
+			}
+			i = end
+		default:
+			i++
+		}
 	}
-	return sql
+	if copied == 0 {
+		return sql
+	}
+	sb.WriteString(sql[copied:])
+	return sb.String()
+}
+
+// endOfQuoted returns the index after the string literal or quoted identifier
+// of sql that starts at i. A backslash escapes the next byte in a string
+// literal. A doubled quote reads as the end of one literal and the start of the
+// next, which gives the same result.
+func endOfQuoted(sql string, i int) int {
+	quote := sql[i]
+	for i++; i < len(sql); i++ {
+		switch {
+		case sql[i] == '\\' && quote != '`':
+			i++
+		case sql[i] == quote:
+			return i + 1
+		}
+	}
+	return len(sql)
 }
