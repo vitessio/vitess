@@ -627,7 +627,7 @@ func (call *builtinChangeCase) eval(env *ExpressionEnv) (eval, error) {
 		} else {
 			newcase = csa.ToLower(nil, e.bytes)
 		}
-		return newEvalText(newcase, e.col), nil
+		return e.derivedText(newcase, e.col), nil
 
 	default:
 		return e, nil
@@ -1195,7 +1195,7 @@ func (call *builtinLeftRight) eval(env *ExpressionEnv) (eval, error) {
 	strLen := charset.Length(cs, text.bytes)
 
 	if strLen <= int(length) {
-		return newEvalText(text.bytes, text.col), nil
+		return text.derivedText(text.bytes, text.col), nil
 	}
 
 	var res []byte
@@ -1204,7 +1204,7 @@ func (call *builtinLeftRight) eval(env *ExpressionEnv) (eval, error) {
 	} else {
 		res = charset.Slice(cs, text.bytes, strLen-int(length), strLen)
 	}
-	return newEvalText(res, text.col), nil
+	return text.derivedText(res, text.col), nil
 }
 
 func (call *builtinLeftRight) compile(c *compiler) (ctype, error) {
@@ -1824,6 +1824,15 @@ func concatConvert(buf []byte, str *evalBytes, tc collations.TypedCollation) ([]
 	return append(buf, str.bytes...), nil
 }
 
+// concatConverts reports whether concatConvert converts str to the character
+// set of tc rather than copying its bytes.
+func concatConverts(str *evalBytes, tc collations.TypedCollation) bool {
+	if tc.Collation == collations.CollationBinaryID {
+		return false
+	}
+	return colldata.Lookup(str.col.Collation).Charset() != colldata.Lookup(tc.Collation).Charset()
+}
+
 func (call *builtinConcat) eval(env *ExpressionEnv) (eval, error) {
 	var ca collationAggregation
 	tt := sqltypes.VarChar
@@ -1851,6 +1860,10 @@ func (call *builtinConcat) eval(env *ExpressionEnv) (eval, error) {
 	}
 
 	var buf []byte
+	// The result is text the evalengine encoded itself only if every part
+	// is: either it already was, or it was converted to the result's
+	// character set here.
+	encoded := true
 	for _, arg := range args {
 		switch a := arg.(type) {
 		case *evalBytes:
@@ -1859,16 +1872,20 @@ func (call *builtinConcat) eval(env *ExpressionEnv) (eval, error) {
 			if err != nil {
 				return nil, err
 			}
+			encoded = encoded && (a.encoded || concatConverts(a, tc))
 		default:
 			c, err := evalToVarchar(a, tc.Collation, true)
 			if err != nil {
 				return nil, err
 			}
 			buf = append(buf, c.bytes...)
+			encoded = encoded && c.encoded
 		}
 	}
 
-	return newEvalRaw(tt, buf, tc), nil
+	out := newEvalRaw(tt, buf, tc)
+	out.encoded = encoded
+	return out, nil
 }
 
 func (call *builtinConcat) compile(c *compiler) (ctype, error) {

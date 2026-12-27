@@ -210,6 +210,93 @@ func testCompilerCase(t *testing.T, query string, venv *vtenv.Environment, schem
 	}
 }
 
+// TestMultiByteColumnNumericText checks that a column typed with a UTF-16 or
+// UTF-32 schema collation is read as raw bytes when it is converted to a
+// number. VTGate types a tablet's values with the column's schema collation,
+// but MySQL sends them in the connection character set, so '12' arrives as
+// 0x31 0x32 and must not be decoded as the UTF-16 character U+3132.
+func TestMultiByteColumnNumericText(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for _, collation := range []string{"utf16_general_ci", "utf16le_general_ci", "ucs2_general_ci", "utf32_general_ci"} {
+		col := venv.CollationEnv().LookupByName(collation)
+		require.NotEqual(t, collations.Unknown, col)
+		fields := evalengine.FieldResolver([]*querypb.Field{{Name: "column0", Type: sqltypes.VarChar, Charset: uint32(col)}})
+		row := []sqltypes.Value{sqltypes.NewVarChar("12")}
+
+		for expression, want := range map[string]string{
+			"column0 + 5":                   "FLOAT64(17)",
+			"column0 = 12":                  "INT64(1)",
+			"CAST(column0 AS SIGNED)":       "INT64(12)",
+			"CAST(column0 AS DECIMAL(4,1))": "DECIMAL(12.0)",
+			"IF(column0, 'y', 'n')":         `VARCHAR("y")`,
+		} {
+			t.Run(collation+"/"+expression, func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(expression)
+				require.NoError(t, err)
+
+				converted, err := evalengine.Translate(expr, &evalengine.Config{
+					ResolveColumn:     fields.Column,
+					ResolveType:       fields.Type,
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: true,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.NewExpressionEnv(t.Context(), nil, evalengine.NewEmptyVCursor(venv, time.UTC))
+				env.Row = row
+
+				res, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "interpreter")
+
+				res, err = env.Evaluate(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "compiler")
+			})
+		}
+	}
+}
+
+// TestMultiByteNumericTextComposed checks that text the evalengine encoded in
+// a multi-byte character set is still decoded before it is read as a number
+// after COLLATE or a string function, in the interpreter and the compiler, and
+// with and without constant folding.
+func TestMultiByteNumericTextComposed(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	for expression, want := range map[string]string{
+		"CAST((_utf16 X'00310032' COLLATE utf16_general_ci) AS SIGNED)":     "INT64(12)",
+		"CAST((_utf16le X'31003200' COLLATE utf16le_general_ci) AS SIGNED)": "INT64(12)",
+		"CAST(LEFT(_utf16 X'003100320033', 2) AS SIGNED)":                   "INT64(12)",
+		"CAST(RIGHT(_utf16 X'003100320033', 2) AS SIGNED)":                  "INT64(23)",
+		"CAST(CONCAT(_utf16 X'0031', _utf16 X'0032') AS SIGNED)":            "INT64(12)",
+		"CONCAT(CONVERT('1' USING utf16), CONVERT('2' USING utf16)) + 0":    "FLOAT64(12)",
+	} {
+		for _, folding := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/folding=%v", expression, folding), func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(expression)
+				require.NoError(t, err)
+
+				converted, err := evalengine.Translate(expr, &evalengine.Config{
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: !folding,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				res, err := env.EvaluateAST(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "interpreter")
+
+				res, err = env.Evaluate(converted)
+				require.NoError(t, err)
+				assert.Equal(t, want, res.String(), "compiler")
+			})
+		}
+	}
+}
+
 func TestCompilerSingle(t *testing.T) {
 	testCases := []struct {
 		expression string
@@ -1036,6 +1123,85 @@ func TestCompilerSingle(t *testing.T) {
 		{
 			expression: `TRIM(TRAILING '0' FROM '1.500')`,
 			result:     `VARCHAR("1.5")`,
+		},
+		{
+			// MySQL reads numeric text from a character set whose smallest
+			// character is wider than one byte (the UTF-16 variants, UCS-2 and
+			// UTF-32) through latin1, decoding the characters first. These bytes
+			// are '+1' in UTF-16LE; the interleaved NUL bytes must not stop the
+			// number at the first byte, as they did before this was read through
+			// latin1.
+			expression: `CAST(_utf16le X'2B003100' AS DOUBLE)`,
+			result:     `FLOAT64(1)`,
+		},
+		{
+			expression: `CAST(_utf16le X'310035002E003500' AS DOUBLE)`,
+			result:     `FLOAT64(15.5)`,
+		},
+		{
+			expression: `CAST(_utf16le X'31003200' AS SIGNED)`,
+			result:     `INT64(12)`,
+		},
+		{
+			expression: `CAST(_utf16 X'002D0032' AS SIGNED)`,
+			result:     `INT64(-2)`,
+		},
+		{
+			expression: `CAST(_utf16le X'31003200' AS UNSIGNED)`,
+			result:     `UINT64(12)`,
+		},
+		{
+			expression: `CAST(_ucs2 X'00310032' AS SIGNED)`,
+			result:     `INT64(12)`,
+		},
+		{
+			expression: `CAST(_utf32 X'0000003100000032' AS SIGNED)`,
+			result:     `INT64(12)`,
+		},
+		{
+			// Arithmetic coercion of fixed-width text takes the same path.
+			expression: `_utf16le X'2B003100' + 0`,
+			result:     `FLOAT64(1)`,
+		},
+		{
+			// The decimal target reads through latin1 as well.
+			expression: `CAST(_utf16le X'310035002E003500' AS DECIMAL(20, 6))`,
+			result:     `DECIMAL(15.500000)`,
+		},
+		{
+			// A byte sequence that is not a character ends the number rather
+			// than reading its raw bytes: U+312B in UTF-16LE is not ASCII '+1'.
+			expression: `CAST(_utf16le X'2B31' AS SIGNED)`,
+			result:     `INT64(0)`,
+		},
+		{
+			// Boolean context reads the number from the decoded characters.
+			expression: `IF(_utf16 X'0031', 'y', 'n')`,
+			result:     `VARCHAR("y")`,
+		},
+		{
+			expression: `_utf16 X'0031' AND 1`,
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `NOT _utf16 X'0031'`,
+			result:     `INT64(0)`,
+		},
+		{
+			// CONV reads the decoded digits as well.
+			expression: `CONV(_utf16 X'00310032', 10, 2)`,
+			result:     `VARCHAR("1100")`,
+		},
+		{
+			// Digits past 'e' still count for CONV in a larger base.
+			expression: `CONV(CONVERT('ff' USING utf32), 16, 10)`,
+			result:     `VARCHAR("255")`,
+		},
+		{
+			// MySQL decodes at most the first 255 bytes before it reads a
+			// DOUBLE, so only 127 UTF-16 characters are read here.
+			expression: `CAST(CONVERT(REPEAT('1', 200) USING utf16) AS DOUBLE)`,
+			result:     `FLOAT64(1.111111111111111e126)`,
 		},
 	}
 

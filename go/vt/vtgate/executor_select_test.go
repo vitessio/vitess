@@ -34,6 +34,7 @@ import (
 
 	_flag "vitess.io/vitess/go/internal/flag"
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/config"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/test/utils"
@@ -4999,4 +5000,36 @@ func BenchmarkSelectMirror(b *testing.B) {
 			b.StopTimer()
 		})
 	}
+}
+
+// TestSelectMultiByteColumnNumericText checks a numeric expression that VTGate
+// evaluates itself over a column whose schema collation is UTF-16. The tablet
+// sends the column in the connection character set (utf8mb4 by default), so
+// VTGate must read '12' from the raw bytes rather than decode them as UTF-16.
+func TestSelectMultiByteColumnNumericText(t *testing.T) {
+	textcol := "\"name\": \"textcol\",\n\t\t\t\t\t\"type\": \"VARCHAR\""
+	require.Contains(t, executorVSchema, textcol)
+	vschema := strings.Replace(executorVSchema, textcol, textcol+",\n\t\t\t\t\t\"collation_name\": \"utf16_general_ci\"", 1)
+
+	executor, sbc1, _, _, ctx := createCustomExecutor(t, vschema, config.DefaultMySQLVersion)
+	utf8mb4 := uint32(collations.MySQL8().DefaultConnectionCharset())
+	sbc1.SetResults([]*sqltypes.Result{{
+		Fields: []*querypb.Field{
+			{Name: "textcol", Type: sqltypes.VarChar, Charset: utf8mb4},
+			{Name: "name", Type: sqltypes.VarChar, Charset: utf8mb4},
+		},
+		Rows: [][]sqltypes.Value{{sqltypes.NewVarChar("12"), sqltypes.NewVarChar("foo")}},
+	}, {
+		Fields: []*querypb.Field{
+			{Name: "id", Type: sqltypes.Int64, Charset: collations.CollationBinaryID, Flags: uint32(querypb.MySqlFlag_NUM_FLAG)},
+		},
+		Rows: [][]sqltypes.Value{{sqltypes.NewInt64(5)}},
+	}})
+
+	session := &vtgatepb.Session{TargetString: "@primary"}
+	result, err := executorExec(ctx, executor, session, "select u.textcol + ue.id from user u left join user_extra ue on u.name = ue.col and ue.user_id = 2 where u.id = 1", nil)
+	require.NoError(t, err)
+	require.Len(t, sbc1.Queries, 2, "the projection must be evaluated by VTGate, not pushed to MySQL")
+	require.Len(t, result.Rows, 1)
+	assert.Equal(t, "17", result.Rows[0][0].ToString())
 }

@@ -38,6 +38,8 @@ var Cases = []TestCase{
 	{Run: JSONArray},
 	{Run: JSONObject},
 	{Run: CharsetConversionOperators},
+	{Run: MultiByteNumericText},
+	{Run: MultiByteNumericTextComposed},
 	{Run: CaseExprWithPredicate},
 	{Run: CaseExprWithValue},
 	{Run: If},
@@ -308,6 +310,70 @@ func CharsetConversionOperators(yield Query) {
 				yield(fmt.Sprintf("HEX(CONVERT(%s %s USING %s))", pfx, lhs, rhs), nil, false)
 			}
 		}
+	}
+}
+
+// MultiByteNumericText reads numbers from text in a character set whose
+// smallest character is wider than one byte, which MySQL decodes character by
+// character before it reads the number.
+func MultiByteNumericText(yield Query) {
+	const leadingPlus = `_utf16le X'2B003100'`
+	values := []string{
+		leadingPlus,
+		`_utf16le X'310035002E003500'`,
+		`_utf16le X'2B31'`,
+		`_utf16 X'002D0032'`,
+		`_utf16 X'0031'`,
+		`_utf16 X'0030'`,
+		`_utf16 X'00310032'`,
+		`_ucs2 X'00310032'`,
+		`_utf32 X'0000003100000032'`,
+		`_utf16 X'00310065'`,
+		`_utf16 X'00310066'`,
+		`CONVERT('12.5e1' USING utf16)`,
+		`CONVERT('ff' USING utf32)`,
+		`CONVERT(REPEAT('1', 200) USING utf16)`,
+		`CONVERT(REPEAT('1', 200) USING utf32)`,
+		`CAST('-7' AS CHAR CHARACTER SET utf16)`,
+	}
+	for _, v := range values {
+		yield(fmt.Sprintf("CAST(%s AS DOUBLE)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS DECIMAL(30, 4))", v), nil, false)
+		yield(fmt.Sprintf("%s + 0", v), nil, false)
+		yield(fmt.Sprintf("IF(%s, 'y', 'n')", v), nil, false)
+		yield(fmt.Sprintf("%s AND 1", v), nil, false)
+		yield(fmt.Sprintf("NOT %s", v), nil, false)
+		if v == leadingPlus {
+			// The integer and CONV parsers do not accept a leading '+' yet,
+			// for single-byte text either, so only the paths above are
+			// compared for this value.
+			continue
+		}
+		yield(fmt.Sprintf("CAST(%s AS SIGNED)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS UNSIGNED)", v), nil, false)
+		yield(fmt.Sprintf("CONV(%s, 10, 2)", v), nil, false)
+		yield(fmt.Sprintf("CONV(%s, 16, 10)", v), nil, false)
+	}
+}
+
+// MultiByteNumericTextComposed reads numbers from multi-byte text that went
+// through COLLATE or a string function first. The result is still text the
+// evalengine encoded itself, so it is decoded the same way.
+func MultiByteNumericTextComposed(yield Query) {
+	values := []string{
+		`(_utf16 X'00310032' COLLATE utf16_general_ci)`,
+		`(_utf16le X'31003200' COLLATE utf16le_general_ci)`,
+		`LEFT(_utf16 X'003100320033', 2)`,
+		`RIGHT(_utf16 X'003100320033', 2)`,
+		`CONCAT(_utf16 X'0031', _utf16 X'0032')`,
+		`CONCAT(CONVERT('1' USING utf16), CONVERT('2' USING utf16))`,
+	}
+	for _, v := range values {
+		yield(fmt.Sprintf("CAST(%s AS DOUBLE)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS SIGNED)", v), nil, false)
+		yield(fmt.Sprintf("CAST(%s AS DECIMAL(30, 4))", v), nil, false)
+		yield(fmt.Sprintf("%s + 0", v), nil, false)
+		yield(fmt.Sprintf("IF(%s, 'y', 'n')", v), nil, false)
 	}
 }
 

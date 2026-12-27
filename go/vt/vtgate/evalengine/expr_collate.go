@@ -163,7 +163,9 @@ func introducerCast(e eval, col collations.ID) (*evalBytes, error) {
 		Coercibility: collations.CoerceCoercible,
 		Repertoire:   collations.RepertoireASCII,
 	}
-	return newEvalText(bytes, typedcol), nil
+	out := newEvalText(bytes, typedcol)
+	out.encoded = true
+	return out, nil
 }
 
 func (expr *IntroducerExpr) eval(env *ExpressionEnv) (eval, error) {

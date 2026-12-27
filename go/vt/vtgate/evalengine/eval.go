@@ -161,7 +161,7 @@ func evalIsTruthy(e eval) boolean {
 			}
 			return makeboolean(bit.i != 0)
 		}
-		f, _ := fastparse.ParseFloat64(e.string())
+		f, _ := fastparse.ParseFloat64(e.numericText())
 		return makeboolean(f != 0.0)
 	case *evalJSON:
 		return makeboolean(e.ToBoolean())
