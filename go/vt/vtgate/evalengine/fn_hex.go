@@ -141,7 +141,7 @@ func (call *builtinUnhex) eval(env *ExpressionEnv) (eval, error) {
 		}
 	case *evalFloat:
 		f := arg.f
-		if f != float64(int64(f)) {
+		if f < 0 || f != float64(int64(f)) {
 			return nil, nil
 		}
 		decoded = hex.DecodeUint(uint64(arg.f))

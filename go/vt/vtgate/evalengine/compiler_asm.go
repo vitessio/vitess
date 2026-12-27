@@ -2142,7 +2142,7 @@ func (asm *assembler) Fn_UNHEX_f(tt sqltypes.Type) {
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalFloat)
 		f := arg.f
-		if f != float64(int64(f)) {
+		if f < 0 || f != float64(int64(f)) {
 			env.vm.stack[env.vm.sp-1] = nil
 			return 1
 		}

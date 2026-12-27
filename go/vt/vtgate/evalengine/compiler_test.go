@@ -115,6 +115,47 @@ func TestOneCase(t *testing.T) {
 	testCompilerCase(t, query, venv, nil, env)
 }
 
+// TestUnhexNegativeFloat covers #22690: UNHEX on a negative integer-valued
+// float must return NULL, not the wrap-around of the uint64 conversion.
+func TestUnhexNegativeFloat(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, tc := range []struct {
+		expression string
+		result     string
+	}{
+		{`UNHEX(-1e0)`, `NULL`},
+		{`UNHEX(-41e0)`, `NULL`},
+		{`UNHEX(41e0)`, `VARBINARY("A")`},
+		{`UNHEX(-1.5e0)`, `NULL`},
+		{`select UNHEX(-1e0)`, `NULL`},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			env := evalengine.EmptyExpressionEnv(venv)
+			stmt, err := venv.Parser().ParseExpr(tc.expression)
+			if err != nil {
+				// the select form is not an expression; test via compiler case instead
+				t.Skipf("not parseable as expression: %v", err)
+			}
+			cfg := &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			}
+			converted, err := evalengine.Translate(stmt, cfg)
+			require.NoError(t, err)
+
+			expected, evalErr := env.EvaluateAST(converted)
+			require.NoError(t, evalErr)
+			require.Equal(t, tc.result, expected.String())
+
+			res, vmErr := env.Evaluate(converted)
+			require.NoError(t, vmErr)
+			require.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
 func TestCompilerReference(t *testing.T) {
 	// This test runs a lot of queries and compares the results of the evalengine in eval mode to the results of the compiler.
 	now := time.Now()
@@ -557,6 +598,21 @@ func TestCompilerSingle(t *testing.T) {
 		{
 			expression: `UNHEX('f')`,
 			result:     `VARBINARY("\x0f")`,
+		},
+		{
+			// Negative integer-valued floats have no hex representation and
+			// must return NULL, not the wrap-around of the uint64 conversion.
+			// Regression test for #22690.
+			expression: `UNHEX(-1e0)`,
+			result:     `NULL`,
+		},
+		{
+			expression: `UNHEX(-41e0)`,
+			result:     `NULL`,
+		},
+		{
+			expression: `UNHEX(41e0)`,
+			result:     `VARBINARY("A")`,
 		},
 		{
 			// MySQL reads this text to the double 1.0, which is no hex string.
