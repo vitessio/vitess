@@ -339,6 +339,8 @@ func (tm *TabletManager) RestoreFromBackup(ctx context.Context, logger logutil.L
 }
 
 func (tm *TabletManager) IsBackupRunning() bool {
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
 	return tm._isBackupRunning
 }
 

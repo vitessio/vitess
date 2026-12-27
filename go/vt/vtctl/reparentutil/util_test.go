@@ -2375,10 +2375,9 @@ func TestFindPositionForTablet(t *testing.T) {
 					Error  error
 				}{
 					"zone1-0000000100": {
-						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35"},
+						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35", BackupRunning: true},
 					},
 				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": true},
 			},
 			tablet: &topodatapb.Tablet{
 				Alias: &topodatapb.TabletAlias{

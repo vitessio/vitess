@@ -148,7 +148,8 @@ func TestPrimaryStatusIncludesBackupRunning(t *testing.T) {
 	err := tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false)
 	require.NoError(t, err)
 
-	tm._isBackupRunning = true
+	require.NoError(t, tm.beginBackup(backupModeOnline))
+	defer tm.endBackup(backupModeOnline)
 
 	status, err := tm.PrimaryStatus(ctx)
 	require.NoError(t, err)

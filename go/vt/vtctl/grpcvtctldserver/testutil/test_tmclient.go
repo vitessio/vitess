@@ -1131,7 +1131,7 @@ func (fake *TabletManagerClient) ReplicationStatus(ctx context.Context, tablet *
 	}
 
 	if result, ok := fake.ReplicationStatusResults[key]; ok {
-		if _, ok = fake.TabletsBackupState[key]; ok {
+		if _, ok = fake.TabletsBackupState[key]; ok && result.Position != nil {
 			result.Position.BackupRunning = fake.TabletsBackupState[key]
 		}
 		return result.Position, result.Error
