@@ -238,7 +238,7 @@ func TestAddFileApproximateSize(t *testing.T) {
 			assert.Equal(t, tt.actual, completedBytes)
 			assert.Equal(t, tt.actual <= singlePutThreshold, singlePut)
 			if !singlePut {
-				assert.EqualValues(t, min(tt.actual, minUploadPartSize), partSizes[1])
+				assert.Equal(t, min(tt.actual, minUploadPartSize), partSizes[1])
 			}
 			assert.Equal(t, wantHash.Sum(nil), gotHash.Sum(nil))
 			mu.Unlock()
