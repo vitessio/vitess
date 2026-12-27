@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
@@ -55,6 +56,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
 )
 
@@ -4695,6 +4697,80 @@ func TestDeleteTableData(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// TestUpdateVReplicationWorkflowTabletSelectionPreference confirms that a
+// tablet selection preference that is not in the enum is rejected before any
+// query is run.
+func TestUpdateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
+	ctx := t.Context()
+	keyspace := "testks"
+	tabletUID := 100
+
+	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
+	t.Cleanup(tenv.close)
+
+	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
+	t.Cleanup(func() { tenv.deleteTablet(tablet.tablet) })
+
+	// No queries are expected, as the request is rejected before any are run.
+	notInEnum := tabletmanagerdatapb.TabletSelectionPreference(2)
+	_, err := tenv.tmc.tablets[tabletUID].tm.UpdateVReplicationWorkflow(ctx, &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+		Workflow:                  "testwf",
+		TabletSelectionPreference: &notInEnum,
+	})
+	tenv.tmc.tablets[tabletUID].vrdbClient.Wait()
+	require.EqualError(t, err, "invalid tablet selection preference: 2")
+	require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+}
+
+// TestCreateVReplicationWorkflowTabletSelectionPreference confirms that a
+// tablet selection preference that cannot be used to select tablets is
+// rejected before the workflow is created.
+func TestCreateVReplicationWorkflowTabletSelectionPreference(t *testing.T) {
+	ctx := t.Context()
+	keyspace := "testks"
+	tabletUID := 100
+
+	tenv := newTestEnv(t, ctx, keyspace, []string{shard})
+	defer tenv.close()
+
+	tablet := tenv.addTablet(t, tabletUID, keyspace, shard)
+	defer tenv.deleteTablet(tablet.tablet)
+
+	tests := []struct {
+		name       string
+		preference tabletmanagerdatapb.TabletSelectionPreference
+		wantErr    string
+	}{
+		{
+			name:       "UNKNOWN",
+			preference: tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN,
+			wantErr:    "invalid tablet selection preference: UNKNOWN",
+		},
+		{
+			name:       "not in the enum",
+			preference: tabletmanagerdatapb.TabletSelectionPreference(2),
+			wantErr:    "invalid tablet selection preference: 2",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No queries are expected, as the request is rejected
+			// before any are run.
+			_, err := tenv.tmc.tablets[tabletUID].tm.CreateVReplicationWorkflow(ctx, &tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
+				Workflow: "testwf",
+				BinlogSource: []*binlogdatapb.BinlogSource{{
+					Keyspace: keyspace,
+					Shard:    shard,
+				}},
+				TabletSelectionPreference: tt.preference,
+			})
+			tenv.tmc.tablets[tabletUID].vrdbClient.Wait()
+			require.EqualError(t, err, tt.wantErr)
+			require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 		})
 	}
 }

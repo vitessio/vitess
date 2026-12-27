@@ -377,6 +377,10 @@ func (s *Server) VDiffCreate(ctx context.Context, req *vtctldatapb.VDiffCreateRe
 		span.Annotate("auto_start", req.GetAutoStart())
 	}
 
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
+	}
+
 	var err error
 	req.Uuid = strings.TrimSpace(req.Uuid)
 	if req.Uuid == "" { // Generate a UUID
@@ -686,6 +690,11 @@ func (s *Server) VDiffUpdate(ctx context.Context, req *vtctldatapb.VDiffUpdateRe
 	}
 	if req.TabletSelectionPreference != nil && len(req.TabletTypes) == 0 {
 		return nil, vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, "tablet_selection_preference requires tablet_types")
+	}
+	if req.TabletSelectionPreference != nil {
+		if err := discovery.ValidateTabletSelectionPreference(req.GetTabletSelectionPreference(), false); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := validateVDiffUpdateTabletTypes(req.TabletTypes); err != nil {

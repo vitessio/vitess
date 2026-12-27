@@ -119,6 +119,9 @@ func (tm *TabletManager) CreateVReplicationWorkflow(ctx context.Context, req *ta
 	if req == nil || len(req.BinlogSource) == 0 {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid request, no binlog source specified")
 	}
+	if err := discovery.ValidateTabletSelectionPreference(req.TabletSelectionPreference, false); err != nil {
+		return nil, err
+	}
 	res := &sqltypes.Result{}
 	for _, bls := range req.BinlogSource {
 		protoutil.SortBinlogSourceTables(bls)
@@ -539,6 +542,12 @@ func isStreamCopying(tm *TabletManager, id int64) (bool, error) {
 // workflow stream when the record is updated, so we also in effect
 // restart the workflow stream via the update.
 func (tm *TabletManager) UpdateVReplicationWorkflow(ctx context.Context, req *tabletmanagerdatapb.UpdateVReplicationWorkflowRequest) (*tabletmanagerdatapb.UpdateVReplicationWorkflowResponse, error) {
+	// UNKNOWN means that the existing preference is kept.
+	if req.TabletSelectionPreference != nil {
+		if err := discovery.ValidateTabletSelectionPreference(req.GetTabletSelectionPreference(), true); err != nil {
+			return nil, err
+		}
+	}
 	bindVars := map[string]*querypb.BindVariable{
 		"wf": sqltypes.StringBindVariable(req.Workflow),
 		"db": sqltypes.StringBindVariable(tm.DBConfigs.DBName),
