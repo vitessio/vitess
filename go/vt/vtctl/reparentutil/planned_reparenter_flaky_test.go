@@ -4443,6 +4443,61 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			},
 		},
 		{
+			// Same deleted recorded primary, but with two replicas left and no explicit primary-elect: PRS
+			// is run with --avoid-primary for a drain. One replica is healthy; the other has a stopped
+			// applier and has received more transactions than it has executed. The healthy replica must be
+			// elected so the promotion still succeeds after both replicas are demoted.
+			name: "success: deleted recorded primary with healthy replica and unknown-lag replica with more received transactions",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:         "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+						},
+					},
+					"zone1-0000000300": {
+						Position: &replicationdatapb.Status{
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+							RelayLogPosition:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-20",
+							ReplicationLagUnknown: true,
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000200": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+					"zone1-0000000300": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+				},
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000200": {Result: "reparent journal position"}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000200": nil},
+				SetReplicationSourceResults:    map[string]error{"zone1-0000000300": nil},
+			}),
+			shards: restoreTestShard(100),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+				restoreTestTablet(300, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts:     PlannedReparentOptions{AvoidPrimaryAlias: restoreTestAlias(100)},
+			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
+				rec := tmc.(*callRecordingTMC)
+				assert.ElementsMatch(t, []string{"zone1-0000000200", "zone1-0000000300"}, rec.demotedAliases())
+				assert.Equal(t, []string{"zone1-0000000200"}, rec.promotedAliases())
+			},
+		},
+		{
 			// InitShardPrimary writes the shard's primary alias before the tablet syncs the shard record's
 			// primary term. With no term yet, the shard has never had a primary, so PRS uses initial promotion
 			// and is not refused by the restoring-primary check even when the record names a RESTORE tablet.

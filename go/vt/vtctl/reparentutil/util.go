@@ -117,11 +117,15 @@ func ElectNewPrimary(
 	}
 
 	// Unknown replication lag only prevents promotion on the graceful path,
-	// where the candidate would catch up from a current primary. With no
-	// current primary there is no source to catch up from, and the recovery
-	// path compares positions after demoting all tablets. A candidate taking a
-	// backup is still refused on every path.
+	// where the candidate would catch up from a current primary. Keep the
+	// exemption narrow: with a sole candidate (or the one named with
+	// --new-primary) at zero tolerable replication lag and no current primary,
+	// there is no source to catch up from and no other candidate to choose.
+	// Elections with multiple candidates or a non-zero tolerable lag keep
+	// refusing unknown lag as before. A candidate taking a backup is still
+	// refused on every path.
 	noCurrentPrimary := FindCurrentPrimary(tabletMap, logger) == nil
+	soleCandidateAtZeroTolerance := noCurrentPrimary && len(candidates) == 1 && opts.TolerableReplLag == 0
 
 	validTablets := make([]*topodatapb.Tablet, 0, len(candidates))
 	tabletPositions := make([]*RelayLogPositions, 0, len(candidates))
@@ -136,7 +140,7 @@ func ElectNewPrimary(
 			if err == nil && (opts.TolerableReplLag == 0 || opts.TolerableReplLag >= replLag) {
 				if takingBackup {
 					fmt.Fprintf(&reasonsToInvalidate, "\n%v is taking a backup", topoproto.TabletAliasString(tablet.Alias))
-				} else if replUnknown && !noCurrentPrimary {
+				} else if replUnknown && !soleCandidateAtZeroTolerance {
 					fmt.Fprintf(&reasonsToInvalidate, "\n%v position known but unknown replication status", topoproto.TabletAliasString(tablet.Alias))
 				} else {
 					validTablets = append(validTablets, tb)
