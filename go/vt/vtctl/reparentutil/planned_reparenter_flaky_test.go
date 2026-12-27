@@ -1106,6 +1106,14 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 						Error: mysql.ErrNotReplica,
 					},
 				},
+				PrimaryStatusResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {
+						Status: &replicationdatapb.PrimaryStatus{},
+					},
+				},
 			},
 			tabletMap: map[string]*topo.TabletInfo{
 				"zone1-0000000100": {
