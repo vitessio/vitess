@@ -4286,7 +4286,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			// Without a PRIMARY tablet, PRS takes the no-clear-primary path, which compares the positions of the
 			// tablets that are left. The other tablets may hold transactions of the restoring primary in their
 			// relay logs without having applied them, and that comparison cannot see them, so PRS must leave the
-			// failover to EmergencyReparentShard.
+			// failover to EmergencyReparentShard. The named candidate is taking a backup so that election would
+			// fail with a different error if it ran before the restoring-primary check.
 			name: "refuses: the shard primary is restoring and there is no clear primary",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
 				ReplicationStatusResults: map[string]struct {
@@ -4295,8 +4296,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 				}{
 					"zone1-0000000200": {
 						Position: &replicationdatapb.Status{
-							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
-							ReplicationLagUnknown: true,
+							Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							BackupRunning: true,
 						},
 					},
 				},
