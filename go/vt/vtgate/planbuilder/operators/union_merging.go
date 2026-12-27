@@ -119,6 +119,12 @@ func mergeUnionInputs(
 		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
 		return nil, nil
 	}
+	if containsSpecialInput && hasMultipleShardedTables(ctx, lhsRoute, rhsRoute) {
+		// Keep the UNION arms separate when a single-shard fallback could omit
+		// rows from another sharded table. The reference arm can then execute
+		// independently of the lookup-routed arm.
+		return nil, nil
+	}
 
 	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
 		markSpecialUnionInput(ctx, op, containsSpecialInput)
@@ -195,37 +201,45 @@ func markSpecialUnionInput(ctx *plancontext.PlanningContext, op Operator, needed
 	if !ok {
 		return
 	}
-	// The lookup-miss fallback runs the full merged route on one shard. A miss
-	// on one lookup cannot establish that other sharded inputs have no rows on
-	// other shards, so only preserve the marker when the route has at most one
-	// distinct sharded table. The final routing check still requires a lookup.
-	shardedTables := map[*vindexes.BaseTable]struct{}{}
-	unsafe := false
-	TableID(route).ForEachTable(func(tableOffset int) {
-		if unsafe || len(shardedTables) > 1 {
-			return
-		}
-		tableInfo, err := ctx.SemTable.TableInfoFor(semantics.SingleTableSet(tableOffset))
-		if err != nil {
-			unsafe = true
-			return
-		}
-		vindexTable := tableInfo.GetVindexTable()
-		if vindexTable == nil {
-			return
-		}
-		if vindexTable.Keyspace == nil {
-			shardedTables[nil] = struct{}{}
-			return
-		}
-		if vindexTable.Type != vindexes.TypeReference && vindexTable.Keyspace.Sharded {
-			shardedTables[vindexTable] = struct{}{}
-		}
-	})
-	if unsafe || len(shardedTables) > 1 {
+	if hasMultipleShardedTables(ctx, route) {
 		return
 	}
 	route.ContainsSpecialUnionInput = true
+}
+
+// hasMultipleShardedTables returns true when the merged routes contain more
+// than one sharded table occurrence. A single-shard fallback cannot preserve
+// rows from another occurrence unless its own routing is kept separate.
+func hasMultipleShardedTables(ctx *plancontext.PlanningContext, routes ...*Route) bool {
+	shardedTables := map[int]struct{}{}
+	unsafe := false
+	for _, route := range routes {
+		if route == nil {
+			continue
+		}
+		TableID(route).ForEachTable(func(tableOffset int) {
+			if unsafe || len(shardedTables) > 1 {
+				return
+			}
+			tableInfo, err := ctx.SemTable.TableInfoFor(semantics.SingleTableSet(tableOffset))
+			if err != nil {
+				unsafe = true
+				return
+			}
+			vindexTable := tableInfo.GetVindexTable()
+			if vindexTable == nil {
+				return
+			}
+			if vindexTable.Keyspace == nil {
+				unsafe = true
+				return
+			}
+			if vindexTable.Type != vindexes.TypeReference && vindexTable.Keyspace.Sharded {
+				shardedTables[tableOffset] = struct{}{}
+			}
+		})
+	}
+	return unsafe || len(shardedTables) > 1
 }
 
 // tryMergeNoneUnion merges a union pairing in which at least one side has a

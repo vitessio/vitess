@@ -102,14 +102,18 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"dual", "select 1 from dual union all select id from music where id = 1", true},
 		// A later sharded/sharded merge must retain the earlier reference input.
 		{"sharded-merge", "select id from ref union all select id from music where id = 1 union all select id from music where id = 1", true},
+		// Independent sharded lookup arms stay separate but must not lose the reference arm.
+		{"reference-multiple-sharded-lookups", "select id from ref union all select id from music where id = 1 union all select music_id from music_extra where music_id = 1", true},
 		// Merging an empty arm must not erase an earlier reference input.
 		{"none-merge", "select id from ref union all select id from music where id = 1 union all select id from music where 1 = 0", true},
+		{"none-other-sharded-table", "select id from ref union all select id from music where id = 1 union all select id from user where 1 = 0", true},
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
 		{"subquery-reference-union-to-lookup", "select id from ref where id in (select id from ref union all select id from ref where id in (select id from music where id = 1))", true},
 		// A lookup miss must not make a sharded outer user route execute on one arbitrary shard.
 		{"sharded-outer-subquery-union", "select u.id from user u where u.id in (select user_id from music where id = 1 union all select id from ref)", false},
 		{"sharded-user-union-not-in", "select id from ref union all select u.id from user u where u.id not in (select user_id from music where id = 1)", false},
+		{"sharded-alias-not-in-lookup", "select id from ref union all select m.id from music m where m.user_id not in (select n.user_id from music n where n.id = 1)", false},
 		// An EXISTS inside OR takes the non-top-level subquery merge branch.
 		{"non-top-level-subquery", "select d.id from (select id from ref union all select id from music where id = 1) d where d.id = 5 or exists (select 1 from ref)", true},
 		// A merged recursive CTE must retain its reference UNION seed's fallback.
@@ -126,22 +130,51 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
 
-			var route *engine.Route
-			switch instructions := plan.Instructions.(type) {
-			case *engine.Route:
-				route = instructions
-			case *engine.VindexLookup:
-				route = instructions.SendTo
+			routes := collectEngineRoutes(plan.Instructions)
+			require.NotEmpty(t, routes, "expected at least one route for query %q, got %T", tc.query, plan.Instructions)
+			var wantSpecialHandling bool
+			for _, route := range routes {
+				wantSpecialHandling = wantSpecialHandling || route.NoRoutesSpecialHandling
 			}
-			require.NotNil(t, route, "expected a route for query %q, got %T", tc.query, plan.Instructions)
-			assert.Equal(t, tc.wantSpecialHandling, route.NoRoutesSpecialHandling, tc.query)
+			assert.Equal(t, tc.wantSpecialHandling, wantSpecialHandling, tc.query)
 			switch tc.name {
 			case "non-planable-in":
-				assert.Equal(t, engine.IN, route.Opcode, "the regression must exercise IN fallback bindings")
+				assert.Contains(t, routes, func() *engine.Route {
+					for _, route := range routes {
+						if route.Opcode == engine.IN {
+							return route
+						}
+					}
+					return nil
+				}(), "the regression must exercise IN fallback bindings")
 			case "none-does-not-fallback":
-				assert.Equal(t, engine.None, route.Opcode)
+				assert.Contains(t, routes, func() *engine.Route {
+					for _, route := range routes {
+						if route.Opcode == engine.None {
+							return route
+						}
+					}
+					return nil
+				}())
 			}
 		})
+	}
+}
+
+func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
+	switch instructions := primitive.(type) {
+	case *engine.Route:
+		return []*engine.Route{instructions}
+	case *engine.VindexLookup:
+		return collectEngineRoutes(instructions.SendTo)
+	case *engine.Concatenate:
+		var routes []*engine.Route
+		for _, source := range instructions.Sources {
+			routes = append(routes, collectEngineRoutes(source)...)
+		}
+		return routes
+	default:
+		return nil
 	}
 }
 
