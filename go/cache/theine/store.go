@@ -50,6 +50,7 @@ type Shard[K cachekey, V any] struct {
 	group      *Group[K, V]
 	qsize      uint
 	qlen       int
+	usedCost   int
 	counter    uint
 	mu         sync.RWMutex
 }
@@ -69,6 +70,7 @@ func NewShard[K cachekey, V any](qsize uint, doorkeeper bool) *Shard[K, V] {
 
 func (s *Shard[K, V]) set(key K, entry *Entry[K, V]) {
 	s.hashmap[key] = entry
+	s.usedCost += int(entry.cost.Load())
 	if s.doorkeeper != nil {
 		ds := 20 * len(s.hashmap)
 		if ds > s.doorkeeper.Capacity {
@@ -87,6 +89,7 @@ func (s *Shard[K, V]) delete(entry *Entry[K, V]) bool {
 	exist, ok := s.hashmap[entry.key]
 	if ok && exist == entry {
 		delete(s.hashmap, exist.key)
+		s.usedCost -= int(exist.cost.Load())
 		deleted = true
 	}
 	return deleted
@@ -307,6 +310,7 @@ func (s *Store[K, V]) setInternal(key K, value V, cost int64, epoch uint32) (*Sh
 		oldCost := exist.cost.Swap(cost)
 		if oldCost != cost {
 			costChange = cost - oldCost
+			shard.usedCost += int(costChange)
 			if exist.deque {
 				shard.qlen += int(costChange)
 			}
@@ -441,10 +445,38 @@ func (s *Store[K, V]) Len() int {
 
 func (s *Store[K, V]) UsedCapacity() int {
 	total := 0
+	for _, shard := range s.shards {
+		shard.mu.RLock()
+		total += shard.usedCost
+		shard.mu.RUnlock()
+	}
+	return total
+}
+
+func (s *Store[K, V]) MainSize() int {
+	s.mlock.Lock()
+	defer s.mlock.Unlock()
+	return s.policy.slru.probation.Len() + s.policy.slru.protected.Len()
+}
+
+func (s *Store[K, V]) MainCapacity() int {
+	return int(s.policy.slru.maxsize)
+}
+
+func (s *Store[K, V]) DequeSize() int {
+	total := 0
 	for _, s := range s.shards {
 		s.mu.RLock()
 		total += s.qlen
 		s.mu.RUnlock()
+	}
+	return total
+}
+
+func (s *Store[K, V]) DequeCapacity() int {
+	total := 0
+	for _, shard := range s.shards {
+		total += int(shard.qsize)
 	}
 	return total
 }
@@ -596,6 +628,7 @@ func (s *Store[K, V]) Close() {
 	for _, s := range s.shards {
 		s.mu.Lock()
 		clear(s.hashmap)
+		s.usedCost = 0
 		s.mu.Unlock()
 	}
 	close(s.writebuf)
