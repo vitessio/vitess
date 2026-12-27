@@ -1348,6 +1348,25 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			require.NoError(t, err, "Error getting denylist for customer:0")
 			require.True(t, exists)
 
+			// Simulate a partial freeze: the freeze failed on one target primary
+			// (shard 80-), leaving its streams stopped for cutover. Retrying the
+			// switch must complete the freeze on both shards.
+			unfreezeQuery := fmt.Sprintf("update _vt.vreplication set message = 'stopped for cutover' where db_name = 'vt_%s' and workflow = '%s'", defaultTargetKs, workflow)
+			output, err = vc.VtctldClient.ExecuteCommandWithOutput("ExecuteFetchAsDBA", customerTab2.TabletPath, unfreezeQuery)
+			require.NoError(t, err, output)
+			out, err = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", defaultTargetKs, "show", "--workflow", workflow)
+			require.NoError(t, err)
+			require.Contains(t, out, "stopped for cutover")
+			switchWrites(t, workflowType, ksWorkflow, false)
+
+			out, err = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", defaultTargetKs, "show", "--workflow", workflow)
+			require.NoError(t, err)
+			messages = gjson.Get(out, "workflows.0.shard_streams.@values.#.streams.#.message|@flatten").Array()
+			require.NotEmpty(t, messages)
+			for _, message := range messages {
+				require.Equal(t, "FROZEN", message.String())
+			}
+
 			moveTablesAction(t, "Complete", cellNames, workflow, defaultSourceKs, defaultTargetKs, tables)
 
 			exists, err = isTableInDenyList(t, vc, defaultSourceKs+"/0", "customer")

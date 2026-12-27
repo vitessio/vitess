@@ -76,6 +76,7 @@ var (
 
 type testMigraterEnv struct {
 	ts                  *topo.Server
+	topoFactory         *memorytopo.Factory
 	wr                  *Wrangler
 	sourcePrimaries     []*fakeTablet
 	targetPrimaries     []*fakeTablet
@@ -120,7 +121,7 @@ func newTestTableMigrater(ctx context.Context, t *testing.T) *testMigraterEnv {
 // The test will Sprintf a from clause and where clause as needed.
 func newTestTableMigraterCustom(ctx context.Context, t *testing.T, sourceShards, targetShards []string, fmtQuery string) *testMigraterEnv {
 	tme := &testMigraterEnv{}
-	tme.ts = memorytopo.NewServer(ctx, "cell1", "cell2")
+	tme.ts, tme.topoFactory = memorytopo.NewServerAndFactory(ctx, "cell1", "cell2")
 	tme.wr = New(vtenv.NewTestEnv(), logutil.NewConsoleLogger(), tme.ts, tmclient.NewTabletManagerClient())
 	tme.wr.sem = semaphore.NewWeighted(1)
 	tme.sourceShards = sourceShards

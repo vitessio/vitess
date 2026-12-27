@@ -3566,6 +3566,342 @@ func TestMoveTablesSwitchWritesCompletesAfterCancelOnFreeze(t *testing.T) {
 	require.True(t, tsAfter.frozen, "expected the target workflow to be frozen even though the original context was canceled")
 }
 
+// TestWorkflowSwitchTrafficAfterPartialFreeze checks that SwitchTraffic,
+// retried after a switch switched the writes but froze the streams of only
+// some of the targets, freezes the streams of the rest instead of finding
+// nothing to do, which left MoveTablesComplete unable to complete the workflow.
+func TestWorkflowSwitchTrafficAfterPartialFreeze(t *testing.T) {
+	const (
+		workflowName       = "wf1"
+		tableName          = "t1"
+		sourceKeyspaceName = "sourceks"
+		targetKeyspaceName = "targetks"
+	)
+	// The target primaries of shards -80 and 80-, in the order newTestEnv adds them.
+	neg80PrimaryUID := uint32(startingTargetTabletUID)
+	pos80PrimaryUID := uint32(startingTargetTabletUID + tabletUIDStep)
+
+	schema := map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+	freezeQuery := fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", targetKeyspaceName, workflowName)
+
+	testcases := []struct {
+		name string
+		// frozenTargets are the target primaries whose streams an earlier switch froze.
+		frozenTargets []uint32
+		// wantFreezeOn are the target primaries whose streams the switch must freeze.
+		wantFreezeOn []uint32
+	}{
+		{
+			name:          "one target left to freeze",
+			frozenTargets: []uint32{neg80PrimaryUID},
+			// The freeze is repeated on the target that is already frozen.
+			wantFreezeOn: []uint32{neg80PrimaryUID, pos80PrimaryUID},
+		},
+		{
+			name:          "every target frozen",
+			frozenTargets: []uint32{neg80PrimaryUID, pos80PrimaryUID},
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			t.Cleanup(cancel)
+
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: sourceKeyspaceName, ShardNames: []string{"0"}},
+				&testKeyspace{KeyspaceName: targetKeyspaceName, ShardNames: []string{"-80", "80-"}})
+			t.Cleanup(env.close)
+			env.tmc.schema = schema
+			for _, uid := range tc.frozenTargets {
+				env.tmc.freezeTablet(uid)
+			}
+			for _, uid := range tc.wantFreezeOn {
+				env.tmc.expectVRQuery(int(uid), freezeQuery, &sqltypes.Result{})
+			}
+			// The routing rules are as the earlier switch left them.
+			env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+
+			_, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+			})
+			require.NoError(t, err)
+			for _, uid := range tc.wantFreezeOn {
+				require.Empty(t, env.tmc.vrQueries[int(uid)], "the streams on tablet %d were not frozen", uid)
+			}
+
+			ts, _, err := env.ws.getWorkflowState(t.Context(), targetKeyspaceName, workflowName)
+			require.NoError(t, err)
+			require.True(t, ts.allFrozen, "expected the streams of every target to be frozen")
+		})
+	}
+}
+
+// TestSwitchWritesAfterPartialFreeze checks the freeze left when a previous
+// switch switched the writes but froze the streams of only some of the targets:
+// it is completed under the keyspace locks even once the caller is gone, a
+// failure to complete it is returned, and, being past the point of no return,
+// it cannot be canceled.
+func TestSwitchWritesAfterPartialFreeze(t *testing.T) {
+	const (
+		workflowName       = "wf1"
+		tableName          = "t1"
+		sourceKeyspaceName = "sourceks"
+		targetKeyspaceName = "targetks"
+	)
+	// The target primaries of shards -80 and 80-, in the order newTestEnv adds them.
+	frozenTargetUID := uint32(startingTargetTabletUID)
+	targetUIDs := []uint32{frozenTargetUID, frozenTargetUID + tabletUIDStep}
+
+	schema := map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+
+	testcases := []struct {
+		name string
+		// cancelContext cancels the caller's context while the streams are frozen.
+		cancelContext bool
+		// cancel asks the switch to cancel the workflow.
+		cancel bool
+		// freezeErr, when set, is the error that the freeze query returns.
+		freezeErr string
+		// reverseSwitchCompleted simulates a concurrent reverse switch having
+		// moved the writes back to the source after ts was built.
+		reverseSwitchCompleted bool
+		// anotherSwitchFrozeEverything simulates a concurrent switch having
+		// completed the freeze after ts was built.
+		anotherSwitchFrozeEverything bool
+		// streamIDsChanged simulates a concurrent reverse switch having
+		// replaced the workflow's streams with new IDs after ts was built.
+		streamIDsChanged bool
+		// dryRun makes the switch a dry run, which must not freeze anything.
+		dryRun bool
+		// lockLost is the keyspace whose keyspace lock is lost during the
+		// reload, as the lock check must report.
+		lockLost string
+		// unfrozenWhileWaiting simulates the streams no longer being frozen
+		// under the locks while writes remain switched and stream IDs match.
+		unfrozenWhileWaiting bool
+		// wantAllFrozen is whether the streams of every target must end up frozen.
+		wantAllFrozen bool
+		wantErr       string
+	}{
+		{
+			name:          "completes the freeze after the caller's context is canceled",
+			cancelContext: true,
+			wantAllFrozen: true,
+		},
+		{
+			name:    "cannot be canceled",
+			cancel:  true,
+			wantErr: "traffic switching has reached the point of no return, cannot cancel",
+		},
+		{
+			name:      "returns a freeze failure",
+			freezeErr: "injected freeze failure",
+			wantErr:   "failed to freeze the workflow in the targetks keyspace",
+		},
+		{
+			name:                   "refuses the retry when the writes moved back to the source",
+			reverseSwitchCompleted: true,
+			wantErr:                "no longer the same partially frozen workflow",
+		},
+		{
+			name:                         "does nothing when another switch completed the freeze",
+			anotherSwitchFrozeEverything: true,
+			wantAllFrozen:                true,
+		},
+		{
+			name:             "refuses the retry when stream IDs changed",
+			streamIDsChanged: true,
+			wantErr:          "no longer the same partially frozen workflow",
+		},
+		{
+			name:   "dry run does not freeze",
+			dryRun: true,
+		},
+		{
+			name:     "refuses the retry when the source keyspace lock was lost",
+			lockLost: sourceKeyspaceName,
+			wantErr:  "keyspace lock was lost",
+		},
+		{
+			name:     "refuses the retry when the target keyspace lock was lost",
+			lockLost: targetKeyspaceName,
+			wantErr:  "keyspace lock was lost",
+		},
+		{
+			name:                 "refuses the retry when streams are no longer frozen",
+			unfrozenWhileWaiting: true,
+			wantErr:              "no longer the same partially frozen workflow",
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			t.Cleanup(cancel)
+
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: sourceKeyspaceName, ShardNames: []string{"0"}},
+				&testKeyspace{KeyspaceName: targetKeyspaceName, ShardNames: []string{"-80", "80-"}})
+			t.Cleanup(env.close)
+			env.tmc.schema = schema
+			env.tmc.freezeTablet(frozenTargetUID)
+			// The writes are switched to the target keyspace, as the failed
+			// switch left them.
+			env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+
+			// The freeze is repeated on the target that is already frozen.
+			freezeQR := &queryResult{
+				query:  fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", targetKeyspaceName, workflowName),
+				result: &querypb.QueryResult{},
+			}
+			freezeQR.beforeReturnHook = func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
+				if tc.cancelContext {
+					cancel()
+				}
+				// The hook runs in the goroutines that freeze the targets, so
+				// the locks must be checked with assert and never with
+				// require, whose FailNow is only allowed on the test's
+				// goroutine.
+				assert.NoError(t, topo.CheckKeyspaceLocked(ctx, sourceKeyspaceName), "the source keyspace was not locked during the freeze")
+				assert.NoError(t, topo.CheckKeyspaceLocked(ctx, targetKeyspaceName), "the target keyspace was not locked during the freeze")
+			}
+			if tc.cancelContext {
+				freezeQR.returnContextErr = true
+			}
+			if tc.freezeErr != "" {
+				freezeQR.err = errors.New(tc.freezeErr)
+			}
+			// The freeze only runs when the retry still finds the same partial
+			// freeze under the locks, and a dry run never freezes.
+			freezeRuns := !tc.cancel && !tc.reverseSwitchCompleted && !tc.anotherSwitchFrozeEverything && !tc.streamIDsChanged && !tc.dryRun && tc.lockLost == "" && !tc.unfrozenWhileWaiting
+			if freezeRuns {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, freezeQR)
+			}
+
+			ts, state, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
+			require.NoError(t, err)
+			if tc.reverseSwitchCompleted {
+				// A concurrent reverse switch moved the writes back to the
+				// source after ts was built.
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, sourceKeyspaceName, targetKeyspaceName, sourceKeyspaceName)
+			}
+			if tc.anotherSwitchFrozeEverything {
+				// A concurrent switch completed the freeze after ts was built.
+				env.tmc.freezeTablet(frozenTargetUID + tabletUIDStep)
+			}
+			if tc.streamIDsChanged {
+				// Simulate a different migration ID from the reloaded streams.
+				ts.id++
+			}
+			if tc.unfrozenWhileWaiting {
+				env.tmc.mu.Lock()
+				delete(env.tmc.frozenTablets, frozenTargetUID)
+				env.tmc.mu.Unlock()
+			}
+			if tc.lockLost != "" {
+				// The keyspace lock is lost during the reload, as a lease that
+				// stopped being renewed would be: the lock check must refuse to
+				// freeze the streams.
+				env.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/"+tc.lockLost+"$", errors.New("lease expired"))
+			}
+
+			_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace: targetKeyspaceName,
+				Workflow: workflowName,
+				DryRun:   tc.dryRun,
+			}, ts, state, time.Second, tc.cancel)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				if tc.freezeErr != "" {
+					require.ErrorContains(t, err, tc.freezeErr)
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			for _, uid := range targetUIDs {
+				require.Empty(t, env.tmc.vrQueries[int(uid)], "the freeze query was not executed on tablet %d", uid)
+			}
+
+			ts, _, err = env.ws.getWorkflowState(t.Context(), targetKeyspaceName, workflowName)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantAllFrozen, ts.allFrozen, "are the streams of every target frozen after the switch")
+		})
+	}
+}
+
+// TestSwitchWritesAfterPartialReverseFreeze checks that retrying SwitchWrites
+// on a partially frozen _reverse workflow completes the freeze when writes are
+// routed back to the original source (where getWorkflowState reports
+// IsReverse=true and WritesSwitched=false).
+func TestSwitchWritesAfterPartialReverseFreeze(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(cancel)
+
+	const (
+		origSourceKeyspace = "sourceks"
+		origTargetKeyspace = "targetks"
+		reverseWorkflow    = "wf1_reverse"
+		tableName          = "t1"
+	)
+	env := newTestEnv(t, ctx, defaultCellName,
+		&testKeyspace{KeyspaceName: origSourceKeyspace, ShardNames: []string{"-80", "80-"}},
+		&testKeyspace{KeyspaceName: origTargetKeyspace, ShardNames: []string{"0"}})
+	t.Cleanup(env.close)
+	env.tmc.reverse.Store(true)
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+
+	// The reverse workflow's targets are origSourceKeyspace's shards (-80, 80-).
+	neg80UID := uint32(startingSourceTabletUID)
+	pos80UID := uint32(startingSourceTabletUID + tabletUIDStep)
+	env.tmc.freezeTablet(neg80UID)
+	// Routing rules point to origSourceKeyspace, as after a reverse switch.
+	env.updateTableRoutingRules(t, ctx, nil, []string{tableName}, origSourceKeyspace, origTargetKeyspace, origSourceKeyspace)
+
+	freezeQuery := fmt.Sprintf("update _vt.vreplication set message = 'FROZEN' where db_name='vt_%s' and workflow='%s'", origSourceKeyspace, reverseWorkflow)
+	env.tmc.expectVRQuery(int(neg80UID), freezeQuery, &sqltypes.Result{})
+	env.tmc.expectVRQuery(int(pos80UID), freezeQuery, &sqltypes.Result{})
+
+	ts, state, err := env.ws.getWorkflowState(ctx, origSourceKeyspace, reverseWorkflow)
+	require.NoError(t, err)
+	require.True(t, state.IsReverse)
+	require.False(t, state.WritesSwitched)
+
+	_, _, err = env.ws.switchWrites(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+		Keyspace: origSourceKeyspace,
+		Workflow: reverseWorkflow,
+	}, ts, state, time.Second, false)
+	require.NoError(t, err)
+	for _, uid := range []uint32{neg80UID, pos80UID} {
+		require.Empty(t, env.tmc.vrQueries[int(uid)], "the freeze query was not executed on tablet %d", uid)
+	}
+
+	tsAfter, _, err := env.ws.getWorkflowState(t.Context(), origSourceKeyspace, reverseWorkflow)
+	require.NoError(t, err)
+	require.True(t, tsAfter.allFrozen, "expected the streams of every reverse target to be frozen")
+}
+
 func TestWorkflowSwitchTrafficFailsForInvalidMoveTablesSourceKeyspace(t *testing.T) {
 	ctx := t.Context()
 

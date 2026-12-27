@@ -295,7 +295,12 @@ type testTMClient struct {
 
 	env     *testEnv    // For access to the env config from tmc methods.
 	reverse atomic.Bool // Are we reversing traffic?
-	frozen  atomic.Bool // Are the workflows frozen?
+	// frozen, when a test sets it, makes every tablet report its streams as
+	// frozen.
+	frozen atomic.Bool
+	// frozenTablets are the tablets that froze their streams, the only ones
+	// that then report them as frozen.
+	frozenTablets map[uint32]bool
 	// workflowType, when set, is the type that ReadVReplicationWorkflow
 	// reports instead of the default.
 	workflowType *binlogdatapb.VReplicationWorkflowType
@@ -320,6 +325,7 @@ func newTestTMClient(env *testEnv) *testTMClient {
 		primaryPositions:                   make(map[uint32]string),
 		vdiffRequests:                      make(map[uint32]*vdiffRequestResponse),
 		refreshStateErrors:                 make(map[uint32]error),
+		frozenTablets:                      make(map[uint32]bool),
 		env:                                env,
 	}
 }
@@ -392,7 +398,7 @@ func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *t
 				},
 			},
 		}
-		if tmc.frozen.Load() {
+		if tmc.frozen.Load() || tmc.frozenTablets[tablet.Alias.Uid] {
 			stream.Message = Frozen
 		}
 		res.Streams = append(res.Streams, stream)
@@ -509,6 +515,15 @@ func (tmc *testTMClient) expectReadVReplicationWorkflowRequestOnTargetTablets(re
 	}
 }
 
+// freezeTablet makes ReadVReplicationWorkflow report the streams of the tablet
+// as frozen, as a switch that froze them would have left it.
+func (tmc *testTMClient) freezeTablet(tabletUID uint32) {
+	tmc.mu.Lock()
+	defer tmc.mu.Unlock()
+
+	tmc.frozenTablets[tabletUID] = true
+}
+
 func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
@@ -533,8 +548,9 @@ func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatap
 	if qrs[0].returnContextErr && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if strings.Contains(query, "set message = 'FROZEN'") {
-		tmc.frozen.Store(true)
+	// Only a freeze that succeeded leaves the tablet's streams frozen.
+	if qrs[0].err == nil && strings.Contains(query, "set message = 'FROZEN'") {
+		tmc.frozenTablets[tablet.Alias.Uid] = true
 	}
 	return qrs[0].result, qrs[0].err
 }
