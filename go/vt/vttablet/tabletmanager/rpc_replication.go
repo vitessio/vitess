@@ -213,6 +213,7 @@ func (tm *TabletManager) PrimaryStatus(ctx context.Context) (*replicationdatapb.
 		return nil, err
 	}
 	protoStatus := replication.PrimaryStatusToProto(status)
+	protoStatus.BackupRunning = tm.IsBackupRunning()
 	protoStatus.ServerVersion = tm.getMySQLVersionStringBounded(ctx)
 
 	return protoStatus, nil

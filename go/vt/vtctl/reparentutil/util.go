@@ -271,15 +271,19 @@ func findTabletPositionLagBackupStatus(ctx context.Context, tablet *topodatapb.T
 			// want its MySQL version for version-aware election — otherwise every
 			// not-yet-replicating candidate would be treated as unknown-version and a
 			// newer mysqld could be elected during a mixed-version bootstrap. Recover the
-			// version from PrimaryStatus, a read-only RPC. Best-effort: on failure fall
-			// back to unknown version rather than failing the election.
+			// version and backup state from PrimaryStatus, a read-only RPC. Best-effort:
+			// on failure fall back to unknown version and not taking a backup rather than
+			// failing the election, preserving initial-shard promotion when the probe is
+			// unavailable.
 			serverVersion := ""
+			backupRunning := false
 			if primaryStatus, psErr := tmc.PrimaryStatus(ctx, tablet); psErr == nil {
 				serverVersion = primaryStatus.ServerVersion
+				backupRunning = primaryStatus.BackupRunning
 			} else {
-				logger.Warn("could not get MySQL version via PrimaryStatus", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)), slog.Any("error", psErr), slog.String("error_code", vterrors.Code(psErr).String()))
+				logger.Warn("could not get MySQL version or backup state via PrimaryStatus", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)), slog.Any("error", psErr), slog.String("error_code", vterrors.Code(psErr).String()))
 			}
-			return rlp, 0, false, false, serverVersion, nil
+			return rlp, 0, backupRunning, false, serverVersion, nil
 		}
 		logger.Warn("failed to get replication status, ignoring tablet", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return rlp, 0, false, false, "", err

@@ -139,6 +139,22 @@ func TestPrimaryStatusIncludesServerVersion(t *testing.T) {
 	assert.Equal(t, "Ver 8.0.35", status.ServerVersion)
 }
 
+func TestPrimaryStatusIncludesBackupRunning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	tm := newTestTM(t, ts, 1, "ks", "0", nil)
+
+	err := tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false)
+	require.NoError(t, err)
+
+	tm._isBackupRunning = true
+
+	status, err := tm.PrimaryStatus(ctx)
+	require.NoError(t, err)
+	assert.True(t, status.BackupRunning)
+}
+
 func TestReplicationStatusIncludesServerVersion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

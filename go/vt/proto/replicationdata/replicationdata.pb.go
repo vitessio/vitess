@@ -466,6 +466,7 @@ type PrimaryStatus struct {
 	FilePosition  string                 `protobuf:"bytes,2,opt,name=file_position,json=filePosition,proto3" json:"file_position,omitempty"`
 	ServerUuid    string                 `protobuf:"bytes,3,opt,name=server_uuid,json=serverUuid,proto3" json:"server_uuid,omitempty"`
 	ServerVersion string                 `protobuf:"bytes,4,opt,name=server_version,json=serverVersion,proto3" json:"server_version,omitempty"`
+	BackupRunning bool                   `protobuf:"varint,5,opt,name=backup_running,json=backupRunning,proto3" json:"backup_running,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -526,6 +527,13 @@ func (x *PrimaryStatus) GetServerVersion() string {
 		return x.ServerVersion
 	}
 	return ""
+}
+
+func (x *PrimaryStatus) GetBackupRunning() bool {
+	if x != nil {
+		return x.BackupRunning
+	}
+	return false
 }
 
 // ShardPeerHealth is one tablet's most recent liveness observation of a single shard peer —
@@ -905,13 +913,14 @@ const file_replicationdata_proto_rawDesc = "" +
 	"\x13replica_net_timeout\x18\x02 \x01(\x05R\x11replicaNetTimeout\"w\n" +
 	"\x15StopReplicationStatus\x12/\n" +
 	"\x06before\x18\x01 \x01(\v2\x17.replicationdata.StatusR\x06before\x12-\n" +
-	"\x05after\x18\x02 \x01(\v2\x17.replicationdata.StatusR\x05after\"\x98\x01\n" +
+	"\x05after\x18\x02 \x01(\v2\x17.replicationdata.StatusR\x05after\"\xbf\x01\n" +
 	"\rPrimaryStatus\x12\x1a\n" +
 	"\bposition\x18\x01 \x01(\tR\bposition\x12#\n" +
 	"\rfile_position\x18\x02 \x01(\tR\ffilePosition\x12\x1f\n" +
 	"\vserver_uuid\x18\x03 \x01(\tR\n" +
 	"serverUuid\x12%\n" +
-	"\x0eserver_version\x18\x04 \x01(\tR\rserverVersion\"\xdb\x02\n" +
+	"\x0eserver_version\x18\x04 \x01(\tR\rserverVersion\x12%\n" +
+	"\x0ebackup_running\x18\x05 \x01(\bR\rbackupRunning\"\xdb\x02\n" +
 	"\x0fShardPeerHealth\x128\n" +
 	"\ftablet_alias\x18\x01 \x01(\v2\x15.topodata.TabletAliasR\vtabletAlias\x12:\n" +
 	"\x19consecutive_ping_failures\x18\x02 \x01(\x03R\x17consecutivePingFailures\x12>\n" +

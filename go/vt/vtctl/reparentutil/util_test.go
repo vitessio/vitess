@@ -51,16 +51,28 @@ import (
 type chooseNewPrimaryTestTMClient struct {
 	tmclient.TabletManagerClient
 	replicationStatuses map[string]*replicationdatapb.Status
+	replicationErrors   map[string]error
+	primaryStatuses     map[string]*replicationdatapb.PrimaryStatus
 }
 
 func (fake *chooseNewPrimaryTestTMClient) ReplicationStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.Status, error) {
-	if fake.replicationStatuses == nil {
-		return nil, assert.AnError
-	}
-
 	key := topoproto.TabletAliasString(tablet.Alias)
 
+	if err, ok := fake.replicationErrors[key]; ok {
+		return nil, err
+	}
+
 	if status, ok := fake.replicationStatuses[key]; ok {
+		return status, nil
+	}
+
+	return nil, assert.AnError
+}
+
+func (fake *chooseNewPrimaryTestTMClient) PrimaryStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.PrimaryStatus, error) {
+	key := topoproto.TabletAliasString(tablet.Alias)
+
+	if status, ok := fake.primaryStatuses[key]; ok {
 		return status, nil
 	}
 
@@ -801,6 +813,112 @@ func TestElectNewPrimary(t *testing.T) {
 			},
 			expected:    nil,
 			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
+		},
+		{
+			// A tablet without replication configured returns ERNotReplica from
+			// ReplicationStatus, which does not include backup state. The backup state
+			// must still come from PrimaryStatus so an uninitialized replica taking a
+			// backup is not promoted.
+			name: "initial shard with sole uninitialized replica taking a backup - no tolerable replication lag",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationErrors: map[string]error{
+					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
+				},
+				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
+					"zone1-0000000101": {
+						BackupRunning: true,
+					},
+				},
+			},
+			tolerableReplLag: 0,
+			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  101,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			expected:    nil,
+			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
+		},
+		{
+			name: "initial shard with named uninitialized replica taking a backup - no tolerable replication lag",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationErrors: map[string]error{
+					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
+					"zone1-0000000102": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
+				},
+				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
+					"zone1-0000000101": {BackupRunning: false},
+					"zone1-0000000102": {BackupRunning: true},
+				},
+			},
+			tolerableReplLag: 0,
+			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  101,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+				"replica2": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  102,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			newPrimaryAlias: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  102,
+			},
+			expected:    nil,
+			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000102 is taking a backup"},
+		},
+		{
+			// Preserve initial-shard promotion: a not-yet-replicating tablet that is
+			// not taking a backup remains electable with an empty position.
+			name: "initial shard with sole uninitialized replica not taking a backup - elected",
+			tmc: &chooseNewPrimaryTestTMClient{
+				replicationErrors: map[string]error{
+					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
+				},
+				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
+					"zone1-0000000101": {
+						ServerVersion: "Ver 8.0.35",
+					},
+				},
+			},
+			tolerableReplLag: 0,
+			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
+			tabletMap: map[string]*topo.TabletInfo{
+				"replica1": {
+					Tablet: &topodatapb.Tablet{
+						Alias: &topodatapb.TabletAlias{
+							Cell: "zone1",
+							Uid:  101,
+						},
+						Type: topodatapb.TabletType_REPLICA,
+					},
+				},
+			},
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  101,
+			},
+			errContains: nil,
 		},
 		{
 			name: "new primary alias provided - with tolerable replication lag",
@@ -2237,6 +2355,40 @@ func TestFindPositionForTablet(t *testing.T) {
 			},
 			expectedLag:           0,
 			expectedPosition:      "",
+			expectedServerVersion: "Ver 8.0.35",
+		}, {
+			// A tablet without replication configured can still be taking an online
+			// backup. ReplicationStatus returns ERNotReplica before setting
+			// BackupRunning, so backup state must come from PrimaryStatus.
+			name: "no replication status while taking a backup",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Error: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
+					},
+				},
+				PrimaryStatusResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {
+						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35"},
+					},
+				},
+				TabletsBackupState: map[string]bool{"zone1-0000000100": true},
+			},
+			tablet: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{
+					Cell: "zone1",
+					Uid:  100,
+				},
+			},
+			expectedLag:           0,
+			expectedPosition:      "",
+			expectedTakingBackup:  true,
 			expectedServerVersion: "Ver 8.0.35",
 		}, {
 			// When the tablet is not replicating and the best-effort PrimaryStatus
