@@ -107,6 +107,9 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
 		{"subquery-reference-union-to-lookup", "select id from ref where id in (select id from ref union all select id from ref where id in (select id from music where id = 1))", true},
+		// A lookup miss must not make a sharded outer user route execute on one arbitrary shard.
+		{"sharded-outer-subquery-union", "select u.id from user u where u.id in (select user_id from music where id = 1 union all select id from ref)", false},
+		{"sharded-user-union-not-in", "select id from ref union all select u.id from user u where u.id not in (select user_id from music where id = 1)", false},
 		// An EXISTS inside OR takes the non-top-level subquery merge branch.
 		{"non-top-level-subquery", "select d.id from (select id from ref union all select id from music where id = 1) d where d.id = 5 or exists (select 1 from ref)", true},
 		// A merged recursive CTE must retain its reference UNION seed's fallback.

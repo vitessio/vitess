@@ -695,7 +695,7 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			ResultColumns: outer.ResultColumns,
 			Conditions:    allCond,
 		}
-		inheritSpecialUnionInput(route, inner, outer)
+		inheritSpecialUnionInput(ctx, route, inner, outer)
 		return route
 	}
 	_, isSharded := r.(*ShardedRouting)
@@ -716,7 +716,7 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 		ResultColumns: s.outer.ResultColumns,
 		Conditions:    allCond,
 	}
-	inheritSpecialUnionInput(route, inner, outer)
+	inheritSpecialUnionInput(ctx, route, inner, outer)
 	return route
 }
 

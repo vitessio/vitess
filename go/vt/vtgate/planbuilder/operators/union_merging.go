@@ -24,6 +24,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
+	"vitess.io/vitess/go/vt/vtgate/semantics"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
@@ -120,11 +121,11 @@ func mergeUnionInputs(
 	}
 
 	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
-		markSpecialUnionInput(op, containsSpecialInput)
+		markSpecialUnionInput(ctx, op, containsSpecialInput)
 		return op, exprs
 	}
 	if op, exprs := tryAlternateUnionMerge(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
-		markSpecialUnionInput(op, containsSpecialInput)
+		markSpecialUnionInput(ctx, op, containsSpecialInput)
 		return op, exprs
 	}
 
@@ -186,12 +187,42 @@ func routeContainsSpecialUnionInput(route *Route) bool {
 	return false
 }
 
-func markSpecialUnionInput(op Operator, needed bool) {
+func markSpecialUnionInput(ctx *plancontext.PlanningContext, op Operator, needed bool) {
 	if !needed {
 		return
 	}
 	route, ok := op.(*Route)
 	if !ok {
+		return
+	}
+	// The lookup-miss fallback runs the full merged route on one shard. A miss
+	// on one lookup cannot establish that other sharded inputs have no rows on
+	// other shards, so only preserve the marker when the route has at most one
+	// distinct sharded table. The final routing check still requires a lookup.
+	shardedTables := map[*vindexes.BaseTable]struct{}{}
+	unsafe := false
+	TableID(route).ForEachTable(func(tableOffset int) {
+		if unsafe || len(shardedTables) > 1 {
+			return
+		}
+		tableInfo, err := ctx.SemTable.TableInfoFor(semantics.SingleTableSet(tableOffset))
+		if err != nil {
+			unsafe = true
+			return
+		}
+		vindexTable := tableInfo.GetVindexTable()
+		if vindexTable == nil {
+			return
+		}
+		if vindexTable.Keyspace == nil {
+			shardedTables[nil] = struct{}{}
+			return
+		}
+		if vindexTable.Type != vindexes.TypeReference && vindexTable.Keyspace.Sharded {
+			shardedTables[vindexTable] = struct{}{}
+		}
+	})
+	if unsafe || len(shardedTables) > 1 {
 		return
 	}
 	route.ContainsSpecialUnionInput = true

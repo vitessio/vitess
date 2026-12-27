@@ -120,10 +120,10 @@ type (
 	}
 )
 
-func inheritSpecialUnionInput(route *Route, sources ...*Route) {
+func inheritSpecialUnionInput(ctx *plancontext.PlanningContext, route *Route, sources ...*Route) {
 	for _, source := range sources {
 		if source != nil && source.ContainsSpecialUnionInput {
-			route.ContainsSpecialUnionInput = true
+			markSpecialUnionInput(ctx, route, true)
 			return
 		}
 	}
