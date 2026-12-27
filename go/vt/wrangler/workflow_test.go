@@ -883,6 +883,14 @@ func TestSwitchTrafficAndCompleteRejectNonMigrationWorkflows(t *testing.T) {
 			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
 			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 
+			// The Migrate command completes a workflow by deleting its
+			// target streams, so it must check the stored type as well.
+			migrateWf, err := tme.wr.NewVReplicationWorkflow(ctx, MigrateWorkflow, p)
+			require.NoError(t, err)
+			_, err = migrateWf.Complete()
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
 			assert.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
 			rulesAfter, err := topotools.GetRoutingRules(ctx, tme.ts)
 			require.NoError(t, err)

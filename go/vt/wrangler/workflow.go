@@ -435,12 +435,14 @@ func (vrw *VReplicationWorkflow) Complete() (*[]string, error) {
 	var err error
 	ws := vrw.ws
 
+	// Check the stored type before the Migrate command returns: Migrate
+	// Complete deletes the target streams of whatever workflow it is given.
+	if err := vrw.validateMigrationWorkflowType("Complete"); err != nil {
+		return nil, err
+	}
 	if vrw.workflowType == MigrateWorkflow {
 		return vrw.wr.finalizeMigrateWorkflow(vrw.ctx, ws.TargetKeyspace, ws.Workflow, vrw.params.Tables,
 			false, vrw.params.KeepData, vrw.params.KeepRoutingRules, vrw.params.DryRun)
-	}
-	if err := vrw.validateMigrationWorkflowType("Complete"); err != nil {
-		return nil, err
 	}
 
 	if !ws.WritesSwitched || len(ws.ReplicaCellsNotSwitched) > 0 || len(ws.RdonlyCellsNotSwitched) > 0 {
