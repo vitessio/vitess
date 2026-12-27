@@ -1114,6 +1114,7 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 						Status: &replicationdatapb.PrimaryStatus{},
 					},
 				},
+				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 			},
 			tabletMap: map[string]*topo.TabletInfo{
 				"zone1-0000000100": {
@@ -3838,6 +3839,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 						Status: &replicationdatapb.PrimaryStatus{Position: ""},
 					},
 				},
+				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 				SetReplicationSourceResults: map[string]error{
 					"zone1-0000000100": nil, // called during reparentTablets to make this tablet a replica of newPrimary
 				},

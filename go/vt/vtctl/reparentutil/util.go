@@ -273,15 +273,20 @@ func findTabletPositionLagBackupStatus(ctx context.Context, tablet *topodatapb.T
 			// newer mysqld could be elected during a mixed-version bootstrap. Recover the
 			// version and backup state from PrimaryStatus, a read-only RPC. A successful
 			// PrimaryStatus that reports no backup running keeps a not-yet-replicating
-			// tablet eligible for initial-shard promotion. If PrimaryStatus fails, the
-			// backup state cannot be verified, so reject the candidate rather than
-			// assume it is not taking a backup.
+			// tablet eligible for initial-shard promotion. If PrimaryStatus fails, or
+			// does not report backup_running (for example an older vttablet in a
+			// mixed-version cluster), the backup state cannot be verified, so reject
+			// the candidate rather than assume it is not taking a backup.
 			primaryStatus, psErr := tmc.PrimaryStatus(ctx, tablet)
 			if psErr != nil {
 				logger.Warn("failed to get primary status, ignoring tablet", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)), slog.Any("error", psErr), slog.String("error_code", vterrors.Code(psErr).String()))
 				return rlp, 0, false, false, "", vterrors.Wrapf(psErr, "failed to verify backup state for tablet %v", topoproto.TabletAliasString(tablet.Alias))
 			}
-			return rlp, 0, primaryStatus.BackupRunning, false, primaryStatus.ServerVersion, nil
+			if primaryStatus == nil || primaryStatus.BackupRunning == nil {
+				logger.Warn("primary status did not report backup state, ignoring tablet", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)))
+				return rlp, 0, false, false, "", vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "failed to verify backup state for tablet %v: PrimaryStatus did not report backup_running", topoproto.TabletAliasString(tablet.Alias))
+			}
+			return rlp, 0, *primaryStatus.BackupRunning, false, primaryStatus.ServerVersion, nil
 		}
 		logger.Warn("failed to get replication status, ignoring tablet", slog.String("tablet", topoproto.TabletAliasString(tablet.Alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return rlp, 0, false, false, "", err

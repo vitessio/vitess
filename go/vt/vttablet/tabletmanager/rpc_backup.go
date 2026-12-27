@@ -339,15 +339,13 @@ func (tm *TabletManager) RestoreFromBackup(ctx context.Context, logger logutil.L
 }
 
 func (tm *TabletManager) IsBackupRunning() bool {
-	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
-	return tm._isBackupRunning
+	return tm._isBackupRunning.Load()
 }
 
 func (tm *TabletManager) beginBackup(backupMode string) error {
-	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
-	if tm._isBackupRunning {
+	tm._backupMu.Lock()
+	defer tm._backupMu.Unlock()
+	if tm._isBackupRunning.Load() {
 		return fmt.Errorf("a backup is already running on tablet: %v", tm.tabletAlias)
 	}
 	// When mode is online we don't take the action lock, so we continue to serve,
@@ -355,17 +353,16 @@ func (tm *TabletManager) beginBackup(backupMode string) error {
 	// So that we only allow one online backup at a time.
 	// Offline backups also run only one at a time because we take the action lock
 	// so this is not really needed in that case, however we are using it to record the state
-	tm._isBackupRunning = true
+	tm._isBackupRunning.Store(true)
 	statsBackupIsRunning.Set([]string{backupMode}, 1)
 	return nil
 }
 
 func (tm *TabletManager) endBackup(backupMode string) {
 	// Now we set _isBackupRunning back to false.
-	// Have to take the mutex lock before writing to _ fields.
-	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
-	tm._isBackupRunning = false
+	tm._backupMu.Lock()
+	defer tm._backupMu.Unlock()
+	tm._isBackupRunning.Store(false)
 	statsBackupIsRunning.Set([]string{backupMode}, 0)
 }
 

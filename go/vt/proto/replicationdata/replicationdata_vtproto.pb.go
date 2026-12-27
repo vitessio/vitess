@@ -112,7 +112,10 @@ func (m *PrimaryStatus) CloneVT() *PrimaryStatus {
 	r.FilePosition = m.FilePosition
 	r.ServerUuid = m.ServerUuid
 	r.ServerVersion = m.ServerVersion
-	r.BackupRunning = m.BackupRunning
+	if rhs := m.BackupRunning; rhs != nil {
+		tmpVal := *rhs
+		r.BackupRunning = &tmpVal
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -595,9 +598,9 @@ func (m *PrimaryStatus) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
-	if m.BackupRunning {
+	if m.BackupRunning != nil {
 		i--
-		if m.BackupRunning {
+		if *m.BackupRunning {
 			dAtA[i] = 1
 		} else {
 			dAtA[i] = 0
@@ -1146,7 +1149,7 @@ func (m *PrimaryStatus) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
-	if m.BackupRunning {
+	if m.BackupRunning != nil {
 		n += 2
 	}
 	n += len(m.unknownFields)
@@ -2399,7 +2402,8 @@ func (m *PrimaryStatus) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
-			m.BackupRunning = bool(v != 0)
+			b := bool(v != 0)
+			m.BackupRunning = &b
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

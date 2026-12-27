@@ -1160,8 +1160,8 @@ func (fake *TabletManagerClient) PrimaryStatus(ctx context.Context, tablet *topo
 	}
 
 	if result, ok := fake.PrimaryStatusResults[key]; ok {
-		if _, ok = fake.TabletsBackupState[key]; ok && result.Status != nil {
-			result.Status.BackupRunning = fake.TabletsBackupState[key]
+		if backupRunning, ok := fake.TabletsBackupState[key]; ok && result.Status != nil {
+			result.Status.BackupRunning = &backupRunning
 		}
 		return result.Status, result.Error
 	}

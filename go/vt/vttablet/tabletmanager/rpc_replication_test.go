@@ -153,7 +153,46 @@ func TestPrimaryStatusIncludesBackupRunning(t *testing.T) {
 
 	status, err := tm.PrimaryStatus(ctx)
 	require.NoError(t, err)
-	assert.True(t, status.BackupRunning)
+	require.NotNil(t, status.BackupRunning)
+	assert.True(t, *status.BackupRunning)
+}
+
+// TestPrimaryStatusNotBlockedByTabletMutex verifies that reading backup state
+// does not wait on tm.mutex, which LockTables holds while FLUSH TABLES WITH READ
+// LOCK waits on a long-running query.
+func TestPrimaryStatusNotBlockedByTabletMutex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	tm := newTestTM(t, ts, 1, "ks", "0", nil)
+
+	err := tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false)
+	require.NoError(t, err)
+
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+
+	type primaryStatusResult struct {
+		backupRunning bool
+		status        *replicationdatapb.PrimaryStatus
+		err           error
+	}
+	done := make(chan primaryStatusResult, 1)
+	go func() {
+		backupRunning := tm.IsBackupRunning()
+		status, err := tm.PrimaryStatus(ctx)
+		done <- primaryStatusResult{backupRunning: backupRunning, status: status, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		assert.False(t, res.backupRunning)
+		require.NoError(t, res.err)
+		require.NotNil(t, res.status.BackupRunning)
+		assert.False(t, *res.status.BackupRunning)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "PrimaryStatus blocked on tm.mutex")
+	}
 }
 
 func TestReplicationStatusIncludesServerVersion(t *testing.T) {
