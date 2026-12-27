@@ -43,18 +43,18 @@ type iswitcher interface {
 	switchTableReads(ctx context.Context, cells []string, servedType []topodatapb.TabletType, rebuildSrvVSchema bool, direction TrafficSwitchDirection) error
 	switchShardReads(ctx context.Context, cells []string, servedType []topodatapb.TabletType, direction TrafficSwitchDirection) error
 	validateWorkflowHasCompleted(ctx context.Context) error
-	removeSourceTables(ctx context.Context, removalType TableRemovalType) error
+	removeSourceTables(ctx context.Context, removalType TableRemovalType, validateLocks func() error) error
 	dropSourceShards(ctx context.Context) error
 	dropSourceDeniedTables(ctx context.Context) error
 	dropTargetDeniedTables(ctx context.Context) error
 	freezeTargetVReplication(ctx context.Context) error
 	dropSourceReverseVReplicationStreams(ctx context.Context) error
 	dropTargetVReplicationStreams(ctx context.Context) error
-	removeTargetTables(ctx context.Context) error
+	removeTargetTables(ctx context.Context, validateLocks func() error) error
 	dropTargetShards(ctx context.Context) error
 	deleteRoutingRules(ctx context.Context) error
 	deleteShardRoutingRules(ctx context.Context) error
-	deleteKeyspaceRoutingRules(ctx context.Context) error
+	deleteKeyspaceRoutingRules(ctx context.Context, validateLocks func() error) error
 	addParticipatingTablesToKeyspace(ctx context.Context, keyspace, tableSpecs string) error
 	resetSequences(ctx context.Context) error
 	prepareTargetSequences(ctx context.Context, sequencesByBackingTable map[string]*sequenceMetadata) error

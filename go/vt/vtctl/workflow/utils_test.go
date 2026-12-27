@@ -222,7 +222,7 @@ func TestUpdateKeyspaceRoutingRule(t *testing.T) {
 	for _, tabletType := range tabletTypeSuffixes {
 		routes["from"+tabletType] = "to"
 	}
-	err := updateKeyspaceRoutingRules(ctx, ts, "test", routes)
+	err := updateKeyspaceRoutingRules(ctx, ts, "test", routes, func() error { return nil })
 	require.NoError(t, err)
 	rules, err := topotools.GetKeyspaceRoutingRules(ctx, ts)
 	require.NoError(t, err)
@@ -311,7 +311,7 @@ func update(ctx context.Context, ts *topo.Server, id int) error {
 		from := fmt.Sprintf("from%s%s", s, tabletType)
 		routes[from] = s + tabletType
 	}
-	err := updateKeyspaceRoutingRules(ctx, ts, "test", routes)
+	err := updateKeyspaceRoutingRules(ctx, ts, "test", routes, func() error { return nil })
 	if ctx.Err() != nil {
 		return nil
 	}

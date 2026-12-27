@@ -32,8 +32,10 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"vitess.io/vitess/go/json2"
+	"vitess.io/vitess/go/ptr"
 	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/textutil"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/key"
@@ -463,7 +465,7 @@ func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {
 	return nil
 }
 
-func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error {
+func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context, validateLocks func() error) error {
 	if !ts.IsMultiTenantMigration() {
 		return nil
 	}
@@ -471,6 +473,11 @@ func (ts *trafficSwitcher) deleteKeyspaceRoutingRules(ctx context.Context) error
 	reason := "Deleting rules for " + ts.SourceKeyspaceName()
 	return topotools.UpdateKeyspaceRoutingRules(ctx, ts.TopoServer(), reason,
 		func(ctx context.Context, rules *map[string]string) error {
+			// The routing rules lock can take long enough to get for the
+			// keyspace locks' leases to expire.
+			if err := validateLocks(); err != nil {
+				return err
+			}
 			for _, suffix := range tabletTypeSuffixes {
 				delete(*rules, ts.SourceKeyspaceName()+suffix)
 			}
@@ -549,7 +556,7 @@ func (ts *trafficSwitcher) validateWorkflowHasCompleted(ctx context.Context) err
 	return doValidateWorkflowHasCompleted(ctx, ts)
 }
 
-func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string) error {
+func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Context, keyspace string, validateLocks func() error) error {
 	vschema, err := ts.TopoServer().GetVSchema(ctx, keyspace)
 	if err != nil {
 		return err
@@ -565,12 +572,28 @@ func (ts *trafficSwitcher) dropParticipatingTablesFromKeyspace(ctx context.Conte
 	for _, tableName := range ts.Tables() {
 		delete(vschema.Tables, tableName)
 	}
+	if err := validateLocks(); err != nil {
+		return err
+	}
 	return ts.TopoServer().SaveVSchema(ctx, vschema)
 }
 
-func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType) error {
+// checkKeyspaceLock returns an error if the lock on the keyspace has been lost.
+func checkKeyspaceLock(ctx context.Context, keyspace string) error {
+	if err := topo.CheckKeyspaceLocked(ctx, keyspace); err != nil {
+		return vterrors.Wrapf(err, "%s keyspace lock was lost", keyspace)
+	}
+	return nil
+}
+
+func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType TableRemovalType, validateLocks func() error) error {
+	// The per-shard, per-table checks reuse a recent successful check.
+	checkTableLocks := reuseRecentLockCheck(validateLocks)
 	err := ts.ForAllSources(func(source *MigrationSource) error {
 		for _, tableName := range ts.Tables() {
+			if err := checkTableLocks(); err != nil {
+				return err
+			}
 			primaryDbName, err := sqlescape.EnsureEscaped(source.GetPrimary().DbName())
 			if err != nil {
 				return err
@@ -615,7 +638,7 @@ func (ts *trafficSwitcher) removeSourceTables(ctx context.Context, removalType T
 		return err
 	}
 
-	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName())
+	return ts.dropParticipatingTablesFromKeyspace(ctx, ts.SourceKeyspaceName(), validateLocks)
 }
 
 // FIXME: even after dropSourceShards there are still entries in the topo, need to research and fix
@@ -795,8 +818,9 @@ func (ts *trafficSwitcher) changeWriteRoute(ctx context.Context) error {
 	if ts.IsMultiTenantMigration() {
 		// For multi-tenant migrations, we can only move forward and not backwards.
 		ts.Logger().Infof("Pointing keyspace routing rules for primary to %s for workflow %s", ts.TargetKeyspaceName(), ts.workflow)
+		// The journal exists by now, so stopping here could leave the traffic half switched.
 		if err := changeKeyspaceRouting(ctx, ts.TopoServer(), []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
-			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites"); err != nil {
+			ts.SourceKeyspaceName() /* from */, ts.TargetKeyspaceName() /* to */, "SwitchWrites", skipLockCheck); err != nil {
 			return err
 		}
 	} else if ts.isPartialMigration {
@@ -1142,11 +1166,14 @@ func (ts *trafficSwitcher) switchDeniedTables(ctx context.Context, backward bool
 		rmsource, rmtarget = true, false
 	}
 
-	egrp, ectx := errgroup.WithContext(ctx)
+	// The source and target updates don't share a cancelable context: when one
+	// side fails, for example on a lost keyspace lock, the other still finishes
+	// and refreshes its tablets, instead of leaving them with stale denied tables.
+	var egrp errgroup.Group
 	egrp.Go(func() error {
 		return ts.ForAllSources(func(source *MigrationSource) error {
 			if _, err := ts.TopoServer().UpdateShardFields(ctx, ts.SourceKeyspaceName(), source.GetShard().ShardName(), func(si *topo.ShardInfo) error {
-				return si.UpdateDeniedTables(ectx, topo.UpdateDeniedTablesOpts{
+				return si.UpdateDeniedTables(ctx, topo.UpdateDeniedTablesOpts{
 					AllowCreate: true,
 					Remove:      rmsource,
 					Tables:      ts.Tables(),
@@ -1155,7 +1182,7 @@ func (ts *trafficSwitcher) switchDeniedTables(ctx context.Context, backward bool
 			}); err != nil {
 				return err
 			}
-			rtbsCtx, cancel := context.WithTimeout(ectx, shardTabletRefreshTimeout)
+			rtbsCtx, cancel := context.WithTimeout(ctx, shardTabletRefreshTimeout)
 			defer cancel()
 			isPartial, partialDetails, err := topotools.RefreshTabletsByShard(rtbsCtx, ts.TopoServer(), ts.TabletManagerClient(), source.GetShard(), nil, ts.Logger())
 			if isPartial {
@@ -1169,11 +1196,20 @@ func (ts *trafficSwitcher) switchDeniedTables(ctx context.Context, backward bool
 			return err
 		})
 	})
+	targetOpts := setTargetDeniedTablesOpts{
+		allowCreate: true,
+		remove:      rmtarget,
+	}
+	if backward {
+		// Adding the denied tables back on the target would block its writes
+		// if another vtctld has taken the source lock and switched them, so
+		// the source lock must still be held at each target update.
+		targetOpts.validateLocks = func() error {
+			return checkKeyspaceLock(ctx, ts.SourceKeyspaceName())
+		}
+	}
 	egrp.Go(func() error {
-		return ts.setTargetDeniedTables(ectx, setTargetDeniedTablesOpts{
-			allowCreate: true,
-			remove:      rmtarget,
-		})
+		return ts.setTargetDeniedTables(ctx, targetOpts)
 	})
 	if err := egrp.Wait(); err != nil {
 		ts.Logger().Warningf("Error in switchDeniedTables: %s", err)
@@ -1205,6 +1241,21 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 	cmCtx, cmCancel := context.WithTimeout(wcCtx, cmTimeout)
 	defer cmCancel()
 
+	// Once the keyspace locks are lost another vtctld may own the workflow, and
+	// reverting any further could undo its work, so we stop instead.
+	stopIfLocksLost := func(lockErr error) error {
+		if lockErr != nil {
+			cancelErrs.RecordError(lockErr)
+			ts.Logger().Errorf("Cancel migration stopped (%v): %v", ts.WorkflowName(), lockErr)
+			return vterrors.Wrap(cancelErrs.AggrError(vterrors.Aggregate), "cancel migration stopped, manual cleanup work may be necessary")
+		}
+		return nil
+	}
+
+	if err := stopIfLocksLost(checkKeyspaceLock(cmCtx, ts.SourceKeyspaceName())); err != nil {
+		return err
+	}
+
 	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
 		if !ts.IsMultiTenantMigration() {
 			ts.Logger().Infof("cancelMigration (%v): adding denied tables to target", ts.WorkflowName())
@@ -1221,11 +1272,20 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not revert denied tables / shard access: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(checkKeyspaceLocksHeld(cmCtx, ts, false, false)); err != nil {
+		return err
+	}
+	// Once the migrated streams are deleted from the target, restarting the
+	// source streams is the only way back, so this carries on even if the
+	// locks are lost: a stop would leave them stopped for cutover.
 	if err := sm.CancelStreamMigrations(cmCtx); err != nil {
 		cancelErrs.RecordError(fmt.Errorf("could not cancel stream migrations: %v", err))
 		ts.Logger().Errorf("Cancel migration failed (%v): could not cancel stream migrations: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(checkKeyspaceLocksHeld(cmCtx, ts, false, false)); err != nil {
+		return err
+	}
 	ts.Logger().Infof("cancelMigration (%v): restarting vreplication workflows", ts.WorkflowName())
 	err = ts.ForAllTargets(func(target *MigrationTarget) error {
 		query := fmt.Sprintf("update _vt.vreplication set state='Running', message='' where db_name=%s and workflow=%s",
@@ -1238,6 +1298,9 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 		ts.Logger().Errorf("Cancel migration failed (%v): could not restart vreplication: %v", ts.WorkflowName(), err)
 	}
 
+	if err := stopIfLocksLost(checkKeyspaceLocksHeld(cmCtx, ts, false, false)); err != nil {
+		return err
+	}
 	if strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
 		// We are canceling a ReverseTraffic, so the reverse workflow is the
 		// original one: put it back as it was before the switch, frozen,
@@ -1262,6 +1325,32 @@ func (ts *trafficSwitcher) cancelMigration(ctx context.Context, sm *StreamMigrat
 
 	ts.Logger().Infof("cancelMigration (%v): completed", ts.WorkflowName())
 	return nil
+}
+
+// stopTargetStreams stops the workflow's streams on the target primaries so
+// that they don't keep doing work, and producing errors, while we delete the
+// related artifacts.
+func (ts *trafficSwitcher) stopTargetStreams(ctx context.Context) error {
+	return ts.ForAllTargets(func(target *MigrationTarget) error {
+		primary := target.GetPrimary()
+		if primary == nil {
+			return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "no primary tablet found for target shard %s/%s",
+				ts.targetKeyspace, target.GetShard())
+		}
+		_, err := ts.ws.tmc.UpdateVReplicationWorkflow(ctx, primary.Tablet, &tabletmanagerdatapb.UpdateVReplicationWorkflowRequest{
+			Workflow: ts.workflow,
+			State:    ptr.Of(binlogdatapb.VReplicationWorkflowState_Stopped),
+			// Don't change anything else, so pass simulated NULLs, and UNKNOWN to
+			// keep the tablet selection preference.
+			Cells:                     textutil.SimulatedNullStringSlice,
+			TabletTypes:               textutil.SimulatedNullTabletTypeSlice,
+			TabletSelectionPreference: ptr.Of(tabletmanagerdatapb.TabletSelectionPreference_UNKNOWN),
+		})
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to stop workflow %s on shard %s/%s", ts.workflow, primary.Keyspace, primary.Shard)
+		}
+		return nil
+	})
 }
 
 func (ts *trafficSwitcher) freezeTargetVReplication(ctx context.Context) error {
@@ -1308,9 +1397,15 @@ func (ts *trafficSwitcher) restoreReverseVReplication(ctx context.Context) error
 		return err
 	}
 	if missing.Load() {
+		if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+			return err
+		}
 		if err := ts.createReverseVReplication(ctx); err != nil {
 			return err
 		}
+	}
+	if err := checkKeyspaceLocksHeld(ctx, ts, false, false); err != nil {
+		return err
 	}
 	return ts.freezeReverseVReplication(ctx)
 }
@@ -1353,12 +1448,17 @@ func (ts *trafficSwitcher) dropSourceReverseVReplicationStreams(ctx context.Cont
 	})
 }
 
-func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
+func (ts *trafficSwitcher) removeTargetTables(ctx context.Context, validateLocks func() error) error {
+	// The per-shard, per-table checks reuse a recent successful check.
+	checkTableLocks := reuseRecentLockCheck(validateLocks)
 	switch ts.MigrationType() {
 	case binlogdatapb.MigrationType_TABLES:
 		err := ts.ForAllTargets(func(target *MigrationTarget) error {
 			ts.Logger().Infof("ForAllTargets: %+v", target)
 			for _, tableName := range ts.Tables() {
+				if err := checkTableLocks(); err != nil {
+					return err
+				}
 				primaryDbName, err := sqlescape.EnsureEscaped(target.GetPrimary().DbName())
 				if err != nil {
 					return err
@@ -1396,7 +1496,7 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 		}
 
 		// Remove the tables from the vschema.
-		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName())
+		return ts.dropParticipatingTablesFromKeyspace(ctx, ts.TargetKeyspaceName(), validateLocks)
 
 	case binlogdatapb.MigrationType_SHARDS:
 		// For reshard streams, do the following:
@@ -1423,6 +1523,9 @@ func (ts *trafficSwitcher) removeTargetTables(ctx context.Context) error {
 			for _, td := range sd.TableDefinitions {
 				if schema.IsInternalOperationTableName(td.Name) {
 					continue
+				}
+				if err := checkTableLocks(); err != nil {
+					return err
 				}
 
 				tableName, err := sqlescape.EnsureEscaped(td.Name)
@@ -1725,11 +1828,19 @@ type setTargetDeniedTablesOpts struct {
 	allowCreate bool
 	allowReads  bool
 	remove      bool
+	// validateLocks, if set, runs right before each shard's denied tables are
+	// updated, including on every retry of the shard update.
+	validateLocks func() error
 }
 
 func (ts *trafficSwitcher) setTargetDeniedTables(ctx context.Context, opts setTargetDeniedTablesOpts) error {
 	return ts.ForAllTargets(func(target *MigrationTarget) error {
 		if _, err := ts.TopoServer().UpdateShardFields(ctx, ts.TargetKeyspaceName(), target.GetShard().ShardName(), func(si *topo.ShardInfo) error {
+			if opts.validateLocks != nil {
+				if err := opts.validateLocks(); err != nil {
+					return err
+				}
+			}
 			return si.UpdateDeniedTables(ctx, topo.UpdateDeniedTablesOpts{
 				AllowCreate: opts.allowCreate,
 				AllowReads:  opts.allowReads,
