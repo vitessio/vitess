@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
@@ -35,10 +36,12 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/workflow"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 var noResult = &sqltypes.Result{}
@@ -808,6 +811,201 @@ func TestMoveTablesV2SwitchTraffic(t *testing.T) {
 	wf.params.Cells = "cell2"
 	require.NoError(t, testSwitchForward(t, wf))
 	require.Equal(t, "All Reads Switched. Writes Not Switched", wf.CurrentState())
+}
+
+// setStreamWorkflowType rewrites the workflow_type column of the stream info
+// that the fake tablets return for the "test" workflow and its reverse.
+func setStreamWorkflowType(t *testing.T, tme *testMigraterEnv, workflowType binlogdatapb.VReplicationWorkflowType) {
+	t.Helper()
+	rewrite := func(dbclient *fakeDBClient, query string) {
+		result := dbclient.getInvariant(query)
+		require.NotNil(t, result, "no stream info for %s", query)
+		rewritten := result.Copy()
+		column := -1
+		for i, field := range rewritten.Fields {
+			if field.Name == "workflow_type" {
+				column = i
+			}
+		}
+		require.GreaterOrEqual(t, column, 0)
+		for _, row := range rewritten.Rows {
+			row[column] = sqltypes.NewInt64(int64(workflowType))
+		}
+		dbclient.addInvariant(query, rewritten)
+	}
+	for _, dbclient := range tme.dbTargetClients {
+		rewrite(dbclient, streamInfoKs2)
+	}
+	for _, dbclient := range tme.dbSourceClients {
+		rewrite(dbclient, reverseStreamInfoKs1)
+	}
+}
+
+// TestSwitchTrafficAndCompleteRejectNonMigrationWorkflows checks that the
+// legacy SwitchTraffic and Complete refuse a workflow whose stored type has no
+// traffic to switch, whatever command it is addressed through, and that
+// nothing is written for it.
+func TestSwitchTrafficAndCompleteRejectNonMigrationWorkflows(t *testing.T) {
+	workflowTypes := []binlogdatapb.VReplicationWorkflowType{
+		binlogdatapb.VReplicationWorkflowType_Materialize,
+		binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
+		binlogdatapb.VReplicationWorkflowType_OnlineDDL,
+	}
+	for _, workflowType := range workflowTypes {
+		t.Run(workflowType.String(), func(t *testing.T) {
+			ctx := t.Context()
+			p := &VReplicationWorkflowParams{
+				Workflow:                        "test",
+				SourceKeyspace:                  "ks1",
+				TargetKeyspace:                  "ks2",
+				Tables:                          "t1,t2",
+				Cells:                           "cell1,cell2",
+				TabletTypes:                     "replica,rdonly,primary",
+				Timeout:                         DefaultActionTimeout,
+				MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+			}
+			tme := newTestTableMigrater(ctx, t)
+			t.Cleanup(func() { tme.stopTablets(t) })
+			setStreamWorkflowType(t, tme, workflowType)
+
+			// The workflow is addressed through the MoveTables command.
+			wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+			require.NoError(t, err)
+			require.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+			rulesBefore, err := topotools.GetRoutingRules(ctx, tme.ts)
+			require.NoError(t, err)
+
+			_, err = wf.SwitchTraffic(workflow.DirectionForward)
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", workflowType))
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			_, err = wf.Complete()
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: Complete", workflowType))
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+			assert.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+			rulesAfter, err := topotools.GetRoutingRules(ctx, tme.ts)
+			require.NoError(t, err)
+			assert.Equal(t, rulesBefore, rulesAfter)
+			assert.True(t, checkIfTableExistInVSchema(ctx, t, tme.ts, "ks1", "t1"))
+		})
+	}
+}
+
+// TestReverseTrafficAllowedForNonMigrationWorkflow checks that a Materialize
+// workflow whose reads were already switched, as an older release allowed, can
+// still be reversed, and that it can then neither be switched nor completed.
+func TestReverseTrafficAllowedForNonMigrationWorkflow(t *testing.T) {
+	ctx := t.Context()
+	p := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		SourceKeyspace:                  "ks1",
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "replica,rdonly",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+	}
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.stopTablets(t) })
+	wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+	require.NoError(t, err)
+	tme.expectNoPreviousJournals()
+	expectMoveTablesQueries(t, tme, p)
+
+	// Switch the reads while the streams still say MoveTables, which stands in
+	// for the switch that an older release performed on a Materialize workflow.
+	tme.expectNoPreviousJournals()
+	require.NoError(t, testSwitchForward(t, wf))
+	require.Equal(t, WorkflowStateReadsSwitched, wf.CurrentState())
+
+	setStreamWorkflowType(t, tme, binlogdatapb.VReplicationWorkflowType_Materialize)
+	require.Equal(t, WorkflowStateReadsSwitched, wf.CurrentState())
+
+	_, err = wf.Complete()
+	require.EqualError(t, err, "invalid action for Materialize workflow: Complete")
+	_, err = wf.SwitchTraffic(workflow.DirectionForward)
+	require.EqualError(t, err, "invalid action for Materialize workflow: SwitchTraffic")
+	require.Equal(t, WorkflowStateReadsSwitched, wf.CurrentState())
+
+	tme.expectNoPreviousJournals()
+	require.NoError(t, testReverse(t, wf))
+	require.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+}
+
+// TestReverseTrafficRejectsReverseOfNonMigrationWorkflow checks that a
+// backward request that names the _reverse workflow of a Materialize workflow
+// is refused: its write switch would load the original workflow and switch
+// its writes to the target.
+func TestReverseTrafficRejectsReverseOfNonMigrationWorkflow(t *testing.T) {
+	ctx := t.Context()
+	p := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		SourceKeyspace:                  "ks1",
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "primary",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+	}
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.stopTablets(t) })
+	setStreamWorkflowType(t, tme, binlogdatapb.VReplicationWorkflowType_Materialize)
+	// Without the check, the write switch finds every query it needs.
+	tme.expectNoPreviousJournals()
+	expectMoveTablesQueries(t, tme, p)
+	tme.expectNoPreviousJournals()
+	rulesBefore, err := topotools.GetRoutingRules(ctx, tme.ts)
+	require.NoError(t, err)
+
+	wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, &VReplicationWorkflowParams{
+		Workflow:                        "test_reverse",
+		TargetKeyspace:                  "ks1",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "primary",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+	})
+	require.NoError(t, err)
+	require.True(t, wf.Exists())
+
+	_, err = wf.ReverseTraffic()
+	require.EqualError(t, err, "invalid action for Materialize workflow: SwitchTraffic")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+	rulesAfter, err := topotools.GetRoutingRules(ctx, tme.ts)
+	require.NoError(t, err)
+	assert.Equal(t, rulesBefore, rulesAfter)
+	original, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+	require.NoError(t, err)
+	assert.Equal(t, WorkflowStateNotSwitched, original.CurrentState())
+}
+
+// TestValidateMigrationWorkflowType checks every stored workflow type: only
+// MoveTables, Reshard and Migrate may be switched or completed.
+func TestValidateMigrationWorkflowType(t *testing.T) {
+	allowed := map[binlogdatapb.VReplicationWorkflowType]bool{
+		binlogdatapb.VReplicationWorkflowType_MoveTables: true,
+		binlogdatapb.VReplicationWorkflowType_Reshard:    true,
+		binlogdatapb.VReplicationWorkflowType_Migrate:    true,
+	}
+	for value, name := range binlogdatapb.VReplicationWorkflowType_name {
+		workflowType := binlogdatapb.VReplicationWorkflowType(value)
+		t.Run(name, func(t *testing.T) {
+			vrw := &VReplicationWorkflow{ts: &trafficSwitcher{workflowType: workflowType}}
+			err := vrw.validateMigrationWorkflowType("SwitchTraffic")
+			if allowed[workflowType] {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid action for %s workflow: SwitchTraffic", name))
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		})
+	}
+	// A workflow that does not exist has no stored type to check.
+	require.NoError(t, (&VReplicationWorkflow{}).validateMigrationWorkflowType("Complete"))
 }
 
 func TestMoveTablesV2Cancel(t *testing.T) {

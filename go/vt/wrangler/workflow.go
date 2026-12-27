@@ -40,6 +40,7 @@ import (
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 // VReplicationWorkflowType specifies whether workflow is MoveTables or Reshard
@@ -328,6 +329,26 @@ func (vrw *VReplicationWorkflow) GetStreamCount(shards []string) (int64, int64, 
 	return total, started, workflowErrors, nil
 }
 
+// validateMigrationWorkflowType allows only the stored workflow types that have
+// traffic to switch: MoveTables, Reshard and Migrate (whose SwitchTraffic and
+// Complete are handled separately by the callers). Other types, such as
+// Materialize, CreateLookupIndex and OnlineDDL, replicate into tables that are
+// not a migration target: switching or completing them would route the
+// table's traffic onto the copy and freeze the streams. The type is the one
+// stored with the streams, not the command that was run, since any table
+// workflow can be addressed through the MoveTables command. It mirrors the
+// check of the same name in go/vt/vtctl/workflow.
+func (vrw *VReplicationWorkflow) validateMigrationWorkflowType(action string) error {
+	if vrw.ts == nil {
+		return nil
+	}
+	switch vrw.ts.workflowType {
+	case binlogdatapb.VReplicationWorkflowType_MoveTables, binlogdatapb.VReplicationWorkflowType_Reshard, binlogdatapb.VReplicationWorkflowType_Migrate:
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", vrw.ts.workflowType.String(), action)
+}
+
 // SwitchTraffic switches traffic in the direction passed for specified tablet_types
 func (vrw *VReplicationWorkflow) SwitchTraffic(direction workflow.TrafficSwitchDirection) (*[]string, error) {
 	var dryRunResults []string
@@ -340,6 +361,15 @@ func (vrw *VReplicationWorkflow) SwitchTraffic(direction workflow.TrafficSwitchD
 	}
 	if vrw.workflowType == MigrateWorkflow {
 		return nil, errors.New("invalid action for Migrate workflow: SwitchTraffic")
+	}
+	// Allow only an explicit backward request: a workflow whose traffic an
+	// older release already switched must still be able to reverse it. A
+	// backward request for a _reverse workflow is checked too, since the
+	// write switch below would load the original workflow and switch it.
+	if direction != workflow.DirectionBackward || strings.HasSuffix(vrw.params.Workflow, "_reverse") {
+		if err := vrw.validateMigrationWorkflowType("SwitchTraffic"); err != nil {
+			return nil, err
+		}
 	}
 
 	vrw.params.Direction = direction
@@ -408,6 +438,9 @@ func (vrw *VReplicationWorkflow) Complete() (*[]string, error) {
 	if vrw.workflowType == MigrateWorkflow {
 		return vrw.wr.finalizeMigrateWorkflow(vrw.ctx, ws.TargetKeyspace, ws.Workflow, vrw.params.Tables,
 			false, vrw.params.KeepData, vrw.params.KeepRoutingRules, vrw.params.DryRun)
+	}
+	if err := vrw.validateMigrationWorkflowType("Complete"); err != nil {
+		return nil, err
 	}
 
 	if !ws.WritesSwitched || len(ws.ReplicaCellsNotSwitched) > 0 || len(ws.RdonlyCellsNotSwitched) > 0 {
