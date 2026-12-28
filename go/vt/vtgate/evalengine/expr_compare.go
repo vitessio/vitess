@@ -553,6 +553,7 @@ func evalCompareRows(l, r eval, fulleq bool, collationEnv *collations.Environmen
 	return n, false, err
 }
 
+// evalBooleanToNumber returns e, as a number if it is a boolean.
 func evalBooleanToNumber(e eval) eval {
 	if b, ok := e.(*evalInt64); ok && b.isBoolean {
 		return newEvalInt64(b.i)
@@ -570,7 +571,7 @@ func (i *InExpr) eval(env *ExpressionEnv) (eval, error) {
 	if !ok {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "rhs of an In operation should be a tuple")
 	}
-	in, err := evalInExpr(env.collationEnv, left, rtuple)
+	in, err := evalInExpr(env.collationEnv, evalOperand(i.Left, left), rtuple)
 	if err != nil {
 		return nil, err
 	}
@@ -616,7 +617,7 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, nil
 	}
-	c.markBoolean(expr.Left, lhs)
+	c.compileOperand(expr.Left, lhs)
 
 	switch rhs := expr.Right.(type) {
 	case TupleExpr:

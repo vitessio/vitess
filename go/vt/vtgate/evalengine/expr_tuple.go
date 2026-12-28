@@ -41,7 +41,7 @@ func (tuple TupleExpr) eval(env *ExpressionEnv) (eval, error) {
 		if err != nil {
 			return nil, err
 		}
-		tup = append(tup, e)
+		tup = append(tup, evalOperand(expr, e))
 	}
 	return &evalTuple{t: tup}, nil
 }
@@ -52,7 +52,7 @@ func (tuple TupleExpr) compile(c *compiler) (ctype, error) {
 		if err != nil {
 			return ctype{}, err
 		}
-		c.markBoolean(arg, t)
+		c.compileOperand(arg, t)
 	}
 	c.asm.PackTuple(len(tuple))
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
@@ -72,13 +72,21 @@ func (tuple TupleExpr) typeof(*ExpressionEnv) (ctype, error) {
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
 }
 
-// markBoolean records on the integer at the top of the stack whether it is a
-// boolean, for a comparison that only learns the types of its operands when
-// it runs. Arithmetic writes its result over its left operand, so the value
-// itself cannot tell.
-func (c *compiler) markBoolean(expr IR, t ctype) {
+// evalOperand returns e, the result of expr, as an operand of a comparison
+// that only learns the types of its operands when it runs. Functions such as
+// CAST and FLOOR can return the value of a predicate as it is, but MySQL
+// takes their results for numbers.
+func evalOperand(expr IR, e eval) eval {
+	if isBoolean(expr) {
+		return e
+	}
+	return evalBooleanToNumber(e)
+}
+
+// compileOperand is evalOperand for the value at the top of the stack. It
+// also marks the predicates, whose results carry no mark of their own there.
+func (c *compiler) compileOperand(expr IR, t ctype) {
 	if t.Type == sqltypes.Int64 {
-		_, cast := expr.(*ConvertExpr)
-		c.asm.SetBoolean(1, t.Flag&flagIsBoolean != 0 && !cast)
+		c.asm.SetBoolean(1, isBoolean(expr))
 	}
 }

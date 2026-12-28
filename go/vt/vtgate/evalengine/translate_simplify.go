@@ -96,7 +96,13 @@ func (expr *LikeExpr) simplify(env *ExpressionEnv) error {
 }
 
 func (inexpr *InExpr) simplify(env *ExpressionEnv) error {
-	if err := inexpr.BinaryExpr.simplify(env); err != nil {
+	var err error
+	inexpr.Left, err = simplifyOperand(env, inexpr.Left)
+	if err != nil {
+		return err
+	}
+	inexpr.Right, err = simplifyExpr(env, inexpr.Right)
+	if err != nil {
 		return err
 	}
 
@@ -110,7 +116,7 @@ func (inexpr *InExpr) simplify(env *ExpressionEnv) error {
 func (tuple TupleExpr) simplify(env *ExpressionEnv) error {
 	var err error
 	for i, subexpr := range tuple {
-		tuple[i], err = simplifyExpr(env, subexpr)
+		tuple[i], err = simplifyOperand(env, subexpr)
 		if err != nil {
 			return err
 		}
@@ -144,6 +150,21 @@ func simplifyExpr(env *ExpressionEnv, e IR) (IR, error) {
 		return nil, err
 	}
 	return e, nil
+}
+
+// simplifyOperand is simplifyExpr for an element of a tuple, the left side of
+// an IN or an argument of a function. The literal that replaces expr no longer
+// tells whether expr was a predicate, so it has to be a boolean only if expr
+// was one, see evalOperand.
+func simplifyOperand(env *ExpressionEnv, expr IR) (IR, error) {
+	simplified, err := simplifyExpr(env, expr)
+	if err != nil {
+		return nil, err
+	}
+	if lit, ok := simplified.(*Literal); ok {
+		return &Literal{inner: evalOperand(expr, lit.inner)}, nil
+	}
+	return simplified, nil
 }
 
 // evalToIR turns an internal eval result into an IR:

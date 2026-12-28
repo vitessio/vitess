@@ -2085,17 +2085,19 @@ func InStatement(yield Query) {
 }
 
 // JSONPredicateComparisons compares JSON values with predicates and with
-// arithmetic over them where the types are only known at run time. MySQL takes
+// expressions over them where the types are only known at run time. MySQL takes
 // a predicate for a boolean and any other integer for a number, except in an
 // IN of a row over several rows, where it takes a predicate for a number too.
 func JSONPredicateComparisons(yield Query) {
 	predicates := []string{
-		"a IN (1, a)", "a NOT IN (1, a)", "a IN (2, a + 1)", "a = 1", "a",
+		"a IN (1, a)", "a NOT IN (1, a)", "a IN (2, a + 1)", "a = 1", "a", "1 = 1", "FALSE",
 	}
 	operands := []string{
 		"%s", "(%s) + 0", "(%s) + 1", "(%s) - 1", "(%s) * 5", "(%s) DIV 1", "(%s) MOD 2", "-(%s)",
 		"NOT (%s)", "(%s) OR 0", "(%s) AND 1", "(%s) XOR 1",
 		"((%s) + 0) OR 0", "((%s) - 1) OR 1", "((%s) OR 1) + 0", "NOT ((%s) + 1)",
+		"CAST(%s AS SIGNED)", "CEIL(%s)", "FLOOR(%s)", "ABS(%s)", "ROUND(%s, 1)", "COALESCE(%s, 7)",
+		"REGEXP_INSTR(%s, '1')",
 	}
 	comparisons := []string{
 		"j IN (%s, 5)", "(%s) IN (j, 5)",
