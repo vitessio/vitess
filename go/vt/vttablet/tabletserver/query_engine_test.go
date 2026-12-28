@@ -431,7 +431,7 @@ func TestGetStreamPlanFiltersRulesByAllTables(t *testing.T) {
 	}
 	for _, tcase := range testcases {
 		t.Run(tcase.name, func(t *testing.T) {
-			plan, err := qe.getStreamPlan(curSchema, tcase.sql)
+			plan, err := qe.getStreamPlan(t.Context(), curSchema, tcase.sql)
 			require.NoError(t, err)
 			require.Nil(t, plan.Table, "expected a multi-table plan with no single table")
 			require.NotNil(t, plan.Rules.Find("deny_t2"), "table-scoped query rule must apply to multi-table streamed query")
@@ -497,7 +497,7 @@ func TestSelectStreamRuleAppliesOnlyToStreamingPlans(t *testing.T) {
 			// The private helpers return the plan together with the errNoCache
 			// sentinel for non-cacheable statements like SHOW; the public
 			// GetPlan/GetStreamPlan wrappers strip it the same way.
-			streamPlan, err := qe.getStreamPlan(curSchema, tcase.sql)
+			streamPlan, err := qe.getStreamPlan(t.Context(), curSchema, tcase.sql)
 			if err != nil {
 				require.ErrorIs(t, err, errNoCache)
 			}
@@ -505,7 +505,7 @@ func TestSelectStreamRuleAppliesOnlyToStreamingPlans(t *testing.T) {
 			require.NotNil(t, streamPlan.Rules.Find("deny_streamed_reads"),
 				"SelectStream rule must apply to the streaming-path plan")
 
-			execPlan, err := qe.getPlan(curSchema, tcase.sql, false)
+			execPlan, err := qe.getPlan(t.Context(), curSchema, tcase.sql, false)
 			if err != nil {
 				require.ErrorIs(t, err, errNoCache)
 			}
@@ -548,7 +548,7 @@ func TestStreamedAnalyzeLegacyRuleMatching(t *testing.T) {
 		},
 	}
 
-	streamPlan, err := qe.getStreamPlan(curSchema, "analyze table test_table_01")
+	streamPlan, err := qe.getStreamPlan(t.Context(), curSchema, "analyze table test_table_01")
 	if err != nil {
 		require.ErrorIs(t, err, errNoCache)
 	}
@@ -558,7 +558,7 @@ func TestStreamedAnalyzeLegacyRuleMatching(t *testing.T) {
 	require.Nil(t, streamPlan.Rules.Find("deny_streamed_reads"),
 		"a SelectStream rule must not apply to streamed ANALYZE")
 
-	execPlan, err := qe.getPlan(curSchema, "analyze table test_table_01", false)
+	execPlan, err := qe.getPlan(t.Context(), curSchema, "analyze table test_table_01", false)
 	if err != nil {
 		require.ErrorIs(t, err, errNoCache)
 	}

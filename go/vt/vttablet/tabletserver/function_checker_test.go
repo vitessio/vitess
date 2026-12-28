@@ -116,7 +116,7 @@ func TestFunctionChecker(t *testing.T) {
 		reject(db, "upper", sqlerror.ERServerShutdown)
 		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
 		require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
-		assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
 
 		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
 		stored, err := fc.firstStored(t.Context(), functionCalls("upper"))
@@ -147,7 +147,7 @@ func TestFunctionChecker(t *testing.T) {
 		db.EnableConnFail()
 		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
 		require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
-		assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+		assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
 	})
 
 	t.Run("spellings of a name share one entry", func(t *testing.T) {
@@ -284,7 +284,7 @@ func TestFunctionCheckerBounds(t *testing.T) {
 		select {
 		case err := <-errs:
 			require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
-			assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+			assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err))
 		case <-time.After(30 * time.Second):
 			require.Fail(t, "the check outlived its timeout")
 		}

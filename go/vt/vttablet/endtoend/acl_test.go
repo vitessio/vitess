@@ -18,7 +18,9 @@ package endtoend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +42,10 @@ func TestTableACL(t *testing.T) {
 	// CALL runs an opaque procedure body, DO can carry a table-reading
 	// subquery, and LOAD DATA writes a table the parser discards.
 	undeterminedErr := "command denied to user 'dev' for a table set that cannot be determined"
+	// A stored function reads and writes whatever its definer can, so a call to one
+	// is denied too. The client creates none: its parser rejects their bodies.
+	createACLFunctions(t)
+	storedFuncErr := undeterminedErr + ": it calls function "
 	execCases := []struct {
 		query string
 		err   string
@@ -104,6 +110,44 @@ func TestTableACL(t *testing.T) {
 	}, {
 		query: "do (select intval from vitess_test limit 1)",
 		err:   undeterminedErr,
+	}, {
+		query: "select read_no_access()",
+		err:   storedFuncErr + "'read_no_access'",
+	}, {
+		// MySQL compares function names without accents too.
+		query: "select `reàd_no_access`()",
+		err:   storedFuncErr + "'reàd_no_access'",
+	}, {
+		query: "select vttest.read_no_access()",
+		err:   storedFuncErr + "'vttest.read_no_access'",
+	}, {
+		query: "select write_no_access()",
+		err:   storedFuncErr + "'write_no_access'",
+	}, {
+		query: "select * from vitess_acl_read_only where read_no_access() = 1",
+		err:   storedFuncErr,
+	}, {
+		query: "update vitess_acl_read_write set key2 = read_no_access()",
+		err:   storedFuncErr,
+	}, {
+		query: "explain select read_no_access()",
+		err:   storedFuncErr,
+	}, {
+		// MySQL has no endpoint function: without the quotes, the tablet sends
+		// st_endpoint, which it does have.
+		query: "select `endpoint`(1)",
+		err:   storedFuncErr + "'endpoint'",
+	}, {
+		// Only the qualified name reaches a stored function that has the name of
+		// a built-in one.
+		query: "select vttest.abs(1)",
+		err:   storedFuncErr + "'vttest.abs'",
+	}, {
+		query: "select abs(1)",
+	}, {
+		query: "select upper('a'), now(), count(*), json_extract('{\"a\": 1}', '$.a') from vitess_acl_read_only",
+	}, {
+		query: "select sys.quote_identifier('a')",
 	}, {
 		// Denied before it reaches MySQL, so the file need not exist.
 		query: "load data infile '/nonexistent' into table vitess_test",
@@ -208,6 +252,12 @@ func TestTableACL(t *testing.T) {
 	_, err = client.ReserveExecute("select get_lock('acl', 0)", []string{subquerySetting}, nil)
 	require.ErrorContains(t, err, settingErr)
 
+	// A denied call did not run, and a caller that the ACL exempts can still make one.
+	exemptClient := framework.NewExemptClient()
+	qr, err := exemptClient.Execute("select read_no_access(), abs(-1)", nil)
+	require.NoError(t, err)
+	assert.Equal(t, `[[INT64(42) INT64(1)]]`, fmt.Sprintf("%v", qr.Rows))
+
 	streamCases := []struct {
 		query string
 		err   string
@@ -225,6 +275,11 @@ func TestTableACL(t *testing.T) {
 	}, {
 		query: "select * from vitess_acl_all_user_read_only where key1=1",
 	}, {
+		query: "select read_no_access()",
+		err:   storedFuncErr + "'read_no_access'",
+	}, {
+		query: "select abs(1)",
+	}, {
 		query: "call proc_dml()",
 		err:   undeterminedErr,
 	}, {
@@ -241,6 +296,32 @@ func TestTableACL(t *testing.T) {
 		}
 		assert.ErrorContains(t, err, tcase.err)
 	}
+}
+
+// createACLFunctions creates the stored functions that TestTableACL calls, directly in
+// MySQL, and drops them when the test ends. vitess_acl_no_access gets the one row that
+// they read.
+func createACLFunctions(t *testing.T) {
+	t.Helper()
+	functions := []struct{ name, definition string }{
+		{"read_no_access", "() returns bigint reads sql data return (select max(key1) from vitess_acl_no_access)"},
+		{"write_no_access", "() returns bigint deterministic modifies sql data begin insert into vitess_acl_no_access(key1) values (43); return 43; end"},
+		{"endpoint", "(x int) returns bigint reads sql data return (select max(key1) from vitess_acl_no_access)"},
+		{"abs", "(x int) returns bigint no sql return -42"},
+	}
+	create := []string{"insert into vitess_acl_no_access(key1) values (42)"}
+	drop := []string{"delete from vitess_acl_no_access"}
+	for _, f := range functions {
+		create = append(create, "create function vttest."+f.name+f.definition)
+		drop = append(drop, "drop function if exists vttest."+f.name)
+	}
+	t.Cleanup(func() {
+		assert.NoError(t, cluster.Execute(drop, "vttest"))
+		// The first reload after a denied call drops the cached plans, which other
+		// tests read, so don't leave it to happen during one of them.
+		assert.NoError(t, framework.Server.ReloadSchema(context.WithoutCancel(t.Context())))
+	})
+	require.NoError(t, cluster.Execute(create, "vttest"))
 }
 
 var rulesJSON = []byte(`[{

@@ -974,19 +974,20 @@ func (qre *QueryExecutor) checkPermissions() error {
 
 	// Fail closed for a statement whose table set the planner could not
 	// determine (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a partially parsed
-	// CREATE TABLE, ALTER TABLE or CREATE INDEX, and a CREATE or ALTER TABLE
-	// that sets a CONNECTION string). Some or all of it is opaque to the
-	// planner, and it can still read or modify tables the permissions
-	// above do not name, so the per-table loop alone would let any
-	// authenticated caller run it under strict table ACL. It runs after the
-	// loop so that a caller is denied on a table the planner did derive by
-	// name, and a dry run records it. The planner flags such statements in
-	// the one switch that must account for every statement type
-	// (BuildPermissions), so this needs no list of its own. Two kinds of
-	// caller can still run them: one in the exempt ACL applied above, and
-	// one holding every role in a table group that covers every table ("%"),
-	// except for CALL and LOAD DATA, which stay exempt-only (see
-	// checkUndeterminedTableAccess).
+	// CREATE TABLE, ALTER TABLE or CREATE INDEX, a CREATE or ALTER TABLE
+	// that sets a CONNECTION string, and any statement that calls a stored
+	// function). Some or all of it is opaque to the planner, and it can
+	// still read or modify tables the permissions above do not name, so the
+	// per-table loop alone would let any authenticated caller run it under
+	// strict table ACL. It runs after the loop so that a caller is denied on
+	// a table the planner did derive by name, and a dry run records it. The
+	// planner flags such statements in the one switch that must account for
+	// every statement type (BuildPermissions), and the query engine flags
+	// the calls to stored functions (checkFunctions), so this needs no list
+	// of its own. Two kinds of caller can still run them: one in the exempt
+	// ACL applied above, and one holding every role in a table group that
+	// covers every table ("%"), except for CALL and LOAD DATA, which stay
+	// exempt-only (see checkUndeterminedTableAccess).
 	if qre.plan.TablesUndetermined {
 		return qre.checkUndeterminedTableAccess(callerID)
 	}
@@ -1059,11 +1060,19 @@ func (qre *QueryExecutor) checkUndeterminedTableAccess(callerID *querypb.VTGateC
 		return nil
 	}
 	aclState = acl.ACLDenied
-	errStr := fmt.Sprintf("%s command denied to user '%s'%s for a table set that cannot be determined (ACL check error)", qre.plan.PlanID.String(), callerID.Username, aclGroupsSuffix(callerID))
+	if err := qre.plan.functionCheckErr; err != nil {
+		return err
+	}
+	var reason string
+	if function := qre.plan.StoredFunction; function != "" {
+		reason = fmt.Sprintf(": it calls function '%s', which is not built into MySQL", function)
+	}
+	errStr := fmt.Sprintf("%s command denied to user '%s'%s for a table set that cannot be determined%s (ACL check error)", qre.plan.PlanID.String(), callerID.Username, aclGroupsSuffix(callerID), reason)
 	qre.tsv.qe.accessCheckerLogger.Info("command denied for a table set that cannot be determined (ACL check error)",
 		slog.String("plan_type", qre.plan.PlanID.String()),
 		slog.String("user", callerID.Username),
 		slog.Any("groups", aclGroups(callerID)),
+		slog.String("function", qre.plan.StoredFunction),
 	)
 	return vterrors.Errorf(vtrpcpb.Code_PERMISSION_DENIED, "%s", errStr)
 }

@@ -382,8 +382,10 @@ func TestQueryStats(t *testing.T) {
 	utils.MustMatch(t, want, stat)
 
 	// Query cache should be updated for errors that happen at MySQL level also.
-	query = "select /* query_stats */ eid from vitess_a where dontexist(eid) = :eid"
-	_, _ = client.Execute(query, bv)
+	// The error can't be a missing function, which table ACL denies before MySQL sees it.
+	query = "select /* query_stats */ eid from vitess_a where eid = :eid and eid = (select eid from vitess_a)"
+	_, err = client.Execute(query, bv)
+	require.ErrorContains(t, err, "Subquery returns more than 1 row")
 	stat = framework.QueryStats()[query]
 	stat.Time = 0
 	stat.MysqlTime = 0

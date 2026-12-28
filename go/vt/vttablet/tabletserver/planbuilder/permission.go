@@ -164,8 +164,8 @@ func BuildPermissions(stmt sqlparser.Statement) (permissions []Permission, table
 		// under strict table ACL rather than skip the check. A new statement
 		// type the parser leaves opaque belongs here, not in the arm below.
 		// This flags whole statements only. A stored function is invoked
-		// inside an expression rather than CALLed, so `select f()` is checked
-		// on the tables it names and what f's body touches is not.
+		// inside an expression rather than CALLed, and looks like a built-in
+		// one here, so the query engine finds those (see FunctionsCalled).
 		tablesUndetermined = true
 	case *sqlparser.ValuesStatement:
 		// Reachable through EXPLAIN ANALYZE; it reads only through the

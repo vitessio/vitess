@@ -192,11 +192,12 @@ func isStoredFunction(reply error) (bool, error) {
 }
 
 // noAnswer returns the error for a check that failed. The cause goes to the log only,
-// since it can name the server.
+// since it can name the server. The code isn't UNAVAILABLE, because VTGate would take the
+// tablet for gone, and drop a reserved connection that still works.
 func (fc *functionChecker) noAnswer(cause error, name string) error {
 	fc.logger.Error("cannot tell whether a function is built into MySQL",
 		slog.String("function", name), slog.Any("error", cause))
-	return vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE,
+	return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
 		"cannot tell whether function '%s' is built into MySQL", name)
 }
 

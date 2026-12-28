@@ -67,6 +67,10 @@ type TabletPlan struct {
 	// the ACL a caller must be a member of to run a statement whose tables
 	// cannot be determined. It is nil when the tables are determined.
 	AuthorizedUndetermined *tableacl.ACLResult
+	// functionCheckErr is set when MySQL couldn't be asked whether the statement calls
+	// a stored function. TablesUndetermined is set too, and a caller that it denies
+	// gets this error instead. Such a plan isn't cached.
+	functionCheckErr error
 
 	QueryCount   uint64
 	Time         uint64
@@ -232,6 +236,9 @@ type QueryEngine struct {
 	// stats flags
 	enablePerWorkloadTableMetrics bool
 
+	// functions finds the calls to stored functions, for table ACL.
+	functions *functionChecker
+
 	// Loggers
 	accessCheckerLogger *logutil.ThrottledLogger
 
@@ -282,6 +289,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	}
 	qe.txSerializer = txserializer.New(env)
 
+	qe.functions = newFunctionChecker(env)
 	qe.strictTableACL = config.StrictTableACL
 	qe.enableTableACLDryRun = config.EnableTableACLDryRun
 
@@ -420,7 +428,7 @@ func (qe *QueryEngine) Close() {
 
 var errNoCache = errors.New("plan should not be cached")
 
-func (qe *QueryEngine) getPlan(curSchema *currentSchema, sql string, noRowsLimit bool) (*TabletPlan, error) {
+func (qe *QueryEngine) getPlan(ctx context.Context, curSchema *currentSchema, sql string, noRowsLimit bool) (*TabletPlan, error) {
 	statement, err := qe.env.Environment().Parser().Parse(sql)
 	if err != nil {
 		return nil, err
@@ -431,12 +439,29 @@ func (qe *QueryEngine) getPlan(curSchema *currentSchema, sql string, noRowsLimit
 	}
 	plan := &TabletPlan{Plan: splan, Original: sql}
 	plan.Rules = qe.queryRuleSources.FilterByPlan(sql, []planbuilder.PlanType{plan.PlanID}, plan.TableNames()...)
+	qe.checkFunctions(ctx, plan, statement)
 	plan.buildAuthorized()
-	if sqlparser.CachePlan(statement) {
+	if sqlparser.CachePlan(statement) && plan.functionCheckErr == nil {
 		return plan, nil
 	}
 
 	return plan, errNoCache
+}
+
+// checkFunctions marks the plan's tables as undetermined when the statement calls a
+// stored function, whose body can read and write tables that the statement doesn't name.
+// It does so too when MySQL can't tell, and leaves the error in the plan: a caller that
+// may run the statement either way shouldn't fail for it.
+func (qe *QueryEngine) checkFunctions(
+	ctx context.Context, plan *TabletPlan, statement sqlparser.Statement,
+) {
+	if !qe.functions.enabled || plan.TablesUndetermined {
+		return
+	}
+	stored, err := qe.functions.firstStored(ctx, planbuilder.FunctionsCalled(statement))
+	plan.StoredFunction = stored
+	plan.functionCheckErr = err
+	plan.TablesUndetermined = stored != "" || err != nil
 }
 
 // GetPlan returns the TabletPlan that for the query. Plans are cached in an LRU cache.
@@ -450,10 +475,10 @@ func (qe *QueryEngine) GetPlan(ctx context.Context, logStats *tabletenv.LogStats
 	curSchema := qe.schema.Load()
 
 	if skipQueryPlanCache {
-		plan, err = qe.getPlan(curSchema, sql, noRowsLimit)
+		plan, err = qe.getPlan(ctx, curSchema, sql, noRowsLimit)
 	} else {
 		plan, logStats.CachedPlan, err = qe.plans.GetOrLoad(PlanCacheKey(qe.getPlanCacheKey(sql, noRowsLimit)), curSchema.epoch, func() (*TabletPlan, error) {
-			return qe.getPlan(curSchema, sql, noRowsLimit)
+			return qe.getPlan(ctx, curSchema, sql, noRowsLimit)
 		})
 	}
 
@@ -463,7 +488,7 @@ func (qe *QueryEngine) GetPlan(ctx context.Context, logStats *tabletenv.LogStats
 	return plan, err
 }
 
-func (qe *QueryEngine) getStreamPlan(curSchema *currentSchema, sql string) (*TabletPlan, error) {
+func (qe *QueryEngine) getStreamPlan(ctx context.Context, curSchema *currentSchema, sql string) (*TabletPlan, error) {
 	statement, err := qe.env.Environment().Parser().Parse(sql)
 	if err != nil {
 		return nil, err
@@ -494,9 +519,10 @@ func (qe *QueryEngine) getStreamPlan(curSchema *currentSchema, sql string) (*Tab
 		qe.queryRuleSources.PlanMatchesExclusively(sql, []planbuilder.PlanType{plan.PlanID}, legacyID, plan.TableNames()...) {
 		warnAnalyzeLegacyRuleMatch(sql)
 	}
+	qe.checkFunctions(ctx, plan, statement)
 	plan.buildAuthorized()
 
-	if sqlparser.CachePlan(statement) {
+	if sqlparser.CachePlan(statement) && plan.functionCheckErr == nil {
 		return plan, nil
 	}
 
@@ -514,10 +540,10 @@ func (qe *QueryEngine) GetStreamPlan(ctx context.Context, logStats *tabletenv.Lo
 	curSchema := qe.schema.Load()
 
 	if skipQueryPlanCache {
-		plan, err = qe.getStreamPlan(curSchema, sql)
+		plan, err = qe.getStreamPlan(ctx, curSchema, sql)
 	} else {
 		plan, logStats.CachedPlan, err = qe.plans.GetOrLoad(PlanCacheKey(qe.getStreamPlanCacheKey(sql)), curSchema.epoch, func() (*TabletPlan, error) {
-			return qe.getStreamPlan(curSchema, sql)
+			return qe.getStreamPlan(ctx, curSchema, sql)
 		})
 	}
 
@@ -673,10 +699,16 @@ func (qe *QueryEngine) IsMySQLReachable() error {
 	return nil
 }
 
-func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, _ bool) {
+func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, udfsChanged bool) {
+	// A reload is also when the tablet learns that functions were loaded or dropped. A
+	// cached plan can deny a function that MySQL didn't know yet, or allow one that a
+	// stored function has replaced, so those go too. Without a check there is nothing to
+	// go stale.
+	functionsStale := qe.functions.forget() || (udfsChanged && qe.functions.enabled)
+
 	qe.schemaMu.Lock()
 
-	if len(altered) != 0 || len(dropped) != 0 {
+	if len(altered) != 0 || len(dropped) != 0 || functionsStale {
 		qe.epoch++
 	}
 
