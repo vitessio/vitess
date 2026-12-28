@@ -601,7 +601,7 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 
 func (l *LikeExpr) matchWildcard(left, right []byte, coll collations.ID) bool {
 	if l.Match != nil && l.MatchCollation == coll {
-		return l.Match.Match(left)
+		return l.Match.Match(left) == !l.Negate
 	}
 	fullColl := colldata.Lookup(coll)
 	wc := fullColl.Wildcard(right, 0, 0, 0)

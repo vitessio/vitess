@@ -1344,6 +1344,49 @@ func runTest(t *testing.T, expr sqlparser.Expr, cfg *evalengine.Config, tc struc
 	}
 }
 
+// TestCompilerLikeLiteralPattern checks LIKE and NOT LIKE with a pattern that
+// constant folding compiles ahead of time.
+func TestCompilerLikeLiteralPattern(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	values := []sqltypes.Value{sqltypes.NewVarChar("abc")}
+	fields := evalengine.FieldResolver(makeFields(values))
+
+	for _, tc := range []struct {
+		expression string
+		result     string
+	}{
+		{`column0 LIKE 'a%'`, `INT64(1)`},
+		{`column0 LIKE 'x%'`, `INT64(0)`},
+		{`column0 NOT LIKE 'a%'`, `INT64(0)`},
+		{`column0 NOT LIKE 'x%'`, `INT64(1)`},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			converted, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				ResolveType:   fields.Type,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.Row = values
+
+			interpreted, err := env.EvaluateAST(converted)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, interpreted.String(), "interpreted")
+
+			compiled, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, compiled.String(), "compiled")
+		})
+	}
+}
+
 func TestCompilerNonConstant(t *testing.T) {
 	testCases := []struct {
 		expression string
