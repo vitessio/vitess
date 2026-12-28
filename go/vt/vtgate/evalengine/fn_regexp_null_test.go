@@ -107,6 +107,17 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_INSTR('a', '[', 1, 1, :r)`, s: null, r: null, err: errBracket},
 		{expr: `REGEXP_INSTR(:s, 'a', 1, 1, :r, 'i')`, s: sqltypes.StringBindVariable("a"), r: sqltypes.Int64BindVariable(1), result: `INT64(2)`},
 
+		// They are checked too when the position is just past the end of the
+		// subject.
+		{expr: `REGEXP_SUBSTR(:s, 'b', 1, 1, 'x')`, s: sqltypes.StringBindVariable(""), err: errWrong},
+		{expr: `REGEXP_SUBSTR(:s, 'b', 4, 1, 'x')`, s: sqltypes.StringBindVariable("abc"), err: errWrong},
+		{expr: `REGEXP_SUBSTR(:s, :p, 1, 1, 'i')`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("["), err: errBracket},
+		{expr: `REGEXP_SUBSTR(:s, :p, 1, 1, 'i')`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("b"), result: `NULL`},
+		{expr: `REGEXP_REPLACE(:s, 'b', 'X', 1, 1, 'x')`, s: sqltypes.StringBindVariable(""), err: errWrong},
+		{expr: `REGEXP_REPLACE(:s, 'b', 'X', 4, 1, 'x')`, s: sqltypes.StringBindVariable("abc"), err: errWrong},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("["), err: errBracket},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `TEXT("abc")`},
+
 		// A pattern that compiles, or a NULL pattern or match type, gives NULL.
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("a"), result: `NULL`},
 		{expr: `:s REGEXP 'a'`, s: null, result: `NULL`},

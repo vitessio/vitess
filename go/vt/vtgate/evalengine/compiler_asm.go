@@ -5188,11 +5188,6 @@ func (asm *assembler) Fn_REGEXP_SUBSTR_slow(merged collations.TypedCollation, fl
 				env.vm.sp -= offset
 				return 1
 			}
-			if pos-1 == limit {
-				env.vm.stack[env.vm.sp-offset-1] = nil
-				env.vm.sp -= offset
-				return 1
-			}
 		}
 
 		occ := int64(1)
@@ -5212,6 +5207,13 @@ func (asm *assembler) Fn_REGEXP_SUBSTR_slow(merged collations.TypedCollation, fl
 		p, err := compileRegex(pattern, c, flags)
 		if err != nil {
 			env.vm.err = err
+			env.vm.sp -= offset
+			return 1
+		}
+
+		// MySQL checks the match type and compiles the pattern first
+		if offset > 1 && pos-1 == int64(len(runes)) {
+			env.vm.stack[env.vm.sp-offset-1] = nil
 			env.vm.sp -= offset
 			return 1
 		}
@@ -5311,11 +5313,6 @@ func (asm *assembler) Fn_REGEXP_REPLACE_slow(merged collations.TypedCollation, f
 				env.vm.sp -= offset
 				return 1
 			}
-			if pos-1 == limit {
-				env.vm.stack[env.vm.sp-offset-1] = env.vm.arena.newEvalRaw(input.bytes, sqltypes.Text, resultCollation(merged))
-				env.vm.sp -= offset
-				return 1
-			}
 		}
 
 		occ := int64(0)
@@ -5335,6 +5332,13 @@ func (asm *assembler) Fn_REGEXP_REPLACE_slow(merged collations.TypedCollation, f
 		p, err := compileRegex(pattern, c, flags)
 		if err != nil {
 			env.vm.err = err
+			env.vm.sp -= offset
+			return 1
+		}
+
+		// MySQL checks the match type and compiles the pattern first
+		if offset > 2 && pos-1 == int64(len(inputRunes)) {
+			env.vm.stack[env.vm.sp-offset-1] = env.vm.arena.newEvalRaw(input.bytes, sqltypes.Text, resultCollation(merged))
 			env.vm.sp -= offset
 			return 1
 		}
