@@ -279,7 +279,8 @@ func TestSetTable(t *testing.T) {
 		)},
 	}, {
 		// the session replays the stored text as a connection setting, so the
-		// value is stored, not the expression
+		// value is stored, not the expression. The evaluation reserved the
+		// connection, so the value is stored before the set.
 		testName: "targeted set evaluates the expression and stores the value",
 		setOps: []SetOp{
 			&SysVarReservedConn{
@@ -296,6 +297,7 @@ func TestSetTable(t *testing.T) {
 			),
 			"123456",
 		)},
+		shardSession: []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
@@ -325,6 +327,7 @@ func TestSetTable(t *testing.T) {
 			),
 			"1",
 		)},
+		shardSession: []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
@@ -447,6 +450,7 @@ func TestSetTable(t *testing.T) {
 			),
 			"NO_ZERO_DATE|STRICT_TRANS_TABLES",
 		)},
+		shardSession: []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
 		expectedQueryLog: []string{
 			`ResolveDestinations ks [] Destinations:DestinationAnyShard()`,
 			`Needs Reserved Conn`,
@@ -1071,8 +1075,9 @@ func TestSysVarSetErr(t *testing.T) {
 		shards: []string{"-20", "20-"},
 		// the first result answers the evaluation; the nil entry makes the SET
 		// return resultErr
-		results:   []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("dummy_expr", "int64"), "123456"), nil},
-		resultErr: errors.New("error"),
+		results:      []*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("dummy_expr", "int64"), "123456"), nil},
+		resultErr:    errors.New("error"),
+		shardSession: []*srvtopo.ResolvedShard{{Target: &querypb.Target{Keyspace: "ks", Shard: "-20"}}},
 	}
 	_, err := set.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
 	require.EqualError(t, err, "error")

@@ -347,6 +347,21 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 			storedValue = buf.String()
 		}
 		target := rss[0].Target
+		// With no connection on the target, the set goes before the value is
+		// stored, and reserves one. Stored first, the value would reach the
+		// tablet as a setting, and the tablet returns OK for a set with
+		// settings without running it, so MySQL wouldn't check the value.
+		if !hasShardSession(vcursor, target) {
+			errs, _ := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)
+			if err := vterrors.Aggregate(errs); err != nil {
+				if mayHaveApplied(err) {
+					vcursor.Session().MarkSysVarUncertain(target, svs.Name)
+				}
+				return err
+			}
+			vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss[:1])
+			return nil
+		}
 		// The value is stored before the set, so a transaction on the target
 		// with no reserved connection gets it in its pre-queries. Storing
 		// bumps the settings version, so the other reserved connections get
@@ -524,6 +539,16 @@ func openTransactions(ctx context.Context, vcursor VCursor, rss []*srvtopo.Resol
 	}
 	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, open, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
 	return vterrors.Aggregate(errs)
+}
+
+// hasShardSession reports whether the session has a shard session on target.
+func hasShardSession(vcursor VCursor, target *querypb.Target) bool {
+	for _, rs := range vcursor.Session().ShardSession() {
+		if rs.Target.Keyspace == target.Keyspace && rs.Target.Shard == target.Shard && rs.Target.TabletType == target.TabletType {
+			return true
+		}
+	}
+	return false
 }
 
 // mayHaveApplied reports whether a set that failed with err may have applied

@@ -4663,15 +4663,37 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 		first := env.primaries["-20"]
 		first.SettingsPool = true
 		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
-		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
-		env.exec(t, session, "set time_zone = '+01:00'")
-		assert.Empty(t, session.ShardSessions)
-		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
-		sent(first)
-
+		session.SetSystemVariable("time_zone", "'+01:00'")
 		env.exec(t, session, "set time_zone = '+02:00'")
 		assertNothingSent(t, env)
 		assert.Equal(t, "'+02:00'", session.SystemVariables["time_zone"])
+	})
+	// With no connection and no settings, the set reserves a connection and
+	// MySQL checks the value, as on main. Stored first, the set would go
+	// with the value as a setting, which the tablet answers with OK. The
+	// connection stays reserved after the refusal, and the next set runs on
+	// it.
+	t.Run("not reserved with no settings", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		first.SettingsPool = true
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+		first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
+		assert.NotContains(t, session.SystemVariables, "time_zone")
+		sent(first)
+
+		first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+		env.exec(t, session, "set time_zone = '+01:00'")
+		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+		ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+		assert.NotZero(t, ss.ReservedId)
+		assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, "the set brought it the value")
+		assertSent(t, first,
+			sentQuery{sql: "select '+01:00' from dual", reservedID: ss.ReservedId},
+			sentQuery{sql: "set time_zone = '+01:00'", reservedID: ss.ReservedId},
+		)
 	})
 }
 

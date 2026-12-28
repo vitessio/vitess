@@ -928,6 +928,23 @@ func TestTargetedSetReachesOtherConnections(t *testing.T) {
 	utils.AssertMatches(t, conn, "select id from catchup_temp", "[[INT64(1)]]")
 }
 
+// TestTargetedSetRefusedWithNoConnection: a targeted SET on a session with
+// no connection on the target reaches MySQL, so a value MySQL refuses fails
+// the SET and the session's next query works.
+func TestTargetedSetRefusedWithNoConnection(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'No/Such_Zone'")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	utils.Exec(t, conn, "select id from test")
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+	value, _ := connValue(t, conn, "time_zone")
+	assert.Equal(t, "+01:00", value)
+}
+
 // TestCatchUpInsideTransaction: a reserved connection that holds a
 // transaction catches up inside it, MySQL accepts transaction_isolation there,
 // and the connection holds the value after the commit.
