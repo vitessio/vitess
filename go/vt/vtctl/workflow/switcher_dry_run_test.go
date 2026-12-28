@@ -107,6 +107,27 @@ func TestStartReverseVReplication(t *testing.T) {
 	assert.Contains(t, log, "tablet:110")
 }
 
+// TestClearReverseVReplicationMessageDryRun checks that a dry run lists the step
+// for every source tablet without running any query.
+func TestClearReverseVReplicationMessageDryRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"-80", "80-"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	drLog := NewLogRecorder()
+	dr := switcherDryRun{
+		ts:    ts,
+		drLog: drLog,
+	}
+
+	require.NoError(t, dr.clearReverseVReplicationMessage(ctx))
+	require.Len(t, drLog.logs, 1)
+	assert.Contains(t, drLog.logs[0], "tablet:100")
+	assert.Contains(t, drLog.logs[0], "tablet:110")
+}
+
 func TestRemoveSourceTables(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()

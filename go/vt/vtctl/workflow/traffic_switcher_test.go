@@ -18,6 +18,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -480,6 +481,8 @@ func TestCancelMigration_TABLES(t *testing.T) {
 	}
 }
 
+// TestCreateReverseVReplicationMessage checks that the streams are inserted frozen
+// only when recreating the original workflow, and that starting them unfreezes them.
 func TestCreateReverseVReplicationMessage(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
@@ -503,6 +506,14 @@ func TestCreateReverseVReplicationMessage(t *testing.T) {
 			ts, _, err := env.ws.getWorkflowState(ctx, keyspace, workflow)
 			require.NoError(t, err)
 			env.tmc.expectVRQuery(tabletID, fmt.Sprintf(sqlDeleteWorkflow, encodeString(dbname), encodeString(reverseWorkflow)), &sqltypes.Result{})
+			// Give every target a position and use a non-default sub type, so that
+			// dropping either from the insert is detected.
+			position := "MySQL56/9d10e6ec-07a0-11ee-ae73-8e53f4cf3083:1-97"
+			require.NoError(t, ts.ForAllTargets(func(target *MigrationTarget) error {
+				target.Position = position
+				return nil
+			}))
+			ts.workflowSubType = binlogdata.VReplicationWorkflowSubType_Partial
 			var insertQuery string
 			env.tmc.vrQueries[tabletID] = append(env.tmc.vrQueries[tabletID], &queryResult{
 				query:  "/insert into _vt.vreplication.*",
@@ -525,6 +536,12 @@ func TestCreateReverseVReplicationMessage(t *testing.T) {
 					assert.Equal(t, "'FROZEN'", sqlparser.String(rows[0][i]))
 				case "state":
 					assert.Equal(t, "'Stopped'", sqlparser.String(rows[0][i]))
+				case "pos":
+					assert.Equal(t, encodeString(position), sqlparser.String(rows[0][i]))
+				case "workflow_type":
+					assert.Equal(t, strconv.Itoa(int(ts.workflowType)), sqlparser.String(rows[0][i]))
+				case "workflow_sub_type":
+					assert.Equal(t, strconv.Itoa(int(ts.workflowSubType)), sqlparser.String(rows[0][i]))
 				}
 			}
 			assert.Equal(t, reverse, messageFound)
@@ -536,6 +553,8 @@ func TestCreateReverseVReplicationMessage(t *testing.T) {
 	}
 }
 
+// TestReverseTrafficFrozenMessageWithoutReverseReplication checks that the frozen
+// message is cleared only once the reversal commits.
 func TestReverseTrafficFrozenMessageWithoutReverseReplication(t *testing.T) {
 	for _, loseLock := range []bool{false, true} {
 		t.Run(fmt.Sprintf("loseLock=%t", loseLock), func(t *testing.T) {
@@ -567,7 +586,7 @@ func TestReverseTrafficFrozenMessageWithoutReverseReplication(t *testing.T) {
 				beforeReturnHook: func(_ context.Context, _ *topodatapb.Tablet, query string) {
 					insertQuery = query
 					if loseLock {
-						env.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/", fmt.Errorf("lock lease expired"))
+						env.topoFactory.AddOperationError(memorytopo.CheckLock, "^keyspaces/", errors.New("lock lease expired"))
 					}
 				},
 			})
