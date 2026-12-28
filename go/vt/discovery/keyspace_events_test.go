@@ -1975,19 +1975,47 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantState:    MoveTablesSwitching,
 		},
 		{
-			// A to-table vtgate rejects routes no writes, so its keyspace
-			// prefix doesn't count as a switch of t1.
-			name: "a to-table vtgate rejects routes nothing away",
+			// vtgate rejects the to-table MoveTables writes for a table
+			// with a dot in its name, but only for that table. Before the
+			// switch, t1's writes still come here.
+			name: "MoveTables of a table with a dot in its name while switching writes",
 			vs: &vschemapb.SrvVSchema{
 				RoutingRules: &vschemapb.RoutingRules{
 					Rules: []*vschemapb.RoutingRule{
-						{FromTable: "source.t1", ToTables: []string{"target.t1.x"}},
+						{FromTable: "a.b", ToTables: []string{"source.a.b"}},
+						{FromTable: "source.a.b", ToTables: []string{"source.a.b"}},
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
 					},
 				},
 			},
-			deniedTables: map[string][]string{"-80": {"t1"}},
+			deniedTables: map[string][]string{"-80": {"a.b", "t1"}},
 			wantType:     MoveTablesRegular,
 			wantState:    MoveTablesSwitching,
+		},
+		{
+			// The same table's rule must not hold a finished switch. The
+			// stale shard rule of an earlier shard-by-shard migration makes
+			// the classifier report switching, so the hold decides.
+			name: "MoveTables of a table with a dot in its name after switching writes",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "a.b", ToTables: []string{"target.a.b"}},
+						{FromTable: "source.a.b", ToTables: []string{"target.a.b"}},
+						{FromTable: "t1", ToTables: []string{"target.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"target.t1"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "source", ToKeyspace: "old", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"a.b", "t1"}, "80-": {"a.b", "t1"}},
+			wantType:     MoveTablesShardByShard,
+			wantState:    MoveTablesSwitched,
 		},
 		{
 			// Only a PRIMARY denial rejects writes. t1, denied only on
@@ -2007,9 +2035,47 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantState:           MoveTablesSwitching,
 		},
 		{
-			// A shard that denies t1 only on REPLICA tablets rejects no
-			// writes, so it doesn't hold the keyspace, even though the
-			// rules route t1's writes here.
+			// Before the switch, with the rules MoveTables writes, but
+			// backticked by hand. The classifier looks up the unqualified
+			// one, and must not read it as routing t1 away.
+			name: "backticked to-tables route the sampled denied table here",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"`source`.`t1`"}},
+						{FromTable: "source.t1", ToTables: []string{"`source`.`t1`"}},
+						{FromTable: "target.t1", ToTables: []string{"`source`.`t1`"}},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
+			// The primary denies t1, whose writes still come here. old1,
+			// denied only on REPLICA tablets and listed last, has
+			// switched, but the classifier must not sample it.
+			name: "a switched table's REPLICA denial listed after a PRIMARY denial",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"source.t1"}},
+						{FromTable: "source.t1", ToTables: []string{"source.t1"}},
+						{FromTable: "old1", ToTables: []string{"target.old1"}},
+						{FromTable: "source.old1", ToTables: []string{"target.old1"}},
+					},
+				},
+			},
+			deniedTables:        map[string][]string{"-80": {"t1"}},
+			replicaDeniedTables: map[string][]string{"-80": {"old1"}},
+			wantType:            MoveTablesRegular,
+			wantState:           MoveTablesSwitching,
+		},
+		{
+			// Denying t1 only on REPLICA tablets rejects no writes, so the
+			// keyspace isn't switching any, even though the rules route
+			// t1's writes here.
 			name: "REPLICA denials alone don't hold the keyspace",
 			vs: &vschemapb.SrvVSchema{
 				RoutingRules: &vschemapb.RoutingRules{
@@ -2020,8 +2086,8 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			},
 			replicaDeniedTables: map[string][]string{"-80": {"t1"}},
 			deniedTables:        map[string][]string{},
-			wantType:            MoveTablesRegular,
-			wantState:           MoveTablesSwitched,
+			wantType:            MoveTablesNone,
+			wantState:           MoveTablesUnknown,
 		},
 	}
 
@@ -2084,6 +2150,29 @@ func TestRulesReferenceKeyspace(t *testing.T) {
 				},
 			},
 			want: true,
+		},
+		{
+			// vtgate unescapes a to-table, so this rule names the keyspace.
+			name: "keyspace referenced by a backticked to-table",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"`source`.`t1`"}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "keyspace name is a prefix of a backticked to-table's keyspace",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "t1", ToTables: []string{"`source2`.`t1`"}},
+					},
+				},
+			},
+			want: false,
 		},
 		{
 			name: "keyspace referenced by a qualified from-table",
