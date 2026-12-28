@@ -72,9 +72,9 @@ const streamWaitExpiry = 2 * maxStreamWait
 // a leader, or if the address always leads to the same leaderless member, it isn't,
 // and closing the connection makes writes in flight fail that could have succeeded
 // once the member had a leader again. While no member has a leader, a client that
-// has ever tried to take a lock also keeps reconnecting to each endpoint, because
-// the etcd client keeps reopening its lease keepalive stream, even after the lock
-// is released. Many clients can do so at once, so these reconnects back off.
+// has ever tried to take a lock also keeps reconnecting, because the etcd client
+// keeps reopening its lease keepalive stream, even after the lock is released. Many
+// clients can do so at once, so these reconnects back off.
 //
 // Only the network connection is closed, not the etcd client: the client then
 // resumes its watches and lease keepalives over the new connection.
@@ -85,7 +85,8 @@ type connResetter struct {
 	// calls is the number of unary calls in flight, on any connection: the peer of
 	// a call isn't known until the call ends.
 	calls int
-	// conns holds the latest connection to each endpoint address.
+	// conns holds the latest connection to each endpoint address. There is at most
+	// one, because dialOptions installs the resetter only for a single endpoint.
 	conns map[string]*trackedConn
 	// streamWaits holds how long the connection to an endpoint address must have
 	// been of no use before a failed stream closes it, if that is longer than
@@ -123,23 +124,42 @@ func newConnResetter() *connResetter {
 }
 
 // dialOptions returns the gRPC options that install the resetter in a client of
-// the given endpoints. There are none if an endpoint is a unix socket, which
-// always leads to the same member, or is reached through an HTTP proxy, which
-// gRPC only supports with its own dialer.
+// the given endpoints. There are none if there are several endpoints: they are
+// usually the members themselves, so a new connection leads to the same member, and
+// the etcd client already spreads its calls over them. There are also none if the
+// endpoint is a unix socket, which always leads to the same member, or is reached
+// through an HTTP proxy, which gRPC only supports with its own dialer.
 func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
+	var host string
 	for _, endpoint := range endpoints {
-		if strings.HasPrefix(endpoint, "unix:") || strings.HasPrefix(endpoint, "unixs:") {
+		endpoint = strings.TrimSpace(endpoint)
+		lower := strings.ToLower(endpoint)
+		if strings.HasPrefix(lower, "unix:") || strings.HasPrefix(lower, "unixs:") {
 			return nil
 		}
-		host := endpoint
-		if _, after, ok := strings.Cut(endpoint, "://"); ok {
-			host = after
+		// Like the etcd client, use only the host and port of a URL.
+		if strings.Contains(endpoint, "://") {
+			if u, err := url.Parse(endpoint); err == nil {
+				endpoint = u.Host
+			}
 		}
-		// This is how gRPC decides whether to use a proxy.
-		req := &http.Request{URL: &url.URL{Scheme: "https", Host: host}}
-		if proxy, err := http.ProxyFromEnvironment(req); proxy != nil || err != nil {
+		// The topo address can have a stray comma or list an endpoint twice. The
+		// etcd client still makes only one connection then.
+		if endpoint == "" || endpoint == host {
+			continue
+		}
+		if host != "" {
 			return nil
 		}
+		host = endpoint
+	}
+	if host == "" {
+		return nil
+	}
+	// This is how gRPC decides whether to use a proxy.
+	req := &http.Request{URL: &url.URL{Scheme: "https", Host: host}}
+	if proxy, err := http.ProxyFromEnvironment(req); proxy != nil || err != nil {
+		return nil
 	}
 	return []grpc.DialOption{
 		grpc.WithContextDialer(cr.dial),

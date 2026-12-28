@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,6 +181,33 @@ func TestReconnectWhenMemberReportsTimeout(t *testing.T) {
 			assert.Equal(t, 2, etcd.connections())
 		})
 	}
+}
+
+// TestNoReconnectWithSeveralEndpoints checks that a client that lists several
+// members keeps its connections when they report timeouts.
+func TestNoReconnectWithSeveralEndpoints(t *testing.T) {
+	// Each member fails its first linearizable read, so the read below only succeeds
+	// once a member that has failed one serves another.
+	newMember := func() *fakeEtcd {
+		var reads atomic.Int64
+		return newFakeEtcd(t, func(context.Context, string) error {
+			if reads.Add(1) == 1 {
+				return rpctypes.ErrGRPCTimeout
+			}
+			return nil
+		})
+	}
+	first, second := newMember(), newMember()
+	server, err := NewServer(first.addr+","+second.addr, "/vitess")
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, _, err = server.Get(ctx, "key")
+	require.NoError(t, err)
+	assert.LessOrEqual(t, first.connections(), 1)
+	assert.LessOrEqual(t, second.connections(), 1)
 }
 
 // TestReconnectWhenMemberTimesOutWrite checks that a write succeeds within a
@@ -398,20 +426,42 @@ func TestReconnectCountsTimeSinceConnecting(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
-// TestConnResetterDialOptions checks which endpoints keep gRPC's own dialer.
+// TestConnResetterDialOptions checks which endpoints keep gRPC's own dialer, and
+// that this depends on the number of different endpoints in the topo address.
 func TestConnResetterDialOptions(t *testing.T) {
 	const proxyEnv = "ETCD2TOPO_TEST_PROXY"
 	if os.Getenv(proxyEnv) != "" {
-		assert.Empty(t, newConnResetter().dialOptions([]string{"direct.example.com:2379", "etcd.example.com:2379"}))
-		assert.NotEmpty(t, newConnResetter().dialOptions([]string{"direct.example.com:2379", "https://direct.example.com:2379"}))
+		assert.Empty(t, newConnResetter().dialOptions([]string{"etcd.example.com:2379"}))
+		for _, endpoint := range []string{"direct.example.com:2379", "https://direct.example.com:2379/"} {
+			assert.NotEmpty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
+		}
 		return
 	}
 
-	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379", "https://localhost:2379", "unix-etcd:2379"} {
+	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379", "https://localhost:2379", "unix-etcd:2379", "http:2379"} {
 		assert.NotEmpty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
 	}
-	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock"} {
-		assert.Empty(t, newConnResetter().dialOptions([]string{"localhost:2379", endpoint}), endpoint)
+	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock", "unixs:etcd.sock", "UNIX:/tmp/etcd.sock"} {
+		assert.Empty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
+	}
+	for _, address := range []string{
+		"localhost:2379,",
+		",localhost:2379",
+		"localhost:2379, ",
+		"localhost:2379,localhost:2379",
+		"http://localhost:2379/, localhost:2379",
+		"https://localhost:2379,localhost:2379",
+	} {
+		assert.NotEmpty(t, newConnResetter().dialOptions(strings.Split(address, ",")), address)
+	}
+	for _, address := range []string{
+		"",
+		"localhost:2379,localhost:22379",
+		"http:2379,localhost:2379",
+		"localhost:2379,localhost:22379,localhost:2379",
+		"localhost:2379,unix:etcd.sock",
+	} {
+		assert.Empty(t, newConnResetter().dialOptions(strings.Split(address, ",")), address)
 	}
 
 	// Go reads the proxy settings once per process, so check them in another one.
