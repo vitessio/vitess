@@ -160,6 +160,7 @@ func TestTabletCommands(t *testing.T) {
 	assert.Equal(t, want, got)
 
 	t.Run("DemotePrimary serving state across refresh and recovery", func(t *testing.T) {
+		clusterInstance.DisableVTOrcRecoveries(t)
 		t.Cleanup(func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -167,6 +168,7 @@ func TestTabletCommands(t *testing.T) {
 			_ = clusterInstance.VtctldClientProcess.ExecuteCommand("SetWritable", primaryTablet.Alias, "true")
 			_ = clusterInstance.VtctldClientProcess.ExecuteCommand("RefreshState", primaryTablet.Alias)
 			_ = primaryTablet.VttabletProcess.WaitForTabletStatus("SERVING")
+			clusterInstance.EnableVTOrcRecoveries(t)
 		})
 
 		// 1. Demote primary and verify it transitions to NOT_SERVING.

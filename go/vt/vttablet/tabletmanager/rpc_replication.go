@@ -672,21 +672,36 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 	// in order to ensure the guarantee we are being asked to provide, which is
 	// that no writes are occurring.
 	if wasPrimary && !wasReadOnly {
-		wasPrimaryDemoted, err := tm.tmState.markPrimaryDemoted(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if finalErr != nil && revertPartialFailure {
-				tm.tmState.SetPrimaryDemoted(wasPrimaryDemoted)
-				if wasServing && stoppedServing {
-					log.Info("reverting query service to serving")
-					if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), true, ""); err != nil {
-						log.Warn("SetServingType(serving=true) failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+		if revertPartialFailure {
+			wasPrimaryDemoted, err := tm.tmState.markPrimaryDemoted(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer func() {
+				if finalErr != nil {
+					tm.tmState.SetPrimaryDemoted(wasPrimaryDemoted)
+					if wasServing && stoppedServing {
+						log.Info("reverting query service to serving")
+						if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), true, ""); err != nil {
+							log.Warn("SetServingType(serving=true) failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+						}
 					}
 				}
+			}()
+		} else {
+			// When demotion will not revert on failure (for example endPrimaryTerm
+			// or SetReplicationSource after another tablet became primary), stop
+			// query service before waiting on ts.mu so a blocked topology publish
+			// cannot leave the old primary writable and serving. Use a distinct
+			// reason because isPrimaryDemoted is not set yet.
+			log.Info("DemotePrimary disabling query service before acquiring tablet state lock")
+			if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), false, "demoting primary"); err != nil {
+				return nil, vterrors.Wrap(err, "SetServingType(serving=false) failed")
 			}
-		}()
+			// Record demotion even if ctx expired while waiting on ts.mu, then stop
+			// query service again below in case a refresh re-enabled serving in between.
+			tm.tmState.SetPrimaryDemoted(true)
+		}
 
 		// Note that this may block until the transaction timeout if clients
 		// don't finish their transactions in time. Even if some transactions

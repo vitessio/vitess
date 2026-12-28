@@ -1397,9 +1397,13 @@ func TestDemotePrimaryRevertClearsDemotedBeforeServing(t *testing.T) {
 	assert.True(t, tm.QueryServiceControl.IsServing())
 }
 
-// TestDemotePrimaryContextCanceledWaitingForTMState tests that if the caller's context expires
-// while demotePrimaryLocked waits for ts.mu (for example behind retryPublish), it returns
-// ctx.Err() without marking the primary demoted or stopping query service.
+// TestDemotePrimaryContextCanceledWaitingForTMState tests how demotePrimaryLocked behaves
+// when ts.mu is held (for example by retryPublish) and the caller's context is canceled:
+//   - With revertPartialFailure=true (PRS/ERS), it returns ctx.Err() without marking the
+//     primary demoted or stopping query service.
+//   - With revertPartialFailure=false (endPrimaryTerm/SetReplicationSource), it stops query
+//     service immediately before waiting on ts.mu, marks the primary demoted once ts.mu is
+//     released even though ctx is canceled, and calls SetServingType(false, "primary demoted").
 func TestDemotePrimaryContextCanceledWaitingForTMState(t *testing.T) {
 	for _, revertPartialFailure := range []bool{false, true} {
 		t.Run(fmt.Sprintf("revert=%t", revertPartialFailure), func(t *testing.T) {
@@ -1423,12 +1427,25 @@ func TestDemotePrimaryContextCanceledWaitingForTMState(t *testing.T) {
 				},
 			}
 
-			var stopCalled atomic.Bool
+			var (
+				preLockStopOnce    sync.Once
+				preLockStopCalled  = make(chan struct{})
+				stopCalled         atomic.Bool
+				postFlagStopCalled atomic.Bool
+			)
 			tm.QueryServiceControl = &fakeQueryServiceControlDemoteRace{
 				Controller: tm.QueryServiceControl,
 				setServingTypeHook: func(tabletType topodatapb.TabletType, ptsTimestamp time.Time, serving bool, reason string) error {
 					if !serving {
 						stopCalled.Store(true)
+						if reason == "demoting primary" {
+							preLockStopOnce.Do(func() {
+								close(preLockStopCalled)
+							})
+						}
+						if reason == "primary demoted" {
+							postFlagStopCalled.Store(true)
+						}
 					}
 					return nil
 				},
@@ -1457,6 +1474,18 @@ func TestDemotePrimaryContextCanceledWaitingForTMState(t *testing.T) {
 				t.Fatal("timed out waiting for IsReadOnly to be called")
 			}
 
+			if !revertPartialFailure {
+				// Non-reverting demotion must stop query service before waiting on ts.mu.
+				select {
+				case <-preLockStopCalled:
+				case <-time.After(30 * time.Second):
+					t.Fatal("timed out waiting for pre-lock SetServingType(false) while ts.mu is held")
+				}
+				require.Eventually(t, func() bool {
+					return !tm.QueryServiceControl.IsServing()
+				}, 30*time.Second, 5*time.Millisecond, "query service must stop while ts.mu is still held")
+			}
+
 			// Confirm demotePrimary is waiting on ts.mu before and after context cancellation.
 			select {
 			case err := <-doneCh:
@@ -1474,16 +1503,26 @@ func TestDemotePrimaryContextCanceledWaitingForTMState(t *testing.T) {
 			tmStateLocked = false
 			tm.tmState.mu.Unlock()
 
+			var demoteErr error
 			select {
-			case err := <-doneCh:
-				require.ErrorIs(t, err, context.Canceled)
+			case demoteErr = <-doneCh:
 			case <-time.After(30 * time.Second):
 				t.Fatal("timed out waiting for demotePrimary to return")
 			}
 
-			assert.False(t, stopCalled.Load(), "SetServingType(serving=false) must not be called after context cancellation")
-			assert.False(t, tm.tmState.IsPrimaryDemoted(), "isPrimaryDemoted must remain false after context cancellation")
-			assert.True(t, tm.QueryServiceControl.IsServing())
+			if revertPartialFailure {
+				require.ErrorIs(t, demoteErr, context.Canceled)
+				assert.False(t, stopCalled.Load(), "SetServingType(serving=false) must not be called after context cancellation")
+				assert.False(t, tm.tmState.IsPrimaryDemoted(), "isPrimaryDemoted must remain false after context cancellation")
+				assert.True(t, tm.QueryServiceControl.IsServing())
+				return
+			}
+
+			// FakeMysqlDaemon ignores ctx, so demotePrimary completes after marking the flag.
+			require.NoError(t, demoteErr)
+			assert.True(t, postFlagStopCalled.Load(), "post-flag SetServingType(false, \"primary demoted\") must still run")
+			assert.True(t, tm.tmState.IsPrimaryDemoted(), "isPrimaryDemoted must be set even if ctx expired while waiting on ts.mu")
+			assert.False(t, tm.QueryServiceControl.IsServing())
 		})
 	}
 }
