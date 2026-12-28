@@ -3285,6 +3285,140 @@ func TestSubQueryLimitZeroBind(t *testing.T) {
 	}
 }
 
+// TestPreparedDerivedLimitOverJoin verifies that an outer limit pushed over a
+// join does not discard an inner derived table's LIMIT over its own join, for
+// prepared SELECT, prepared DELETE IN-subquery, and unnormalized view queries.
+func TestPreparedDerivedLimitOverJoin(t *testing.T) {
+	t.Run("prepared select", func(t *testing.T) {
+		query := "select e.col from (select ue.col from user_extra ue join music m on ue.col = m.col limit 2 offset ?) e left join user u on u.col = e.col limit 100"
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnv(t)
+				bindVars := map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)}
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+				var rows [][]sqltypes.Value
+				if !stream {
+					qr, err := executor.Execute(ctx, nil, "TestPreparedDerivedLimitOverJoin", session, query, bindVars, true)
+					require.NoError(t, err)
+					rows = qr.Rows
+				} else {
+					err := executor.StreamExecute(ctx, nil, "TestPreparedDerivedLimitOverJoin", econtext.NewSafeSession(nil), query, bindVars, true, func(r *sqltypes.Result) error {
+						rows = append(rows, r.Rows...)
+						return nil
+					})
+					require.NoError(t, err)
+				}
+				// 2 rows from the derived table (after offset 1) x 8 matching user shards = 16 rows.
+				assert.Len(t, rows, 16)
+			})
+		}
+	})
+
+	t.Run("prepared delete subquery", func(t *testing.T) {
+		executor, sbc1, _, _, ctx := createExecutorEnv(t)
+		query := "delete from user_extra where col in (select e.col from (select ue.col from user_extra ue join music m on ue.col = m.col limit 2 offset ?) e left join user u on u.id = e.col limit 100)"
+		bindVars := map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)}
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+
+		_, err := executor.Execute(ctx, nil, "TestPreparedDerivedLimitOverJoin", session, query, bindVars, true)
+		require.NoError(t, err)
+
+		var foundDelete bool
+		for _, q := range sbc1.Queries {
+			if sq1, ok := q.BindVariables["__sq1"]; ok {
+				foundDelete = true
+				assert.Len(t, sq1.Values, 2)
+			}
+		}
+		require.True(t, foundDelete, "expected DELETE query with __sq1 bind variable")
+	})
+
+	t.Run("view with nested limits", func(t *testing.T) {
+		executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+		err := executor.vschema.AddView(
+			KsTestSharded,
+			"v_derived_limit_join",
+			"select e.col from (select ue.col from user_extra ue join music m on ue.col = m.col limit 2 offset 1) e left join user u on u.id = e.col limit 5 offset 1",
+			executor.vm.parser,
+		)
+		require.NoError(t, err)
+
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+		qr, err := executor.Execute(ctx, nil, "TestPreparedDerivedLimitOverJoin", session, "select * from v_derived_limit_join", nil, false)
+		require.NoError(t, err)
+		assert.Len(t, qr.Rows, 1)
+	})
+}
+
+// TestJoinDerivedLimitBindVarsIsolation verifies that Limit.TryExecute does not
+// overwrite the caller's __upper_limit bind variable across the LHS and RHS of a join.
+func TestJoinDerivedLimitBindVarsIsolation(t *testing.T) {
+	query := "select e.col from (select col from user_extra limit 2) e left join user u on u.col = e.col limit 18446744073709551615 offset 1"
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+
+	execRes, err := executor.Execute(ctx, nil, "TestJoinDerivedLimitBindVarsIsolation", session, query, nil, false)
+	require.NoError(t, err)
+
+	var streamRows [][]sqltypes.Value
+	err = executor.StreamExecute(ctx, nil, "TestJoinDerivedLimitBindVarsIsolation", econtext.NewSafeSession(nil), query, nil, false, func(r *sqltypes.Result) error {
+		streamRows = append(streamRows, r.Rows...)
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 2 LHS rows x 8 RHS shard rows = 16 rows, minus outer offset 1 = 15 rows.
+	assert.Len(t, execRes.Rows, 15)
+	assert.Len(t, streamRows, 15)
+	assert.Equal(t, streamRows, execRes.Rows)
+}
+
+// TestPreparedJoinLimitOutOfRangeError verifies that prepared join queries with
+// out-of-range or negative LIMIT/OFFSET literals return errors instead of panicking.
+func TestPreparedJoinLimitOutOfRangeError(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "offset above MaxUint64",
+			query: "select u.id from user u join user_extra e on u.col = e.col limit 5 offset 18446744073709551616",
+		},
+		{
+			name:  "negative offset",
+			query: "select u.id from user u join user_extra e on u.col = e.col limit 5 offset -1",
+		},
+		{
+			name:  "count above MaxUint64 with offset",
+			query: "select u.id from user u join user_extra e on u.col = e.col limit 18446744073709551616 offset 5",
+		},
+		{
+			name:  "negative count with offset",
+			query: "select u.id from user u join user_extra e on u.col = e.col limit -1 offset 5",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				executor, _, _, _, ctx := createExecutorEnv(t)
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+				var err error
+				require.NotPanics(t, func() {
+					if !stream {
+						_, err = executor.Execute(ctx, nil, "TestPreparedJoinLimitOutOfRangeError", session, tc.query, nil, true)
+					} else {
+						err = executor.StreamExecute(ctx, nil, "TestPreparedJoinLimitOutOfRangeError", econtext.NewSafeSession(nil), tc.query, nil, true, func(*sqltypes.Result) error {
+							return nil
+						})
+					}
+				})
+				require.Error(t, err)
+			})
+		}
+	}
+}
+
 func TestSelectUsingMultiEqualOnLookupColumn(t *testing.T) {
 	executor, sbc1, sbc2, sbclookup, _ := createExecutorEnv(t)
 

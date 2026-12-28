@@ -1375,7 +1375,7 @@
     }
   },
   {
-    "comment": "merged offsets whose sum does not fit in a BIGINT",
+    "comment": "nested offsets whose sum does not fit in a BIGINT",
     "query": "select id from (select id from user limit 0 offset 9223372036854775807) as t limit 0 offset 1",
     "plan": {
       "Type": "Scatter",
@@ -1384,17 +1384,24 @@
       "Instructions": {
         "OperatorType": "Limit",
         "Count": "0",
-        "Offset": "9223372036854775808",
+        "Offset": "1",
         "Inputs": [
           {
-            "OperatorType": "Route",
-            "Variant": "Scatter",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select id from (select id from `user` where 1 != 1) as t where 1 != 1",
-            "Query": "select id from (select id from `user`) as t limit 9223372036854775808"
+            "OperatorType": "Limit",
+            "Count": "0",
+            "Offset": "9223372036854775807",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id from (select id from `user` where 1 != 1) as t where 1 != 1",
+                "Query": "select id from (select id from `user`) as t limit :__upper_limit"
+              }
+            ]
           }
         ]
       },
@@ -1404,7 +1411,7 @@
     }
   },
   {
-    "comment": "merged derived limit and offset apply inner limit before outer",
+    "comment": "derived limit and offset stay separate so inner limit applies before outer",
     "query": "select col from (select col from user_extra limit 10 offset 5) t limit 7 offset 3",
     "plan": {
       "Type": "Scatter",
@@ -1413,17 +1420,24 @@
       "Instructions": {
         "OperatorType": "Limit",
         "Count": "7",
-        "Offset": "8",
+        "Offset": "3",
         "Inputs": [
           {
-            "OperatorType": "Route",
-            "Variant": "Scatter",
-            "Keyspace": {
-              "Name": "user",
-              "Sharded": true
-            },
-            "FieldQuery": "select col from (select col from user_extra where 1 != 1) as t where 1 != 1",
-            "Query": "select col from (select col from user_extra) as t limit 15"
+            "OperatorType": "Limit",
+            "Count": "10",
+            "Offset": "5",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col from (select col from user_extra where 1 != 1) as t where 1 != 1",
+                "Query": "select col from (select col from user_extra) as t limit :__upper_limit"
+              }
+            ]
           }
         ]
       },
@@ -1433,7 +1447,7 @@
     }
   },
   {
-    "comment": "pushed outer left join limit merges over inner derived limit",
+    "comment": "pushed outer left join limit stays above inner derived limit",
     "query": "select e.col from (select col from user_extra limit 20 offset 3) e left join user u on u.id = e.col limit 10 offset 5",
     "plan": {
       "Type": "Join",
@@ -1455,17 +1469,23 @@
               {
                 "OperatorType": "Limit",
                 "Count": "15",
-                "Offset": "3",
                 "Inputs": [
                   {
-                    "OperatorType": "Route",
-                    "Variant": "Scatter",
-                    "Keyspace": {
-                      "Name": "user",
-                      "Sharded": true
-                    },
-                    "FieldQuery": "select e.col from (select col from user_extra where 1 != 1) as e where 1 != 1",
-                    "Query": "select e.col from (select col from user_extra) as e limit 18"
+                    "OperatorType": "Limit",
+                    "Count": "20",
+                    "Offset": "3",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.col from (select col from user_extra where 1 != 1) as e where 1 != 1",
+                        "Query": "select e.col from (select col from user_extra) as e limit :__upper_limit"
+                      }
+                    ]
                   }
                 ]
               },

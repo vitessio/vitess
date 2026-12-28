@@ -415,6 +415,26 @@ func TestLimitOffsetUpperLimitOverflow(t *testing.T) {
 	}
 }
 
+// TestLimitExecuteDoesNotMutateBindVars checks that Limit.TryExecute copies the
+// caller's bindVars map before setting __upper_limit, matching TryStreamExecute.
+func TestLimitExecuteDoesNotMutateBindVars(t *testing.T) {
+	fields := sqltypes.MakeTestFields("col1", "int64")
+	fp := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, "1", "2")}}
+	l := &Limit{
+		Count: evalengine.NewLiteralInt(1),
+		Input: fp,
+	}
+
+	callerBindVars := map[string]*querypb.BindVariable{
+		UpperLimitStr: sqltypes.Uint64BindVariable(100),
+	}
+	res, err := l.TryExecute(t.Context(), &noopVCursor{}, callerBindVars, false)
+	require.NoError(t, err)
+	assert.Len(t, res.Rows, 1)
+	assert.Equal(t, sqltypes.Uint64BindVariable(100), callerBindVars[UpperLimitStr])
+	fp.ExpectLog(t, []string{`Execute __upper_limit: type:UINT64 value:"1" false`})
+}
+
 func TestLimitStreamExecute(t *testing.T) {
 	fields := sqltypes.MakeTestFields(
 		"col1|col2",

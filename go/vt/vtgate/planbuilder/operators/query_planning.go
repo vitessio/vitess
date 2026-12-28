@@ -28,7 +28,6 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine"
-	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 )
@@ -335,11 +334,11 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 			return in, NoRewrite
 		}
 		side := "RHS"
-		src.RHS = createPushedLimit(ctx, src.RHS, in)
+		src.RHS = createPushedLimit(src.RHS, in)
 		if IsOuter(src) {
 			// for outer joins, we are guaranteed that all rows from the LHS will be returned,
 			// so we can push down the LIMIT to the LHS
-			src.LHS = createPushedLimit(ctx, src.LHS, in)
+			src.LHS = createPushedLimit(src.LHS, in)
 			side = "RHS and LHS"
 		}
 
@@ -350,173 +349,22 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		combinedLimit, folded := mergeLimits(src, in)
-		if combinedLimit == nil {
-			debugNoRewrite("limit push blocked: cannot merge limits")
-			break
+		if in.Top && in.AST.Offset == nil && isLiteralOne(in.AST.Rowcount) && isArgument(src.AST.Rowcount) {
+			in.AST = &sqlparser.Limit{
+				Offset:   src.AST.Offset,
+				Rowcount: in.AST.Rowcount,
+			}
+			in.Source = src.Source
+			return in, Rewrote("merged two limits")
 		}
-		// we can remove the other LIMIT
-		in.AST = combinedLimit
-		in.foldedRowcount = folded
-		in.Source = src.Source
-		return in, Rewrote("merged two limits")
+		debugNoRewrite("limit push blocked: cannot merge limits")
 	}
 	return setUpperLimit(in)
 }
 
-func mergeLimits(l1, l2 *Limit) (*sqlparser.Limit, bool) {
-	// To merge two relational LIMIT operators with LIMIT and OFFSET, we need to combine their
-	// LIMIT and OFFSET values appropriately.
-	// Let's denote the first LIMIT operator as LIMIT_1 with LIMIT_1 and OFFSET_1,
-	// and the second LIMIT operator as LIMIT_2 with LIMIT_2 and OFFSET_2.
-	// The second LIMIT operator receives the output of the first LIMIT operator, meaning the first LIMIT and
-	// OFFSET are applied first, and then the second LIMIT and OFFSET are applied to the resulting subset.
-	//
-	// The goal is to determine the effective combined LIMIT and OFFSET values when applying these two operators sequentially.
-	//
-	// Combined Offset:
-	// The combined offset (OFFSET_combined) is the sum of the two offsets because you need to skip OFFSET_1 rows first,
-	// and then apply the second offset OFFSET_2 to the result.
-	// OFFSET_combined = OFFSET_1 + OFFSET_2
-
-	// Combined Limit:
-	// The combined limit (LIMIT_combined) needs to account for both limits. The effective limit should not exceed the rows returned by the first limit,
-	// so it is the minimum of the remaining rows after the first offset and the second limit.
-	// LIMIT_combined = min(LIMIT_2, LIMIT_1 - OFFSET_2)
-
-	// Note: If LIMIT_1 - OFFSET_2 is negative or zero, it means there are no rows left to limit, so LIMIT_combined should be zero.
-
-	// Example:
-	// First LIMIT operator: LIMIT 10 OFFSET 5 (LIMIT_1 = 10, OFFSET_1 = 5)
-	// Second LIMIT operator: LIMIT 7 OFFSET 3 (LIMIT_2 = 7, OFFSET_2 = 3)
-
-	// Calculations:
-	// Combined OFFSET:
-	// OFFSET_combined = 5 + 3 = 8
-
-	// Combined LIMIT:
-	// remaining rows after OFFSET_2 = 10 - 3 = 7
-	// LIMIT_combined = min(7, 7) = 7
-
-	// So, the combined result would be:
-	// LIMIT 7 OFFSET 8
-
-	// This method ensures that the final combined LIMIT and OFFSET correctly reflect the sequential application of the two original operators.
-	if (l1.foldedRowcount && l1.AST.Rowcount != nil && isArgument(l2.AST.Rowcount)) ||
-		(l2.foldedRowcount && l2.AST.Rowcount != nil && isArgument(l1.AST.Rowcount)) {
-		return nil, false
-	}
-	combinedLimit, failed := mergeLimitExpressions(l1.AST.Rowcount, l2.AST.Rowcount, l2.AST.Offset)
-	if failed {
-		return nil, false
-	}
-	combinedOffset, failed := mergeOffsetExpressions(l1.AST.Offset, l2.AST.Offset)
-	if failed {
-		return nil, false
-	}
-
-	var folded bool
-	switch {
-	case l1.AST.Rowcount == nil:
-		folded = l2.foldedRowcount
-	case l2.AST.Rowcount == nil:
-		folded = l1.foldedRowcount || l2.AST.Offset != nil
-	case isArgument(l1.AST.Rowcount), isArgument(l2.AST.Rowcount):
-		folded = false
-	default:
-		folded = true
-	}
-
-	return &sqlparser.Limit{
-		Offset:   combinedOffset,
-		Rowcount: combinedLimit,
-	}, folded
-}
-
-func mergeOffsetExpressions(e1, e2 sqlparser.Expr) (expr sqlparser.Expr, failed bool) {
-	switch {
-	case e1 == nil && e2 == nil:
-		return nil, false
-	case e1 == nil:
-		return e2, false
-	case e2 == nil:
-		return e1, false
-	default:
-		// Decline the merge unless both offsets are valid LIMIT literals, so
-		// the original values are still validated at execution
-		v1, ok := limitLiteral(e1)
-		if !ok {
-			return nil, true
-		}
-		v2, ok := limitLiteral(e2)
-		if !ok {
-			return nil, true
-		}
-		if v1 > math.MaxUint64-v2 {
-			// Saturate instead of overflowing: no result can hold this many rows,
-			// so both offsets skip every row
-			return sqlparser.NewIntLiteral(strconv.FormatUint(math.MaxUint64, 10)), false
-		}
-		return sqlparser.NewIntLiteral(strconv.FormatUint(v1+v2, 10)), false
-	}
-}
-
-// mergeLimitExpressions merges two LIMIT expressions with an OFFSET expression.
-// l1: First LIMIT expression.
-// l2: Second LIMIT expression.
-// off2: Second OFFSET expression.
-// Returns the merged LIMIT expression and a boolean indicating if the merge failed.
-func mergeLimitExpressions(l1, l2, off2 sqlparser.Expr) (expr sqlparser.Expr, failed bool) {
-	switch {
-	// If both limits are nil, there's nothing to merge, return nil without failure.
-	case l1 == nil && l2 == nil:
-		return nil, false
-
-	// If the first limit is nil, the second limit determines the final limit.
-	case l1 == nil:
-		return l2, false
-
-	// If the second limit is nil, calculate the remaining limit after applying the offset to the first limit.
-	case l2 == nil:
-		if off2 == nil {
-			// No offset, so the first limit is used directly.
-			return l1, false
-		}
-		v1, ok1 := limitLiteral(l1)
-		offset, ok2 := limitLiteral(off2)
-		if !ok1 || !ok2 {
-			return nil, true
-		}
-		return sqlparser.NewIntLiteral(strconv.FormatUint(v1-min(v1, offset), 10)), false
-
-	default:
-		// Validate literal row counts before either can be discarded by the merge.
-		v1, ok1 := limitLiteral(l1)
-		v2, ok2 := limitLiteral(l2)
-		if ok1 && ok2 {
-			var offset uint64
-			if off2 != nil {
-				var ok bool
-				offset, ok = limitLiteral(off2)
-				if !ok {
-					return nil, true
-				}
-			}
-			lim := min(v2, v1-min(v1, offset))
-			return sqlparser.NewIntLiteral(strconv.FormatUint(lim, 10)), false
-		}
-		if off2 == nil {
-			if ok1 && l1.(*sqlparser.Literal).Val == "1" && isArgument(l2) {
-				// If the first limit is "1" and the other is a bind variable, it dominates.
-				return l1, false
-			}
-			if ok2 && l2.(*sqlparser.Literal).Val == "1" && isArgument(l1) {
-				// If the second limit is "1" and the other is a bind variable, it dominates.
-				return l2, false
-			}
-		}
-		return nil, true
-	}
+func isLiteralOne(expr sqlparser.Expr) bool {
+	lit, ok := expr.(*sqlparser.Literal)
+	return ok && lit.Type == sqlparser.IntVal && lit.Val == "1"
 }
 
 func isArgument(expr sqlparser.Expr) bool {
@@ -524,30 +372,20 @@ func isArgument(expr sqlparser.Expr) bool {
 	return ok
 }
 
-func createPushedLimit(ctx *plancontext.PlanningContext, src Operator, orig *Limit) Operator {
+func createPushedLimit(src Operator, orig *Limit) Operator {
 	pushedLimit := sqlparser.Clone(orig.AST)
-	folded := orig.foldedRowcount
 	if pushedLimit.Offset != nil {
 		// we can't push down an offset, so we need to convert it to a rowcount
 		// by adding it to the already existing rowcount, and then let the LIMIT running on the vtgate do the rest
 		// this way we can still limit the number of rows that are returned
 		if upper, ok := literalUpperLimit(pushedLimit.Rowcount, pushedLimit.Offset); ok {
 			pushedLimit.Rowcount = upper
-			folded = true
 		} else {
-			plus := &sqlparser.BinaryExpr{
-				Operator: sqlparser.PlusOp,
-				Left:     pushedLimit.Rowcount,
-				Right:    pushedLimit.Offset,
-			}
-			pushedLimit.Rowcount = getLimitExpression(ctx, plus)
-			folded = false
+			pushedLimit.Rowcount = sqlparser.NewArgument(engine.UpperLimitStr)
 		}
 		pushedLimit.Offset = nil
 	}
-	lim := newLimit(src, pushedLimit, false)
-	lim.foldedRowcount = folded
-	return lim
+	return newLimit(src, pushedLimit, false)
 }
 
 // literalUpperLimit adds integer rowcount and offset literals, saturating at
@@ -581,26 +419,6 @@ func limitLiteral(expr sqlparser.Expr) (uint64, bool) {
 	return val, true
 }
 
-// getLimitExpression is a helper function to simplify an expression using the evalengine
-// if it's not able to simplify the expression to a literal, it will return an argument expression for :__upper_limit
-func getLimitExpression(ctx *plancontext.PlanningContext, expr sqlparser.Expr) sqlparser.Expr {
-	cfg := evalengine.Config{
-		Environment: ctx.VSchema.Environment(),
-	}
-	translated, err := evalengine.Translate(expr, &cfg)
-	if err != nil {
-		panic(vterrors.VT13001("failed to translate expression: " + err.Error()))
-	}
-	_, isLit := translated.(*evalengine.Literal)
-	if isLit {
-		return translated
-	}
-
-	// we were not able to calculate the expression, so we can't push it down
-	// the LIMIT above us will set an argument for us that we can use here
-	return sqlparser.NewArgument(engine.UpperLimitStr)
-}
-
 func tryPushingDownLimitInRoute(ctx *plancontext.PlanningContext, in *Limit, src *Route) (Operator, *ApplyResult) {
 	if src.IsSingleShardOrByDestination() {
 		return Swap(in, src, "push limit under route")
@@ -620,7 +438,7 @@ func tryPushingDownLimitInRoute(ctx *plancontext.PlanningContext, in *Limit, src
 	// we leave a LIMIT on top of the Route, and push a LIMIT under the Route
 	// This way we can still limit the number of rows that are returned
 	// from the Route and that way minimize unneeded processing
-	src.Source = createPushedLimit(ctx, src.Source, in)
+	src.Source = createPushedLimit(src.Source, in)
 	in.Pushed = true
 
 	return in, Rewrote("pushed limit under route")

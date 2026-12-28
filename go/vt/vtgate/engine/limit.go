@@ -63,6 +63,7 @@ func (l *Limit) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[st
 	// When offset is present, we hijack the limit value so we can calculate
 	// the offset in memory from the result of the scatter query with count + offset.
 	upper := upperLimit(count, offset)
+	bindVars = copyBindVars(bindVars)
 	bindVars[UpperLimitStr] = sqltypes.Uint64BindVariable(upper)
 
 	result, err := vcursor.ExecutePrimitive(ctx, l.Input, bindVars, wantfields)

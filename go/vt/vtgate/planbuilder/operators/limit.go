@@ -31,10 +31,6 @@ type Limit struct {
 
 	// Once we have pushed the top level Limit down, we mark it as pushed so that we don't push it down again.
 	Pushed bool
-
-	// foldedRowcount is true when AST.Rowcount was derived by folding literals
-	// rather than written directly in SQL or added for EXISTS.
-	foldedRowcount bool
 }
 
 func newLimit(op Operator, ast *sqlparser.Limit, top bool) *Limit {
