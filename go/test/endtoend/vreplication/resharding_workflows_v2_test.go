@@ -954,7 +954,7 @@ func testReverseTrafficWithoutReverseReplication(t *testing.T) {
 	validateReadsRouteToSource(t, "replica,rdonly")
 	validateWritesRouteToSource(t)
 
-	output, err = vc.VtctldClient.ExecuteCommandWithOutput("GetWorkflows", defaultTargetKs)
+	output, err = vc.VtctldClient.ExecuteCommandWithOutput("GetWorkflows", defaultTargetKs, "--show-all")
 	require.NoError(t, err, output)
 	var response vtctldatapb.GetWorkflowsResponse
 	require.NoError(t, protojson.Unmarshal([]byte(output), &response))
