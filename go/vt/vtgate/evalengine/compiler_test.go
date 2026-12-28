@@ -1786,9 +1786,13 @@ func TestCompilerShortCircuit(t *testing.T) {
 					NoConstantFolding: !folding,
 				}
 				translated, err := evalengine.Translate(expr, cfg)
+				if tc.err != "" && err != nil {
+					// a constant expression fails when it is folded
+					require.True(t, folding)
+					require.EqualError(t, err, tc.err)
+					return
+				}
 				require.NoError(t, err)
-				untyped, ok := translated.(*evalengine.UntypedExpr)
-				require.True(t, ok)
 
 				bvars := map[string]*querypb.BindVariable{
 					"v": sqltypes.Int64BindVariable(1),
@@ -1806,12 +1810,16 @@ func TestCompilerShortCircuit(t *testing.T) {
 					assert.Equal(t, want, res.String())
 				}
 
-				res, err := env.EvaluateAST(untyped)
+				res, err := env.EvaluateAST(translated)
 				check(tc.result, res, err)
 
-				compiled, err := untyped.Compile(env)
-				require.NoError(t, err)
-				res, err = env.EvaluateVM(compiled)
+				// a constant expression is a literal when it is folded, and
+				// compiled by Translate when it is not
+				if untyped, ok := translated.(*evalengine.UntypedExpr); ok {
+					translated, err = untyped.Compile(env)
+					require.NoError(t, err)
+				}
+				res, err = env.Evaluate(translated)
 				check(tc.result, res, err)
 			})
 		}
