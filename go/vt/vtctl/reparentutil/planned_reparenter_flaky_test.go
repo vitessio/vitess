@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	"vitess.io/vitess/go/test/utils"
 
@@ -44,6 +45,7 @@ import (
 	replicationdatapb "vitess.io/vitess/go/vt/proto/replicationdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/proto/vttime"
 )
 
@@ -3738,6 +3740,8 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 
 		wantWaited []string
 		wantErr    string
+		// wantReason is why the primary-elect is still behind, which the error gives before the refusal.
+		wantReason string
 	}{
 		{
 			// Only the primary-elect has received transactions 11-12. They are in no other tablet, so the
@@ -3770,6 +3774,7 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			waitErr:    context.DeadlineExceeded,
 			wantWaited: []string{applied},
 			wantErr:    "retry PlannedReparentShard once it has applied them",
+			wantReason: "primary-elect zone1-0000000100 did not apply the transactions that it has received: context deadline exceeded",
 		},
 		{
 			// The primary-elect needs three seconds to apply its relay log, and PRS waits for 100 milliseconds. Every
@@ -3782,6 +3787,7 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			waitTimeout: 100 * time.Millisecond,
 			wantWaited:  []string{applied},
 			wantErr:     "retry PlannedReparentShard once it has applied them",
+			wantReason:  "primary-elect zone1-0000000100 did not apply the transactions that it has received",
 		},
 		{
 			// The wait cannot notice a stopped applier, so PRS would hold the shard locked for the whole time limit
@@ -3791,6 +3797,7 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			statuses:   map[string]*replicationdatapb.Status{primaryElect: applierStopped, "zone1-0000000101": idle, "zone1-0000000102": idle},
 			wantWaited: nil,
 			wantErr:    "retry PlannedReparentShard once it has applied them",
+			wantReason: "the applier of primary-elect zone1-0000000100 is not running",
 		},
 		{
 			name:     "does not wait when the primary-elect has applied everything it received",
@@ -3862,6 +3869,8 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			assert.Equal(t, tt.wantWaited, tmc.waitedPositions())
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				require.ErrorContains(t, err, tt.wantReason)
+				assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 				return
 			}
 

@@ -705,12 +705,14 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 // applied every transaction that it has received. It returns at once when the primary-elect has nothing to apply,
 // when it is not replicating, when its applier is not running, and when its status cannot be read.
 // checkPrimaryElectContainsAllPositions reports a status that cannot be read, and refuses a primary-elect that is
-// still behind what it received when the wait fails or times out.
+// still behind what it received when the wait fails or times out. The error that this returns says why the
+// primary-elect is still behind, which is the case when its applier is not running and when the wait fails, so that
+// the caller can add it to that refusal, as the warnings do not reach the client.
 func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
 	waitReplicasTimeout time.Duration,
-) {
+) error {
 	primaryElectAliasStr := topoproto.TabletAliasString(primaryElect.Alias)
 
 	statusCtx, statusCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
@@ -718,18 +720,18 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 
 	status, err := pr.tmc.ReplicationStatus(statusCtx, primaryElect)
 	if err != nil {
-		return
+		return nil
 	}
 	executed, err := replication.DecodePosition(status.Position)
 	if err != nil {
-		return
+		return nil
 	}
 	received, err := replication.DecodePosition(status.RelayLogPosition)
 	if err != nil {
-		return
+		return nil
 	}
 	if executed.AtLeast(received) {
-		return
+		return nil
 	}
 	// The wait does not notice a stopped applier, so it would hold the shard locked for the whole time limit, only
 	// for the check to refuse the primary-elect afterwards. Mysqld.Promote refuses at once in the same case.
@@ -738,7 +740,8 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 			slog.String("tablet", primaryElectAliasStr),
 			slog.String("executed_position", replication.EncodePosition(executed)),
 			slog.String("received_position", replication.EncodePosition(received)))
-		return
+
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "the applier of primary-elect %v is not running", primaryElectAliasStr)
 	}
 
 	pr.logger.Info("waiting for the primary-elect to apply the transactions that it has received",
@@ -751,7 +754,11 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 
 	if err := pr.tmc.WaitForPosition(waitCtx, primaryElect, status.RelayLogPosition); err != nil {
 		pr.logger.Warn("the primary-elect did not apply the transactions that it has received", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
+
+		return vterrors.Wrapf(err, "primary-elect %v did not apply the transactions that it has received", primaryElectAliasStr)
 	}
+
+	return nil
 }
 
 func (pr *PlannedReparenter) performPotentialPromotion(
@@ -870,9 +877,13 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// has a more advanced position than the candidate primary. It's up to the caller to choose a suitable
 	// candidate, and to choose another if this check fails.
 	if allMySQLGTIDPositions(positionMap) {
-		pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout)
+		waitErr := pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout)
 
 		if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
+			if waitErr != nil {
+				return vterrors.Wrap(err, waitErr.Error())
+			}
+
 			return err
 		}
 	} else if err := verifyPrimaryElectDominates(primaryElectAliasStr, positionMap, primaryElectExplicit); err != nil {
