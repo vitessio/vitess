@@ -129,6 +129,7 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_SUBSTR('dog cat dog', 'dog', 1, :s)`, s: null, result: `NULL`},
 		{expr: `REGEXP_REPLACE(:s, 'DOG', 'bar', 1, 1, 'i')`, s: null, result: `NULL`},
 		{expr: `REGEXP_REPLACE('dog cat dog', :p, 'bar', 1, :s)`, s: null, p: sqltypes.StringBindVariable("dog"), result: `NULL`},
+		{expr: `REGEXP_REPLACE('dog cat dog', 'dog', 'bar', :s)`, s: null, result: `NULL`},
 
 		// Without a NULL argument the results do not change.
 		{expr: `:s REGEXP :p`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `INT64(1)`},
