@@ -914,21 +914,20 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 	}
 }
 
-// TestKeepKeyspaceLocksAliveStopCancelsCheck checks that stop cancels a lock
-// check that the topo doesn't answer, rather than wait for it to time out, so
-// that a topo outage can't hold up the caller's unlocks.
-func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
-	const keyspaceName = "ks"
+// setUpKeepAliveChecks shortens the interval between the keep-alive's checks and
+// sets the time that each may take to checkTimeout. It returns a topo factory
+// whose locks don't expire during the test, and a context that holds the lock on
+// keyspace and bounds a check that nothing else ends.
+func setUpKeepAliveChecks(
+	t *testing.T, keyspace string, checkTimeout time.Duration,
+) (context.Context, *leaseFactory) {
+	t.Helper()
 	defaultInterval := keyspaceLockKeepAliveInterval
 	keyspaceLockKeepAliveInterval = 10 * time.Millisecond
 	t.Cleanup(func() { keyspaceLockKeepAliveInterval = defaultInterval })
-	// A stop that waits for the check, rather than cancel it, waits longer
-	// than the test does.
 	defaultTimeout := topo.RemoteOperationTimeout
-	topo.RemoteOperationTimeout = time.Hour
+	topo.RemoteOperationTimeout = checkTimeout
 	t.Cleanup(func() { topo.RemoteOperationTimeout = defaultTimeout })
-	// This bounds the hung check, and the cleanup's stop, which waits for it,
-	// if stop doesn't cancel the check.
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	t.Cleanup(cancel)
 
@@ -941,14 +940,44 @@ func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
 	ts, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
 	require.NoError(t, err)
 	t.Cleanup(ts.Close)
-	require.NoError(t, ts.CreateKeyspace(ctx, keyspaceName, &topodatapb.Keyspace{}))
-	lockCtx, unlock, err := ts.LockKeyspace(ctx, keyspaceName, "test")
+	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}))
+	lockCtx, unlock, err := ts.LockKeyspace(ctx, keyspace, "test")
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		var err error
 		unlock(&err)
 		require.NoError(t, err)
 	})
+	return lockCtx, factory
+}
+
+// TestKeepKeyspaceLocksAliveChecksAfterHungCheck checks that the keep-alive
+// gives up on a lock check that the topo doesn't answer and starts the next one,
+// so that it can still renew the lease once the topo answers again.
+func TestKeepKeyspaceLocksAliveChecksAfterHungCheck(t *testing.T) {
+	const keyspaceName = "ks"
+	ctx, factory := setUpKeepAliveChecks(t, keyspaceName, 50*time.Millisecond)
+	// A hung check ends as soon as its ctx is done.
+	close(factory.release)
+
+	stop, err := keepKeyspaceLocksAlive(ctx, keyspaceName)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	factory.hang.Store(true)
+	require.Eventually(t, func() bool {
+		return factory.checksHung.Load() >= 2
+	}, 30*time.Second, time.Millisecond, "no lock check started after the hung one")
+}
+
+// TestKeepKeyspaceLocksAliveStopCancelsCheck checks that stop cancels a lock
+// check that the topo doesn't answer, rather than wait for it to time out, so
+// that a topo outage can't hold up the caller's unlocks.
+func TestKeepKeyspaceLocksAliveStopCancelsCheck(t *testing.T) {
+	const keyspaceName = "ks"
+	// A stop that waits for the check, rather than cancel it, waits longer
+	// than the test does. The hung check, and the cleanup's stop, which waits
+	// for it, then end when lockCtx is done.
+	lockCtx, factory := setUpKeepAliveChecks(t, keyspaceName, time.Hour)
 
 	stop, err := keepKeyspaceLocksAlive(lockCtx, keyspaceName)
 	require.NoError(t, err)
