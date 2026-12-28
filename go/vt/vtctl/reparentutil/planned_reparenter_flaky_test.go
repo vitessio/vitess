@@ -2434,6 +2434,35 @@ func TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimaryWithBacklog
 	require.NoError(t, err)
 }
 
+// TestCheckPrimaryElectContainsAllPositions_MySQLGTIDExplicitPrimaryWithBacklog verifies that an explicit choice
+// of a primary does not skip the check that the primary-elect has applied what it received on a MySQL GTID
+// shard. Promoting it would discard those transactions, and the operator can recover them with
+// EmergencyReparentShard, so the explicit choice is honored only on a file-position shard.
+func TestCheckPrimaryElectContainsAllPositions_MySQLGTIDExplicitPrimaryWithBacklog(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmc := &testutil.TabletManagerClient{
+		ReplicationStatusResults: map[string]struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{
+			"zone1-0000000200": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+		},
+	}
+	pr := NewPlannedReparenter(nil, tmc, logutil.NewMemoryLogger())
+
+	primaryElect := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}}
+	tabletMap := map[string]*topo.TabletInfo{
+		"zone1-0000000200": {Tablet: primaryElect},
+	}
+
+	for _, primaryElectExplicit := range []bool{false, true} {
+		err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit)
+		require.ErrorContains(t, err, "has received transactions that it has not applied", "primaryElectExplicit=%v", primaryElectExplicit)
+	}
+}
+
 // TestCheckPrimaryElectContainsAllPositions_SingleFilePosCandidate verifies that a
 // lone file-position candidate can auto-initialize: with no peers, there are no
 // cross-tablet coordinates to compare, so the elect's own file position must not
