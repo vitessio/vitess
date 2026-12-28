@@ -69,13 +69,20 @@ func mysqlErrno(v slog.Value) (ErrorCode, bool) {
 		if !ok {
 			return 0, false
 		}
-		budget := maxChainErrors
-		if se := findSQLError(err, &budget); se != nil {
-			return se.Num, true
-		}
-		return parseErrno(err.Error())
+		return ErrorNumber(err)
 	}
 	return 0, false
+}
+
+// ErrorNumber returns the MySQL error number of err: the number of a
+// SQLError in its chain, or else the number parseErrno reads from its text,
+// which skips a marker quoted in the message.
+func ErrorNumber(err error) (ErrorCode, bool) {
+	budget := maxChainErrors
+	if se := findSQLError(err, &budget); se != nil {
+		return se.Num, true
+	}
+	return parseErrno(err.Error())
 }
 
 // maxChainErrors bounds the errors findSQLError visits, so that a chain that

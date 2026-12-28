@@ -1146,17 +1146,7 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 			for _, setting := range combined {
 				session.AcceptSetting(info.alias, info.reservedID, setting)
 			}
-		case wasConnectionClosed(err):
-			// the caller drops the connection, and its marks with it
-			return err
-		case !engine.IsSettingRejection(err):
-			names := make([]string, len(combined))
-			for i, setting := range combined {
-				names[i] = setting.Name
-			}
-			session.MarkUncertain(info.alias, info.reservedID, names, info.transactionID)
-			return err
-		default:
+		case engine.IsSettingRejection(err):
 			// MySQL applied none of the set, so each variable goes alone
 			for _, setting := range combined {
 				refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
@@ -1167,6 +1157,16 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 					refusal = refusedErr
 				}
 			}
+		case wasConnectionClosed(err):
+			// the caller drops the connection, and its marks with it
+			return err
+		default:
+			names := make([]string, len(combined))
+			for i, setting := range combined {
+				names[i] = setting.Name
+			}
+			session.MarkUncertain(info.alias, info.reservedID, names, info.transactionID)
+			return err
 		}
 	}
 	if refusal != nil {
@@ -1189,13 +1189,15 @@ func sendSetting(ctx context.Context, primitive engine.Primitive, qs queryservic
 		session.Log(primitive, rs.Target, rs.Gateway, setting.SQL, false, nil)
 		session.AcceptSetting(info.alias, info.reservedID, setting)
 		return nil, nil
-	case wasConnectionClosed(err):
-		return nil, err
 	case engine.IsSettingRejection(err):
+		// checked first, as MySQL's message can quote a lost connection's
+		// number from the refused value
 		if refused(session, info, setting, err) {
 			return nil, nil
 		}
 		return err, nil
+	case wasConnectionClosed(err):
+		return nil, err
 	default:
 		session.MarkUncertain(info.alias, info.reservedID, []string{setting.Name}, info.transactionID)
 		return nil, err

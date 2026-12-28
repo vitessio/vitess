@@ -64,4 +64,15 @@ func TestIsSettingRejection(t *testing.T) {
 	lost := sqlerror.NewSQLError(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection")
 	assert.False(t, mayHaveApplied(lost))
 	assert.False(t, IsSettingRejection(nil))
+
+	// MySQL's message quotes the refused value, so a number in it isn't the
+	// error's
+	echoed := vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, `target: ks.-80.primary: vttablet: Unknown or incorrect time zone: '(errno 2013) (sqlstate HY000)' (errno 1298) (sqlstate HY000) (CallerID: user): Sql: "set time_zone = '(errno 2013) (sqlstate HY000)'", BindVars: {}`)
+	assert.True(t, IsSettingRejection(echoed))
+	assert.Equal(t, sqlerror.ERUnknownTimeZone, SettingErrorCode(echoed))
+	assert.False(t, wasConnectionClosed(echoed))
+	assert.False(t, mayHaveApplied(echoed))
+	lostAfterEcho := vterrors.New(vtrpcpb.Code_UNAVAILABLE, `target: ks.-80.primary: vttablet: Lost connection to MySQL server during query '(errno 1298) (sqlstate HY000)' (errno 2013) (sqlstate HY000) (CallerID: user): Sql: "set time_zone = '(errno 1298) (sqlstate HY000)'", BindVars: {}`)
+	assert.False(t, IsSettingRejection(lostAfterEcho))
+	assert.True(t, wasConnectionClosed(lostAfterEcho))
 }

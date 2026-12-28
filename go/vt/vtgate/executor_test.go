@@ -5352,3 +5352,27 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 		)
 	})
 }
+
+// TestReleaseLockAfterEchoedRefusal: MySQL's refusal of a value quotes it, so
+// a value that looks like a lost connection's error number doesn't make the
+// lock connection's refused catch-up look like a lost connection, and the
+// lock function still runs on the connection that holds the lock.
+func TestReleaseLockAfterEchoedRefusal(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	env.exec(t, session, "select get_lock('l', 1) from dual")
+	lockID := session.LockSession.ReservedId
+	value := "'(errno 2013) (sqlstate HY000)'"
+	first.SetResults([]*sqltypes.Result{evalResult("(errno 2013) (sqlstate HY000)")})
+	env.exec(t, session, "set time_zone = "+value)
+	sent(first)
+
+	setSQL := "set time_zone = " + value
+	failSQL(first, setSQL, vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, "Unknown or incorrect time zone: "+value+" (errno 1298) (sqlstate HY000) (CallerID: user): Sql: \""+setSQL+"\", BindVars: {}"))
+	env.exec(t, session, "select release_lock('l') from dual")
+	assertSent(t, first,
+		sentQuery{sql: setSQL, reservedID: lockID},
+		sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+	)
+}

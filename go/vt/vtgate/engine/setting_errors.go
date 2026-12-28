@@ -17,30 +17,30 @@ limitations under the License.
 package engine
 
 import (
-	"regexp"
-
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-// mysqlErrno matches the errno and SQLSTATE that vttablet writes into an
-// error that MySQL returned. vtgate's and vttablet's own errors don't carry
-// it, so they never reached MySQL.
-var mysqlErrno = regexp.MustCompile(`\(errno [0-9]+\) \(sqlstate [0-9a-zA-Z]{5}\)`)
-
 // IsSettingRejection reports whether MySQL refused a set with err. MySQL
-// applies none of a set's assignments when it returns an error, so any error
-// it returns is a refusal, except these, which leave the outcome of the set
-// unknown:
+// checks every assignment of a set before it applies any, and an error in
+// that check applies none, which is how MySQL refuses a variable or its
+// value. So an error MySQL returns is a refusal, except these, which leave
+// the outcome of the set unknown:
 //   - a client error, 2000 to 2999, such as a lost connection;
 //   - an interrupted or timed-out query, which vttablet also reports when it
 //     kills a query or gives up on one before it runs;
 //   - a server shutdown, and an unknown error.
+//
+// An error with no MySQL error number, such as one vtgate or vttablet makes
+// itself, never reached MySQL, so its outcome is unknown too.
 func IsSettingRejection(err error) bool {
-	if err == nil || !mysqlErrno.MatchString(err.Error()) {
+	if err == nil {
 		return false
 	}
-	switch code := SettingErrorCode(err); {
+	code, ok := sqlerror.ErrorNumber(err)
+	switch {
+	case !ok:
+		return false
 	case code >= sqlerror.CRUnknownError && code < sqlerror.CRUnknownError+1000:
 		return false
 	case code == sqlerror.ERQueryInterrupted, code == sqlerror.ERQueryTimeout,
@@ -50,23 +50,30 @@ func IsSettingRejection(err error) bool {
 	return true
 }
 
-// SettingErrorCode returns the MySQL error code err carries.
+// SettingErrorCode returns the MySQL error number err carries, read so that
+// a number quoted in MySQL's message, such as from a refused value, doesn't
+// count, or ERUnknownError when it carries none.
 func SettingErrorCode(err error) sqlerror.ErrorCode {
-	return sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError).Number()
+	if code, ok := sqlerror.ErrorNumber(err); ok {
+		return code
+	}
+	return sqlerror.ERUnknownError
 }
 
 // wasConnectionClosed reports whether err means the tablet lost the
-// connection, so vtgate never uses it again. It is the same check as
-// wasConnectionClosed in the vtgate package.
+// connection, so vtgate never uses it again. It is the check of
+// wasConnectionClosed in the vtgate package, except that a MySQL error
+// number in err's text is read as SettingErrorCode reads it.
 func wasConnectionClosed(err error) bool {
-	sqlErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
-	message := sqlErr.Error()
-
-	switch sqlErr.Number() {
+	code, ok := sqlerror.ErrorNumber(err)
+	if !ok {
+		code = sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError).Number()
+	}
+	switch code {
 	case sqlerror.CRServerGone, sqlerror.CRServerLost:
 		return true
 	case sqlerror.ERQueryInterrupted:
-		return vterrors.TxClosed.MatchString(message)
+		return vterrors.TxClosed.MatchString(err.Error())
 	default:
 		return false
 	}
