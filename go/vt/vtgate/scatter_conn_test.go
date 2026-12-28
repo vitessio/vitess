@@ -2332,6 +2332,26 @@ func TestCatchUpLockSessionMark(t *testing.T) {
 	)
 }
 
+// TestSetOfUnversionedValueSends: an older vtgate keeps no versions, and a
+// SET that failed on one shard there leaves the value stored with none, so a
+// reserved connection may not hold it. A SET of the same value here sends it
+// to every reserved connection, rather than returning OK with no send.
+func TestSetOfUnversionedValueSends(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session.SystemVariables = map[string]string{"time_zone": "'+01:00'"}
+
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, firstSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId})
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
+	assert.Contains(t, session.SystemVariableVersions, "time_zone")
+
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assert.Empty(t, sent(firstSbc), "a versioned value the session holds sends nothing")
+	assert.Empty(t, sent(otherSbc))
+}
+
 // TestCorrectEachValueShardsDisagreeAbout: with -20 targeted, the client sets
 // two values -20 accepts and 40-60 refuses, then targets the keyspace again.
 // Each corrective SET runs on 40-60 after its catch-up is refused on the

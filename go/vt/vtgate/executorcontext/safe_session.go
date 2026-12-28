@@ -1102,7 +1102,8 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 }
 
 // setSystemVariableLocked stores the variable, and reports whether its value
-// changed.
+// changed. A stored value with no version counts as changed: a vtgate that
+// keeps no versions stored it, so a connection may not hold it.
 func (session *SafeSession) setSystemVariableLocked(name string, expr string) bool {
 	if old, ok := session.SystemVariables[name]; ok {
 		// A session that isn't reserved carries a list of flags only in a
@@ -1114,7 +1115,8 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 		if session.Session.InReservedConn {
 			expr = merged
 		}
-		if old == expr {
+		_, versioned := session.SystemVariableVersions[name]
+		if old == expr && (versioned || sysvars.IsVitessAware(name)) {
 			return false
 		}
 		if merged != expr && session.LockSession != nil {
