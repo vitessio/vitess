@@ -3223,6 +3223,115 @@ func TestExistsLimitNormalize(t *testing.T) {
 	}
 }
 
+// TestLiteralLimitMerge verifies that nested literal limits without an outer
+// offset merge to the smaller literal count so prepared statements, views, and
+// unnormalized queries push the tighter limit directly to shard routes.
+func TestLiteralLimitMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		normalize bool
+		prepared  bool
+		viewName  string
+		viewSQL   string
+		query     string
+		wantSQL   string
+		wantRows  int
+	}{
+		{
+			name:      "prepared_derived_limit",
+			normalize: true,
+			prepared:  true,
+			query:     "select id from (select id from user limit 1000000) t limit 2",
+			wantSQL:   "select id from (select id from `user`) as t limit 2",
+			wantRows:  2,
+		},
+		{
+			name:      "unnormalized_derived_limit",
+			normalize: false,
+			prepared:  false,
+			query:     "select id from (select id from user limit 1000000) t limit 2",
+			wantSQL:   "select id from (select id from `user`) as t limit 2",
+			wantRows:  2,
+		},
+		{
+			name:      "prepared_exists_limit",
+			normalize: true,
+			prepared:  true,
+			query:     "select id from user where exists (select 1 from user_extra where user_extra.col = user.col limit 1000)",
+			wantSQL:   "select 1 from user_extra where user_extra.col = :user_col limit 1",
+		},
+		{
+			name:      "view_exists_limit",
+			normalize: true,
+			prepared:  false,
+			viewName:  "v_exists_limit",
+			viewSQL:   "select id from user where exists (select 1 from user_extra where user_extra.col = user.col limit 1000)",
+			query:     "select * from v_exists_limit",
+			wantSQL:   "select 1 from user_extra where user_extra.col = :user_col limit 1",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var (
+					executor *Executor
+					sbc1     *sandboxconn.SandboxConn
+					ctx      context.Context
+				)
+				if tc.normalize {
+					executor, sbc1, _, _, ctx = createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+				} else {
+					executor, sbc1, _, _, ctx = createExecutorEnv(t)
+				}
+				if tc.viewName != "" {
+					err := executor.vschema.AddView(KsTestSharded, tc.viewName, tc.viewSQL, executor.vm.parser)
+					require.NoError(t, err)
+				}
+
+				var rows [][]sqltypes.Value
+				if !stream {
+					session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+					qr, err := executor.Execute(ctx, nil, "TestLiteralLimitMerge", session, tc.query, nil, tc.prepared)
+					require.NoError(t, err)
+					rows = qr.Rows
+				} else {
+					err := executor.StreamExecute(ctx, nil, "TestLiteralLimitMerge", econtext.NewSafeSession(nil), tc.query, nil, tc.prepared, func(r *sqltypes.Result) error {
+						rows = append(rows, r.Rows...)
+						return nil
+					})
+					require.NoError(t, err)
+				}
+				if tc.wantRows > 0 {
+					assert.Len(t, rows, tc.wantRows)
+				}
+
+				var plan *engine.Plan
+				executor.ForEachPlan(func(p *engine.Plan) bool {
+					plan = p
+					return false
+				})
+				require.NotNil(t, plan)
+				limit := engine.Find(func(p engine.Primitive) bool {
+					_, ok := p.(*engine.Limit)
+					return ok
+				}, plan.Instructions)
+				require.NotNil(t, limit)
+				route, ok := limit.(*engine.Limit).Input.(*engine.Route)
+				require.True(t, ok, "merged LIMIT should apply directly to the route")
+				assert.Equal(t, tc.wantSQL, route.Query)
+
+				var foundShardQuery bool
+				for _, q := range sbc1.Queries {
+					if q.Sql == tc.wantSQL {
+						foundShardQuery = true
+						break
+					}
+				}
+				assert.True(t, foundShardQuery, "expected shard query %q in %v", tc.wantSQL, sbc1.Queries)
+			})
+		}
+	}
+}
+
 func TestSubQueryLimitZeroBind(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

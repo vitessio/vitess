@@ -349,17 +349,38 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		if in.Top && in.AST.Offset == nil && isLiteralOne(in.AST.Rowcount) && isArgument(src.AST.Rowcount) {
-			in.AST = &sqlparser.Limit{
-				Offset:   src.AST.Offset,
-				Rowcount: in.AST.Rowcount,
+		if in.Top && in.AST.Offset == nil {
+			if rowcount, ok := mergeRowcounts(in.AST.Rowcount, src.AST.Rowcount); ok {
+				in.AST = &sqlparser.Limit{
+					Offset:   src.AST.Offset,
+					Rowcount: rowcount,
+				}
+				in.Source = src.Source
+				return in, Rewrote("merged two limits")
 			}
-			in.Source = src.Source
-			return in, Rewrote("merged two limits")
 		}
 		debugNoRewrite("limit push blocked: cannot merge limits")
 	}
 	return setUpperLimit(in)
+}
+
+// mergeRowcounts combines an outer row count (with no outer offset) over an
+// inner row count. It preserves top-level canonical LIMIT 1 over an argument
+// row count (for normalized EXISTS) and merges two valid uint64 integer
+// literals to the smaller existing literal node without building a new literal.
+func mergeRowcounts(outer, inner sqlparser.Expr) (sqlparser.Expr, bool) {
+	if isLiteralOne(outer) && isArgument(inner) {
+		return outer, true
+	}
+	outerCount, ok1 := limitLiteral(outer)
+	innerCount, ok2 := limitLiteral(inner)
+	if !ok1 || !ok2 {
+		return nil, false
+	}
+	if outerCount < innerCount {
+		return outer, true
+	}
+	return inner, true
 }
 
 func isLiteralOne(expr sqlparser.Expr) bool {
