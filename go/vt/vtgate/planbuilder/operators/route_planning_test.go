@@ -29,10 +29,29 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
+
+// A safe positive filter must clear suppression inherited from an earlier
+// merge, while a filter whose inner route contains a reference UNION stays
+// suppressed.
+func TestMarkUnsafeLookupMissFallbackRecomputesSuppression(t *testing.T) {
+	outer := &Route{Routing: &ShardedRouting{}}
+	inner := &Route{}
+	subq := &SubQuery{TopLevel: true, FilterType: opcode.PulloutIn}
+
+	route := &Route{SuppressLookupMissFallback: true}
+	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
+	assert.False(t, route.SuppressLookupMissFallback)
+
+	inner.ContainsSpecialUnionInput = true
+	route.SuppressLookupMissFallback = true
+	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
+	assert.True(t, route.SuppressLookupMissFallback)
+}
 
 type mockVSchema struct {
 	plancontext.VSchema

@@ -176,6 +176,10 @@ func TestReferenceUnionAllLookupMiss(t *testing.T) {
 				"select d.id from ref r cross join (select id from ref union all select id from user where lookup_unique = 'not there') as d",
 				"select d.id from (select id from ref union all select id from user where lookup_unique = 'not there') d where d.id = 5 or exists (select 1 from ref)",
 				"select id from ref union all select id from user where lookup_non_planable in ('not there', 'also missing')",
+				"select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there')",
+				"select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there') and u.id in (select id from user where lookup_unique = 'also not there')",
+				"select id from ref union all select u.id from user u where not exists (select 1 from user m where m.lookup_unique = 'not there' and m.id = u.id)",
+				"select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select id from user where lookup_unique = 'not there')",
 			} {
 				mcmp.AssertMatches(query, "[[INT64(100)]]")
 			}

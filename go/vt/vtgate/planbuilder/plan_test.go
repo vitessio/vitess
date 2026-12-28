@@ -113,6 +113,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"positive-in-outer-subquery", "select id from ref union all select u.id from user u where u.id in (select user_id from music where id = 1)", true},
 		{"positive-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select 1 from music where id = 1 and user_id = u.id)", true},
 		{"not-exists-outer-subquery", "select id from ref union all select u.id from user u where not exists (select 1 from music where id = 1 and user_id = u.id)", false},
+		{"non-top-level-exists-followed-by-safe-in", "select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select user_id from music where id = 1)", true},
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
 		{"subquery-reference-union-to-lookup", "select id from ref where id in (select id from ref union all select id from ref where id in (select id from music where id = 1))", true},
@@ -135,6 +136,11 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
+			if tc.name == "not-exists-outer-subquery" {
+				_, ok := plan.Instructions.(*engine.Concatenate)
+				require.True(t, ok, "expected the unsafe subquery route to remain separate from the reference arm, got %T", plan.Instructions)
+				return
+			}
 			if tc.name == "sharded-outer-subquery-union" {
 				uncorrelated, ok := plan.Instructions.(*engine.UncorrelatedSubquery)
 				require.True(t, ok, "expected the reference UNION subquery to remain separate, got %T", plan.Instructions)
