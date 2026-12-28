@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/prototext"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
@@ -61,6 +62,11 @@ import (
 )
 
 const reverseSuffix = "_reverse"
+
+// shardWorkflowReadConcurrency is how many shards readShardWorkflows reads at a
+// time. It isn't topo.DefaultReadConcurrency, which already limits the topo
+// reads, as a low value of that would slow the tablet RPCs down too.
+const shardWorkflowReadConcurrency = 32
 
 func getTablesInKeyspace(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, keyspace string) ([]string, error) {
 	shards, err := ts.GetServingShards(ctx, keyspace)
@@ -377,35 +383,24 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		options         vtctldatapb.WorkflowOptions
 	)
 
+	shardWorkflows, err := readShardWorkflows(ctx, ts, tmc, targetKeyspace, workflow, targetShards)
+	if err != nil {
+		return nil, err
+	}
+
 	// We check all shards in the target keyspace. Not all of them may have a
 	// stream. For example, if we're splitting -80 to [-40,40-80], only those
 	// two target shards will have vreplication streams, and the other shards in
 	// the target keyspace will not.
-	for targetShardName, targetShard := range targetShards {
-		if targetShard.PrimaryAlias == nil {
-			// This can happen if bad inputs are given.
-			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %v/%v doesn't have a primary set", targetKeyspace, targetShard)
-		}
-
-		primary, err := ts.GetTablet(ctx, targetShard.PrimaryAlias)
-		if err != nil {
-			return nil, err
-		}
-
-		wf, err := tmc.ReadVReplicationWorkflow(ctx, primary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-			Workflow: workflow,
-		})
-		if err != nil {
-			return nil, err
-		}
-
+	for _, result := range shardWorkflows {
+		wf := result.workflow
 		if wf == nil || len(wf.Streams) < 1 {
 			continue
 		}
 
 		target := &MigrationTarget{
-			si:      targetShard,
-			primary: primary,
+			si:      result.shard,
+			primary: result.primary,
 			Sources: make(map[int32]*binlogdatapb.BinlogSource),
 		}
 
@@ -427,7 +422,7 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 			target.Sources[stream.Id] = stream.Bls
 		}
 
-		targets[targetShardName] = target
+		targets[result.shard.ShardName()] = target
 	}
 
 	if len(targets) == 0 {
@@ -443,6 +438,54 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		WorkflowSubType: workflowSubType,
 		Options:         &options,
 	}, nil
+}
+
+// shardWorkflow is a workflow as the primary tablet of one shard reports it.
+type shardWorkflow struct {
+	shard    *topo.ShardInfo
+	primary  *topo.TabletInfo
+	workflow *tabletmanagerdatapb.ReadVReplicationWorkflowResponse
+}
+
+// readShardWorkflows reads the workflow from the primary tablet of each of the
+// keyspace's shards, and returns the results in the order of the shards' names.
+//
+// It reads the shards in parallel. SwitchTraffic calls it while it holds
+// keyspace locks that nothing renews, and reading a large keyspace's shards one
+// at a time could outlast them.
+func readShardWorkflows(
+	ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient,
+	keyspace, workflow string, shards map[string]*topo.ShardInfo,
+) ([]shardWorkflow, error) {
+	shardNames := slices.Sorted(maps.Keys(shards))
+	results := make([]shardWorkflow, len(shardNames))
+	eg, ctx := errgroup.WithContext(ctx)
+	eg.SetLimit(shardWorkflowReadConcurrency)
+	for i, shardName := range shardNames {
+		shard := shards[shardName]
+		eg.Go(func() error {
+			if shard.PrimaryAlias == nil {
+				// This can happen if bad inputs are given.
+				return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+					"shard %v/%v doesn't have a primary set", keyspace, shard)
+			}
+			primary, err := ts.GetTablet(ctx, shard.PrimaryAlias)
+			if err != nil {
+				return err
+			}
+			wf, err := tmc.ReadVReplicationWorkflow(ctx, primary.Tablet,
+				&tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: workflow})
+			if err != nil {
+				return err
+			}
+			results[i] = shardWorkflow{shard: shard, primary: primary, workflow: wf}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func getSourceAndTargetKeyRanges(sourceShards, targetShards []string) (*topodatapb.KeyRange, *topodatapb.KeyRange, error) {

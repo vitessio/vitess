@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/encoding/prototext"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/ptr"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
@@ -1804,6 +1805,9 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		}
 	}
 
+	// slowReadsLockTTL is the keyspace locks' TTL in the case with slow reads.
+	const slowReadsLockTTL = 2 * time.Second
+
 	completedErr := fmt.Sprintf("failed to read the workflow again after locking the keyspaces: "+
 		"no streams found in keyspace %s for %s", sourceKeyspaceName, ReverseWorkflowName(workflowName))
 
@@ -1848,6 +1852,45 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				Summary:      fmt.Sprintf("SwitchTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
 				StartState:   "Reads Not Switched. Writes Not Switched",
 				CurrentState: "All Reads Switched. Writes Switched",
+			},
+		},
+		{
+			// Reading the shards one at a time under the keyspace locks, which
+			// nothing renews then, would outlast the locks' TTL.
+			name: "forward for read-only tablets with slow reads of many shards",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames: []string{
+					"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-",
+				},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionForward),
+				TabletTypes: roTabletTypes,
+				Timeout:     protoutil.DurationToProto(slowReadsLockTTL),
+			},
+			setUp: func(t *testing.T, env *testEnv) {
+				// Run the switch on a topo server whose locks expire, over the
+				// same data as the test environment's.
+				leaseTS, err := topo.NewWithFactory(
+					&leaseFactory{Factory: env.topoFactory, ttl: slowReadsLockTTL},
+					"" /* serverAddress */, "" /* root */)
+				require.NoError(t, err)
+				t.Cleanup(leaseTS.Close)
+				env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
+				// The eight reads take 1.6 times the TTL in total.
+				env.tmc.readVReplicationWorkflowDelay = slowReadsLockTTL / 5
+			},
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("SwitchTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "Reads Not Switched. Writes Not Switched",
+				CurrentState: "All Reads Switched. Writes Not Switched",
 			},
 		},
 		{

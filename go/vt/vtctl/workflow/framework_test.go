@@ -288,6 +288,8 @@ type testTMClient struct {
 	refreshStateErrors                 map[uint32]error
 	// How long each RefreshState call takes. Set it before use.
 	refreshStateDelay time.Duration
+	// How long each ReadVReplicationWorkflow call takes. Set it before use.
+	readVReplicationWorkflowDelay time.Duration
 
 	// Stack of ReadVReplicationWorkflowsResponse to return, in order, for each shard
 	readVReplicationWorkflowsResponses       map[string][]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse
@@ -343,6 +345,13 @@ func (tmc *testTMClient) GetWorkflowKey(keyspace, shard string) string {
 }
 
 func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if tmc.readVReplicationWorkflowDelay > 0 {
+		select {
+		case <-time.After(tmc.readVReplicationWorkflowDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
 	if expect := tmc.readVReplicationWorkflowRequests[tablet.Alias.Uid]; expect != nil {
