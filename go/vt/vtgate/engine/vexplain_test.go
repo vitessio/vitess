@@ -124,6 +124,53 @@ func TestVExplainMySQLPushedDownLimit(t *testing.T) {
 			})
 		})
 	}
+
+	for _, tc := range []struct {
+		name                    string
+		outerCount, outerOffset uint64
+		innerCount, innerOffset uint64
+		upper                   string
+	}{
+		{name: "stacked limits", outerCount: 10, outerOffset: 30, innerCount: 20000, innerOffset: 0, upper: "40"},
+		{name: "stacked combined zero", outerCount: 5, outerOffset: 10, innerCount: 8, innerOffset: 2, upper: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := NewRoute(
+				Scatter,
+				&vindexes.Keyspace{Name: "ks", Sharded: true},
+				"dummy_select limit :__upper_limit",
+				"dummy_select_field",
+			)
+			inner := &Limit{
+				Count:  evalengine.NewLiteralUint(tc.innerCount),
+				Offset: evalengine.NewLiteralUint(tc.innerOffset),
+				Input:  route,
+			}
+			outer := &Limit{
+				Count:  evalengine.NewLiteralUint(tc.outerCount),
+				Offset: evalengine.NewLiteralUint(tc.outerOffset),
+				Input:  inner,
+			}
+
+			vexplain := &VExplain{Input: outer, Type: sqlparser.MySQLVExplainType}
+			vc := &loggingVCursor{
+				shards: []string{"-20", "20-"},
+				results: []*sqltypes.Result{
+					sqltypes.MakeTestResult(sqltypes.MakeTestFields("json", "varchar"), `{"plan":"x"}`),
+					sqltypes.MakeTestResult(sqltypes.MakeTestFields("json", "varchar"), `{"plan":"x"}`),
+				},
+			}
+
+			_, err := vexplain.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{}, false)
+			require.NoError(t, err)
+
+			vc.ExpectLogUnordered(t, []string{
+				`ResolveDestinations ks [] Destinations:DestinationAllShards()`,
+				fmt.Sprintf(`ExecuteMultiShardPerShard explain format = json dummy_select limit :__upper_limit __upper_limit: type:UINT64 value:"%s" ks -20`, tc.upper),
+				fmt.Sprintf(`ExecuteMultiShardPerShard explain format = json dummy_select limit :__upper_limit __upper_limit: type:UINT64 value:"%s" ks 20-`, tc.upper),
+			})
+		})
+	}
 }
 
 // TestVExplainMySQLPerInputBindVars verifies that sibling inputs of a container

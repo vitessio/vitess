@@ -3228,6 +3228,41 @@ func TestExistsLimitNormalize(t *testing.T) {
 	}
 }
 
+// TestExistsNestedLimitUpperBound verifies that stacked runtime limits under a
+// normalized EXISTS subquery combine their upper limit before querying shards.
+func TestExistsNestedLimitUpperBound(t *testing.T) {
+	query := "select id from user where exists (select t.id from (select id from user limit 9000) t limit 5 offset 2)"
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			executor, sbc1, _, _, ctx := createExecutorEnvWithConfig(t, createExecutorConfigWithNormalizer())
+			var rows [][]sqltypes.Value
+			if !stream {
+				qr, err := executorExec(ctx, executor, &vtgatepb.Session{TargetString: "@primary"}, query, nil)
+				require.NoError(t, err)
+				rows = qr.Rows
+			} else {
+				err := executor.StreamExecute(ctx, nil, "TestExistsNestedLimitUpperBound", econtext.NewSafeSession(nil), query, nil, false, func(r *sqltypes.Result) error {
+					rows = append(rows, r.Rows...)
+					return nil
+				})
+				require.NoError(t, err)
+			}
+			// Each of the 8 shards returns 1 row, so the inner subquery yields 8 rows
+			// (6 after offset 2), making EXISTS true for all 8 outer rows.
+			assert.Len(t, rows, 8)
+
+			var foundSubquery bool
+			for _, q := range sbc1.Queries {
+				if upper, ok := q.BindVariables[engine.UpperLimitStr]; ok {
+					foundSubquery = true
+					assert.Equal(t, sqltypes.Uint64BindVariable(3), upper, "shard query %q should receive combined upper limit 3", q.Sql)
+				}
+			}
+			assert.True(t, foundSubquery, "expected subquery with __upper_limit in %v", sbc1.Queries)
+		})
+	}
+}
+
 // limitCappingConn wraps SandboxConn to enforce the SQL LIMIT on each shard
 // query and reject results above maxRows (modeling vttablet's default
 // --queryserver-config-max-result-size=10000).
@@ -3358,8 +3393,8 @@ func (c *limitCappingConn) BeginStreamExecute(ctx context.Context, session query
 
 // TestLiteralLimitMerge verifies that nested literal limits merge in the
 // planner (including outer offsets and non-top pushed limits over left joins)
-// so prepared statements, views, and unnormalized queries push the tighter
-// literal limit directly to shard routes and stay under a 10,000-row tablet cap.
+// and that stacked runtime limits with bind-variable offsets fold before
+// querying shards, keeping shard fetches under a 10,000-row tablet cap.
 func TestLiteralLimitMerge(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -3368,7 +3403,9 @@ func TestLiteralLimitMerge(t *testing.T) {
 		viewName  string
 		viewSQL   string
 		query     string
+		bindVars  map[string]*querypb.BindVariable
 		wantSQL   string
+		wantUpper *uint64
 		wantRows  int
 		useCap    bool
 	}{
@@ -3450,6 +3487,17 @@ func TestLiteralLimitMerge(t *testing.T) {
 			wantRows:  10,
 			useCap:    true,
 		},
+		{
+			name:      "prepared_derived_outer_bind_offset",
+			normalize: true,
+			prepared:  true,
+			query:     "select id from (select id from user limit 20000) t limit 10 offset ?",
+			bindVars:  map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(30)},
+			wantSQL:   "select id from (select id from `user`) as t limit :__upper_limit",
+			wantUpper: new(uint64(40)),
+			wantRows:  10,
+			useCap:    true,
+		},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
@@ -3491,11 +3539,11 @@ func TestLiteralLimitMerge(t *testing.T) {
 				var rows [][]sqltypes.Value
 				if !stream {
 					session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
-					qr, err := executor.Execute(ctx, nil, "TestLiteralLimitMerge", session, tc.query, nil, tc.prepared)
+					qr, err := executor.Execute(ctx, nil, "TestLiteralLimitMerge", session, tc.query, tc.bindVars, tc.prepared)
 					require.NoError(t, err)
 					rows = qr.Rows
 				} else {
-					err := executor.StreamExecute(ctx, nil, "TestLiteralLimitMerge", econtext.NewSafeSession(nil), tc.query, nil, tc.prepared, func(r *sqltypes.Result) error {
+					err := executor.StreamExecute(ctx, nil, "TestLiteralLimitMerge", econtext.NewSafeSession(nil), tc.query, tc.bindVars, tc.prepared, func(r *sqltypes.Result) error {
 						rows = append(rows, r.Rows...)
 						return nil
 					})
@@ -3513,6 +3561,9 @@ func TestLiteralLimitMerge(t *testing.T) {
 				for _, q := range queries {
 					if q.Sql == tc.wantSQL {
 						foundShardQuery = true
+						if tc.wantUpper != nil {
+							assert.Equal(t, sqltypes.Uint64BindVariable(*tc.wantUpper), q.BindVariables[engine.UpperLimitStr])
+						}
 						break
 					}
 				}

@@ -19,6 +19,7 @@ package engine
 import (
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -433,6 +434,203 @@ func TestLimitExecuteDoesNotMutateBindVars(t *testing.T) {
 	assert.Len(t, res.Rows, 1)
 	assert.Equal(t, sqltypes.Uint64BindVariable(100), callerBindVars[UpperLimitStr])
 	fp.ExpectLog(t, []string{`Execute __upper_limit: type:UINT64 value:"1" false`})
+}
+
+// TestLimitStacked verifies that stacked *Limit primitives fold their combined
+// count, offset, upper limit (returning 0 when combined count is 0 without
+// slicing), RequireCompleteInput, and error validation in both TryExecute and
+// TryStreamExecute.
+func TestLimitStacked(t *testing.T) {
+	fields := sqltypes.MakeTestFields("col1", "int64")
+	tenRows := []string{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+
+	type limitSpec struct {
+		count  evalengine.Expr
+		offset evalengine.Expr
+	}
+
+	tests := []struct {
+		name     string
+		limits   []limitSpec // outer to inner
+		bindVars map[string]*querypb.BindVariable
+		input    []string
+		want     []string
+		upper    string
+		wantErr  string
+	}{
+		{
+			name: "outer tighter than inner",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(2), offset: evalengine.NewLiteralInt(1)},
+				{count: evalengine.NewLiteralInt(5), offset: evalengine.NewLiteralInt(2)},
+			},
+			input: tenRows,
+			want:  []string{"3", "4"},
+			upper: "5",
+		},
+		{
+			name: "inner tighter than outer",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(10), offset: evalengine.NewLiteralInt(1)},
+				{count: evalengine.NewLiteralInt(5), offset: evalengine.NewLiteralInt(2)},
+				{count: evalengine.NewLiteralInt(4), offset: evalengine.NewLiteralInt(3)},
+			},
+			input: tenRows,
+			want:  []string{"6"},
+			upper: "7",
+		},
+		{
+			name: "outer offset beyond inner count yields zero upper limit",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(5), offset: evalengine.NewLiteralInt(10)},
+				{count: evalengine.NewLiteralInt(8), offset: evalengine.NewLiteralInt(2)},
+			},
+			input: tenRows,
+			upper: "0",
+		},
+		{
+			name: "single zero count with positive offset yields zero upper limit",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(0), offset: evalengine.NewLiteralInt(5)},
+			},
+			input: tenRows,
+			upper: "0",
+		},
+		{
+			name: "inner reads __upper_limit from outer",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(2), offset: evalengine.NewLiteralInt(3)},
+				{count: evalengine.NewBindVar(UpperLimitStr, evalengine.NewType(sqltypes.Uint64, collations.CollationBinaryID))},
+				{count: evalengine.NewLiteralInt(20000)},
+			},
+			input: tenRows,
+			want:  []string{"3", "4"},
+			upper: "5",
+		},
+		{
+			name: "saturating stacked offset overflow",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(5), offset: evalengine.NewLiteralUint(math.MaxUint64 - 2)},
+				{count: evalengine.NewLiteralUint(math.MaxUint64), offset: evalengine.NewLiteralInt(10)},
+			},
+			input: tenRows,
+			upper: "18446744073709551615",
+		},
+		{
+			name: "invalid inner limit still errors under outer zero count",
+			limits: []limitSpec{
+				{count: evalengine.NewLiteralInt(0)},
+				{count: evalengine.NewLiteralInt(-1)},
+			},
+			input:   tenRows,
+			wantErr: "requested limit is out of range: -1",
+		},
+	}
+
+	buildStack := func(specs []limitSpec, leaf Primitive) *Limit {
+		cur := leaf
+		for _, spec := range slices.Backward(specs) {
+			cur = &Limit{
+				Count:  spec.count,
+				Offset: spec.offset,
+				Input:  cur,
+			}
+		}
+		return cur.(*Limit)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fp := &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, tt.input...)}}
+			l := buildStack(tt.limits, fp)
+
+			var res *sqltypes.Result
+			var err error
+			require.NotPanics(t, func() {
+				res, err = l.TryExecute(t.Context(), &noopVCursor{}, tt.bindVars, true)
+			})
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				wantRes := sqltypes.MakeTestResult(fields, tt.want...)
+				fp.ExpectLog(t, []string{`Execute __upper_limit: type:UINT64 value:"` + tt.upper + `" true`})
+				assert.Truef(t, res.Equal(wantRes), "TryExecute:\ngot  %v\nwant %v", res, wantRes)
+			}
+
+			fp = &fakePrimitive{results: []*sqltypes.Result{sqltypes.MakeTestResult(fields, tt.input...)}}
+			l = buildStack(tt.limits, fp)
+			var streamRows [][]sqltypes.Value
+			var gotFields []*querypb.Field
+			require.NotPanics(t, func() {
+				err = l.TryStreamExecute(t.Context(), &noopVCursor{}, tt.bindVars, true, func(qr *sqltypes.Result) error {
+					if len(qr.Fields) > 0 {
+						gotFields = qr.Fields
+					}
+					streamRows = append(streamRows, qr.Rows...)
+					return nil
+				})
+			})
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				wantRes := sqltypes.MakeTestResult(fields, tt.want...)
+				fp.ExpectLog(t, []string{`StreamExecute __upper_limit: type:UINT64 value:"` + tt.upper + `" true`})
+				assert.Equal(t, fields, gotFields)
+				assert.Equal(t, wantRes.Rows, streamRows)
+			}
+		})
+	}
+
+	t.Run("preserves inner RequireCompleteInput in streaming", func(t *testing.T) {
+		inputResult := sqltypes.MakeTestResult(fields, "1", "2", "3")
+		fp := &fakePrimitive{results: []*sqltypes.Result{inputResult}}
+		l := &Limit{
+			Count: evalengine.NewLiteralInt(2),
+			Input: &Limit{
+				Count:                evalengine.NewLiteralInt(3),
+				RequireCompleteInput: true,
+				Input:                fp,
+			},
+		}
+		var results []*sqltypes.Result
+		err := l.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(qr *sqltypes.Result) error {
+			results = append(results, qr)
+			return nil
+		})
+		require.NoError(t, err)
+		want := sqltypes.MakeTestStreamingResults(fields, "1", "2", "---")
+		require.Len(t, results, len(want))
+		for i, r := range results {
+			assert.Truef(t, r.Equal(want[i]), "got %v, want %v", r, want[i])
+		}
+	})
+
+	t.Run("zero combined count stops streaming before scanning offset", func(t *testing.T) {
+		fp := &fakePrimitive{
+			results:             []*sqltypes.Result{sqltypes.MakeTestResult(fields, "1", "2"), nil},
+			allResultsInOneCall: true,
+			sendErr:             errors.New("must stop on first batch when combined count is zero"),
+		}
+		l := &Limit{
+			Count:  evalengine.NewLiteralInt(5),
+			Offset: evalengine.NewLiteralInt(10),
+			Input: &Limit{
+				Count:  evalengine.NewLiteralInt(8),
+				Offset: evalengine.NewLiteralInt(2),
+				Input:  fp,
+			},
+		}
+		var rows [][]sqltypes.Value
+		err := l.TryStreamExecute(t.Context(), &noopVCursor{}, nil, false, func(qr *sqltypes.Result) error {
+			rows = append(rows, qr.Rows...)
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, rows)
+		fp.ExpectLog(t, []string{`StreamExecute __upper_limit: type:UINT64 value:"0" false`})
+	})
 }
 
 func TestLimitStreamExecute(t *testing.T) {

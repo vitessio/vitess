@@ -56,19 +56,19 @@ var UpperLimitStr = "__upper_limit"
 
 // TryExecute satisfies the Primitive interface.
 func (l *Limit) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
-	count, offset, err := l.getCountAndOffset(ctx, vcursor, bindVars)
+	input, count, offset, upper, bindVars, _, err := l.resolve(ctx, vcursor, bindVars)
 	if err != nil {
 		return nil, err
 	}
-	// When offset is present, we hijack the limit value so we can calculate
-	// the offset in memory from the result of the scatter query with count + offset.
-	upper := upperLimit(count, offset)
-	bindVars = copyBindVars(bindVars)
-	bindVars[UpperLimitStr] = sqltypes.Uint64BindVariable(upper)
 
-	result, err := vcursor.ExecutePrimitive(ctx, l.Input, bindVars, wantfields)
+	result, err := vcursor.ExecutePrimitive(ctx, input, bindVars, wantfields)
 	if err != nil {
 		return nil, err
+	}
+
+	if count == 0 {
+		result.Rows = nil
+		return result, nil
 	}
 
 	// There are more rows in the response than limit + offset
@@ -86,27 +86,35 @@ func (l *Limit) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[st
 	return result, nil
 }
 
-func (l *Limit) mustRetrieveAll(vcursor VCursor) bool {
-	return l.RequireCompleteInput || vcursor.Session().InTransaction()
-}
-
 // TryStreamExecute satisfies the Primitive interface.
 func (l *Limit) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool, callback func(*sqltypes.Result) error) error {
-	count, offset, err := l.getCountAndOffset(ctx, vcursor, bindVars)
+	input, count, offset, _, bindVars, requireCompleteInput, err := l.resolve(ctx, vcursor, bindVars)
 	if err != nil {
 		return err
 	}
-
-	bindVars = copyBindVars(bindVars)
-
-	// Adjust the upper limit so that the initial fetch includes both the offset and count.
-	// We do this because we want to skip the first `offset` rows locally rather than on the server side.
-	bindVars[UpperLimitStr] = sqltypes.Uint64BindVariable(upperLimit(count, offset))
+	mustRetrieveAll := requireCompleteInput || vcursor.Session().InTransaction()
 
 	var mu sync.Mutex
-	err = vcursor.StreamExecutePrimitive(ctx, l.Input, bindVars, wantfields, func(qr *sqltypes.Result) error {
+	err = vcursor.StreamExecutePrimitive(ctx, input, bindVars, wantfields, func(qr *sqltypes.Result) error {
 		mu.Lock()
 		defer mu.Unlock()
+
+		// Handle count == 0 before offset so a zero limit returns no rows without
+		// slicing or scanning past an offset.
+		if count == 0 {
+			// If count is zero, we've fetched everything we need.
+			if !wantfields && !mustRetrieveAll {
+				return io.EOF
+			}
+			if len(qr.Fields) > 0 {
+				wantfields = false
+			}
+
+			// If we require the complete input, or we are in a transaction, we cannot return io.EOF early.
+			// Instead, we return empty results as needed until input ends.
+			qr.Rows = nil
+			return callback(qr)
+		}
 
 		inputSize := uint64(len(qr.Rows))
 		// If we still need to skip `offset` rows before returning any to the client:
@@ -114,7 +122,7 @@ func (l *Limit) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars 
 			if inputSize <= offset {
 				// not enough to return anything yet, but we still want to pass on metadata such as last_insert_id
 				offset -= inputSize
-				if !wantfields && !l.mustRetrieveAll(vcursor) {
+				if !wantfields && !mustRetrieveAll {
 					return nil
 				}
 				if len(qr.Fields) > 0 {
@@ -126,22 +134,6 @@ func (l *Limit) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars 
 			// Skip `offset` rows from this batch and reset offset to 0.
 			qr.Rows = qr.Rows[int(offset):]
 			offset = 0
-		}
-
-		// At this point, we've dealt with the offset. Now handle the count (limit).
-		if count == 0 {
-			// If count is zero, we've fetched everything we need.
-			if !wantfields && !l.mustRetrieveAll(vcursor) {
-				return io.EOF
-			}
-			if len(qr.Fields) > 0 {
-				wantfields = false
-			}
-
-			// If we require the complete input, or we are in a transaction, we cannot return io.EOF early.
-			// Instead, we return empty results as needed until input ends.
-			qr.Rows = nil
-			return callback(qr)
 		}
 
 		if len(qr.Fields) > 0 {
@@ -163,7 +155,7 @@ func (l *Limit) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars 
 
 		// If we required complete input or are in a transaction, we must not exit early.
 		// We'll return empty batches until the input is done.
-		if l.mustRetrieveAll(vcursor) {
+		if mustRetrieveAll {
 			return nil
 		}
 
@@ -207,14 +199,58 @@ func (l *Limit) getCountAndOffset(ctx context.Context, vcursor VCursor, bindVars
 	return
 }
 
-// upperLimit returns count + offset, the number of rows the input has to
-// return so that the offset can be applied in memory. The sum saturates at
-// math.MaxUint64 instead of overflowing.
-func upperLimit(count, offset uint64) uint64 {
-	if count > math.MaxUint64-offset {
+// resolve folds stacked *Limit primitives starting at l into one effective
+// input, count, offset, upper limit, copied bindVars (with __upper_limit set),
+// and RequireCompleteInput flag.
+func (l *Limit) resolve(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) (
+	input Primitive,
+	count uint64,
+	offset uint64,
+	upper uint64,
+	bv map[string]*querypb.BindVariable,
+	requireCompleteInput bool,
+	err error,
+) {
+	count, offset, err = l.getCountAndOffset(ctx, vcursor, bindVars)
+	if err != nil {
+		return nil, 0, 0, 0, nil, false, err
+	}
+	bv = copyBindVars(bindVars)
+	input = l.Input
+	requireCompleteInput = l.RequireCompleteInput
+	for {
+		upper = upperLimit(count, offset)
+		bv[UpperLimitStr] = sqltypes.Uint64BindVariable(upper)
+		inner, ok := input.(*Limit)
+		if !ok {
+			return input, count, offset, upper, bv, requireCompleteInput, nil
+		}
+		innerCount, innerOffset, err := inner.getCountAndOffset(ctx, vcursor, bv)
+		if err != nil {
+			return nil, 0, 0, 0, nil, false, err
+		}
+		count = min(count, innerCount-min(innerCount, offset))
+		offset = saturatingAdd(offset, innerOffset)
+		requireCompleteInput = requireCompleteInput || inner.RequireCompleteInput
+		input = inner.Input
+	}
+}
+
+func saturatingAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
 		return math.MaxUint64
 	}
-	return count + offset
+	return a + b
+}
+
+// upperLimit returns the number of rows the input has to return so that the
+// offset can be applied in memory: 0 when count is 0, otherwise count + offset
+// saturated at math.MaxUint64.
+func upperLimit(count, offset uint64) uint64 {
+	if count == 0 {
+		return 0
+	}
+	return saturatingAdd(count, offset)
 }
 
 func getIntFrom(env *evalengine.ExpressionEnv, vcursor VCursor, expr evalengine.Expr) (uint64, error) {

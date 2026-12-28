@@ -325,13 +325,13 @@ func (v *VExplain) collectMySQLExplainTasks(ctx context.Context, vcursor VCursor
 	case *Limit:
 		// A pushed-down scatter limit rewrites its child Route's query to use
 		// :__upper_limit, which Limit.TryExecute computes before executing its
-		// input. Compute it here too so the child Route's EXPLAIN can bind it.
-		count, offset, err := prim.getCountAndOffset(ctx, vcursor, bindVars)
+		// input. Fold stacked *Limit primitives the same way so the child Route's
+		// EXPLAIN binds the effective combined upper limit.
+		input, _, _, _, bv, _, err := prim.resolve(ctx, vcursor, bindVars)
 		if err != nil {
 			return err
 		}
-		bindVars = copyBindVars(bindVars)
-		bindVars[UpperLimitStr] = sqltypes.Uint64BindVariable(upperLimit(count, offset))
+		return v.collectMySQLExplainTasks(ctx, vcursor, input, bv, tasks)
 	}
 
 	inputs, _ := primitive.Inputs()
