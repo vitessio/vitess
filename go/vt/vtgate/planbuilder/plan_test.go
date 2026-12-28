@@ -199,22 +199,36 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 	}
 }
 
+// TestCorrelatedSubqueryUnionPlans verifies the correlated UNION predicate forms in the review remain plannable.
 func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(t, "vschemas/schema.json", true)
 	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
 	require.NoError(t, err)
 
-	queries := []string{
-		"select id from user u where u.col in (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)",
-		"delete from user u where exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)",
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{"in", "select id from user u where u.col in (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"not-in", "select id from user u where u.col not in (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"exists", "select id from user u where exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"not-exists", "select id from user u where not exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"scalar-equality", "select id from user u where u.col = (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"select-list", "select (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual) from user u"},
+		{"delete-exists", "delete from user u where exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
+		{"update-exists", "update user u set name = 'x' where exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)"},
 	}
-	for i, query := range queries {
-		t.Run(query, func(t *testing.T) {
-			plan, err := TestBuilder(query, vw, vw.CurrentDb())
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
-			if i == 1 {
+			if tc.name == "delete-exists" {
 				require.IsType(t, &engine.Delete{}, plan.Instructions)
+				return
+			}
+			if tc.name == "update-exists" {
+				require.IsType(t, &engine.Update{}, plan.Instructions)
 				return
 			}
 			routes := collectEngineRoutes(plan.Instructions)
@@ -224,6 +238,18 @@ func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInformationSchemaUnionStillUsesOneRoute protects the existing dual and information_schema UNION merge.
+func TestInformationSchemaUnionStillUsesOneRoute(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	plan, err := TestBuilder("select 1 from dual union all select table_name from information_schema.tables", vw, vw.CurrentDb())
+	require.NoError(t, err)
+	require.Len(t, collectEngineRoutes(plan.Instructions), 1, "the UNION should preserve the existing merged route")
 }
 
 func TestDifferentSubqueryAndOuterLookupsRemainSeparate(t *testing.T) {
@@ -264,6 +290,7 @@ func TestGroupedAggregateCorrelatedInCanMerge(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestUnionMergePlanCompatibility keeps the reviewed UNION DISTINCT plans plannable without weight-string errors or panics.
 func TestUnionMergePlanCompatibility(t *testing.T) {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(t, "vschemas/schema.json", true)
@@ -285,8 +312,11 @@ func TestUnionMergePlanCompatibility(t *testing.T) {
 	}
 	for _, tc := range queries {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := TestBuilder(tc.query, vw, vw.CurrentDb())
+			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
+			if tc.name == "insert-select-union-distinct" {
+				require.IsType(t, &engine.InsertSelect{}, plan.Instructions)
+			}
 		})
 	}
 }
@@ -297,6 +327,8 @@ func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 		return []*engine.Route{instructions}
 	case *engine.VindexLookup:
 		return collectEngineRoutes(instructions.SendTo)
+	case *engine.InsertSelect:
+		return collectEngineRoutes(instructions.Input)
 	case *engine.Join:
 		return append(collectEngineRoutes(instructions.Left), collectEngineRoutes(instructions.Right)...)
 	case *engine.Concatenate:
