@@ -70,20 +70,10 @@ var _ evalNumeric = (*evalUint64)(nil)
 var _ evalNumeric = (*evalFloat)(nil)
 var _ evalNumeric = (*evalDecimal)(nil)
 
-<<<<<<< HEAD
-var evalBoolTrue = &evalInt64{i: 1}
-var evalBoolFalse = &evalInt64{i: 0}
-||||||| parent of 8de98424ac (evalengine: keep the shared booleans off the VM stack (#22439))
-var (
-	evalBoolTrue  = &evalInt64{i: 1}
-	evalBoolFalse = &evalInt64{i: 0}
-)
-=======
 var (
 	evalBoolTrue  = &evalInt64{i: 1, isBoolean: true}
 	evalBoolFalse = &evalInt64{i: 0, isBoolean: true}
 )
->>>>>>> 8de98424ac (evalengine: keep the shared booleans off the VM stack (#22439))
 
 func newEvalUint64(u uint64) *evalUint64 {
 	return &evalUint64{u: u}
