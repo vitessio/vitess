@@ -517,6 +517,9 @@ func TestNormalizeClientBindVariables(t *testing.T) {
 
 	got := normalizeClientBindVariables(orig)
 
+	assert.Same(t, scalarJSON, orig["scalar"])
+	assert.Same(t, origTuple, orig["tuple"])
+
 	assert.Nil(t, got["nil"])
 	assert.Same(t, intBV, got["int"])
 
