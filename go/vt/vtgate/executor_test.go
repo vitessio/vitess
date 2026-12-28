@@ -4618,6 +4618,32 @@ func TestTargetedSetAfterLostConnection(t *testing.T) {
 	assert.NotContains(t, session.SystemVariables, "time_zone")
 }
 
+// TestTargetedSetAfterTransactionEnds: a transaction's shard session stays in
+// a reserved session after the transaction ends, with no connection. A
+// targeted SET there runs before its value is stored, so MySQL's refusal fails
+// it, as on main.
+func TestTargetedSetAfterTransactionEnds(t *testing.T) {
+	for _, end := range []string{"commit", "rollback"} {
+		t.Run(end, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded + ":-20", EnableSystemSettings: true})
+			env.exec(t, session, "create temporary table temp (id bigint)")
+			other := env.primaries["40-60"]
+			other.SettingsPool = true
+			for _, query := range []string{"use `" + KsTestSharded + ":40-60`", "begin", "select id from user", end} {
+				env.exec(t, session, query)
+			}
+			require.Len(t, session.ShardSessions, 2, "the ended transaction's shard session stays")
+
+			other.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+			set := "set time_zone = 'No/Such_Zone'"
+			failSQL(other, set, noSuchZone)
+			require.ErrorContains(t, env.execErr(session, set), "Unknown or incorrect time zone")
+			assert.NotContains(t, session.SystemVariables, "time_zone")
+		})
+	}
+}
+
 // TestTargetedSetOnReservedConnection: a targeted SET that runs on a
 // reserved connection the session has on the target stores the value, and
 // one that ends with no known outcome stores nothing and marks that

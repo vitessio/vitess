@@ -945,6 +945,29 @@ func TestTargetedSetRefusedWithNoConnection(t *testing.T) {
 	assert.Equal(t, "+01:00", value)
 }
 
+// TestTargetedSetRefusedAfterTransactionEnds: a transaction's shard session
+// stays in a reserved session after the transaction ends, with no connection.
+// MySQL still refuses a targeted SET there, and the next query works.
+func TestTargetedSetRefusedAfterTransactionEnds(t *testing.T) {
+	for _, end := range []string{"commit", "rollback"} {
+		t.Run(end, func(t *testing.T) {
+			conn, err := mysql.Connect(t.Context(), &vtParams)
+			require.NoError(t, err)
+			t.Cleanup(conn.Close)
+
+			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+			utils.Exec(t, conn, "create temporary table ended_tx(id bigint)")
+			utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+			utils.Exec(t, conn, "begin")
+			utils.Exec(t, conn, "select id from test")
+			utils.Exec(t, conn, end)
+			_, err = utils.ExecAllowError(t, conn, "set time_zone = 'No/Such_Zone'")
+			require.ErrorContains(t, err, "Unknown or incorrect time zone")
+			utils.Exec(t, conn, "select id from test")
+		})
+	}
+}
+
 // TestCatchUpInsideTransaction: a reserved connection that holds a
 // transaction catches up inside it, MySQL accepts transaction_isolation there,
 // and the connection holds the value after the commit.

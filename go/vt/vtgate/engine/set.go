@@ -557,9 +557,15 @@ func openTransactions(ctx context.Context, vcursor VCursor, rss []*srvtopo.Resol
 	return vterrors.Aggregate(errs)
 }
 
-// hasShardSession reports whether the session has a shard session on target.
+// hasShardSession reports whether the session holds a connection on target:
+// a reserved connection, or a transaction. A shard session whose transaction
+// ended holds neither.
 func hasShardSession(vcursor VCursor, target *querypb.Target) bool {
-	for _, rs := range vcursor.Session().ShardSession() {
+	rs := &srvtopo.ResolvedShard{Target: target}
+	if vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs}) {
+		return true
+	}
+	for _, rs := range vcursor.Session().ReservedConnShards() {
 		if rs.Target.Keyspace == target.Keyspace && rs.Target.Shard == target.Shard && rs.Target.TabletType == target.TabletType {
 			return true
 		}
