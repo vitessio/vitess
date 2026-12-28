@@ -1016,6 +1016,144 @@ func TestValidateMigrationWorkflowType(t *testing.T) {
 	require.NoError(t, (&VReplicationWorkflow{}).validateMigrationWorkflowType("Complete"))
 }
 
+// TestSwitchTrafficRejectsStoredMigrateWorkflow checks that a workflow stored
+// as Migrate cannot be switched through the MoveTables command, and that
+// nothing is written for it.
+func TestSwitchTrafficRejectsStoredMigrateWorkflow(t *testing.T) {
+	ctx := t.Context()
+	p := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		SourceKeyspace:                  "ks1",
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "replica,rdonly,primary",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+	}
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.stopTablets(t) })
+	setStreamWorkflowType(t, tme, binlogdatapb.VReplicationWorkflowType_Migrate)
+	// Without the check, the switch finds every query it needs.
+	tme.expectNoPreviousJournals()
+	expectMoveTablesQueries(t, tme, p)
+	tme.expectNoPreviousJournals()
+
+	wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+	require.NoError(t, err)
+	require.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+	rulesBefore, err := topotools.GetRoutingRules(ctx, tme.ts)
+	require.NoError(t, err)
+
+	_, err = wf.SwitchTraffic(workflow.DirectionForward)
+	require.EqualError(t, err, "invalid action for Migrate workflow: SwitchTraffic")
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+	assert.Equal(t, WorkflowStateNotSwitched, wf.CurrentState())
+	rulesAfter, err := topotools.GetRoutingRules(ctx, tme.ts)
+	require.NoError(t, err)
+	assert.Equal(t, rulesBefore, rulesAfter)
+}
+
+// TestCompleteStoredMigrateWorkflowKeepsSourceTables checks that completing a
+// workflow stored as Migrate through the MoveTables command only deletes the
+// target streams. The workflow is first switched as a MoveTables workflow,
+// which is the state that an older release could leave a Migrate workflow in:
+// completing it as MoveTables would drop the source tables, and for a Migrate
+// workflow those are in the external cluster.
+func TestCompleteStoredMigrateWorkflowKeepsSourceTables(t *testing.T) {
+	ctx := t.Context()
+	p := &VReplicationWorkflowParams{
+		Workflow:                        "test",
+		SourceKeyspace:                  "ks1",
+		TargetKeyspace:                  "ks2",
+		Tables:                          "t1,t2",
+		Cells:                           "cell1,cell2",
+		TabletTypes:                     "replica,rdonly,primary",
+		Timeout:                         DefaultActionTimeout,
+		MaxAllowedTransactionLagSeconds: defaultMaxAllowedTransactionLagSeconds,
+	}
+	tme := newTestTableMigrater(ctx, t)
+	t.Cleanup(func() { tme.stopTablets(t) })
+	wf, err := tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+	require.NoError(t, err)
+	tme.expectNoPreviousJournals()
+	expectMoveTablesQueries(t, tme, p)
+	tme.expectNoPreviousJournals()
+	require.NoError(t, testSwitchForward(t, wf))
+	require.Equal(t, WorkflowStateAllSwitched, wf.CurrentState())
+
+	setStreamWorkflowType(t, tme, binlogdatapb.VReplicationWorkflowType_Migrate)
+	wf, err = tme.wr.NewVReplicationWorkflow(ctx, MoveTablesWorkflow, p)
+	require.NoError(t, err)
+	require.Equal(t, WorkflowStateAllSwitched, wf.CurrentState())
+
+	require.NoError(t, testComplete(t, wf))
+
+	for _, table := range []string{"t1", "t2"} {
+		assert.True(t, checkIfTableExistInVSchema(ctx, t, tme.ts, "ks1", table), "source table %s must stay in the vschema", table)
+		assert.True(t, checkIfTableExistInVSchema(ctx, t, tme.ts, "ks2", table))
+		assert.Zero(t, tme.tmeDB.GetQueryCalledNum(fmt.Sprintf("drop table `vt_ks1`.`%s`", table)), "source table %s must not be dropped", table)
+	}
+}
+
+// TestIsMigrateWorkflow checks what counts as a Migrate workflow: the Migrate
+// command, a workflow stored as Migrate, and a workflow whose streams read
+// from an external cluster, which is how the legacy Migrate command stores
+// its workflows.
+func TestIsMigrateWorkflow(t *testing.T) {
+	testCases := []struct {
+		name string
+		vrw  *VReplicationWorkflow
+		want bool
+	}{
+		{
+			name: "Migrate command, workflow not created",
+			vrw:  &VReplicationWorkflow{workflowType: MigrateWorkflow},
+			want: true,
+		},
+		{
+			name: "MoveTables command, workflow not created",
+			vrw:  &VReplicationWorkflow{workflowType: MoveTablesWorkflow},
+		},
+		{
+			name: "MoveTables command, stored as Migrate",
+			vrw: &VReplicationWorkflow{
+				workflowType: MoveTablesWorkflow,
+				ts:           &trafficSwitcher{workflowType: binlogdatapb.VReplicationWorkflowType_Migrate},
+			},
+			want: true,
+		},
+		{
+			name: "MoveTables command, stored as MoveTables with an external cluster",
+			vrw: &VReplicationWorkflow{
+				workflowType: MoveTablesWorkflow,
+				ts:           &trafficSwitcher{workflowType: binlogdatapb.VReplicationWorkflowType_MoveTables, externalCluster: "ext1"},
+			},
+			want: true,
+		},
+		{
+			name: "MoveTables command, stored as MoveTables",
+			vrw: &VReplicationWorkflow{
+				workflowType: MoveTablesWorkflow,
+				ts:           &trafficSwitcher{workflowType: binlogdatapb.VReplicationWorkflowType_MoveTables},
+			},
+		},
+		{
+			name: "Reshard command, stored as Reshard",
+			vrw: &VReplicationWorkflow{
+				workflowType: ReshardWorkflow,
+				ts:           &trafficSwitcher{workflowType: binlogdatapb.VReplicationWorkflowType_Reshard},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.vrw.isMigrateWorkflow())
+		})
+	}
+}
+
 func TestMoveTablesV2Cancel(t *testing.T) {
 	ctx := t.Context()
 	p := &VReplicationWorkflowParams{

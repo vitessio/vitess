@@ -330,8 +330,8 @@ func (vrw *VReplicationWorkflow) GetStreamCount(shards []string) (int64, int64, 
 }
 
 // validateMigrationWorkflowType allows only the stored workflow types that have
-// traffic to switch: MoveTables, Reshard and Migrate (whose SwitchTraffic and
-// Complete are handled separately by the callers). Other types, such as
+// traffic to switch: MoveTables, Reshard and Migrate (which the callers then
+// handle through isMigrateWorkflow). Other types, such as
 // Materialize, CreateLookupIndex and OnlineDDL, replicate into tables that are
 // not a migration target: switching or completing them would route the
 // table's traffic onto the copy and freeze the streams. The type is the one
@@ -347,6 +347,21 @@ func (vrw *VReplicationWorkflow) validateMigrationWorkflowType(action string) er
 		return nil
 	}
 	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", vrw.ts.workflowType.String(), action)
+}
+
+// isMigrateWorkflow reports whether this is a Migrate workflow, whose source
+// is an external cluster. The command that was run is not enough, since a
+// Migrate workflow can be addressed through the MoveTables command. So the
+// stored type is checked, and the external cluster of the streams as well,
+// because the legacy Migrate command stores its workflows as MoveTables.
+func (vrw *VReplicationWorkflow) isMigrateWorkflow() bool {
+	if vrw.workflowType == MigrateWorkflow {
+		return true
+	}
+	if vrw.ts == nil {
+		return false
+	}
+	return vrw.ts.workflowType == binlogdatapb.VReplicationWorkflowType_Migrate || vrw.ts.externalCluster != ""
 }
 
 // SwitchTraffic switches traffic in the direction passed for specified tablet_types
@@ -369,6 +384,11 @@ func (vrw *VReplicationWorkflow) SwitchTraffic(direction workflow.TrafficSwitchD
 	if direction != workflow.DirectionBackward || strings.HasSuffix(vrw.params.Workflow, "_reverse") {
 		if err := vrw.validateMigrationWorkflowType("SwitchTraffic"); err != nil {
 			return nil, err
+		}
+		// A Migrate workflow has no traffic to switch either: its source
+		// tables are in the external cluster.
+		if vrw.isMigrateWorkflow() {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for Migrate workflow: SwitchTraffic")
 		}
 	}
 
@@ -440,7 +460,10 @@ func (vrw *VReplicationWorkflow) Complete() (*[]string, error) {
 	if err := vrw.validateMigrationWorkflowType("Complete"); err != nil {
 		return nil, err
 	}
-	if vrw.workflowType == MigrateWorkflow {
+	// A Migrate workflow is completed by deleting its target streams, also
+	// when it is addressed through the MoveTables command: the completion
+	// below would drop the source tables, which are in the external cluster.
+	if vrw.isMigrateWorkflow() {
 		return vrw.wr.finalizeMigrateWorkflow(vrw.ctx, ws.TargetKeyspace, ws.Workflow, vrw.params.Tables,
 			false, vrw.params.KeepData, vrw.params.KeepRoutingRules, vrw.params.DryRun)
 	}
