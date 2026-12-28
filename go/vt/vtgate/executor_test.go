@@ -4597,6 +4597,27 @@ func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
 	})
 }
 
+// TestTargetedSetAfterLostConnection: a targeted SET that loses its reserved
+// connection is retried on a new reservation that carries the session's
+// settings, and the tablet answers OK for a set with settings without running
+// it. So the set runs again before its value is stored, and MySQL's refusal
+// fails it, as on main.
+func TestTargetedSetAfterLostConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := reservedSession(KsTestSharded + ":-20")
+	env.exec(t, session, "select 1 from user")
+	sent(first)
+	first.SettingsPool = true
+
+	first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	set := "set time_zone = 'No/Such_Zone'"
+	failSQL(first, set, refusal(sqlerror.CRServerLost, "Lost connection to MySQL server during query"), noSuchZone)
+	err := env.execErr(session, set)
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	assert.NotContains(t, session.SystemVariables, "time_zone")
+}
+
 // TestTargetedSetOnReservedConnection: a targeted SET that runs on a
 // reserved connection the session has on the target stores the value, and
 // one that ends with no known outcome stores nothing and marks that

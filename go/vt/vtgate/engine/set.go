@@ -353,15 +353,7 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// for a set with settings without running it, so MySQL wouldn't check
 		// the value. A value the session already holds sends nothing.
 		if !hasShardSession(vcursor, target) && svs.changesStored(vcursor, storedValue) {
-			errs, _ := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)
-			if err := vterrors.Aggregate(errs); err != nil {
-				if mayHaveApplied(err) {
-					vcursor.Session().MarkSysVarUncertain(target, svs.Name)
-				}
-				return err
-			}
-			vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss[:1])
-			return nil
+			return svs.sendThenStore(ctx, vcursor, rss[:1], env, storedValue)
 		}
 		// The value is stored before the set, so a transaction on the target
 		// with no reserved connection gets it in its pre-queries. Storing
@@ -387,6 +379,15 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 				vcursor.Session().MarkSysVarUncertain(target, svs.Name)
 			}
 			return err
+		}
+		// A set that lost its connection is retried on a new reservation
+		// with the session's settings, now including this value, and the
+		// tablet returns OK for it without running it, and without a
+		// reserved connection. So the set runs again before the value is
+		// stored, as with no connection.
+		if !hasShardSession(vcursor, target) {
+			restore()
+			return svs.sendThenStore(ctx, vcursor, rss[:1], env, storedValue)
 		}
 		return nil
 	}
@@ -519,6 +520,20 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 func (svs *SysVarReservedConn) changesStored(vcursor VCursor, value string) bool {
 	old, ok := vcursor.Session().GetSysVar(svs.Name)
 	return !ok || sysvars.MergeFlags(svs.Name, old, value) != old
+}
+
+// sendThenStore runs a targeted set on rs, a target with no connection, and
+// stores its value only after MySQL accepts it.
+func (svs *SysVarReservedConn) sendThenStore(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) error {
+	errs, _ := svs.execSetStatement(ctx, vcursor, rss, env, value)
+	if err := vterrors.Aggregate(errs); err != nil {
+		if mayHaveApplied(err) {
+			vcursor.Session().MarkSysVarUncertain(rss[0].Target, svs.Name)
+		}
+		return err
+	}
+	vcursor.Session().SetSysVarToSend(svs.Name, value, rss)
+	return nil
 }
 
 // openTransactions begins the session's transaction on each shard session on
