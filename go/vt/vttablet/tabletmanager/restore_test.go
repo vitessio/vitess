@@ -17,7 +17,11 @@ limitations under the License.
 package tabletmanager
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -29,11 +33,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
+	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/vttablet/tabletservermock"
 
+	querypb "vitess.io/vitess/go/vt/proto/query"
+	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 )
 
@@ -189,4 +199,113 @@ func TestRestoreManifestAttrs(t *testing.T) {
 	logutil.NewConsoleLogger().Info("Restore: got a restore manifest", restoreManifestAttrs(nil, mysqlctl.ErrNoBackup, 0)...)
 	r = logs.Record(t, "Restore: got a restore manifest")
 	assert.Equal(t, mysqlctl.ErrNoBackup.Error(), r["error"])
+}
+
+// TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp verifies that, with
+// --restore-fallback-to-older-backup, a restore in a normal keyspace falls back to the next-older
+// backup when the newest fails to restore, since replication then catches the data up, and that a
+// restore in a snapshot keyspace does not, since nothing would catch the data of an older backup up.
+func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
+	flags := servenv.GetFlagSetFor("vttablet")
+	require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true"))
+	t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false")) })
+
+	for _, tc := range []struct {
+		name         string
+		snapshot     bool
+		wantAttempts int
+	}{
+		{name: "normal keyspace", wantAttempts: 2},
+		{name: "snapshot keyspace", snapshot: true, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tm, md, ts, _ := newReplicationInitializationTM(t)
+			tm.Cnf = &mysqlctl.Mycnf{DataDir: filepath.Join(t.TempDir(), "data")}
+			qsc := tabletservermock.NewController()
+			require.NoError(t, qsc.InitDBConfig(&querypb.Target{Keyspace: "ks", Shard: "0"}, nil, md))
+			tm.QueryServiceControl = qsc
+			tm.tmState.Open()
+			setupHookDir(t)
+
+			snapshotTime := time.Now().UTC().Truncate(time.Second)
+			if tc.snapshot {
+				lockCtx, unlock, err := ts.LockKeyspace(ctx, "ks", "make a snapshot keyspace")
+				require.NoError(t, err)
+				ki, err := ts.GetKeyspace(lockCtx, "ks")
+				require.NoError(t, err)
+				ki.KeyspaceType = topodatapb.KeyspaceType_SNAPSHOT
+				ki.BaseKeyspace = "ks"
+				ki.SnapshotTime = protoutil.TimeToProto(snapshotTime)
+				err = ts.UpdateKeyspace(lockCtx, ki)
+				unlock(&err)
+				require.NoError(t, err)
+			}
+
+			const newestName, olderName = "2026-12-27.000000.cell1-0000000009", "2026-12-26.000000.cell1-0000000009"
+			manifestOf := func(backupTime time.Time, gtids string) *mysqlctl.BackupManifest {
+				pos, err := replication.ParsePosition(gtidFlavor, serverUUID+":"+gtids)
+				require.NoError(t, err)
+				return &mysqlctl.BackupManifest{
+					BackupTime: backupTime.Format(time.RFC3339), BackupMethod: "fake", Keyspace: "ks", Shard: "0",
+					MySQLVersion: "8.0.32", Position: pos,
+				}
+			}
+			manifests := map[string]*mysqlctl.BackupManifest{
+				newestName: manifestOf(snapshotTime.Add(-1*time.Hour), "1-220"),
+				olderName:  manifestOf(snapshotTime.Add(-25*time.Hour), "1-100"),
+			}
+			handleOf := func(name string) *mysqlctl.FakeBackupHandle {
+				manifest, err := json.Marshal(manifests[name])
+				require.NoError(t, err)
+				return &mysqlctl.FakeBackupHandle{
+					NameV: name, ReadOnly: true,
+					ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(manifest)), nil
+					},
+				}
+			}
+			storage := &mysqlctl.FakeBackupStorage{ListBackupsReturn: mysqlctl.FakeBackupStorageListBackupsReturn{
+				BackupHandles: []backupstorage.BackupHandle{handleOf(olderName), handleOf(newestName)},
+			}}
+			storage.WithParamsReturn = storage
+			const storageName = "fake-restore-fallback"
+			previousStorage := backupstorage.BackupStorageImplementation
+			backupstorage.BackupStorageMap[storageName] = storage
+			backupstorage.BackupStorageImplementation = storageName
+			t.Cleanup(func() {
+				backupstorage.BackupStorageImplementation = previousStorage
+				delete(backupstorage.BackupStorageMap, storageName)
+			})
+
+			engine := &mysqlctl.FakeBackupEngine{
+				ExecuteRestoreReturnF: func(bh backupstorage.BackupHandle) mysqlctl.FakeBackupEngineExecuteRestoreReturn {
+					if bh.Name() == newestName {
+						return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Err: errors.New("read tcp: connection reset by peer")}
+					}
+					return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Manifest: manifests[olderName]}
+				},
+			}
+			mysqlctl.BackupRestoreEngineMap["fake"] = engine
+			t.Cleanup(func() { delete(mysqlctl.BackupRestoreEngineMap, "fake") })
+
+			// The engines stop mysqld themselves; the fake engine does not.
+			require.NoError(t, md.Shutdown(ctx, tm.Cnf, false, 10*time.Second))
+			md.Replicating, md.IOThreadRunning = false, false
+			md.SetReplicationPositionPos = manifests[olderName].Position
+			md.ExpectedExecuteSuperQueryList = []string{"FAKE RESET BINARY LOGS AND GTIDS", "FAKE SET GLOBAL gtid_purged"}
+			if !tc.snapshot {
+				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL", "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
+			}
+
+			err := tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.RestoreFromBackupRequest{})
+			assert.Len(t, engine.ExecuteRestoreCalls, tc.wantAttempts)
+			if tc.snapshot {
+				require.ErrorContains(t, err, "connection reset by peer")
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, md.CheckSuperQueryList())
+		})
+	}
 }

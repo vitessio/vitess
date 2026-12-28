@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
+	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
 	"vitess.io/vitess/go/vt/mysqlctl/filebackupstorage"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	"vitess.io/vitess/go/vt/proto/topodata"
@@ -1426,4 +1427,113 @@ func setRestoreWriteMode(t *testing.T, mode string) {
 	old := builtinBackupRestoreWriteMode.String()
 	t.Cleanup(func() { require.NoError(t, builtinBackupRestoreWriteMode.Set(old)) })
 	require.NoError(t, builtinBackupRestoreWriteMode.Set(mode))
+}
+
+// TestRestoreKeepsDataWhenDirectWriteModeRefusesTheNewestBackup verifies that, with fallback
+// enabled, a restore in direct write mode that refuses the newest backup, here because its chunks
+// are not aligned, fails and leaves the existing data in place. It does not fall back to an older
+// backup, which would replace the data.
+func TestRestoreKeepsDataWhenDirectWriteModeRefusesTheNewestBackup(t *testing.T) {
+	enableRestoreFallback(t)
+	setRestoreWriteMode(t, restoreWriteModeDirect)
+	ctx := t.Context()
+
+	storageRoot, dataRoot := t.TempDir(), t.TempDir()
+	previousRoot := filebackupstorage.FileBackupStorageRoot
+	filebackupstorage.FileBackupStorageRoot = storageRoot
+	previousStorage := backupstorage.BackupStorageImplementation
+	backupstorage.BackupStorageImplementation = "file"
+	t.Cleanup(func() {
+		filebackupstorage.FileBackupStorageRoot = previousRoot
+		backupstorage.BackupStorageImplementation = previousStorage
+	})
+
+	cnf := &Mycnf{
+		InnodbDataHomeDir:     path.Join(dataRoot, "innodb"),
+		InnodbLogGroupHomeDir: path.Join(dataRoot, "log"),
+		DataDir:               path.Join(dataRoot, "datadir"),
+		BinLogPath:            path.Join(dataRoot, "binlog"),
+		RelayLogPath:          path.Join(dataRoot, "relaylog"),
+		RelayLogIndexPath:     path.Join(dataRoot, "relaylogindex"),
+		RelayLogInfoPath:      path.Join(dataRoot, "relayloginfo"),
+	}
+	require.NoError(t, os.MkdirAll(cnf.InnodbDataHomeDir, 0o755))
+	require.NoError(t, os.MkdirAll(cnf.InnodbLogGroupHomeDir, 0o755))
+	dataFile := path.Join(cnf.DataDir, "test1", "0.ibd")
+	require.NoError(t, os.MkdirAll(path.Dir(dataFile), 0o755))
+	writeDataFile := func(size int64) uint32 {
+		f, err := os.Create(dataFile)
+		require.NoError(t, err)
+		_, err = io.CopyN(f, rand.Reader, size)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		data, err := os.ReadFile(dataFile)
+		require.NoError(t, err)
+		return crc32.ChecksumIEEE(data)
+	}
+
+	ts, keyspace, shard := newBackupTestTopo(t)
+	storage := (&filebackupstorage.FileBackupStorage{}).WithParams(backupstorage.Params{Logger: logutil.NewMemoryLogger(), Stats: backupstats.NoStats()})
+	takeBackup := func(name string, backupTime time.Time) {
+		bh, err := storage.StartBackup(ctx, GetBackupDir(keyspace, shard), name)
+		require.NoError(t, err)
+		be := &BuiltinBackupEngine{}
+		result, err := be.ExecuteBackup(ctx, BackupParams{
+			Logger:               logutil.NewMemoryLogger(),
+			Mysqld:               newBackupTestMysqld(t),
+			Cnf:                  cnf,
+			Stats:                backupstats.NoStats(),
+			Concurrency:          4,
+			HookExtraEnv:         map[string]string{},
+			TopoServer:           ts,
+			Keyspace:             keyspace,
+			Shard:                shard,
+			BackupTime:           backupTime,
+			MysqlShutdownTimeout: time.Minute,
+		}, bh)
+		require.NoError(t, err)
+		require.Equal(t, BackupUsable, result)
+	}
+
+	// The older backup has one file that is not chunked, so direct write mode accepts it.
+	writeDataFile(1024 * 1024)
+	takeBackup("2026-12-26.000000.cell1-0000000009", time.Now().Add(-48*time.Hour))
+
+	// The newer backup has a file in 64KiB chunks, which direct write mode refuses since it
+	// requires chunks aligned to the default multiple of 1MiB.
+	const chunkSize = 64 * 1024
+	oldThreshold, oldSize, oldMin, oldMultiple := backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple
+	restoreChunkSettings := func() {
+		backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple = oldThreshold, oldSize, oldMin, oldMultiple
+	}
+	t.Cleanup(restoreChunkSettings)
+	backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple = chunkSize, chunkSize, chunkSize, chunkSize
+	writeDataFile(16 * 1024 * 1024)
+	takeBackup("2026-12-27.000000.cell1-0000000009", time.Now().Add(-24*time.Hour))
+	restoreChunkSettings()
+
+	// The data that a restore on a running tablet would replace.
+	existingChecksum := writeDataFile(2 * 1024 * 1024)
+
+	_, err := Restore(ctx, RestoreParams{
+		Cnf:                   cnf,
+		Logger:                logutil.NewMemoryLogger(),
+		Mysqld:                newBackupTestMysqld(t),
+		Concurrency:           4,
+		HookExtraEnv:          map[string]string{},
+		DeleteBeforeRestore:   true,
+		DbName:                "test",
+		Keyspace:              keyspace,
+		Shard:                 shard,
+		Stats:                 backupstats.NoStats(),
+		MysqlShutdownTimeout:  time.Minute,
+		CatchesUpAfterRestore: true,
+	})
+	require.ErrorContains(t, err, "--builtinbackup-restore-write-mode=direct")
+	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+
+	data, err := os.ReadFile(dataFile)
+	require.NoError(t, err, "the existing data must not be removed")
+	assert.Equal(t, existingChecksum, crc32.ChecksumIEEE(data), "the existing data must not be replaced")
+	assert.False(t, RestoreWasInterrupted(cnf), "the restore must not be marked as in progress")
 }

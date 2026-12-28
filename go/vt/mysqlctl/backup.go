@@ -133,7 +133,7 @@ func registerBackupFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &backupStorageCompress, "backup-storage-compress", backupStorageCompress, "if set, the backup files will be compressed.")
 	utils.SetFlagIntVar(fs, &backupCompressBlockSize, "backup-storage-block-size", backupCompressBlockSize, "if backup-storage-compress is true, backup-storage-block-size sets the byte size for each block while compressing (default is 250000).")
 	utils.SetFlagIntVar(fs, &backupCompressBlocks, "backup-storage-number-blocks", backupCompressBlocks, "if backup-storage-compress is true, backup-storage-number-blocks sets the number of blocks that can be processed, in parallel, before the writer blocks, during compression (default is 2). It should be equal to the number of CPUs available for compression.")
-	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only full-backup restores fall back, never point-in-time or incremental restores.", maxRestoreAttempts))
+	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only a full-backup restore falls back, and only if replication then catches the restored data up and the failed restore had already started changing data. Point-in-time and incremental restores never fall back.", maxRestoreAttempts))
 }
 
 // Backup is the main entry point for a backup:
@@ -455,8 +455,9 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 	// Restore the selected backup. When --restore-fallback-to-older-backup is set and restoring the
 	// latest suitable backup fails (for example a corrupt or unreadable data file that survives
 	// per-file retry), fall back to the next-older complete backup and try again, up to
-	// maxRestoreAttempts. This only applies to a normal full-backup restore; point-in-time and
-	// incremental restores never fall back.
+	// maxRestoreAttempts. This only applies to a normal full-backup restore whose data gets caught
+	// up afterwards, and only once the engine started changing data; point-in-time and incremental
+	// restores never fall back.
 	params.excludeBackupNames = make(map[string]bool)
 
 	var (
@@ -504,7 +505,10 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 			break
 		}
 		// Once the context is done the next attempt could not run either, so it does not fall back.
-		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil {
+		// An engine creates the restore state file before it changes any data, so without it the
+		// engine refused the restore with the existing data still in place. That data stays, as it
+		// does without fallback, instead of being replaced by the next restore.
+		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil || !RestoreWasInterrupted(params.Cnf) {
 			return backupManifest, err
 		}
 		// The selected backup could not be restored. Exclude it and fall back to the next-older

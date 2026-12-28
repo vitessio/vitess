@@ -184,6 +184,8 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 		Stats:                backupstats.RestoreStats(),
 		MysqlShutdownTimeout: mysqlShutdownTimeout,
 		AllowedBackupEngines: request.AllowedBackupEngines,
+		// Replication catches the restored data up for "NORMAL" keyspaces only.
+		CatchesUpAfterRestore: keyspaceInfo.KeyspaceType == topodatapb.KeyspaceType_NORMAL,
 	}
 	restoreToTimestamp := protoutil.TimeFromProto(request.RestoreToTimestamp).UTC()
 	if request.RestoreToPos != "" && !restoreToTimestamp.IsZero() {
@@ -254,7 +256,7 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 			// and to NOT proceed from that position. We want to disable replication and NOT let the replica catch
 			// up with the primary.
 			replCmd.action = replicationActionDisable
-		} else if keyspaceInfo.KeyspaceType == topodatapb.KeyspaceType_NORMAL {
+		} else if params.CatchesUpAfterRestore {
 			// Reconnect to primary only for "NORMAL" keyspaces
 			replCmd.action = replicationActionStart
 			replCmd.position = &pos

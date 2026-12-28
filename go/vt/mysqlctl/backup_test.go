@@ -721,6 +721,69 @@ func TestRestoreDoesNotFallBackByDefault(t *testing.T) {
 	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
 }
 
+// TestRestoreDoesNotFallBackWhenNothingCatchesTheDataUp verifies that a failed restore of the
+// latest backup is returned to the caller even when fallback is enabled, if the caller does not
+// connect the restored data to a source that catches it up, as for a snapshot keyspace. An older
+// backup would leave the data behind for good.
+func TestRestoreDoesNotFallBackWhenNothingCatchesTheDataUp(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	env.restoreParams.CatchesUpAfterRestore = false
+
+	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{older, newer},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newer" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.ErrorContains(t, err, "corrupt backup")
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+}
+
+// fakeRefusingBackupEngine refuses every restore before it creates the restore state file, as the
+// engines do when a check of the backup or of the restore setup fails while the existing data is
+// still in place.
+type fakeRefusingBackupEngine struct {
+	*FakeBackupEngine
+}
+
+func (e fakeRefusingBackupEngine) ExecuteRestore(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle) (*BackupManifest, error) {
+	e.ExecuteRestoreCalls = append(e.ExecuteRestoreCalls, FakeBackupEngineExecuteRestoreCall{bh, params})
+	return nil, errors.New("refused before changing any data")
+}
+
+// TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeChangingData verifies that a restore that the
+// engine refused before it created the restore state file is returned to the caller even when
+// fallback is enabled. The existing data is still in place then, and restoring an older backup
+// would replace it.
+func TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeChangingData(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	BackupRestoreEngineMap[fakeBackupEngineName] = fakeRefusingBackupEngine{env.backupEngine}
+
+	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{older, newer},
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.ErrorContains(t, err, "refused before changing any data")
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+	require.False(t, RestoreWasInterrupted(env.restoreParams.Cnf))
+}
+
 // TestRestoreFailsAfterExhaustingFallbackAttempts verifies that the fallback is bounded: after
 // maxRestoreAttempts total restores, Restore gives up even if older backups remain.
 func TestRestoreFailsAfterExhaustingFallbackAttempts(t *testing.T) {
@@ -967,21 +1030,24 @@ func TestRestoreSelectsBackupThatNeedsARunningMysqldWhenNoRestoreFailed(t *testi
 }
 
 // TestRestoreParamsCanFallBackToOlderBackup verifies that fallback is off unless enabled, and that
-// once enabled only normal full-backup restores are eligible; point-in-time / incremental restores
-// are not.
+// once enabled only normal full-backup restores whose data gets caught up are eligible;
+// point-in-time / incremental restores and restores that nothing catches up are not.
 func TestRestoreParamsCanFallBackToOlderBackup(t *testing.T) {
-	full := RestoreParams{}
+	full := RestoreParams{CatchesUpAfterRestore: true}
 	require.False(t, full.canFallBackToOlderBackup())
 
 	enableRestoreFallback(t)
 	require.True(t, full.canFallBackToOlderBackup())
 
-	pitrTimestamp := RestoreParams{RestoreToTimestamp: time.Now()}
+	notCaughtUp := RestoreParams{}
+	require.False(t, notCaughtUp.canFallBackToOlderBackup())
+
+	pitrTimestamp := RestoreParams{CatchesUpAfterRestore: true, RestoreToTimestamp: time.Now()}
 	require.False(t, pitrTimestamp.canFallBackToOlderBackup())
 
 	pos, err := replication.ParsePosition(replication.Mysql56FlavorID, "8bc65c84-3fe4-11ed-a912-257f0fcdd6c9:1-100")
 	require.NoError(t, err)
-	pitrPos := RestoreParams{RestoreToPos: pos}
+	pitrPos := RestoreParams{CatchesUpAfterRestore: true, RestoreToPos: pos}
 	require.False(t, pitrPos.canFallBackToOlderBackup())
 }
 
@@ -1053,20 +1119,21 @@ func createFakeBackupRestoreEnv(t *testing.T) *fakeBackupRestoreEnv {
 	}
 
 	restoreParams := RestoreParams{
-		Cnf:                  cnf,
-		Logger:               logger,
-		Mysqld:               mysqld,
-		Concurrency:          1,
-		HookExtraEnv:         map[string]string{},
-		DeleteBeforeRestore:  false,
-		DbName:               "test",
-		Keyspace:             "test",
-		Shard:                "-",
-		StartTime:            time.Now(),
-		RestoreToPos:         replication.Position{},
-		DryRun:               false,
-		Stats:                stats,
-		MysqlShutdownTimeout: mysqlShutdownTimeout,
+		Cnf:                   cnf,
+		Logger:                logger,
+		Mysqld:                mysqld,
+		Concurrency:           1,
+		HookExtraEnv:          map[string]string{},
+		DeleteBeforeRestore:   false,
+		DbName:                "test",
+		Keyspace:              "test",
+		Shard:                 "-",
+		StartTime:             time.Now(),
+		RestoreToPos:          replication.Position{},
+		DryRun:                false,
+		Stats:                 stats,
+		MysqlShutdownTimeout:  mysqlShutdownTimeout,
+		CatchesUpAfterRestore: true,
 	}
 
 	manifest := BackupManifest{

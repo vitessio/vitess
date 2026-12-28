@@ -175,6 +175,10 @@ type RestoreParams struct {
 	MysqlShutdownTimeout time.Duration
 	// AllowedBackupEngines if present will filter out any backups taken with engines not included in the list
 	AllowedBackupEngines []string
+	// CatchesUpAfterRestore tells that the caller connects the restored data to a source that catches it
+	// up, as replication does for a tablet in a normal keyspace. A restore only falls back to an older
+	// backup when it is set, since nothing would catch up the data of an older backup otherwise.
+	CatchesUpAfterRestore bool
 
 	// excludeBackupNames lists the backups that must be skipped when selecting a full backup to restore.
 	// Restore adds each backup it fails to restore, so that FindBackupToRestore selects the next-older
@@ -219,9 +223,10 @@ func (p *RestoreParams) IsIncrementalRecovery() bool {
 // canFallBackToOlderBackup reports whether a failed restore may fall back to an older backup.
 // Fallback must be enabled with --restore-fallback-to-older-backup, and only a normal full-backup
 // restore falls back. Point-in-time and incremental restores must use the exact backup(s)
-// resolved for the requested position, so they never fall back.
+// resolved for the requested position, so they never fall back. Neither does a restore whose data
+// nothing catches up, since the data of an older backup would stay behind.
 func (p *RestoreParams) canFallBackToOlderBackup() bool {
-	return restoreFallbackToOlderBackup && !p.IsIncrementalRecovery()
+	return restoreFallbackToOlderBackup && p.CatchesUpAfterRestore && !p.IsIncrementalRecovery()
 }
 
 // RestoreEngine is the interface to restore a backup with a given engine.
