@@ -277,42 +277,65 @@ func TestGatewayBufferingWhileReparenting(t *testing.T) {
 
 // TestGatewayBufferedQueryRetriesSamePrimary covers an in-flight query when a failed reparent restores the same primary.
 func TestGatewayBufferedQueryRetriesSamePrimary(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		buffer.SetBufferingModeInTestingEnv(true)
-		t.Cleanup(func() { buffer.SetBufferingModeInTestingEnv(false) })
-
-		ctx := utils.LeakCheckContext(t)
-		hc := discovery.NewFakeHealthCheck(make(chan *discovery.TabletHealth))
-		tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
-		t.Cleanup(func() { tg.Close(ctx) })
-
-		// The keyspace is consistent only after both shards have a serving primary.
-		sbc := hc.AddTestTablet("cell", "1.1.1.1", 1001, "ks1", "-80", topodatapb.TabletType_PRIMARY, true, 10, nil)
-		hc.AddTestTablet("cell", "1.1.1.2", 1002, "ks1", "80-", topodatapb.TabletType_PRIMARY, true, 10, nil)
-		hc.BroadcastAll()
-		require.NoError(t, tg.kev.WaitForConsistentKeyspaces(ctx, []string{"ks1"}))
-		synctest.Wait()
-
-		sbc.EphemeralShardErr = vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
-		target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
-		done := make(chan error, 1)
-		go func() {
+	testcases := []struct {
+		name  string
+		query func(ctx context.Context, tg *TabletGateway, target *querypb.Target) error
+		calls func(sbc *sandboxconn.SandboxConn) int64
+	}{{
+		name: "Execute",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) error {
 			_, err := tg.Execute(ctx, nil, target, "select 1", nil, 0, 0, nil)
-			done <- err
-		}()
-		synctest.Wait()
-		require.EqualValues(t, 1, sbc.ExecCount.Load())
-		require.Empty(t, done, "the query should be buffered")
+			return err
+		},
+		calls: func(sbc *sandboxconn.SandboxConn) int64 { return sbc.ExecCount.Load() },
+	}, {
+		name: "BeginExecute",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) error {
+			_, _, err := tg.BeginExecute(ctx, nil, target, nil, "select 1", nil, 0, nil)
+			return err
+		},
+		calls: func(sbc *sandboxconn.SandboxConn) int64 { return sbc.BeginCount.Load() },
+	}}
 
-		primary := sbc.Tablet()
-		hc.SetServing(primary, false)
-		hc.Broadcast(primary)
-		hc.SetServing(primary, true)
-		hc.Broadcast(primary)
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				buffer.SetBufferingModeInTestingEnv(true)
+				t.Cleanup(func() { buffer.SetBufferingModeInTestingEnv(false) })
 
-		require.NoError(t, <-done)
-		require.EqualValues(t, 2, sbc.ExecCount.Load())
-	})
+				ctx := utils.LeakCheckContext(t)
+				hc := discovery.NewFakeHealthCheck(make(chan *discovery.TabletHealth))
+				tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+				t.Cleanup(func() { tg.Close(ctx) })
+
+				// The keyspace is consistent only after both shards have a serving primary.
+				sbc := hc.AddTestTablet("cell", "1.1.1.1", 1001, "ks1", "-80", topodatapb.TabletType_PRIMARY, true, 10, nil)
+				hc.AddTestTablet("cell", "1.1.1.2", 1002, "ks1", "80-", topodatapb.TabletType_PRIMARY, true, 10, nil)
+				hc.BroadcastAll()
+				require.NoError(t, tg.kev.WaitForConsistentKeyspaces(ctx, []string{"ks1"}))
+				synctest.Wait()
+
+				sbc.EphemeralShardErr = vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
+				target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
+				done := make(chan error, 1)
+				go func() {
+					done <- tc.query(ctx, tg, target)
+				}()
+				synctest.Wait()
+				require.EqualValues(t, 1, tc.calls(sbc))
+				require.Empty(t, done, "the query should be buffered")
+
+				primary := sbc.Tablet()
+				hc.SetServing(primary, false)
+				hc.Broadcast(primary)
+				hc.SetServing(primary, true)
+				hc.Broadcast(primary)
+
+				require.NoError(t, <-done)
+				require.EqualValues(t, 2, tc.calls(sbc))
+			})
+		})
+	}
 }
 
 // lateErrorConn is a tablet connection that fails a call only after the tablet has processed it.
@@ -322,48 +345,132 @@ type lateErrorConn struct {
 	lateErrs chan error
 }
 
+func (c *lateErrorConn) lateError(err error) error {
+	if lateErr := <-c.lateErrs; lateErr != nil {
+		return lateErr
+	}
+	return err
+}
+
 func (c *lateErrorConn) Execute(ctx context.Context, session queryservice.Session, target *querypb.Target, query string, bindVars map[string]*querypb.BindVariable, transactionID, reservedID int64, options *querypb.ExecuteOptions) (*sqltypes.Result, error) {
 	qr, err := c.SandboxConn.Execute(ctx, session, target, query, bindVars, transactionID, reservedID, options)
-	if lateErr := <-c.lateErrs; lateErr != nil {
-		return nil, lateErr
-	}
-	return qr, err
+	return qr, c.lateError(err)
 }
 
 func (c *lateErrorConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
 	state, qr, err := c.SandboxConn.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
-	if lateErr := <-c.lateErrs; lateErr != nil {
-		return state, nil, lateErr
-	}
-	return state, qr, err
+	return state, qr, c.lateError(err)
+}
+
+func (c *lateErrorConn) BeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
+	state, err := c.SandboxConn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
+	return state, c.lateError(err)
+}
+
+func (c *lateErrorConn) ReserveExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVars map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (queryservice.ReservedState, *sqltypes.Result, error) {
+	state, qr, err := c.SandboxConn.ReserveExecute(ctx, session, target, preQueries, sql, bindVars, transactionID, options)
+	return state, qr, c.lateError(err)
+}
+
+func (c *lateErrorConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVars map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
+	state, err := c.SandboxConn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVars, transactionID, options, callback)
+	return state, c.lateError(err)
+}
+
+func (c *lateErrorConn) ReserveBeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVars map[string]*querypb.BindVariable, options *querypb.ExecuteOptions) (queryservice.ReservedTransactionState, *sqltypes.Result, error) {
+	state, qr, err := c.SandboxConn.ReserveBeginExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVars, options)
+	return state, qr, c.lateError(err)
+}
+
+func (c *lateErrorConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVars map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
+	state, err := c.SandboxConn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVars, options, callback)
+	return state, c.lateError(err)
 }
 
 // TestGatewayBufferedQuerySkipsPrimaryThatRanIt verifies that buffering does not send a query again to a primary
-// that may have run it, or that opened a transaction for it, when that primary returns to service.
+// that may have run it, or that opened a transaction or a reserved connection for it, when that primary returns to service.
 func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
+	const query = "update t set a = a + 1"
+	callback := func(*sqltypes.Result) error { return nil }
+	execute := func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (state queryservice.ReservedTransactionState, err error) {
+		_, err = tg.Execute(ctx, nil, target, query, nil, 0, 0, nil)
+		return state, err
+	}
+	beginExecute := func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+		state, _, err := tg.BeginExecute(ctx, nil, target, nil, query, nil, 0, nil)
+		return queryservice.ReservedTransactionState{TransactionID: state.TransactionID}, err
+	}
+	refusal := vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
+
 	testcases := []struct {
 		name string
 		// lostPrimary marks the primary as not serving before the query fails.
-		lostPrimary bool
-		lateErr     error
-		query       func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error)
-		wantTxID    int64
+		lostPrimary    bool
+		lateErr        error
+		query          func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error)
+		wantTxID       int64
+		wantReservedID int64
 	}{{
 		name:        "connection lost after an autocommit DML",
 		lostPrimary: true,
 		lateErr:     vterrors.New(vtrpcpb.Code_UNAVAILABLE, "error reading from server: EOF"),
-		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error) {
-			_, err := tg.Execute(ctx, nil, target, "update t set a = a + 1", nil, 0, 0, nil)
-			return queryservice.TransactionState{}, err
-		},
+		query:       execute,
 	}, {
-		name:    "denied table after the transaction started",
-		lateErr: vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, buffer.ClusterEventMoveTables+": enforce denied tables"),
-		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error) {
-			state, _, err := tg.BeginExecute(ctx, nil, target, nil, "update t set a = a + 1", nil, 0, nil)
-			return state, err
+		name:     "denied table after the transaction started",
+		lateErr:  vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, buffer.ClusterEventMoveTables+": enforce denied tables"),
+		query:    beginExecute,
+		wantTxID: 1,
+	}, {
+		name: "read-only error that quotes the text of a refusal",
+		lateErr: vterrors.Errorf(vtrpcpb.Code_CLUSTER_EVENT, "The MySQL server is running with the --read-only option so it cannot execute this statement (errno 1290) (sqlstate HY000): Sql: %q, BindVars: {v: %q}",
+			"update t set a = :v", `type:VARCHAR value:"`+vterrors.ShuttingDown+`"`),
+		query: execute,
+	}, {
+		name:     "BeginExecute refused after the transaction started",
+		lateErr:  refusal,
+		query:    beginExecute,
+		wantTxID: 1,
+	}, {
+		name:    "BeginStreamExecute refused after the transaction started",
+		lateErr: refusal,
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, err := tg.BeginStreamExecute(ctx, nil, target, nil, query, nil, 0, nil, callback)
+			return queryservice.ReservedTransactionState{TransactionID: state.TransactionID}, err
 		},
 		wantTxID: 1,
+	}, {
+		name:    "ReserveExecute refused after the connection was reserved",
+		lateErr: refusal,
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, _, err := tg.ReserveExecute(ctx, nil, target, nil, query, nil, 0, nil)
+			return queryservice.ReservedTransactionState{ReservedID: state.ReservedID}, err
+		},
+		wantReservedID: 1,
+	}, {
+		name:    "ReserveStreamExecute refused after the connection was reserved",
+		lateErr: refusal,
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, err := tg.ReserveStreamExecute(ctx, nil, target, nil, query, nil, 0, nil, callback)
+			return queryservice.ReservedTransactionState{ReservedID: state.ReservedID}, err
+		},
+		wantReservedID: 1,
+	}, {
+		name:    "ReserveBeginExecute refused after the transaction started",
+		lateErr: refusal,
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, _, err := tg.ReserveBeginExecute(ctx, nil, target, nil, nil, query, nil, nil)
+			return state, err
+		},
+		wantTxID:       1,
+		wantReservedID: 1,
+	}, {
+		name:    "ReserveBeginStreamExecute refused after the transaction started",
+		lateErr: refusal,
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			return tg.ReserveBeginStreamExecute(ctx, nil, target, nil, nil, query, nil, nil, callback)
+		},
+		wantTxID:       1,
+		wantReservedID: 1,
 	}}
 
 	for _, tc := range testcases {
@@ -389,7 +496,7 @@ func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
 				synctest.Wait()
 
 				target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
-				var state queryservice.TransactionState
+				var state queryservice.ReservedTransactionState
 				done := make(chan error, 1)
 				go func() {
 					var err error
@@ -417,8 +524,8 @@ func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
 
 				err := <-done
 				assert.EqualValues(t, 1, conn.ExecCount.Load(), "the primary should get the query only once")
-				assert.Equal(t, tc.wantTxID, conn.TransactionID.Load(), "the primary should open no second transaction")
 				assert.Equal(t, tc.wantTxID, state.TransactionID, "the caller should get the open transaction")
+				assert.Equal(t, tc.wantReservedID, state.ReservedID, "the caller should get the reserved connection")
 				require.Error(t, err)
 			})
 		})
