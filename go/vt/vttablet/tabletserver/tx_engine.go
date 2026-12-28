@@ -100,7 +100,7 @@ type TxEngine struct {
 	dxNotify     func()
 
 	// functions finds the calls to stored functions in the settings of a reservation.
-	// The query engine owns it, and drops its answers when the schema is reloaded.
+	// The query engine owns it, and refreshes its answers when the schema is reloaded.
 	functions *functionChecker
 }
 

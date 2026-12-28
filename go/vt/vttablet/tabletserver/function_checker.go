@@ -68,14 +68,23 @@ type functionChecker struct {
 	connections chan struct{}
 	logger      *logutil.ThrottledLogger
 
-	// mu is never held while MySQL is asked: forget runs under the schema engine's lock.
+	// mu is never held while MySQL is asked: the schema engine's lock can be held by a
+	// caller that waits for it.
 	mu sync.Mutex
 	// builtIn holds the lowercase spellings of the names that MySQL has built in or
 	// loaded, or that its grammar reserves. A client can't add to those names, and each
-	// has three spellings at most, which bounds the map.
+	// has three spellings at most, which bounds the map. A name stays until MySQL says
+	// that it is a stored function's, so that queries don't depend on a new connection.
 	builtIn map[string]struct{}
-	// storedSeen is whether MySQL reported a stored function since the last forget.
+	// storedSeen is whether MySQL reported a stored function to a caller since the last
+	// takeStoredSeen.
 	storedSeen bool
+	// refreshing is closed when the refresh that runs ends. It is nil when none runs.
+	refreshing chan struct{}
+	// refreshAgain is whether a refresh was asked for while one ran.
+	refreshAgain bool
+	// refreshed is whether a refresh has got through all the names.
+	refreshed bool
 }
 
 func newFunctionChecker(env tabletenv.Env) *functionChecker {
@@ -117,12 +126,10 @@ func (fc *functionChecker) firstStored(
 	// must not fail them. The timeout bounds the check instead.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fc.timeout)
 	defer cancel()
-	select {
-	case fc.connections <- struct{}{}:
-		defer func() { <-fc.connections }()
-	case <-ctx.Done():
-		return "", fc.noAnswer(ctx.Err(), calls[0].Name)
+	if err := fc.takeSlot(ctx); err != nil {
+		return "", fc.noAnswer(err, calls[0].Name)
 	}
+	defer fc.returnSlot()
 
 	// An earlier check can have answered during the wait.
 	calls = fc.skipBuiltIn(calls)
@@ -158,11 +165,11 @@ func (fc *functionChecker) checkSettings(
 }
 
 // askMySQL is firstStored for calls whose names MySQL can have built in, over a new
-// connection.
+// connection. The caller must hold a slot.
 func (fc *functionChecker) askMySQL(
 	ctx context.Context, calls []planbuilder.FunctionCall,
 ) (string, error) {
-	conn, err := dbconnpool.NewDBConnection(ctx, fc.env.Config().DB.AppWithDB())
+	conn, err := fc.connect(ctx)
 	if err != nil {
 		return "", fc.noAnswer(err, calls[0].Name)
 	}
@@ -170,14 +177,10 @@ func (fc *functionChecker) askMySQL(
 	// ExecuteFetch takes no context, so closing the connection is what ends it.
 	defer context.AfterFunc(ctx, conn.Close)()
 
-	if _, err := conn.ExecuteFetch(functionCheckSetupQuery, 1, false); err != nil {
-		return "", fc.noAnswer(err, calls[0].Name)
-	}
 	// Skipping on each pass keeps a statement that repeats a name to one query for it.
 	for ; len(calls) > 0; calls = fc.skipBuiltIn(calls[1:]) {
 		name, spelled := calls[0].Name, spelling(calls[0])
-		_, err := conn.ExecuteFetch("select "+spelled+"() limit 0", 1, false)
-		stored, err := isStoredFunction(err)
+		stored, err := askWhetherStored(conn, spelled)
 		if err != nil {
 			return "", fc.noAnswer(err, name)
 		}
@@ -187,6 +190,176 @@ func (fc *functionChecker) askMySQL(
 		}
 	}
 	return "", nil
+}
+
+// takeSlot waits until a check may connect. returnSlot must follow when it returns nil.
+func (fc *functionChecker) takeSlot(ctx context.Context) error {
+	select {
+	case fc.connections <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (fc *functionChecker) returnSlot() {
+	<-fc.connections
+}
+
+// connect returns a new connection that askWhetherStored can use.
+func (fc *functionChecker) connect(ctx context.Context) (*dbconnpool.DBConnection, error) {
+	conn, err := dbconnpool.NewDBConnection(ctx, fc.env.Config().DB.AppWithDB())
+	if err != nil {
+		return nil, err
+	}
+	defer context.AfterFunc(ctx, conn.Close)()
+	if _, err := conn.ExecuteFetch(functionCheckSetupQuery, 1, false); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// askWhetherStored asks MySQL about one spelling of a name, over a connection from
+// connect. The error means that MySQL gave no answer.
+func askWhetherStored(conn *dbconnpool.DBConnection, spelled string) (bool, error) {
+	_, err := conn.ExecuteFetch("select "+spelled+"() limit 0", 1, false)
+	return isStoredFunction(err)
+}
+
+// startRefresh asks MySQL again, in the background, about the names that it had built in
+// and about the common ones. A name goes only when MySQL says that it is a stored
+// function's: without an answer, the last one stands. onDropped runs after names went,
+// since a cached plan can allow a statement for them. startRefresh doesn't wait, so it
+// can run under the schema engine's lock.
+func (fc *functionChecker) startRefresh(onDropped func()) {
+	if !fc.enabled {
+		return
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.refreshing != nil {
+		// The one that runs can be past a name that has changed since.
+		fc.refreshAgain = true
+		return
+	}
+	done := make(chan struct{})
+	fc.refreshing = done
+	go func() {
+		defer close(done)
+		for again := true; again; again = fc.endRefresh() {
+			if fc.refresh() {
+				onDropped()
+			}
+		}
+	}()
+}
+
+// endRefresh returns whether another refresh was asked for while the last one ran.
+func (fc *functionChecker) endRefresh() bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.refreshAgain {
+		fc.refreshAgain = false
+		return true
+	}
+	fc.refreshing = nil
+	return false
+}
+
+// waitForFirstRefresh waits for the refresh that runs, unless an earlier one got through
+// all the names. It returns after the timeout at the latest, since a tablet can serve
+// without the answers.
+func (fc *functionChecker) waitForFirstRefresh() {
+	fc.mu.Lock()
+	refreshing, refreshed := fc.refreshing, fc.refreshed
+	fc.mu.Unlock()
+	if refreshing == nil || refreshed {
+		return
+	}
+	select {
+	case <-refreshing:
+	case <-time.After(fc.timeout):
+	}
+}
+
+// refresh is one round of startRefresh. It returns whether a name went.
+func (fc *functionChecker) refresh() bool {
+	ctx, cancel := context.WithTimeout(tabletenv.LocalContext(), fc.timeout)
+	defer cancel()
+	if err := fc.takeSlot(ctx); err != nil {
+		fc.logFailedRefresh(err)
+		return false
+	}
+	defer fc.returnSlot()
+	conn, err := fc.connect(ctx)
+	if err != nil {
+		fc.logFailedRefresh(err)
+		return false
+	}
+	defer conn.Close()
+	defer context.AfterFunc(ctx, conn.Close)()
+
+	dropped := false
+	var firstErr error
+	for _, spelled := range fc.spellingsToRefresh() {
+		stored, err := askWhetherStored(conn, spelled)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if conn.IsClosed() {
+				break
+			}
+			continue
+		}
+		dropped = fc.rememberRefreshed(spelled, stored) || dropped
+	}
+	if firstErr != nil {
+		fc.logFailedRefresh(firstErr)
+		return dropped
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.refreshed = true
+	return dropped
+}
+
+// spellingsToRefresh returns the spellings of the names that MySQL had built in, then
+// the common names that aren't among them.
+func (fc *functionChecker) spellingsToRefresh() []string {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	spellings := make([]string, 0, len(fc.builtIn)+len(commonFunctions))
+	for spelled := range fc.builtIn {
+		spellings = append(spellings, spelled)
+	}
+	for _, name := range commonFunctions {
+		if _, ok := fc.builtIn[name]; !ok {
+			spellings = append(spellings, name)
+		}
+	}
+	return spellings
+}
+
+// rememberRefreshed records MySQL's answer to a refresh, and returns whether it takes
+// away a name that was built in. It leaves storedSeen alone: nobody has a plan that was
+// denied for the answer.
+func (fc *functionChecker) rememberRefreshed(spelled string, stored bool) bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if !stored {
+		fc.builtIn[spelled] = struct{}{}
+		return false
+	}
+	_, known := fc.builtIn[spelled]
+	delete(fc.builtIn, spelled)
+	return known
+}
+
+func (fc *functionChecker) logFailedRefresh(cause error) {
+	fc.logger.Warn("cannot ask MySQL which functions it has built in; keeping what is known",
+		slog.Any("error", cause))
 }
 
 // spelling returns the call's name as the check must write it before the parenthesis: as
@@ -268,15 +441,14 @@ func (fc *functionChecker) remember(spelled string, stored bool) {
 	fc.builtIn[strings.ToLower(spelled)] = struct{}{}
 }
 
-// forget drops what the checker knows, since functions can have been loaded or dropped.
-// It returns whether MySQL reported a stored function since the last call: a plan that
-// was built on that can be out of date.
-func (fc *functionChecker) forget() bool {
+// takeStoredSeen returns whether MySQL reported a stored function to a caller since the
+// last call. A plan that was built on that can be out of date after a schema reload, since
+// a loadable function can have been created.
+func (fc *functionChecker) takeStoredSeen() bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	storedSeen := fc.storedSeen
 	fc.storedSeen = false
-	clear(fc.builtIn)
 	return storedSeen
 }
 

@@ -1734,17 +1734,18 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 	// With strict table ACL and its dry run off, a call costs no query to MySQL.
 	t.Run("a function is not checked with strict table ACL off", func(t *testing.T) {
 		tsv := newServer(t, noFlags)
-		before := db.GetQueryCalledNum(functionCheckQuery("f"))
+		setups := db.GetQueryCalledNum(functionCheckSetupQuery)
 		qre := newTestQueryExecutor(ctx, tsv, "select f()", 0)
 		_, err := qre.Execute()
 		require.NoError(t, err)
 		assert.False(t, qre.plan.TablesUndetermined)
-		assert.Equal(t, before, db.GetQueryCalledNum(functionCheckQuery("f")))
 
 		// A change of the loadable functions doesn't drop the cached plans either.
 		schema := tsv.qe.schema.Load()
 		tsv.qe.schemaChanged(schema.tables, nil, nil, nil, true)
 		assert.Equal(t, schema.epoch, tsv.qe.schema.Load().epoch)
+		assert.Nil(t, tsv.qe.functions.refreshing)
+		assert.Equal(t, setups, db.GetQueryCalledNum(functionCheckSetupQuery))
 	})
 
 	// When MySQL gives no answer, only a caller that a stored function would be denied
@@ -1786,6 +1787,22 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		}
 	})
 
+	// The tablet asks about common functions before it serves and keeps the answers, so
+	// a query that calls one doesn't depend on a new connection to MySQL.
+	t.Run("a common function while MySQL refuses connections", func(t *testing.T) {
+		db.AddQuery(functionCheckQuery("lower"), &sqltypes.Result{})
+		tsv := newServer(t, enableStrictTableACL)
+		db.EnableConnFail()
+		t.Cleanup(db.DisableConnFail)
+		const query = "select lower('a')"
+		require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
+
+		tables := tsv.qe.schema.Load().tables
+		altered := []*eschema.Table{tables["test_table"]}
+		tsv.qe.schemaChanged(tables, nil, altered, nil, true)
+		require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
+	})
+
 	// The answer is cached with the plan. A denial must not outlive a schema reload,
 	// because a loadable function can have been created since, and a plan that is allowed
 	// must not outlive a change of the loadable functions.
@@ -1808,10 +1825,16 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 			require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
 		}
 
-		// The reverse: a stored function has replaced the loadable one.
+		// The reverse: a stored function has replaced the loadable one. The tablet asks
+		// MySQL in the background.
 		db.AddRejectedQuery(check, notFound)
 		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
-		require.ErrorContains(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions(), "it calls function 'udf'")
+		denied := func(c *assert.CollectT) {
+			err := newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions()
+			assert.ErrorContains(c, err, "it calls function 'udf'")
+		}
+		assert.EventuallyWithT(t, denied, 30*time.Second, 10*time.Millisecond)
+		assert.NotEmpty(t, tsv.qe.schema.Load().tables, "only the plans go")
 	})
 }
 

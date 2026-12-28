@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +186,7 @@ func TestFunctionChecker(t *testing.T) {
 		assert.True(t, canBeBuiltIn("json_extract"))
 		assert.True(t, canBeBuiltIn(strings.Repeat("a", 64)))
 		assert.Empty(t, db.QueryLog())
-		assert.False(t, fc.forget(), "such a denial can't be out of date")
+		assert.False(t, fc.takeStoredSeen(), "such a denial can't be out of date")
 	})
 
 	// MySQL takes a name of its grammar for a stored function when it is quoted, or when
@@ -250,7 +251,7 @@ func TestFunctionChecker(t *testing.T) {
 		stored, err := fc.firstStored(t.Context(), calls)
 		require.NoError(t, err)
 		assert.Empty(t, stored)
-		assert.False(t, fc.forget())
+		assert.False(t, fc.takeStoredSeen())
 		assert.Empty(t, db.QueryLog())
 	})
 
@@ -265,7 +266,7 @@ func TestFunctionChecker(t *testing.T) {
 		assert.Equal(t, "f", stored)
 	})
 
-	t.Run("forget drops the answers", func(t *testing.T) {
+	t.Run("a stored function is reported once", func(t *testing.T) {
 		db := fakesqldb.New(t)
 		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
@@ -274,13 +275,13 @@ func TestFunctionChecker(t *testing.T) {
 		reject(db, "f", sqlerror.ERSPDoesNotExist)
 		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
 		require.NoError(t, err)
-		assert.False(t, fc.forget(), "a built-in function's plan can't be out of date")
+		assert.False(t, fc.takeStoredSeen(), "a built-in function's plan can't be out of date")
 
 		_, err = fc.firstStored(t.Context(), functionCalls("upper", "f"))
 		require.NoError(t, err)
-		assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckQuery("upper")))
-		assert.True(t, fc.forget())
-		assert.False(t, fc.forget())
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
+		assert.True(t, fc.takeStoredSeen())
+		assert.False(t, fc.takeStoredSeen())
 	})
 
 	t.Run("a canceled caller still gets the answer", func(t *testing.T) {
@@ -297,6 +298,212 @@ func TestFunctionChecker(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "f", stored)
 	})
+}
+
+func TestFunctionCheckerRefresh(t *testing.T) {
+	const anyCheck = `select [a-z0-9_]+\(\) limit 0`
+	notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "")
+	shutdown := sqlerror.NewSQLError(sqlerror.ERServerShutdown, sqlerror.SSNetError, "")
+	// running returns the channel that the refresh that runs closes at its end.
+	running := func(fc *functionChecker) chan struct{} {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		return fc.refreshing
+	}
+	// refresh runs one to its end, and returns how often it reported dropped names.
+	refresh := func(t *testing.T, fc *functionChecker) int {
+		t.Helper()
+		dropped := 0
+		fc.startRefresh(func() { dropped++ })
+		done := running(fc)
+		if done == nil {
+			return dropped
+		}
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			require.Fail(t, "the refresh didn't end")
+		}
+		assert.Empty(t, fc.connections)
+		return dropped
+	}
+	requireBuiltIn := func(t *testing.T, fc *functionChecker, names ...string) {
+		t.Helper()
+		stored, err := fc.firstStored(t.Context(), functionCalls(names...))
+		require.NoError(t, err)
+		require.Empty(t, stored)
+	}
+
+	t.Run("the common functions are known after one connection", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
+		assert.Zero(t, refresh(t, fc))
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckSetupQuery))
+		db.EnableConnFail()
+		requireBuiltIn(t, fc, commonFunctions...)
+		assert.False(t, fc.takeStoredSeen())
+		assert.True(t, fc.refreshed)
+	})
+
+	t.Run("a common name that MySQL doesn't have is not built in", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
+		db.AddRejectedQuery(functionCheckQuery("upper"), notFound)
+		assert.Zero(t, refresh(t, fc), "no plan was built on it")
+		assert.False(t, fc.takeStoredSeen())
+		stored, err := fc.firstStored(t.Context(), functionCalls("upper"))
+		require.NoError(t, err)
+		assert.Equal(t, "upper", stored)
+	})
+
+	t.Run("a name that a stored function has taken goes", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
+		requireBuiltIn(t, fc, "udf", "udf2", "upper")
+		db.AddRejectedQuery(functionCheckQuery("udf"), notFound)
+		assert.Equal(t, 1, refresh(t, fc))
+		assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckQuery("upper")), "once each time")
+		assert.Zero(t, refresh(t, fc), "it went the last time")
+		requireBuiltIn(t, fc, "udf2")
+		stored, err := fc.firstStored(t.Context(), functionCalls("udf"))
+		require.NoError(t, err)
+		assert.Equal(t, "udf", stored)
+	})
+
+	t.Run("without an answer a name stays", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
+		requireBuiltIn(t, fc, "udf")
+		db.EnableConnFail()
+		assert.Zero(t, refresh(t, fc))
+		requireBuiltIn(t, fc, "udf")
+		assert.False(t, fc.refreshed)
+
+		// One unclear reply doesn't keep the refresh from the other names.
+		db.DisableConnFail()
+		db.AddRejectedQuery(functionCheckQuery("udf"), shutdown)
+		assert.Zero(t, refresh(t, fc))
+		db.EnableConnFail()
+		requireBuiltIn(t, fc, append([]string{"udf"}, commonFunctions...)...)
+		assert.False(t, fc.refreshed)
+	})
+
+	t.Run("a change during a refresh is not missed", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
+		db.AddQuery(functionCheckSetupQuery, &sqltypes.Result{})
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		db.SetBeforeFunc(functionCheckSetupQuery, func() {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		})
+		fc.timeout = 30 * time.Second
+		fc.startRefresh(func() {})
+		<-started
+		done := running(fc)
+		for range 3 {
+			fc.startRefresh(func() {})
+		}
+		close(release)
+		<-done
+		assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckSetupQuery))
+		assert.Nil(t, running(fc))
+	})
+
+	t.Run("a tablet waits for the first refresh only, for a bounded time", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+		fc.waitForFirstRefresh() // Nothing runs.
+
+		wait := func() chan struct{} {
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				fc.waitForFirstRefresh()
+			}()
+			return returned
+		}
+		done := make(chan struct{})
+		fc.refreshing = done
+		fc.timeout = 30 * time.Second
+		returned := wait()
+		select {
+		case <-returned:
+			require.Fail(t, "it didn't wait")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(done)
+		<-returned
+
+		fc.refreshing = make(chan struct{})
+		fc.timeout = 10 * time.Millisecond
+		<-wait()
+		fc.timeout = time.Hour
+		fc.refreshed = true
+		<-wait()
+	})
+
+	t.Run("nothing runs with strict table ACL and its dry run off", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, false, false)
+
+		assert.Zero(t, refresh(t, fc))
+		assert.Nil(t, running(fc))
+		assert.Empty(t, db.QueryLog())
+	})
+
+	t.Run("a refresh that MySQL doesn't answer ends", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		db.SetBeforeFunc(functionCheckSetupQuery, func() { <-release })
+		fc.timeout = 100 * time.Millisecond
+		assert.Zero(t, refresh(t, fc))
+
+		for range maxFunctionCheckConnections {
+			fc.connections <- struct{}{}
+		}
+		setups := db.GetQueryCalledNum(functionCheckSetupQuery)
+		fc.startRefresh(func() {})
+		if done := running(fc); done != nil {
+			<-done
+		}
+		assert.Len(t, fc.connections, maxFunctionCheckConnections)
+		assert.Equal(t, setups, db.GetQueryCalledNum(functionCheckSetupQuery), "it had no slot")
+	})
+}
+
+// TestCommonFunctions checks that each name is one that the checker can look up.
+func TestCommonFunctions(t *testing.T) {
+	assert.True(t, slices.IsSorted(commonFunctions))
+	assert.Len(t, slices.Compact(slices.Clone(commonFunctions)), len(commonFunctions))
+	for _, name := range commonFunctions {
+		assert.True(t, canBeBuiltIn(name), name)
+		assert.Equal(t, strings.ToLower(name), name)
+	}
 }
 
 func TestIsStoredFunction(t *testing.T) {

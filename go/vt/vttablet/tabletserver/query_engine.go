@@ -402,6 +402,8 @@ func (qe *QueryEngine) Open() error {
 
 	qe.streamConns.Open(config.DB.AppWithDB(), config.DB.DbaWithDB(), config.DB.AppDebugWithDB())
 	qe.se.RegisterNotifier("qe", qe.schemaChanged, true)
+	// The notifier has run and started this, so that the first queries don't have to.
+	qe.functions.waitForFirstRefresh()
 	qe.plans.EnsureOpen()
 	qe.settings.EnsureOpen()
 	qe.isOpen.Store(true)
@@ -702,12 +704,10 @@ func (qe *QueryEngine) IsMySQLReachable() error {
 	return nil
 }
 
-func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, udfsChanged bool) {
-	// A reload is also when the tablet learns that functions were loaded or dropped. A
-	// cached plan can deny a function that MySQL didn't know yet, or allow one that a
-	// stored function has replaced, so those go too. Without a check there is nothing to
-	// go stale.
-	functionsStale := qe.functions.forget() || (udfsChanged && qe.functions.enabled)
+func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, _ bool) {
+	// A loadable function can have been created, and a cached plan can deny a statement
+	// that calls it, from before MySQL knew it.
+	functionsStale := qe.functions.takeStoredSeen()
 
 	qe.schemaMu.Lock()
 
@@ -720,6 +720,10 @@ func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, a
 		epoch:  qe.epoch,
 	})
 	qe.schemaMu.Unlock()
+
+	// The reverse: a stored function can have replaced a loadable one that cached plans
+	// allow. Those plans go once MySQL says so.
+	qe.functions.startRefresh(qe.ClearQueryPlanCache)
 
 	// Piggyback on the schema-reload cadence (the notifier also runs when it
 	// is registered at query-service open): mirror mysqld's wait_timeout for
