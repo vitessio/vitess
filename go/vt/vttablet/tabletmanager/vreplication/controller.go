@@ -109,8 +109,9 @@ type controller struct {
 	WorkflowConfig    *vttablet.VReplicationConfig
 
 	// serialApplyFallback is set once the parallel applier fails with a
-	// duplicate-key or FK error. The controller's later streams then apply
-	// serially; a new controller starts parallel again.
+	// duplicate-key or FK error, or gets stuck (see
+	// vreplicator.parallelApplyStuck). The controller's later streams then
+	// apply serially; a new controller starts parallel again.
 	serialApplyFallback bool
 
 	// Used to ignore tablets with non-transient errors.
@@ -319,6 +320,17 @@ func isVStreamerThrottleGiveUp(err error) bool {
 	return err != nil && strings.Contains(err.Error(), vstreamer.FullyThrottledErrorPrefix)
 }
 
+// fallBackToSerialApply makes the controller's next streams apply serially,
+// after the parallel applier failed or got stuck.
+func (ct *controller) fallBackToSerialApply() {
+	ct.serialApplyFallback = true
+	// The serial applier can hit the same error once and still get further, as
+	// when it stalls and then commits. So the time that the parallel applier
+	// spent on it doesn't count towards MaxTimeToRetryError.
+	ct.lastWorkflowError.Record(nil)
+	ct.blpStats.ErrorCounts.Add([]string{"ParallelApplyFallback"}, 1)
+}
+
 func setDBClientSettings(dbClient binlogplayer.DBClient, workflowConfig *vttablet.VReplicationConfig) error {
 	if workflowConfig == nil {
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "vreplication controller: workflowConfig is nil")
@@ -432,9 +444,15 @@ func (ct *controller) runBlp(ctx context.Context) (err error) {
 		// so retry with the serial applier, which classifies the error as
 		// usual if it hits it too.
 		if err != nil && isParallelApplyConflictError(vr.parallelApplyErr) {
-			ct.serialApplyFallback = true
-			ct.blpStats.ErrorCounts.Add([]string{"ParallelApplyFallback"}, 1)
+			ct.fallBackToSerialApply()
 			log.Warn("parallel apply failed with a duplicate-key or foreign key error, retrying with the serial applier", ct.logAttrs(slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))...)
+			return err
+		}
+		if err != nil && vr.parallelApplyStuck {
+			ct.fallBackToSerialApply()
+			log.Warn("parallel apply stalled without committing anything, retrying with the serial applier",
+				ct.logAttrs(slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()))...)
 			return err
 		}
 

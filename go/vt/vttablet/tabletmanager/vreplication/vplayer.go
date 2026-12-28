@@ -104,6 +104,9 @@ type vplayer struct {
 	// timeLastSaved tracks when the latest pending position was durably saved.
 	// Older saves behind a later unsavedEvent must not refresh it.
 	timeLastSaved time.Time
+	// positionSaved is whether this player has saved a position, so a new run
+	// of the stream starts further on than this one did.
+	positionSaved bool
 	// lagSnapshot packs the parallel applier's last timestamp seen and clock
 	// offset to the source tablet into a single atomic struct. Storing them
 	// together (vs two independent atomic.Int64 fields) prevents its
@@ -507,6 +510,9 @@ func (vp *vplayer) fetchAndApply(ctx context.Context) (err error) {
 
 	relay := newRelayLog(ctx, vp.vr.workflowConfig.RelayLogMaxItems, vp.vr.workflowConfig.RelayLogMaxSize, &vp.lastThrottledNano)
 
+	parallel := vp.vr.workflowConfig.ParallelReplicationWorkers > 1 && len(vp.copyState) == 0
+	// stalled is set before the stream ends, so read it after streamErr.
+	stalled := false
 	streamErr := make(chan error, 1)
 	go func() {
 		streamErr <- runWithRecover(vp.vr.WorkflowName, "vstream", func() error {
@@ -515,7 +521,9 @@ func (vp *vplayer) fetchAndApply(ctx context.Context) (err error) {
 			}
 			return vp.vr.sourceVStreamer.VStream(ctx, replication.EncodePosition(vp.startPos), nil,
 				vp.replicatorPlan.VStreamFilter, func(events []*binlogdatapb.VEvent) error {
-					return relay.Send(events)
+					err := relay.Send(events)
+					stalled = vterrors.RootCause(err) == errVPlayerStalled
+					return err
 				}, vstreamOptions)
 		})
 	}()
@@ -523,7 +531,7 @@ func (vp *vplayer) fetchAndApply(ctx context.Context) (err error) {
 	applyErr := make(chan error, 1)
 	go func() {
 		applyErr <- runWithRecover(vp.vr.WorkflowName, "applyEvents", func() error {
-			if vp.vr.workflowConfig.ParallelReplicationWorkers > 1 && len(vp.copyState) == 0 {
+			if parallel {
 				err := vp.applyEventsParallel(ctx, relay)
 				vp.vr.parallelApplyErr = err
 				return err
@@ -553,6 +561,7 @@ func (vp *vplayer) fetchAndApply(ctx context.Context) (err error) {
 			// cancel and wait for the other thread to finish.
 			cancel()
 			<-applyErr
+			vp.vr.parallelApplyStuck = parallel && stalled && !vp.positionSaved
 		}()
 		// If context is done, don't return an error.
 		select {
@@ -706,6 +715,7 @@ func (vp *vplayer) recordPositionSave(pos replication.Position, clearUnsavedEven
 	if vp.phase == replicatePhase {
 		vp.vr.preserveMessage.Store(false)
 	}
+	vp.positionSaved = true
 	vp.numAccumulatedHeartbeats = 0
 	refreshIdleTimer := clearUnsavedEvent || vp.unsavedEvent == nil || !vp.pos.AtLeast(pos) || vp.pos.Equal(pos)
 	if clearUnsavedEvent {

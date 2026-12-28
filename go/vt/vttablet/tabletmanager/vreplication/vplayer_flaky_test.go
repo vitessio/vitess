@@ -4937,18 +4937,23 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 
 	// Each transaction takes twice the deadline to apply.
 	tests := []struct {
-		name        string
-		batching    bool
-		rows        int
-		rowDelay    time.Duration
-		wantNoStall bool
+		name          string
+		batching      bool
+		rows          int
+		rowDelay      time.Duration
+		wantNoStall   bool
+		wantFallbacks int64
 	}{
 		// The applier applies the transaction as it arrives, and a fetch of it
 		// takes a small part of the deadline.
 		{name: "large", rows: largeTableRows, rowDelay: 4 * time.Millisecond, wantNoStall: true},
 		// The rows are sent with the COMMIT, in one packet. That stalls the run,
-		// but the transaction still commits, as it does with the serial applier.
+		// but the transaction still commits, as it does with the serial applier,
+		// so the stream goes on in parallel.
 		{name: "large, batching", batching: true, rows: largeTableRows, rowDelay: 4 * time.Millisecond},
+		// The transaction is small, so a worker applies it, and only the serial
+		// applier gets past it.
+		{name: "small", batching: true, rows: 4, rowDelay: time.Second, wantFallbacks: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -5011,6 +5016,7 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 			} else {
 				assert.NotZero(t, errorCounts["Stream Error"], "the stream must stall")
 			}
+			assert.Equal(t, tt.wantFallbacks, errorCounts["ParallelApplyFallback"])
 		})
 	}
 }

@@ -1127,6 +1127,24 @@ func TestControllerParallelApplyConflictFallsBackToSerialApply(t *testing.T) {
 	waitForTerminalError()
 }
 
+// TestControllerSerialApplyFallbackRestartsRetryWindow tests that the serial
+// applier gets the whole MaxTimeToRetryError for an error that the parallel
+// applier already retried for that long.
+func TestControllerSerialApplyFallbackRestartsRetryWindow(t *testing.T) {
+	ct := &controller{
+		blpStats: binlogplayer.NewStats(),
+		// Every error is past a negative limit as soon as it's recorded.
+		lastWorkflowError: vterrors.NewLastError("test", -time.Second),
+	}
+	t.Cleanup(ct.blpStats.Stop)
+	ct.lastWorkflowError.Record(errors.New(relayLogIOStalledMsg))
+	require.False(t, ct.lastWorkflowError.ShouldRetry())
+
+	ct.fallBackToSerialApply()
+	assert.True(t, ct.serialApplyFallback)
+	assert.True(t, ct.lastWorkflowError.ShouldRetry())
+}
+
 // TestTerminalVReplicationError tests the terminal error messages: the
 // unrecoverable class keeps the "terminal error:" prefix the Online DDL
 // executor's history scan matches; the resumable retries-exhausted class

@@ -152,6 +152,12 @@ type vreplicator struct {
 	// apply goroutine sets it before fetchAndApply, which waits for that
 	// goroutine, returns.
 	parallelApplyErr error
+	// parallelApplyStuck is set when the parallel applier stalled the relay log
+	// without having saved any position. A worker's transaction is rolled back
+	// when the stream fails, so the next run may well do the same again. The
+	// controller then falls back to the serial applier, which commits a
+	// transaction that it has all of even when that stalls the relay log.
+	parallelApplyStuck bool
 	// preserveMessage is set by the controller when this vreplicator runs
 	// for a retry. The stream's message then holds the error that made the
 	// previous run fail, so setState with an empty message does not clear it

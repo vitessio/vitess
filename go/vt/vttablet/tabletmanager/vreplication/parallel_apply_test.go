@@ -1746,6 +1746,86 @@ func TestScheduleItems_GTIDAndROWAndCOMMIT(t *testing.T) {
 	assert.True(t, got.payload.rowOnly)
 }
 
+// endingVStreamer ends its stream at once or, when it stalls, once the relay log
+// has been full for too long. It closes canceled when the stream's context ends.
+type endingVStreamer struct {
+	VStreamerClient
+	stalls   bool
+	canceled chan struct{}
+}
+
+func (v *endingVStreamer) VStream(
+	ctx context.Context, startPos string, tablePKs []*binlogdatapb.TableLastPK,
+	filter *binlogdatapb.Filter, send func([]*binlogdatapb.VEvent) error,
+	options *binlogdatapb.VStreamOptions,
+) error {
+	context.AfterFunc(ctx, func() { close(v.canceled) })
+	for v.stalls {
+		if err := send([]*binlogdatapb.VEvent{deleteRow(1)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// blockedDBClient fails to connect, but only once canceled is closed.
+type blockedDBClient struct {
+	binlogplayer.DBClient
+	canceled chan struct{}
+}
+
+func (dbc *blockedDBClient) Connect() error {
+	<-dbc.canceled
+	return errors.New("canceled")
+}
+
+// TestFetchAndApplyParallelApplyStuck tests when a stream that ends without
+// having saved a position tells the controller to fall back to the serial
+// applier: only when it stalled, and doesn't use that applier already. Neither
+// applier gets anywhere here: the parallel one waits for its first worker's
+// connection, and the serial one for its first statement.
+func TestFetchAndApplyParallelApplyStuck(t *testing.T) {
+	savedDeadline := vplayerProgressDeadline
+	t.Cleanup(func() { vplayerProgressDeadline = savedDeadline })
+	vplayerProgressDeadline = 100 * time.Millisecond
+
+	tests := []struct {
+		name    string
+		workers int
+		stalls  bool
+		wantErr string
+		want    bool
+	}{
+		{name: "parallel, stalled", workers: 2, stalls: true, wantErr: relayLogIOStalledMsg, want: true},
+		{name: "parallel, stream ended", workers: 2, wantErr: "vstream ended"},
+		{name: "serial, stalled", workers: 1, stalls: true, wantErr: relayLogIOStalledMsg},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			useRecordingMainConn(vp)
+			setIDValPlan(t, vp)
+			vp.vr.workflowConfig.ParallelReplicationWorkers = tt.workers
+			vp.vr.workflowConfig.RelayLogMaxItems = 1
+			vp.vr.vre.throttlerClient = throttle.NewBackgroundClient(
+				nil, throttlerapp.VReplicationName, base.UndefinedScope)
+			canceled := make(chan struct{})
+			vp.vr.sourceVStreamer = &endingVStreamer{stalls: tt.stalls, canceled: canceled}
+			vp.vr.vre.dbClientFactoryFiltered = func() binlogplayer.DBClient {
+				return &blockedDBClient{canceled: canceled}
+			}
+			vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+				<-canceled
+				return nil, errors.New("canceled")
+			}
+
+			err := vp.fetchAndApply(testCtx(t))
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, tt.want, vp.vr.parallelApplyStuck)
+		})
+	}
+}
+
 func TestScheduleItemsBackpressuresOutstandingOrderedTransactions(t *testing.T) {
 	// Each of the four transactions carries one row whose value is one byte
 	// long, so either cap holds the fourth back while three are outstanding.
