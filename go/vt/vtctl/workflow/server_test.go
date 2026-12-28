@@ -240,43 +240,19 @@ func TestMoveTablesComplete(t *testing.T) {
 	}
 
 	// logs is set by the case that checks what is logged.
-	var logs *logtest.Logs
+	var logs *testLogs
 
 	testcases := []struct {
-<<<<<<< HEAD
 		name                           string
 		sourceKeyspace, targetKeyspace *testKeyspace
 		preFunc                        func(t *testing.T, env *testEnv)
 		req                            *vtctldatapb.MoveTablesCompleteRequest
 		expectedSourceQueries          []*queryResult
 		expectedTargetQueries          []*queryResult
+		trafficNotSwitched             bool
 		want                           *vtctldatapb.MoveTablesCompleteResponse
 		wantErr                        string
 		postFunc                       func(t *testing.T, env *testEnv)
-||||||| parent of 0010a0f73b (VReplication: keep the keyspace locks while Complete and Cancel drop tables (#22535))
-		name                            string
-		sourceKeyspace, targetKeyspace  *testKeyspace
-		preFunc                         func(t *testing.T, env *testEnv)
-		req                             *vtctldatapb.MoveTablesCompleteRequest
-		expectedSourceQueries           []*queryResult
-		expectedTargetQueries           []*queryResult
-		readVReplicationWorkflowRequest *readVReplicationWorkflowRequestResponse
-		want                            *vtctldatapb.MoveTablesCompleteResponse
-		wantErr                         string
-		postFunc                        func(t *testing.T, env *testEnv)
-=======
-		name                            string
-		sourceKeyspace, targetKeyspace  *testKeyspace
-		preFunc                         func(t *testing.T, env *testEnv)
-		req                             *vtctldatapb.MoveTablesCompleteRequest
-		expectedSourceQueries           []*queryResult
-		expectedTargetQueries           []*queryResult
-		readVReplicationWorkflowRequest *readVReplicationWorkflowRequestResponse
-		trafficNotSwitched              bool
-		want                            *vtctldatapb.MoveTablesCompleteResponse
-		wantErr                         string
-		postFunc                        func(t *testing.T, env *testEnv)
->>>>>>> 0010a0f73b (VReplication: keep the keyspace locks while Complete and Cancel drop tables (#22535))
 	}{
 		{
 			name: "basic",
@@ -483,13 +459,13 @@ func TestMoveTablesComplete(t *testing.T) {
 			},
 			trafficNotSwitched: true,
 			preFunc: func(t *testing.T, env *testEnv) {
-				logs = logtest.Capture(t, slog.LevelInfo)
+				logs = captureLogs(t)
 			},
 			postFunc: func(t *testing.T, env *testEnv) {
 				// The workflow unlock sees that the complete was refused.
-				record := logs.Record(t, "Unlocking for action with error")
-				require.Equal(t, lockName, record["resource"])
-				require.Equal(t, ErrWorkflowCompleteNotFullySwitched.Error(), record["error"])
+				require.Contains(t, logs.String(), fmt.Sprintf(
+					"Unlocking named %s for action MoveTablesComplete with error %v",
+					lockName, ErrWorkflowCompleteNotFullySwitched))
 			},
 			wantErr: ErrWorkflowCompleteNotFullySwitched.Error(),
 		},
@@ -1467,26 +1443,29 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		}()
 		t.Cleanup(func() { <-done })
 	}
+	// expireLocks runs the switch on a topo server whose keyspace locks expire
+	// after leaseTTL at most, over the same data as the test environment's. It
+	// returns that topo server's factory.
+	expireLocks := func(t *testing.T, env *testEnv, leaseTTL time.Duration) *leaseFactory {
+		factory := &leaseFactory{Factory: env.topoFactory, ttl: leaseTTL}
+		leaseTS, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
+		require.NoError(t, err)
+		t.Cleanup(leaseTS.Close)
+		env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
+		return factory
+	}
 	// loseKeyspaceLock makes the lock on lost, which the switch takes first, fail
 	// its checks once the switch waits for the lock on waited, as when etcd didn't
 	// answer the checks that keep it alive, so that it expired during that wait.
 	loseKeyspaceLock := func(lost, waited string) func(t *testing.T, env *testEnv) {
 		return func(t *testing.T, env *testEnv) {
+			// Only the lock on lost expires.
+			factory := expireLocks(t, env, time.Hour)
 			duringLockWait(t, env, waited, func() {
-				env.topoFactory.AddOperationError(memorytopo.CheckLock,
-					"^keyspaces/"+lost+"$", topo.NewError(topo.NoNode, "lease"))
+				lostPath := "keyspaces/" + lost
+				factory.lostPath.Store(&lostPath)
 			})
 		}
-	}
-	// expireLocks runs the switch on a topo server whose keyspace locks expire
-	// after leaseTTL at most, over the same data as the test environment's.
-	expireLocks := func(t *testing.T, env *testEnv, leaseTTL time.Duration) {
-		leaseTS, err := topo.NewWithFactory(
-			&leaseFactory{Factory: env.topoFactory, ttl: leaseTTL},
-			"" /* serverAddress */, "" /* root */)
-		require.NoError(t, err)
-		t.Cleanup(leaseTS.Close)
-		env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
 	}
 	// outlastLeaseDuringLockWait makes the wait for the lock on keyspace, which
 	// the switch takes second, last for twice the lease of the lock that it takes
@@ -4118,18 +4097,8 @@ func TestFinalizeMigrateWorkflow(t *testing.T) {
 				te.tmc.expectVRQuery(210, q, nil)
 			}
 
-<<<<<<< HEAD
-			_, err = te.ws.finalizeMigrateWorkflow(ctx, ts, "", tc.cancel, tc.keepData, false, false)
-			assert.NoError(t, err)
-||||||| parent of 0010a0f73b (VReplication: keep the keyspace locks while Complete and Cancel drop tables (#22535))
 			_, err = te.ws.finalizeMigrateWorkflow(ctx, ts, "", tc.cancel, tc.keepData, false, false)
 			require.NoError(t, err)
-=======
-			var warnings []string
-			_, err = te.ws.finalizeMigrateWorkflow(ctx, ts, "", tc.cancel, tc.keepData, false, false, &warnings)
-			require.NoError(t, err)
-			require.Empty(t, warnings)
->>>>>>> 0010a0f73b (VReplication: keep the keyspace locks while Complete and Cancel drop tables (#22535))
 
 			ks, err := te.ts.GetSrvVSchema(ctx, "cell")
 			require.NoError(t, err)

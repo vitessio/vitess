@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -1092,12 +1093,10 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 
 // unlockKeyspace releases the lock on keyspace with unlock, for an action that
 // returns *actionErr. If the action succeeded but the release fails, as it does
-// when the lock was lost, it adds a warning to warnings rather than fail the
-// action: the action's work is done, and an error would keep a cancel from
-// deleting the workflow, or make a completed workflow look like it wasn't.
-func unlockKeyspace(
-	unlock func(*error), keyspace string, actionErr *error, warnings *[]string,
-) {
+// when the lock was lost, it logs a warning rather than fail the action: the
+// action's work is done, and an error would keep a cancel from deleting the
+// workflow, or make a completed workflow look like it wasn't.
+func unlockKeyspace(unlock func(*error), keyspace string, actionErr *error) {
 	err := *actionErr
 	// unlock logs a failed release only if the action failed too.
 	unlock(&err)
@@ -1107,10 +1106,6 @@ func unlockKeyspace(
 	log.Warn("failed to release the keyspace lock",
 		slog.String("keyspace", keyspace),
 		slog.Any("error", err))
-	*warnings = append(*warnings, fmt.Sprintf(
-		"failed to release the %s keyspace lock, which may have been lost while it was held, "+
-			"or may stay held until it expires: %v",
-		keyspace, err))
 }
 
 // keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
@@ -1185,8 +1180,8 @@ func keepWorkflowLocksAlive(
 // tables that each shard has still to drop, and its later steps up to the
 // first topo update that checks the lock, such as the denied tables update,
 // which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
-// such update, and their unlock fails instead, which unlockKeyspace reports as
-// a warning.
+// such update, and their unlock fails instead, which unlockKeyspace logs as a
+// warning.
 //
 // Carrying on isn't always safe. Complete and ReverseTraffic for the same
 // workflow lock different workflow names (<target>/<workflow> and
