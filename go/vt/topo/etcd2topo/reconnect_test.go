@@ -500,6 +500,127 @@ func TestStreamStalled(t *testing.T) {
 	}
 }
 
+// TestStreamStalledBackoff checks how often a client reconnects when the member
+// keeps refusing its lease keepalive stream: less and less often, until a
+// connection turns out to be of use.
+func TestStreamStalledBackoff(t *testing.T) {
+	const (
+		addr = "etcd"
+		// retryInterval is how often the client reopens the stream. The waits aren't
+		// multiples of it, so a connection lasts a bit longer than its wait.
+		retryInterval = 700 * time.Millisecond
+	)
+	// dial tracks a new connection. The peer has the addresses that a call on it
+	// would report.
+	dial := func(t *testing.T, resetter *connResetter) *peer.Peer {
+		client, member := net.Pipe()
+		t.Cleanup(func() {
+			client.Close()
+			member.Close()
+		})
+		resetter.conns[addr] = &trackedConn{Conn: client, dialed: time.Now()}
+		return &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
+	}
+	// refuse refuses the stream until that closes the connection, and returns how
+	// long that took.
+	refuse := func(t *testing.T, resetter *connResetter, p *peer.Peer) time.Duration {
+		start := time.Now()
+		for time.Since(start) <= time.Hour {
+			resetter.streamStalled(p, "method", rpctypes.ErrGRPCNoLeader)
+			if resetter.conns[addr] == nil {
+				return time.Since(start)
+			}
+			time.Sleep(retryInterval)
+		}
+		require.Fail(t, "the connection was never closed")
+		return 0
+	}
+	// assertWait checks that a connection was closed at the first refusal after wait.
+	assertWait := func(t *testing.T, wait, lasted time.Duration) {
+		assert.GreaterOrEqual(t, lasted, wait)
+		assert.Less(t, lasted, wait+retryInterval)
+	}
+	// backOff refuses the stream on new connections until the wait has reached its
+	// limit, and returns how long each of them lasted.
+	backOff := func(t *testing.T, resetter *connResetter) []time.Duration {
+		var lasted []time.Duration
+		for range 10 {
+			lasted = append(lasted, refuse(t, resetter, dial(t, resetter)))
+		}
+		assertWait(t, maxStreamWait, lasted[9])
+		return lasted
+	}
+
+	t.Run("wait grows up to a limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			lasted := backOff(t, newConnResetter())
+			// The first connection is closed as early as it would be without a backoff.
+			assertWait(t, minStallDuration, lasted[0])
+			for i, previous := range lasted[:9] {
+				assert.GreaterOrEqual(t, lasted[i+1], min((previous-retryInterval)*3/2, maxStreamWait))
+				assert.LessOrEqual(t, lasted[i+1], min(previous*5/2, maxStreamWait)+retryInterval)
+			}
+		})
+	})
+
+	t.Run("clients spread out", func(t *testing.T) {
+		waits := make(map[time.Duration]bool)
+		for range 10 {
+			resetter := newConnResetter()
+			resetter.backOff(addr, &trackedConn{dialed: time.Now()})
+			waits[resetter.streamWaits[addr]] = true
+		}
+		assert.Greater(t, len(waits), 1)
+	})
+
+	t.Run("served call ends the backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetter := newConnResetter()
+			backOff(t, resetter)
+			p := dial(t, resetter)
+			resetter.markServed(p)
+			assertWait(t, minStallDuration, refuse(t, resetter, p))
+			// The closed connection was of use, so the next one starts afresh too.
+			assertWait(t, minStallDuration, refuse(t, resetter, dial(t, resetter)))
+		})
+	})
+
+	t.Run("idle connection ends the backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetter := newConnResetter()
+			backOff(t, resetter)
+			p := dial(t, resetter)
+			time.Sleep(time.Hour)
+			assert.Zero(t, refuse(t, resetter, p))
+			assertWait(t, minStallDuration, refuse(t, resetter, dial(t, resetter)))
+		})
+	})
+
+	// The client also dials when a connection is lost for another reason.
+	t.Run("lost connection", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+		addr := listener.Addr().String()
+
+		resetter := newConnResetter()
+		resetter.streamWaits[addr] = maxStreamWait
+		for _, tc := range []struct {
+			age  time.Duration
+			want time.Duration
+		}{
+			{age: streamWaitExpiry / 2, want: maxStreamWait},
+			{age: streamWaitExpiry + time.Second, want: 0},
+		} {
+			resetter.conns[addr] = &trackedConn{dialed: time.Now().Add(-tc.age)}
+			conn, err := resetter.dial(t.Context(), addr)
+			require.NoError(t, err)
+			conn.Close()
+			assert.Equal(t, tc.want, resetter.streamWaits[addr], "after %v", tc.age)
+		}
+	})
+}
+
 // TestReconnectWithWriteInFlight checks what a stalled call does to a write in
 // flight. If the reader gave up, the member may only be slow, so the write gets to
 // finish, and its success keeps the connection open. The same goes for a failed

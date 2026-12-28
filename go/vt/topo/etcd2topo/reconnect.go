@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,6 +47,16 @@ const minStallDuration = 3 * time.Second
 // is how long etcd itself works on a write before it gives up, by default.
 const maxWriteWait = 7 * time.Second
 
+// maxStreamWait is the longest that a connection must have been of no use before a
+// failed stream closes it.
+const maxStreamWait = 48 * time.Second
+
+// streamWaitExpiry is how old a connection must be to end the backoff even if it
+// never served a call. While a member keeps refusing the client's streams, no
+// connection stays open this long. So the streams worked for a while, or the client
+// had none, or it couldn't reach etcd.
+const streamWaitExpiry = 2 * maxStreamWait
+
 // connResetter closes the etcd client's connection to a member that has stopped
 // serving requests, so that the client dials again.
 //
@@ -60,9 +71,9 @@ const maxWriteWait = 7 * time.Second
 // a leader, or if the address always leads to the same leaderless member, it isn't,
 // and closing the connection makes writes in flight fail that could have succeeded
 // once the member had a leader again. While no member has a leader, a client that
-// has ever tried to take a lock also reconnects to each endpoint about every
-// minStall, without backoff, because the etcd client keeps reopening its lease
-// keepalive stream, even after the lock is released.
+// has ever tried to take a lock also keeps reconnecting to each endpoint, because
+// the etcd client keeps reopening its lease keepalive stream, even after the lock
+// is released. Many clients can do so at once, so these reconnects back off.
 //
 // Only the network connection is closed, not the etcd client: the client then
 // resumes its watches and lease keepalives over the new connection.
@@ -75,6 +86,12 @@ type connResetter struct {
 	writes int
 	// conns holds the latest connection to each endpoint address.
 	conns map[string]*trackedConn
+	// streamWaits holds how long the connection to an endpoint address must have
+	// been of no use before a failed stream closes it, if that is longer than
+	// minStall. It grows each time a connection is closed that never served a call
+	// that needs the leader. It is removed when a connection does serve one, or ends
+	// after streamWaitExpiry.
+	streamWaits map[string]time.Duration
 }
 
 type trackedConn struct {
@@ -98,8 +115,9 @@ type stall struct {
 
 func newConnResetter() *connResetter {
 	return &connResetter{
-		minStall: minStallDuration,
-		conns:    make(map[string]*trackedConn),
+		minStall:    minStallDuration,
+		conns:       make(map[string]*trackedConn),
+		streamWaits: make(map[string]time.Duration),
 	}
 }
 
@@ -145,6 +163,10 @@ func (cr *connResetter) dial(ctx context.Context, addr string) (net.Conn, error)
 
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
+	// There is a previous connection only if it was lost, rather than closed here.
+	if previous := cr.conns[addr]; previous != nil && time.Since(previous.dialed) > streamWaitExpiry {
+		delete(cr.streamWaits, addr)
+	}
 	cr.conns[addr] = &trackedConn{Conn: conn, dialed: time.Now()}
 	return conn, nil
 }
@@ -239,13 +261,13 @@ func (cr *connResetter) streamStalled(p *peer.Peer, method string, err error) {
 	// A member refuses a new keepalive stream as soon as it has no leader, which
 	// may be only for a moment, and the etcd client soon opens another. So wait
 	// until the connection has been of no use for a while. This also limits how
-	// often the client dials.
+	// often the client dials. The wait grows while reconnecting doesn't help.
 	since := conn.dialed
 	if conn.lastServed.After(since) {
 		since = conn.lastServed
 	}
 	elapsed := time.Since(since)
-	if elapsed < cr.minStall {
+	if elapsed < max(cr.minStall, cr.streamWaits[addr]) {
 		return
 	}
 	reason := &stall{method: method, elapsed: elapsed, err: err}
@@ -306,9 +328,10 @@ func (cr *connResetter) find(p *peer.Peer) (string, *trackedConn) {
 // markServed records that the connection that p describes has served a call that
 // needs the leader, so the member is working. The caller must hold cr.mu.
 func (cr *connResetter) markServed(p *peer.Peer) {
-	if _, conn := cr.find(p); conn != nil {
+	if addr, conn := cr.find(p); conn != nil {
 		conn.lastServed = time.Now()
 		conn.stall = nil
+		delete(cr.streamWaits, addr)
 	}
 }
 
@@ -375,10 +398,25 @@ func (cr *connResetter) closeStalled() {
 // cr.mu.
 func (cr *connResetter) close(addr string, conn *trackedConn, reason *stall) {
 	delete(cr.conns, addr)
+	cr.backOff(addr, conn)
 	log.Warn("Reconnecting to etcd because the current member is not serving requests",
 		slog.String("endpoint", addr),
 		slog.String("method", reason.method),
 		slog.Duration("elapsed", reason.elapsed),
 		slog.Any("error", reason.err))
 	conn.Close()
+}
+
+// backOff sets how long the next connection to addr must have been of no use
+// before a failed stream closes it, now that conn is being closed. The caller must
+// hold cr.mu.
+func (cr *connResetter) backOff(addr string, conn *trackedConn) {
+	if !conn.lastServed.IsZero() || time.Since(conn.dialed) > streamWaitExpiry {
+		delete(cr.streamWaits, addr)
+		return
+	}
+	// Double the wait on average. Clients that lost their leader at the same time
+	// then don't keep reconnecting at the same time.
+	wait := max(cr.minStall, cr.streamWaits[addr])
+	cr.streamWaits[addr] = min(wait*3/2+rand.N(wait+1), maxStreamWait)
 }
