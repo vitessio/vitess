@@ -210,6 +210,46 @@ func testCompilerCase(t *testing.T, query string, venv *vtenv.Environment, schem
 	}
 }
 
+func TestLikeConstantPattern(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver([]*querypb.Field{{Name: "column0", Type: sqltypes.VarChar, Charset: uint32(collations.CollationUtf8mb4ID)}})
+
+	testCases := []struct {
+		expression string
+		value      string
+		result     string
+	}{
+		{expression: "column0 LIKE 'a%'", value: "abc", result: "INT64(1)"},
+		{expression: "column0 LIKE 'a%'", value: "xyz", result: "INT64(0)"},
+		{expression: "column0 NOT LIKE 'a%'", value: "abc", result: "INT64(0)"},
+		{expression: "column0 NOT LIKE 'a%'", value: "xyz", result: "INT64(1)"},
+	}
+	for _, tc := range testCases {
+		for _, noCompilation := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/%s/NoCompilation=%v", tc.expression, tc.value, noCompilation), func(t *testing.T) {
+				expr, err := venv.Parser().ParseExpr(tc.expression)
+				require.NoError(t, err)
+
+				// constant folding prepares the matcher for the pattern
+				converted, err := evalengine.Translate(expr, &evalengine.Config{
+					ResolveColumn: fields.Column,
+					ResolveType:   fields.Type,
+					Collation:     collations.CollationUtf8mb4ID,
+					Environment:   venv,
+					NoCompilation: noCompilation,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.EmptyExpressionEnv(venv)
+				env.Row = []sqltypes.Value{sqltypes.NewVarChar(tc.value)}
+				got, err := env.Evaluate(converted)
+				require.NoError(t, err)
+				assert.Equal(t, tc.result, got.String())
+			})
+		}
+	}
+}
+
 func TestCompilerSingle(t *testing.T) {
 	testCases := []struct {
 		expression string
