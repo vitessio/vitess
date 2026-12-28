@@ -1157,6 +1157,35 @@ drainApplyErrs:
 // frequent, above all when commits are slow.
 const maxBatchedCommitsPerWorker = 64
 
+// openTxnRelayLogs times the relay log's size is how much of a source
+// transaction that is still arriving the parallel applier keeps, at most, after
+// a fetch. Past that, it applies the transaction as it arrives, on the main
+// connection, like the serial applier (see applyEventsOnMainConn).
+//
+// A worker applies a transaction only once all of it has arrived, and rolls it
+// back when the stream fails. While it applies a large one, the transactions
+// that follow fill the scheduler and then the relay log. If that lasts longer
+// than vplayerProgressDeadline, the stream fails, and the next run starts the
+// same transaction again, so it might never commit. Applying a transaction as
+// it arrives keeps draining the relay log instead. In batch mode, the rows that
+// fit in one packet are only sent with the COMMIT, which can still stall the
+// stream, but the transaction then commits, as with the serial applier.
+//
+// The price is parallelism: such a transaction doesn't overlap with any other.
+// So the limit isn't lower than this. With the default relay log and packet
+// sizes, a worker gets up to about 1MB of one transaction, because the fetch
+// that completes it adds to the limit. It then has to apply about 4KB of row
+// data a second to stay within the deadline.
+const openTxnRelayLogs = 2
+
+// maxOpenTxnBytes returns the limit that openTxnRelayLogs describes, in bytes.
+// A very large relay log doesn't raise it past what the scheduler may hold, and
+// a size of 0, which lets the relay log hold one packet at a time, doesn't turn
+// it off.
+func maxOpenTxnBytes(relayLogMaxSize int) int64 {
+	return max(1, min(openTxnRelayLogs*int64(relayLogMaxSize), maxOutstandingTxnBytes))
+}
+
 // scheduleLoop reads event batches from the relay log and dispatches them
 // through scheduleItems. It also handles idle-timeout position saves and
 // throttle-lag estimation. Runs on the main goroutine of applyEventsParallel.
@@ -1173,6 +1202,7 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 		// Saving an empty position would restart the copy phase.
 		curPos:            vp.startPos,
 		maxBatchedCommits: workerCount * maxBatchedCommitsPerWorker,
+		maxOpenTxnBytes:   maxOpenTxnBytes(vp.vr.workflowConfig.RelayLogMaxSize),
 	}
 	lastTriggerRefresh := time.Now()
 	for {
@@ -1254,11 +1284,19 @@ type parallelScheduleState struct {
 	// curEvents accumulates VEvents for the current transaction being built.
 	// Reset after each flush (COMMIT or DDL boundary).
 	curEvents []*binlogdatapb.VEvent
-	// curBytes is the row data of curEvents, as eventsSize measures it.
+	// curBytes is the row data of curEvents, as eventsSize measures it, plus
+	// the text of its statement events (INSERT, UPDATE and so on).
 	curBytes int64
+	// maxOpenTxnBytes is the most that curBytes may be after a fetch, when
+	// curEvents is a transaction that is still arriving (see
+	// openTxnRelayLogs). Zero means no limit.
+	maxOpenTxnBytes int64
+	// openTxnLoggedAt is when a transaction past maxOpenTxnBytes was last
+	// logged.
+	openTxnLoggedAt time.Time
 	// streaming is set while the open transaction is applied as it arrives,
-	// on the main connection, because its row data passed the stream's byte
-	// budget, or while a transaction that fires triggers is applied there (see
+	// on the main connection, because it passed maxOpenTxnBytes, or while a
+	// transaction that fires triggers is applied there (see
 	// applyEventsOnMainConn). It is cleared when it commits.
 	streaming bool
 	// curRowOnly tracks whether the current transaction contains only ROW
@@ -1281,6 +1319,10 @@ type parallelScheduleState struct {
 	// stream's start position before the first one, recorded in
 	// _vt.vreplication when the transaction is committed.
 	curPos replication.Position
+	// curPosKnown is whether curPos is the position of the transaction being
+	// built. vstreamer sends a transaction's GTID event after its rows, so
+	// until it arrives, curPos is the position of an earlier transaction.
+	curPosKnown bool
 	// curCommitParent is the source MySQL commit parent from the GTID event.
 	curCommitParent int64
 	// curSequence is the source MySQL sequence number from the GTID event.
@@ -1374,8 +1416,9 @@ type parallelScheduleState struct {
 }
 
 // serializedTableLogInterval is how often, at most, a stream run logs that a
-// table's transactions serialize for a reason it already logged. The state
-// that enforces it lives as long as the vplayer, so a restart logs again.
+// table's transactions serialize for a reason it already logged, or that it
+// applies a large transaction as it arrives. The state that enforces it lives
+// as long as the vplayer, so a restart logs again.
 const serializedTableLogInterval = time.Hour
 
 // serializedTableLog is what logSerializedTables last saw for a table.
@@ -1836,6 +1879,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 					return err
 				}
 				state.curPos = pos
+				state.curPosKnown = true
 				state.curCommitParent = event.CommitParent
 				state.curSequence = event.SequenceNumber
 				state.curHasCommitMeta = event.SequenceNumber != 0 || event.CommitParent != 0
@@ -1982,6 +2026,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				// do NOT add BEGIN to curEvents so that empty transactions
 				// (GTID→BEGIN→COMMIT) have curEvents=0 and take the fast path
 				// (unsavedEvent) instead of being enqueued through the scheduler.
+				state.curPosKnown = false
 			case binlogdatapb.VEventType_FIELD:
 				// FIELD events carry table metadata (column definitions) and
 				// must be applied before the ROW events that follow them, so
@@ -2000,6 +2045,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				// transaction as non-row-only so it serializes like the serial
 				// applier's statement path.
 				state.curEvents = append(state.curEvents, event)
+				state.curBytes += int64(len(event.Statement) + len(event.Dml))
 				state.curRowOnly = false
 				state.curRowOnlySet = true
 			case binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER, binlogdatapb.VEventType_JOURNAL:
@@ -2204,20 +2250,24 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			if event.Timestamp != 0 {
 				state.curTimestamp = event.Timestamp
 			}
-			if state.streaming || (scheduler.maxOutstandingBytes > 0 &&
-				state.curBytes > scheduler.maxOutstandingBytes) {
-				// The transaction is too large to hold in memory whole until
-				// its COMMIT arrives. Only the SQL that the connection records
-				// for a retry is kept, as by the serial applier.
-				if !state.streaming {
-					log.Info("Parallel apply: applying a transaction as it arrives, past the byte budget",
-						vp.vr.logAttrs(slog.Int64("bytes", state.curBytes),
-							slog.Int64("budget", scheduler.maxOutstandingBytes))...)
-				}
+			if state.streaming {
 				if err := vp.applyEventsOnMainConn(ctx, scheduler, state); err != nil {
 					return err
 				}
 			}
+		}
+	}
+	// What is left is a transaction that is still arriving. Checking it only
+	// here leaves a large transaction that arrived whole to a worker.
+	if !state.streaming && state.maxOpenTxnBytes > 0 && state.curBytes > state.maxOpenTxnBytes {
+		if now := time.Now(); now.Sub(state.openTxnLoggedAt) >= serializedTableLogInterval {
+			state.openTxnLoggedAt = now
+			log.Info("Parallel apply: applying a large transaction as it arrives, on one connection",
+				vp.vr.logAttrs(slog.Int64("bytes", state.curBytes),
+					slog.Int64("limit", state.maxOpenTxnBytes))...)
+		}
+		if err := vp.applyEventsOnMainConn(ctx, scheduler, state); err != nil {
+			return err
 		}
 	}
 	vp.updateLagBetweenCommits(scheduler, items)
@@ -2261,7 +2311,7 @@ func (vp *vplayer) applyEventsOnMainConn(
 			if err == io.EOF {
 				return err
 			}
-			return vp.applyEventError(err, event, state.curPos, !state.curPos.IsZero())
+			return vp.applyEventError(err, event, state.curPos, state.curPosKnown)
 		}
 	}
 	clear(state.curEvents)
@@ -2287,14 +2337,14 @@ func (vp *vplayer) commitStreamedTxn(
 	vp.serialMu.Lock()
 	err := vp.applyEvent(ctx, commit, state.curMustSave)
 	vp.serialMu.Unlock()
-	pos := state.curPos
+	pos, posKnown := state.curPos, state.curPosKnown
 	state.streaming = false
 	state.resetTxn()
 	if err == io.EOF {
 		return err
 	}
 	if err != nil {
-		return vp.applyEventError(err, commit, pos, !pos.IsZero())
+		return vp.applyEventError(err, commit, pos, posKnown)
 	}
 	if commit.Timestamp != 0 {
 		tsNs := commit.Timestamp * 1e9

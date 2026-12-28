@@ -30,13 +30,12 @@ import (
 // treating the abandoned pending work as "stream finished cleanly".
 var errSchedulerAbandonedPendingWork = errors.New("parallel apply scheduler closed with unreachable pending transactions")
 
-// maxOutstandingTxnBytes caps the row data (as eventsSize measures it, like
-// the relay log) of the transactions a parallel applier stream has scheduled
-// but not yet committed. It matches the default of MySQL's
-// replica_pending_jobs_size_max, which bounds the same queue for MySQL's
-// multithreaded replica. It also caps, separately, the row data that a stream
-// holds for a transaction that is still arriving: past it, the transaction is
-// applied as it arrives (see applyEventsOnMainConn).
+// maxOutstandingTxnBytes caps the size (see parallelScheduleState.curBytes) of
+// the transactions a parallel applier stream has scheduled but not yet
+// committed. It matches the default of MySQL's replica_pending_jobs_size_max,
+// which bounds the same queue for MySQL's multithreaded replica. A transaction
+// that is still arriving has its own, usually much lower, limit (see
+// openTxnRelayLogs).
 const maxOutstandingTxnBytes = 128 * 1024 * 1024
 
 type applyTxn struct {
@@ -66,7 +65,7 @@ type applyTxn struct {
 	// Using uint64 hashes instead of strings eliminates per-txn heap allocations
 	// in the scheduler hot path, reducing GC pressure at high TPS.
 	writeset []uint64
-	// bytes is the size of the transaction's row data, counted against the
+	// bytes is the transaction's size, as curBytes, counted against the
 	// scheduler's maxOutstandingBytes from enqueue until markCommitted.
 	bytes int64
 	// payload carries the transaction's events and DB connection info.
@@ -135,10 +134,9 @@ type applyScheduler struct {
 	// of durable commit progress. Zero disables the cap.
 	maxOutstandingOrders int64
 	// maxOutstandingBytes caps outstandingBytes, the bytes of the enqueued
-	// transactions that have not committed yet. scheduleItems does not
-	// enqueue a transaction larger than the cap, but applies it as it arrives
-	// instead; one would still be enqueued once nothing else is outstanding,
-	// so that it cannot stall the pipeline. Zero disables the cap.
+	// transactions that have not committed yet. A transaction larger than the
+	// cap is enqueued once nothing else is outstanding, so that it cannot
+	// stall the pipeline. Zero disables the cap.
 	maxOutstandingBytes int64
 	outstandingBytes    int64
 

@@ -1827,24 +1827,36 @@ func TestScheduleItemsBackpressuresOutstandingOrderedTransactions(t *testing.T) 
 	}
 }
 
-// TestScheduleItemsAppliesOverBudgetTransactionAsItArrives tests that a
-// transaction whose row data passes the stream's byte budget while it is
-// still arriving is not held in memory whole until its COMMIT: once the
+// TestMaxOpenTxnBytes tests that the limit on a transaction that is still
+// arriving follows the relay log's size, up to the scheduler's byte budget, and
+// that a relay log of size 0 doesn't turn it off.
+func TestMaxOpenTxnBytes(t *testing.T) {
+	assert.Equal(t, int64(500_000), maxOpenTxnBytes(250_000))
+	assert.Equal(t, int64(maxOutstandingTxnBytes), maxOpenTxnBytes(maxOutstandingTxnBytes))
+	assert.Equal(t, int64(1), maxOpenTxnBytes(0))
+}
+
+// TestScheduleItemsAppliesLargeOpenTransactionAsItArrives tests that a
+// transaction that passes the stream's limit while it is still arriving is not
+// held whole until its COMMIT and then given to one worker: once the
 // earlier transactions have committed, it is applied as it arrives, on the
 // main connection, and committed there with its position. This is a scaled
 // down version of one DELETE of 65,536 rows of 8KB, which the parallel
 // applier used to buffer whole (about 830MB of heap with four workers, against
 // 25MB for the serial applier). The transaction arrives over several fetches,
 // as a large one does, with a heartbeat-only fetch in the middle, and the
-// stream either goes on or reaches its stop position at the COMMIT.
-func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
+// stream either goes on or reaches its stop position at the COMMIT. A
+// transaction of statements, which have no row data, counts their text.
+func TestScheduleItemsAppliesLargeOpenTransactionAsItArrives(t *testing.T) {
 	const gtidPrefix = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:"
 	testCases := []struct {
 		name         string
 		stopAtCommit bool
+		statements   bool
 	}{
 		{name: "stream goes on"},
 		{name: "stop position reached at the commit", stopAtCommit: true},
+		{name: "statements", statements: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1873,15 +1885,26 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 
 			setIDValPlan(t, vp)
 
-			// Each deleted row has 9 bytes of row data, so the transaction
-			// passes the budget at its second row.
-			const budget = 16
+			// Each deleted row has 9 bytes of row data, or a statement of 25,
+			// so the transaction passes the limit in the first fetch.
+			const limit = 16
+			deleteEvent := deleteRow
+			if tc.statements {
+				vp.canAcceptStmtEvents = true
+				deleteEvent = func(id int) *binlogdatapb.VEvent {
+					return &binlogdatapb.VEvent{
+						Type:      binlogdatapb.VEventType_DELETE,
+						Dml:       fmt.Sprintf("delete from t1 where id=%d", id),
+						Timestamp: 100,
+					}
+				}
+			}
 			scheduler := newApplyScheduler(ctx)
-			scheduler.maxOutstandingBytes = budget
 			state := &parallelScheduleState{
 				lastFlushTime:        time.Now(),
 				lastHeartbeatRefresh: time.Now(),
 				maxBatchedCommits:    8,
+				maxOpenTxnBytes:      limit,
 			}
 			deletes := func() []string {
 				var got []string
@@ -1898,14 +1921,14 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 				CurrentTime: time.Now().UnixNano(),
 			}
 			fetches := [][]*binlogdatapb.VEvent{
-				{{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + "1-5"}, deleteRow(1), deleteRow(2)},
-				{deleteRow(3)},
+				{{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + "1-5"}, deleteEvent(1), deleteEvent(2)},
+				{deleteEvent(3)},
 				{heartbeat},
-				{deleteRow(4), deleteRow(5)},
-				{deleteRow(6), {Type: binlogdatapb.VEventType_COMMIT, Timestamp: 101}},
+				{deleteEvent(4), deleteEvent(5)},
+				{deleteEvent(6), {Type: binlogdatapb.VEventType_COMMIT, Timestamp: 101}},
 			}
 
-			// The transaction passes the budget while an earlier transaction
+			// The transaction passes the limit while an earlier transaction
 			// is uncommitted: it waits for that one to commit before applying
 			// anything.
 			inflight := dispatchUncommittedRowTxn(t, ctx, scheduler)
@@ -1927,8 +1950,8 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 				} else {
 					require.NoError(t, err)
 				}
-				assert.LessOrEqual(t, state.curBytes, int64(budget), "fetch %d", i+1)
-				assert.LessOrEqual(t, eventsSize(state.curEvents), budget, "fetch %d", i+1)
+				assert.LessOrEqual(t, state.curBytes, int64(limit), "fetch %d", i+1)
+				assert.LessOrEqual(t, eventsSize(state.curEvents), limit, "fetch %d", i+1)
 				if fetch[0] == heartbeat {
 					// The rows applied so far are uncommitted, so the
 					// heartbeat must not report the stream caught up.
@@ -1967,17 +1990,19 @@ func TestScheduleItemsAppliesOverBudgetTransactionAsItArrives(t *testing.T) {
 				return
 			}
 
-			// The next transaction, within the budget, is scheduled as usual.
+			// The next transaction passes the limit too, but it arrives whole,
+			// so it is scheduled as usual.
 			require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
 				{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + "1-6"},
-				deleteRow(7),
+				deleteEvent(7), deleteEvent(8),
 				{Type: binlogdatapb.VEventType_COMMIT, Timestamp: 102},
 			}}))
 			assert.Len(t, deletes(), 6)
 			require.Equal(t, int64(1), vp.parallelOrder.Load(), "the transaction is scheduled")
 			got, err := scheduler.nextReady(ctx)
 			require.NoError(t, err)
-			assert.Len(t, got.payload.events, 1)
+			assert.Len(t, got.payload.events, 2)
+			assert.Greater(t, got.bytes, int64(limit))
 			require.NoError(t, scheduler.markCommitted(got))
 		})
 	}
@@ -2347,7 +2372,8 @@ func TestScheduleLoopHoldsIdleSaveWhileStreaming(t *testing.T) {
 	}
 	setIdleSaveDue(false)
 	scheduler := newApplyScheduler(ctx)
-	scheduler.maxOutstandingBytes = 1
+	// Any row passes the limit of a transaction that is still arriving.
+	vp.vr.workflowConfig.RelayLogMaxSize = 1
 	relay := newRelayLog(ctx, 10, 1000, nil)
 	send := func(events ...*binlogdatapb.VEvent) {
 		t.Helper()
@@ -2778,6 +2804,76 @@ func useRecordingMainConn(vp *vplayer) *recordingDBClient {
 	}
 	vp.commit = vp.vr.dbClient.Commit
 	return recording
+}
+
+// TestScheduleItemsMainConnErrorPosition tests which position the error names
+// when a transaction that is applied as it arrives fails. vstreamer sends the
+// transaction's GTID event after its rows, so before that event the position is
+// unknown, and the error must not name the previous transaction's.
+func TestScheduleItemsMainConnErrorPosition(t *testing.T) {
+	const gtidPrefix = "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:"
+	begin := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_BEGIN}
+	gtid := func(gtidSet string) *binlogdatapb.VEvent {
+		return &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_GTID, Gtid: gtidPrefix + gtidSet}
+	}
+	commit := &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT}
+	const processing = " while processing position 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-6"
+	tests := []struct {
+		name    string
+		fetches [][]*binlogdatapb.VEvent
+		// commitFails is whether the COMMIT fails, rather than the row.
+		commitFails bool
+		want        string
+	}{
+		{
+			name:    "still arriving, after an empty transaction",
+			fetches: [][]*binlogdatapb.VEvent{{begin, gtid("1-5"), commit, begin, deleteRow(1)}},
+			want:    "error applying event for table t1: boom",
+		},
+		{
+			name:    "arrived up to its GTID",
+			fetches: [][]*binlogdatapb.VEvent{{begin, deleteRow(1), gtid("1-6")}},
+			want:    "error applying event for table t1" + processing + ": boom",
+		},
+		{
+			name:        "commit",
+			fetches:     [][]*binlogdatapb.VEvent{{begin, deleteRow(1)}, {gtid("1-6"), commit}},
+			commitFails: true,
+			want:        "error applying event" + processing + ": boom",
+		},
+		{
+			// As on a MyISAM table, whose transactions end in a Query COMMIT.
+			name: "commit without a GTID",
+			fetches: [][]*binlogdatapb.VEvent{
+				{begin, gtid("1-5"), commit, begin, deleteRow(1)}, {commit},
+			},
+			commitFails: true,
+			want:        "error applying event: boom",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			useRecordingMainConn(vp)
+			setIDValPlan(t, vp)
+			if tt.commitFails {
+				vp.commit = func() error { return errors.New("boom") }
+			} else {
+				vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+					return nil, errors.New("boom")
+				}
+			}
+			ctx := testCtx(t)
+			scheduler := newApplyScheduler(ctx)
+			state := &parallelScheduleState{maxOpenTxnBytes: 1}
+			var err error
+			for _, fetch := range tt.fetches {
+				require.NoError(t, err)
+				err = vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{fetch})
+			}
+			require.EqualError(t, err, tt.want)
+		})
+	}
 }
 
 // TestScheduleItemsStopOnMainConnIsNotAnError tests that a stream that stops

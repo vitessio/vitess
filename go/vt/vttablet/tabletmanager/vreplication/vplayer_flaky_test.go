@@ -4864,6 +4864,157 @@ func TestPlayerStalls(t *testing.T) {
 	}
 }
 
+// slowRowsDBClient takes rowDelay longer to apply each update of a row of table
+// stall_large, as a target with many indexes on it does.
+type slowRowsDBClient struct {
+	*realDBClient
+	rowDelay time.Duration
+}
+
+func (dbc *slowRowsDBClient) delayRows(query string) error {
+	rows := strings.Count(query, "update stall_large set")
+	if rows == 0 {
+		return nil
+	}
+	delay := time.Duration(rows) * dbc.rowDelay
+	_, err := dbc.conn.ExecuteFetch(fmt.Sprintf("do sleep(%f)", delay.Seconds()), 1, false)
+	return err
+}
+
+func (dbc *slowRowsDBClient) ExecuteFetch(query string, maxrows int) (*sqltypes.Result, error) {
+	if err := dbc.delayRows(query); err != nil {
+		return nil, err
+	}
+	return dbc.realDBClient.ExecuteFetch(query, maxrows)
+}
+
+func (dbc *slowRowsDBClient) ExecuteFetchMulti(
+	query string, maxrows int,
+) ([]*sqltypes.Result, error) {
+	if err := dbc.delayRows(query); err != nil {
+		return nil, err
+	}
+	return dbc.realDBClient.ExecuteFetchMulti(query, maxrows)
+}
+
+// TestPlayerSlowTransactionCommits checks that the parallel applier gets past a
+// source transaction that takes longer than vplayerProgressDeadline to apply,
+// while the transactions after it fill the scheduler and the relay log. If a
+// worker applied it, each run of the stream would stall, roll it back and start
+// it again.
+func TestPlayerSlowTransactionCommits(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedConfig := *config
+	savedDeadline := vplayerProgressDeadline
+	savedFactory := playerEngine.dbClientFactoryFiltered
+	t.Cleanup(func() {
+		*config = savedConfig
+		vplayerProgressDeadline = savedDeadline
+		playerEngine.dbClientFactoryFiltered = savedFactory
+	})
+	config.ParallelReplicationWorkers = 4
+	config.RetryDelay = time.Millisecond
+	// A fetch holds one packet, which holds one row event of about 8KB (the size
+	// that MySQL splits them at), or one small transaction.
+	config.RelayLogMaxItems = 1
+	config.VStreamPacketSize = 2000
+	config.RelayLogMaxSize = 2000
+	vplayerProgressDeadline = 2 * time.Second
+	// The large transaction's statements must fit in one packet.
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(), "select @@global.max_allowed_packet")
+	require.NoError(t, err)
+	execStatements(t, []string{"set @@global.max_allowed_packet = 67108864"})
+	t.Cleanup(func() {
+		execStatements(t, []string{"set @@global.max_allowed_packet = " + qr.Rows[0][0].ToString()})
+	})
+	const largeTableRows = 1024
+	// More than the 20 transactions that the scheduler holds for 4 workers.
+	const smallTxns = 40
+
+	// Each transaction takes twice the deadline to apply.
+	tests := []struct {
+		name        string
+		batching    bool
+		rows        int
+		rowDelay    time.Duration
+		wantNoStall bool
+	}{
+		// The applier applies the transaction as it arrives, and a fetch of it
+		// takes a small part of the deadline.
+		{name: "large", rows: largeTableRows, rowDelay: 4 * time.Millisecond, wantNoStall: true},
+		// The rows are sent with the COMMIT, in one packet. That stalls the run,
+		// but the transaction still commits, as it does with the serial applier.
+		{name: "large, batching", batching: true, rows: largeTableRows, rowDelay: 4 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const batchingFlag = vttablet.VReplicationExperimentalFlagVPlayerBatching
+			config.ExperimentalFlags &^= batchingFlag
+			if tt.batching {
+				config.ExperimentalFlags |= batchingFlag
+			}
+			playerEngine.dbClientFactoryFiltered = func() binlogplayer.DBClient {
+				return &slowRowsDBClient{realDBClient: &realDBClient{}, rowDelay: tt.rowDelay}
+			}
+			t.Cleanup(func() {
+				execStatements(t, []string{
+					"drop table if exists stall_large, stall_small",
+					fmt.Sprintf("drop table if exists %s.stall_large, %s.stall_small", vrepldb, vrepldb),
+				})
+			})
+			for _, prefix := range []string{"", vrepldb + "."} {
+				table := prefix + "stall_large"
+				statements := []string{
+					"create table " + table + "(id int, v int, pad varchar(100), primary key(id))",
+					"create table " + prefix + "stall_small(id int, primary key(id))",
+					"insert into " + table + " values (1, 0, repeat('a', 100))",
+				}
+				for rows := 1; rows < largeTableRows; rows *= 2 {
+					statements = append(statements,
+						fmt.Sprintf("insert into %s select id + %d, v, pad from %s", table, rows, table))
+				}
+				execStatements(t, statements)
+			}
+			cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
+				Keyspace: env.KeyspaceName,
+				Shard:    env.ShardName,
+				Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
+					{Match: "stall_large"}, {Match: "stall_small"},
+				}},
+				OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+			}, "")
+			defer cancel()
+
+			statements := []string{fmt.Sprintf("update stall_large set v = 1 where id <= %d", tt.rows)}
+			for i := range smallTxns {
+				statements = append(statements, fmt.Sprintf("insert into stall_small values (%d)", i))
+			}
+			execStatements(t, statements)
+			query := fmt.Sprintf("select (select count(*) from %s.stall_large where v = 1), "+
+				"(select count(*) from %s.stall_small)", vrepldb, vrepldb)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				qr, err := env.Mysqld.FetchSuperQuery(t.Context(), query)
+				require.NoError(c, err)
+				assert.Equal(c, strconv.Itoa(tt.rows), qr.Rows[0][0].ToString())
+				assert.Equal(c, strconv.Itoa(smallTxns), qr.Rows[0][1].ToString())
+			}, 30*time.Second, 50*time.Millisecond, "the slow transaction must commit")
+
+			globalStats.mu.Lock()
+			defer globalStats.mu.Unlock()
+			errorCounts := globalStats.controllers[int32(id)].blpStats.ErrorCounts.Counts()
+			if tt.wantNoStall {
+				assert.Zero(t, errorCounts["Stream Error"], "the stream must not stall")
+			} else {
+				assert.NotZero(t, errorCounts["Stream Error"], "the stream must stall")
+			}
+		})
+	}
+}
+
 func expectJSON(t *testing.T, table string, values [][]string, id int, exec func(ctx context.Context, query string) (*sqltypes.Result, error)) {
 	t.Helper()
 
