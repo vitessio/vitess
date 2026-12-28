@@ -672,8 +672,10 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 	// in order to ensure the guarantee we are being asked to provide, which is
 	// that no writes are occurring.
 	if wasPrimary && !wasReadOnly {
-		wasPrimaryDemoted := tm.tmState.IsPrimaryDemoted()
-		tm.tmState.SetPrimaryDemoted(true)
+		wasPrimaryDemoted, err := tm.tmState.markPrimaryDemoted(ctx)
+		if err != nil {
+			return nil, err
+		}
 		defer func() {
 			if finalErr != nil && revertPartialFailure {
 				tm.tmState.SetPrimaryDemoted(wasPrimaryDemoted)

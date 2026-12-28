@@ -730,3 +730,21 @@ func (ts *tmState) IsPrimaryDemoted() bool {
 	defer ts.mu.Unlock()
 	return ts.isPrimaryDemoted
 }
+
+// markPrimaryDemoted records the primary as demoted while holding ts.mu and
+// returns the previous flag value. It checks ctx.Err() after acquiring ts.mu so
+// a caller blocked behind another holder (such as retryPublish) returns without
+// setting the flag after its context expires.
+func (ts *tmState) markPrimaryDemoted(ctx context.Context) (bool, error) {
+	if ts == nil {
+		return false, ctx.Err()
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	wasDemoted := ts.isPrimaryDemoted
+	ts.isPrimaryDemoted = true
+	return wasDemoted, nil
+}

@@ -89,6 +89,7 @@
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
         - [Warning for MySQL servers with `lower_case_table_names` other than 0](#vttablet-lower-case-table-names-warning)
+        - [Demoted primaries stay `NOT_SERVING` across `RefreshState`](#vttablet-demoted-primary-stays-not-serving)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -1142,6 +1143,14 @@ To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitiv
 - Use the lowercase table names in applications, the VSchema, routing rules, table ACLs and query rules.
 
 See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
+
+#### <a id="vttablet-demoted-primary-stays-not-serving"/>Demoted primaries stay `NOT_SERVING` across `RefreshState`</a>
+
+A `PRIMARY` tablet demoted by `DemotePrimary` now stays `NOT_SERVING` across topology refreshes and `RefreshState` until VTOrc undoes the demotion, `SetWritable` makes it writable, or its tablet type changes. Previously, a background topology refresh or `RefreshState` could re-enable query service on a demoted primary.
+
+**Impact**: VTOrc undoes the demotion automatically. Without VTOrc, runbooks that relied on `RefreshState` alone to bring a demoted primary back to `SERVING` must either run `PlannedReparentShard` to another tablet, or run `vtctldclient SetWritable <tablet-alias> true` followed by `vtctldclient RefreshState <tablet-alias>`. Note that `SetWritable` followed by `RefreshState` leaves primary-side semi-sync disabled (matching previous behavior on `main`), so under a `semi_sync` durability policy that path allows writes without replica acknowledgements.
+
+See [#21796](https://github.com/vitessio/vitess/pull/21796) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 

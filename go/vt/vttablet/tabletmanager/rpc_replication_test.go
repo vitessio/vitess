@@ -739,7 +739,18 @@ type fakeMysqlDaemonDemoteRace struct {
 	*mysqlctl.FakeMysqlDaemon
 	mu                   sync.Mutex
 	semiSyncBlocked      bool
+	isReadOnlyHook       func(ctx context.Context) (bool, error)
 	setSuperReadOnlyHook func(ctx context.Context, on bool) error
+}
+
+func (f *fakeMysqlDaemonDemoteRace) IsReadOnly(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	hook := f.isReadOnlyHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx)
+	}
+	return f.FakeMysqlDaemon.IsReadOnly(ctx)
 }
 
 func (f *fakeMysqlDaemonDemoteRace) IsSemiSyncBlocked(ctx context.Context) (bool, error) {
@@ -1260,8 +1271,10 @@ func TestFailedDemotionOfNonServingPrimary(t *testing.T) {
 	require.True(t, tm.QueryServiceControl.IsServing(), "primary must serve once the tablet control is lifted")
 }
 
-// TestDemotePrimaryFailedRetryPreservesDemoted tests that a failed retry of DemotePrimary on an
-// already-demoted primary restores the previous isPrimaryDemoted state (true), preserving demotion idempotency.
+// TestDemotePrimaryFailedRetryPreservesDemoted tests that a failed retry of DemotePrimary on a
+// primary that was already marked demoted while MySQL is still writable (for example after an
+// earlier endPrimaryTerm failure before super_read_only was enabled) restores isPrimaryDemoted
+// to true so RefreshState does not re-enable query service.
 func TestDemotePrimaryFailedRetryPreservesDemoted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1274,20 +1287,205 @@ func TestDemotePrimaryFailedRetryPreservesDemoted(t *testing.T) {
 	fakeDb.SuperReadOnly.Store(false)
 	fakeDb.ReadOnly = false
 
-	// Demote succeeds initially.
+	// First demotion fails before super_read_only is enabled with revertPartialFailure=false,
+	// leaving MySQL writable while isPrimaryDemoted is set and query service is stopped.
+	fakeDb.SetSuperReadOnlyError = errors.New("lock wait timeout")
 	_, err := tm.demotePrimary(ctx, false /* revertPartialFailure */, true /* force */)
+	require.ErrorContains(t, err, "lock wait timeout")
+	isReadOnly, err := fakeDb.IsReadOnly(ctx)
 	require.NoError(t, err)
+	require.False(t, isReadOnly)
 	require.False(t, tm.QueryServiceControl.IsServing())
 	require.True(t, tm.tmState.IsPrimaryDemoted())
 
-	// Demote retry fails.
-	fakeDb.SetSuperReadOnlyError = errors.New("lock wait timeout")
-	_, err = tm.demotePrimary(ctx, true /* revertPartialFailure */, false /* force */)
-	require.Error(t, err)
+	// Subsequent DemotePrimary retry enters the !wasReadOnly path and fails again.
+	_, err = tm.DemotePrimary(ctx, false /* force */)
+	require.ErrorContains(t, err, "lock wait timeout")
 
-	// Since it was already demoted, isPrimaryDemoted must remain true.
+	// Since it was already demoted, isPrimaryDemoted must remain true and RefreshState must not serve.
 	assert.False(t, tm.QueryServiceControl.IsServing())
 	assert.True(t, tm.tmState.IsPrimaryDemoted(), "isPrimaryDemoted must remain true after failed retry on already-demoted primary")
+	require.NoError(t, tm.RefreshState(ctx))
+	assert.False(t, tm.QueryServiceControl.IsServing(), "RefreshState must not re-enable query service after failed retry on already-demoted primary")
+	assert.True(t, tm.tmState.IsPrimaryDemoted())
+}
+
+// TestDemotePrimarySetReadOnlyTruePreservesDemoted tests that calling SetReadOnly(true) on a
+// demoted primary does not clear isPrimaryDemoted, so RefreshState keeps query service disabled.
+func TestDemotePrimarySetReadOnlyTruePreservesDemoted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	tm := newTestTM(t, ts, 1, "ks", "0", nil)
+	require.NoError(t, tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false))
+
+	fakeDb := tm.MysqlDaemon.(*mysqlctl.FakeMysqlDaemon)
+	fakeDb.DB().SetNeverFail(true)
+	fakeDb.SuperReadOnly.Store(false)
+	fakeDb.ReadOnly = false
+
+	// Leave the primary demoted while MySQL is still writable.
+	fakeDb.SetSuperReadOnlyError = errors.New("lock wait timeout")
+	_, err := tm.demotePrimary(ctx, false /* revertPartialFailure */, true /* force */)
+	require.ErrorContains(t, err, "lock wait timeout")
+	require.False(t, tm.QueryServiceControl.IsServing())
+	require.True(t, tm.tmState.IsPrimaryDemoted())
+
+	// Calling SetReadOnly(true) must keep isPrimaryDemoted set.
+	require.NoError(t, tm.SetReadOnly(ctx, true))
+	isReadOnly, err := fakeDb.IsReadOnly(ctx)
+	require.NoError(t, err)
+	assert.True(t, isReadOnly)
+	assert.True(t, tm.tmState.IsPrimaryDemoted(), "SetReadOnly(true) must not clear isPrimaryDemoted")
+	assert.False(t, tm.QueryServiceControl.IsServing())
+
+	require.NoError(t, tm.RefreshState(ctx))
+	assert.False(t, tm.QueryServiceControl.IsServing(), "RefreshState must keep query service disabled after SetReadOnly(true)")
+	assert.True(t, tm.tmState.IsPrimaryDemoted())
+}
+
+// TestDemotePrimaryRevertClearsDemotedBeforeServing tests that the partial-failure revert in
+// demotePrimaryLocked restores isPrimaryDemoted before calling SetServingType(serving=true),
+// so a topology refresh running right after serving resumes does not stop the primary again.
+func TestDemotePrimaryRevertClearsDemotedBeforeServing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	tm := newTestTM(t, ts, 1, "ks", "0", nil)
+	require.NoError(t, tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false))
+
+	fakeDb := tm.MysqlDaemon.(*mysqlctl.FakeMysqlDaemon)
+	fakeDb.DB().SetNeverFail(true)
+	fakeDb.SuperReadOnly.Store(false)
+	fakeDb.ReadOnly = false
+	fakeDb.SetSuperReadOnlyError = errors.New("simulated error during set super read only")
+
+	srvKeyspace, err := tm.TopoServer.GetSrvKeyspace(ctx, tm.tabletAlias.Cell, "ks")
+	require.NoError(t, err)
+
+	baseQSC := tm.QueryServiceControl
+	var (
+		revertTriggered     atomic.Bool
+		demotedDuringRevert atomic.Bool
+		servingAfterRefresh atomic.Bool
+		refreshErr          error
+	)
+	tm.QueryServiceControl = &fakeQueryServiceControlDemoteRace{
+		Controller: baseQSC,
+		setServingTypeHook: func(tabletType topodatapb.TabletType, ptsTimestamp time.Time, serving bool, reason string) error {
+			if serving && revertTriggered.CompareAndSwap(false, true) {
+				demotedDuringRevert.Store(tm.tmState.IsPrimaryDemoted())
+				if err := baseQSC.SetServingType(tabletType, ptsTimestamp, true, reason); err != nil {
+					refreshErr = err
+					return nil
+				}
+				refreshErr = tm.tmState.RefreshFromTopoInfo(ctx, nil, srvKeyspace)
+				servingAfterRefresh.Store(baseQSC.IsServing())
+			}
+			return nil
+		},
+	}
+
+	require.True(t, tm.QueryServiceControl.IsServing())
+	_, err = tm.demotePrimary(ctx, true /* revertPartialFailure */, false /* force */)
+	require.ErrorContains(t, err, "simulated error during set super read only")
+	require.True(t, revertTriggered.Load(), "expected partial-failure revert to call SetServingType(serving=true)")
+	require.NoError(t, refreshErr)
+	assert.False(t, demotedDuringRevert.Load(), "isPrimaryDemoted must be restored before SetServingType(serving=true)")
+	assert.True(t, servingAfterRefresh.Load(), "topology refresh interleaved with revert must leave primary serving")
+	assert.False(t, tm.tmState.IsPrimaryDemoted())
+	assert.True(t, tm.QueryServiceControl.IsServing())
+}
+
+// TestDemotePrimaryContextCanceledWaitingForTMState tests that if the caller's context expires
+// while demotePrimaryLocked waits for ts.mu (for example behind retryPublish), it returns
+// ctx.Err() without marking the primary demoted or stopping query service.
+func TestDemotePrimaryContextCanceledWaitingForTMState(t *testing.T) {
+	for _, revertPartialFailure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revert=%t", revertPartialFailure), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			ts := memorytopo.NewServer(ctx, "cell1")
+			tm := newTestTM(t, ts, 1, "ks", "0", nil)
+			require.NoError(t, tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false))
+
+			fakeDb := tm.MysqlDaemon.(*mysqlctl.FakeMysqlDaemon)
+			fakeDb.DB().SetNeverFail(true)
+			fakeDb.SuperReadOnly.Store(false)
+			fakeDb.ReadOnly = false
+
+			readOnlyDone := make(chan struct{})
+			tm.MysqlDaemon = &fakeMysqlDaemonDemoteRace{
+				FakeMysqlDaemon: fakeDb,
+				isReadOnlyHook: func(ctx context.Context) (bool, error) {
+					close(readOnlyDone)
+					return false, nil
+				},
+			}
+
+			var stopCalled atomic.Bool
+			tm.QueryServiceControl = &fakeQueryServiceControlDemoteRace{
+				Controller: tm.QueryServiceControl,
+				setServingTypeHook: func(tabletType topodatapb.TabletType, ptsTimestamp time.Time, serving bool, reason string) error {
+					if !serving {
+						stopCalled.Store(true)
+					}
+					return nil
+				},
+			}
+
+			// Hold ts.mu to simulate retryPublish blocking demotePrimaryLocked.
+			tm.tmState.mu.Lock()
+			tmStateLocked := true
+			defer func() {
+				if tmStateLocked {
+					tm.tmState.mu.Unlock()
+				}
+			}()
+
+			demoteCtx, demoteCancel := context.WithCancel(ctx)
+			defer demoteCancel()
+			doneCh := make(chan error, 1)
+			go func() {
+				_, err := tm.demotePrimary(demoteCtx, revertPartialFailure, false /* force */)
+				doneCh <- err
+			}()
+
+			select {
+			case <-readOnlyDone:
+			case <-time.After(30 * time.Second):
+				t.Fatal("timed out waiting for IsReadOnly to be called")
+			}
+
+			// Confirm demotePrimary is waiting on ts.mu before and after context cancellation.
+			select {
+			case err := <-doneCh:
+				t.Fatalf("demotePrimary returned while ts.mu was held: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			demoteCancel()
+			select {
+			case err := <-doneCh:
+				t.Fatalf("demotePrimary returned before ts.mu was released: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			tmStateLocked = false
+			tm.tmState.mu.Unlock()
+
+			select {
+			case err := <-doneCh:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(30 * time.Second):
+				t.Fatal("timed out waiting for demotePrimary to return")
+			}
+
+			assert.False(t, stopCalled.Load(), "SetServingType(serving=false) must not be called after context cancellation")
+			assert.False(t, tm.tmState.IsPrimaryDemoted(), "isPrimaryDemoted must remain false after context cancellation")
+			assert.True(t, tm.QueryServiceControl.IsServing())
+		})
+	}
 }
 
 // TestDemotePrimarySetWritableClearsDemoted tests that calling SetReadOnly(false) to make MySQL
