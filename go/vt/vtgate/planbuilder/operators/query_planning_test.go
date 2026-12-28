@@ -26,10 +26,11 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine"
 )
 
-// TestTryPushLimit checks that tryPushLimit merges a top-level outer LIMIT
-// without an offset when it is either canonical LIMIT 1 over an argument row
-// count or two valid uint64 integer literal row counts (keeping the smaller
-// literal node and inner offset), while leaving all other nested limits separate.
+// TestTryPushLimit checks that tryPushLimit merges top-level canonical LIMIT 1
+// (without an outer offset) over an argument row count, and merges two valid
+// uint64 integer literal limits regardless of Top (preserving in.Top || src.Top
+// and combining literal offsets with saturating addition), while leaving all
+// other nested limits separate.
 func TestTryPushLimit(t *testing.T) {
 	t.Run("merges top literal 1 over argument rowcount and preserves inner offset", func(t *testing.T) {
 		for _, innerOffset := range []sqlparser.Expr{nil, sqlparser.NewArgument("off")} {
@@ -45,81 +46,161 @@ func TestTryPushLimit(t *testing.T) {
 			got := gotOp.(*Limit)
 			assert.Equal(t, sqlparser.NewIntLiteral("1"), got.AST.Rowcount)
 			assert.Equal(t, innerOffset, got.AST.Offset)
+			assert.True(t, got.Top)
 			assert.Nil(t, outerAST.Offset, "merge must not mutate original AST")
 			assert.IsType(t, &fakeOp{}, got.Source)
 		}
 	})
 
-	t.Run("merges top literal rowcounts to smaller node and preserves inner offset", func(t *testing.T) {
+	t.Run("merges literal rowcounts without outer offset and preserves Top", func(t *testing.T) {
 		tests := []struct {
 			name        string
+			outerTop    bool
+			innerTop    bool
 			outer       sqlparser.Expr
+			outerOffset sqlparser.Expr
 			inner       sqlparser.Expr
 			innerOffset sqlparser.Expr
 			wantOuter   bool
+			wantOffset  sqlparser.Expr
+			wantTop     bool
 		}{
 			{
 				name:      "outer smaller than inner",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("2"),
 				inner:     sqlparser.NewIntLiteral("1000000"),
 				wantOuter: true,
+				wantTop:   true,
 			},
 			{
 				name:        "outer smaller than inner preserves inner literal offset",
+				outerTop:    true,
+				innerTop:    true,
 				outer:       sqlparser.NewIntLiteral("2"),
 				inner:       sqlparser.NewIntLiteral("1000000"),
 				innerOffset: sqlparser.NewIntLiteral("5"),
 				wantOuter:   true,
+				wantOffset:  sqlparser.NewIntLiteral("5"),
+				wantTop:     true,
 			},
 			{
 				name:        "outer smaller than inner preserves inner argument offset",
+				outerTop:    true,
+				innerTop:    true,
 				outer:       sqlparser.NewIntLiteral("2"),
 				inner:       sqlparser.NewIntLiteral("1000000"),
 				innerOffset: sqlparser.NewArgument("off"),
 				wantOuter:   true,
+				wantOffset:  sqlparser.NewArgument("off"),
+				wantTop:     true,
 			},
 			{
 				name:        "inner smaller than outer preserves inner offset",
+				outerTop:    true,
+				innerTop:    true,
 				outer:       sqlparser.NewIntLiteral("1000000"),
 				inner:       sqlparser.NewIntLiteral("2"),
 				innerOffset: sqlparser.NewIntLiteral("5"),
 				wantOuter:   false,
+				wantOffset:  sqlparser.NewIntLiteral("5"),
+				wantTop:     true,
+			},
+			{
+				name:      "non-top outer over top inner keeps Top true",
+				outerTop:  false,
+				innerTop:  true,
+				outer:     sqlparser.NewIntLiteral("2"),
+				inner:     sqlparser.NewIntLiteral("1000000"),
+				wantOuter: true,
+				wantTop:   true,
+			},
+			{
+				name:      "non-top outer over non-top inner keeps Top false",
+				outerTop:  false,
+				innerTop:  false,
+				outer:     sqlparser.NewIntLiteral("2"),
+				inner:     sqlparser.NewIntLiteral("1000000"),
+				wantOuter: true,
+				wantTop:   false,
+			},
+			{
+				name:        "outer literal offset 0 with nil inner offset keeps outer offset 0",
+				outerTop:    true,
+				innerTop:    true,
+				outer:       sqlparser.NewIntLiteral("2"),
+				outerOffset: sqlparser.NewIntLiteral("0"),
+				inner:       sqlparser.NewIntLiteral("1000000"),
+				wantOuter:   true,
+				wantOffset:  sqlparser.NewIntLiteral("0"),
+				wantTop:     true,
+			},
+			{
+				name:        "outer literal offset 0 preserves inner argument offset",
+				outerTop:    true,
+				innerTop:    true,
+				outer:       sqlparser.NewIntLiteral("2"),
+				outerOffset: sqlparser.NewIntLiteral("0"),
+				inner:       sqlparser.NewIntLiteral("1000000"),
+				innerOffset: sqlparser.NewArgument("off"),
+				wantOuter:   true,
+				wantOffset:  sqlparser.NewArgument("off"),
+				wantTop:     true,
 			},
 			{
 				name:      "outer literal 1 over larger literal inner",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("1"),
 				inner:     sqlparser.NewIntLiteral("1000"),
 				wantOuter: true,
+				wantTop:   true,
 			},
 			{
 				name:      "outer literal 1 over literal 0 keeps 0",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("1"),
 				inner:     sqlparser.NewIntLiteral("0"),
 				wantOuter: false,
+				wantTop:   true,
 			},
 			{
 				name:      "outer non-canonical 01 over larger literal keeps original node",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("01"),
 				inner:     sqlparser.NewIntLiteral("2"),
 				wantOuter: true,
+				wantTop:   true,
 			},
 			{
 				name:      "equal values with non-canonical inner 01 keep inner node",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("1"),
 				inner:     sqlparser.NewIntLiteral("01"),
 				wantOuter: false,
+				wantTop:   true,
 			},
 			{
 				name:      "outer uint64 max over smaller inner",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("18446744073709551615"),
 				inner:     sqlparser.NewIntLiteral("2"),
 				wantOuter: false,
+				wantTop:   true,
 			},
 			{
 				name:      "smaller outer over inner uint64 max",
+				outerTop:  true,
+				innerTop:  true,
 				outer:     sqlparser.NewIntLiteral("2"),
 				inner:     sqlparser.NewIntLiteral("18446744073709551615"),
 				wantOuter: true,
+				wantTop:   true,
 			},
 		}
 
@@ -128,9 +209,9 @@ func TestTryPushLimit(t *testing.T) {
 				inner := newLimit(&fakeOp{}, &sqlparser.Limit{
 					Rowcount: tt.inner,
 					Offset:   tt.innerOffset,
-				}, true)
-				outerAST := &sqlparser.Limit{Rowcount: tt.outer}
-				outer := newLimit(inner, outerAST, true)
+				}, tt.innerTop)
+				outerAST := &sqlparser.Limit{Rowcount: tt.outer, Offset: tt.outerOffset}
+				outer := newLimit(inner, outerAST, tt.outerTop)
 
 				gotOp, res := tryPushLimit(nil, outer)
 				require.NotEqual(t, NoRewrite, res)
@@ -140,14 +221,84 @@ func TestTryPushLimit(t *testing.T) {
 				} else {
 					assert.Same(t, tt.inner, got.AST.Rowcount)
 				}
-				assert.Equal(t, tt.innerOffset, got.AST.Offset)
-				assert.Nil(t, outerAST.Offset, "merge must not mutate original AST")
+				assert.Equal(t, tt.wantOffset, got.AST.Offset)
+				assert.Equal(t, tt.wantTop, got.Top)
+				assert.Equal(t, tt.outerOffset, outerAST.Offset, "merge must not mutate original AST")
 				assert.IsType(t, &fakeOp{}, got.Source)
 			})
 		}
 	})
 
-	t.Run("declines merge for non-top, outer offset, invalid literal, or unmergeable bind limits", func(t *testing.T) {
+	t.Run("merges literal limits with positive outer offset", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			outerTop   bool
+			innerTop   bool
+			outer      *sqlparser.Limit
+			inner      *sqlparser.Limit
+			wantCount  string
+			wantOffset string
+			wantTop    bool
+		}{
+			{
+				name:       "two literal limits with offsets apply inner before outer",
+				outerTop:   true,
+				innerTop:   true,
+				outer:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("7"), Offset: sqlparser.NewIntLiteral("3")},
+				inner:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("5")},
+				wantCount:  "7",
+				wantOffset: "8",
+				wantTop:    true,
+			},
+			{
+				name:       "outer offset without inner offset",
+				outerTop:   true,
+				innerTop:   true,
+				outer:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("5")},
+				inner:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20000")},
+				wantCount:  "10",
+				wantOffset: "5",
+				wantTop:    true,
+			},
+			{
+				name:       "outer offset consumes all inner rows",
+				outerTop:   false,
+				innerTop:   true,
+				outer:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("15")},
+				inner:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("2")},
+				wantCount:  "0",
+				wantOffset: "17",
+				wantTop:    true,
+			},
+			{
+				name:       "offset sum saturates at uint64 max",
+				outerTop:   true,
+				innerTop:   true,
+				outer:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("18446744073709551615")},
+				inner:      &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20"), Offset: sqlparser.NewIntLiteral("5")},
+				wantCount:  "0",
+				wantOffset: "18446744073709551615",
+				wantTop:    true,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				inner := newLimit(&fakeOp{}, tt.inner, tt.innerTop)
+				outer := newLimit(inner, tt.outer, tt.outerTop)
+
+				gotOp, res := tryPushLimit(nil, outer)
+				require.NotEqual(t, NoRewrite, res)
+				got := gotOp.(*Limit)
+				assert.Equal(t, sqlparser.NewIntLiteral(tt.wantCount), got.AST.Rowcount)
+				assert.Equal(t, sqlparser.NewIntLiteral(tt.wantOffset), got.AST.Offset)
+				assert.Equal(t, tt.wantTop, got.Top)
+				assert.IsType(t, &fakeOp{}, got.Source)
+			})
+		}
+	})
+
+	t.Run("declines merge for non-top bind shortcut, invalid literal, or unmergeable bind limits", func(t *testing.T) {
 		tests := []struct {
 			name     string
 			outerTop bool
@@ -161,22 +312,10 @@ func TestTryPushLimit(t *testing.T) {
 				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewArgument("vtg1")},
 			},
 			{
-				name:     "non-top outer literal over literal inner",
-				outerTop: false,
-				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")},
-				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("1000000")},
-			},
-			{
 				name:     "outer literal 1 with offset over argument",
 				outerTop: true,
 				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("1"), Offset: sqlparser.NewIntLiteral("0")},
 				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewArgument("vtg1")},
-			},
-			{
-				name:     "outer literal with offset over literal inner",
-				outerTop: true,
-				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2"), Offset: sqlparser.NewIntLiteral("0")},
-				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("1000000")},
 			},
 			{
 				name:     "outer non-canonical 01 over argument",
@@ -215,10 +354,34 @@ func TestTryPushLimit(t *testing.T) {
 				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewStrLiteral("5")},
 			},
 			{
-				name:     "two literal limits with offsets",
+				name:     "outer argument offset over literal inner",
 				outerTop: true,
-				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("7"), Offset: sqlparser.NewIntLiteral("3")},
-				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("5")},
+				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewArgument("off")},
+				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20")},
+			},
+			{
+				name:     "outer out-of-range offset over literal inner",
+				outerTop: true,
+				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("18446744073709551616")},
+				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20")},
+			},
+			{
+				name:     "outer string offset over literal inner",
+				outerTop: true,
+				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewStrLiteral("0")},
+				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20")},
+			},
+			{
+				name:     "positive outer offset over inner argument offset",
+				outerTop: true,
+				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("5")},
+				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20"), Offset: sqlparser.NewArgument("off")},
+			},
+			{
+				name:     "positive outer offset over inner out-of-range offset",
+				outerTop: true,
+				outer:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("10"), Offset: sqlparser.NewIntLiteral("5")},
+				inner:    &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("20"), Offset: sqlparser.NewIntLiteral("18446744073709551616")},
 			},
 		}
 
@@ -230,6 +393,38 @@ func TestTryPushLimit(t *testing.T) {
 				gotOp, res := tryPushLimit(nil, outer)
 				assert.Equal(t, NoRewrite, res)
 				assert.Same(t, inner, gotOp.(*Limit).Source)
+			})
+		}
+	})
+
+	t.Run("declines promoting non-top literal 1 over top limit when argument limit is underneath", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source Operator
+		}{
+			{
+				name: "direct argument limit underneath",
+				source: newLimit(&fakeOp{}, &sqlparser.Limit{
+					Rowcount: sqlparser.NewArgument("n"),
+				}, true),
+			},
+			{
+				name: "argument limit under intervening unary operator",
+				source: &Projection{
+					unaryOperator: newUnaryOp(newLimit(&fakeOp{}, &sqlparser.Limit{
+						Rowcount: sqlparser.NewArgument("n"),
+					}, true)),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				inner := newLimit(tc.source, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("2")}, true)
+				outer := newLimit(inner, &sqlparser.Limit{Rowcount: sqlparser.NewIntLiteral("1")}, false)
+
+				gotOp, res := tryPushLimit(nil, outer)
+				assert.Equal(t, NoRewrite, res)
+				assert.Same(t, inner, gotOp.(*Limit).Source)
+				assert.False(t, gotOp.(*Limit).Top)
 			})
 		}
 	})

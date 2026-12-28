@@ -349,38 +349,81 @@ func tryPushLimit(ctx *plancontext.PlanningContext, in *Limit) (Operator, *Apply
 
 		return src, Rewrote(fmt.Sprintf("push limit to %s of apply join", side))
 	case *Limit:
-		if in.Top && in.AST.Offset == nil {
-			if rowcount, ok := mergeRowcounts(in.AST.Rowcount, src.AST.Rowcount); ok {
-				in.AST = &sqlparser.Limit{
-					Offset:   src.AST.Offset,
-					Rowcount: rowcount,
-				}
-				in.Source = src.Source
-				return in, Rewrote("merged two limits")
+		if merged, ok := mergeRowcounts(in.Top, in.AST, src.AST); ok {
+			if !in.Top && src.Top && merged.Offset == nil && isLiteralOne(merged.Rowcount) && hasArgumentLimit(src.Source) {
+				debugNoRewrite("limit push blocked: cannot promote pushed limit 1 above argument limit")
+				return setUpperLimit(in)
 			}
+			in.AST = merged
+			in.Top = in.Top || src.Top
+			in.Source = src.Source
+			return in, Rewrote("merged two limits")
 		}
 		debugNoRewrite("limit push blocked: cannot merge limits")
 	}
 	return setUpperLimit(in)
 }
 
-// mergeRowcounts combines an outer row count (with no outer offset) over an
-// inner row count. It preserves top-level canonical LIMIT 1 over an argument
-// row count (for normalized EXISTS) and merges two valid uint64 integer
-// literals to the smaller existing literal node without building a new literal.
-func mergeRowcounts(outer, inner sqlparser.Expr) (sqlparser.Expr, bool) {
-	if isLiteralOne(outer) && isArgument(inner) {
-		return outer, true
+// mergeRowcounts combines an outer LIMIT over an inner LIMIT. It preserves
+// top-level canonical LIMIT 1 (without an outer offset) over an argument row
+// count (for normalized EXISTS), and merges two valid uint64 integer literal
+// limits regardless of Top: without an outer offset (or with literal offset 0)
+// it keeps the smaller existing literal node and any inner offset; with a
+// positive literal outer offset (and any present inner offset also a valid
+// uint64 literal) it sets rowcount to min(outerCount, innerCount-min(innerCount,
+// outerOffset)) and offset to the saturating sum of both offsets.
+func mergeRowcounts(top bool, outer, inner *sqlparser.Limit) (*sqlparser.Limit, bool) {
+	if top && outer.Offset == nil && isLiteralOne(outer.Rowcount) && isArgument(inner.Rowcount) {
+		return &sqlparser.Limit{
+			Offset:   inner.Offset,
+			Rowcount: outer.Rowcount,
+		}, true
 	}
-	outerCount, ok1 := limitLiteral(outer)
-	innerCount, ok2 := limitLiteral(inner)
+	outerCount, ok1 := limitLiteral(outer.Rowcount)
+	innerCount, ok2 := limitLiteral(inner.Rowcount)
 	if !ok1 || !ok2 {
 		return nil, false
 	}
-	if outerCount < innerCount {
-		return outer, true
+	if outer.Offset == nil {
+		rowcount := inner.Rowcount
+		if outerCount < innerCount {
+			rowcount = outer.Rowcount
+		}
+		return &sqlparser.Limit{
+			Offset:   inner.Offset,
+			Rowcount: rowcount,
+		}, true
 	}
-	return inner, true
+	outerOffset, ok := limitLiteral(outer.Offset)
+	if !ok {
+		return nil, false
+	}
+	if outerOffset == 0 {
+		rowcount := inner.Rowcount
+		if outerCount < innerCount {
+			rowcount = outer.Rowcount
+		}
+		offset := inner.Offset
+		if offset == nil {
+			offset = outer.Offset
+		}
+		return &sqlparser.Limit{
+			Offset:   offset,
+			Rowcount: rowcount,
+		}, true
+	}
+	offset := outer.Offset
+	if inner.Offset != nil {
+		offset, ok = literalUpperLimit(outer.Offset, inner.Offset)
+		if !ok {
+			return nil, false
+		}
+	}
+	count := min(outerCount, innerCount-min(innerCount, outerOffset))
+	return &sqlparser.Limit{
+		Offset:   offset,
+		Rowcount: sqlparser.NewIntLiteral(strconv.FormatUint(count, 10)),
+	}, true
 }
 
 func isLiteralOne(expr sqlparser.Expr) bool {
@@ -391,6 +434,30 @@ func isLiteralOne(expr sqlparser.Expr) bool {
 func isArgument(expr sqlparser.Expr) bool {
 	_, ok := expr.(*sqlparser.Argument)
 	return ok
+}
+
+// hasArgumentLimit reports whether an operator chain under a Limit contains an
+// inner Limit with a bind-variable row count that could be dropped if a non-top
+// pushed literal "1" were promoted to Top.
+func hasArgumentLimit(op Operator) bool {
+	for op != nil {
+		switch cur := op.(type) {
+		case *Limit:
+			if isArgument(cur.AST.Rowcount) {
+				return true
+			}
+			op = cur.Source
+		case *Route:
+			return false
+		default:
+			inputs := op.Inputs()
+			if len(inputs) != 1 {
+				return false
+			}
+			op = inputs[0]
+		}
+	}
+	return false
 }
 
 func createPushedLimit(src Operator, orig *Limit) Operator {

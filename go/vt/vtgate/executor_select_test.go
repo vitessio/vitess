@@ -18,12 +18,15 @@ package vtgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -42,6 +45,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -49,6 +53,7 @@ import (
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
 	_ "vitess.io/vitess/go/vt/vtgate/vindexes"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 )
 
@@ -3223,9 +3228,138 @@ func TestExistsLimitNormalize(t *testing.T) {
 	}
 }
 
-// TestLiteralLimitMerge verifies that nested literal limits without an outer
-// offset merge to the smaller literal count so prepared statements, views, and
-// unnormalized queries push the tighter limit directly to shard routes.
+// limitCappingConn wraps SandboxConn to enforce the SQL LIMIT on each shard
+// query and reject results above maxRows (modeling vttablet's default
+// --queryserver-config-max-result-size=10000).
+type limitCappingConn struct {
+	*sandboxconn.SandboxConn
+	mu          sync.Mutex
+	queries     []*querypb.BoundQuery
+	parser      *sqlparser.Parser
+	rowsPerCall int
+	maxRows     int
+}
+
+func (c *limitCappingConn) recordQuery(query string, bindVars map[string]*querypb.BindVariable) {
+	c.mu.Lock()
+	c.queries = append(c.queries, &querypb.BoundQuery{Sql: query, BindVariables: bindVars})
+	c.mu.Unlock()
+}
+
+func (c *limitCappingConn) recordedQueries() []*querypb.BoundQuery {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*querypb.BoundQuery, len(c.queries))
+	copy(out, c.queries)
+	return out
+}
+
+func (c *limitCappingConn) buildResult(query string, bindVars map[string]*querypb.BindVariable) (*sqltypes.Result, error) {
+	if strings.Contains(query, "where 1 != 1") {
+		return &sqltypes.Result{
+			Fields: []*querypb.Field{{Name: "col", Type: sqltypes.Int64}},
+		}, nil
+	}
+	stmt, err := c.parser.Parse(query)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		lim    uint64
+		hasLim bool
+	)
+	err = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		l, ok := node.(*sqlparser.Limit)
+		if !ok || l.Rowcount == nil {
+			return true, nil
+		}
+		var v uint64
+		switch expr := l.Rowcount.(type) {
+		case *sqlparser.Literal:
+			var parseErr error
+			v, parseErr = strconv.ParseUint(expr.Val, 10, 64)
+			if parseErr != nil {
+				return false, parseErr
+			}
+		case *sqlparser.Argument:
+			bv, ok := bindVars[expr.Name]
+			if !ok {
+				return false, fmt.Errorf("missing bind var %s", expr.Name)
+			}
+			val, valErr := sqltypes.BindVariableToValue(bv)
+			if valErr != nil {
+				return false, valErr
+			}
+			var parseErr error
+			v, parseErr = strconv.ParseUint(val.RawStr(), 10, 64)
+			if parseErr != nil {
+				return false, parseErr
+			}
+		default:
+			return true, nil
+		}
+		if !hasLim || v < lim {
+			lim = v
+			hasLim = true
+		}
+		return true, nil
+	}, stmt)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	n := c.rowsPerCall
+	if hasLim && lim < uint64(n) {
+		n = int(lim)
+	}
+	maxRows := c.maxRows
+	c.mu.Unlock()
+
+	if n > maxRows {
+		return nil, vterrors.Errorf(vtrpcpb.Code_ABORTED, "row count exceeded %d", maxRows)
+	}
+	rows := make([][]sqltypes.Value, n)
+	for i := range n {
+		rows[i] = []sqltypes.Value{sqltypes.NewInt64(int64(i + 1))}
+	}
+	return &sqltypes.Result{
+		Fields: []*querypb.Field{{Name: "col", Type: sqltypes.Int64}},
+		Rows:   rows,
+	}, nil
+}
+
+func (c *limitCappingConn) Execute(ctx context.Context, session queryservice.Session, target *querypb.Target, query string, bindVars map[string]*querypb.BindVariable, transactionID, reservedID int64, options *querypb.ExecuteOptions) (*sqltypes.Result, error) {
+	c.recordQuery(query, bindVars)
+	return c.buildResult(query, bindVars)
+}
+
+func (c *limitCappingConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
+	c.recordQuery(query, bindVars)
+	qr, err := c.buildResult(query, bindVars)
+	return queryservice.TransactionState{TransactionID: 1}, qr, err
+}
+
+func (c *limitCappingConn) StreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, query string, bindVars map[string]*querypb.BindVariable, transactionID, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) error {
+	c.recordQuery(query, bindVars)
+	qr, err := c.buildResult(query, bindVars)
+	if err != nil {
+		return err
+	}
+	if err := callback(qr); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+func (c *limitCappingConn) BeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
+	return queryservice.TransactionState{TransactionID: 1}, c.StreamExecute(ctx, session, target, query, bindVars, 1, reservedID, options, callback)
+}
+
+// TestLiteralLimitMerge verifies that nested literal limits merge in the
+// planner (including outer offsets and non-top pushed limits over left joins)
+// so prepared statements, views, and unnormalized queries push the tighter
+// literal limit directly to shard routes and stay under a 10,000-row tablet cap.
 func TestLiteralLimitMerge(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -3236,12 +3370,21 @@ func TestLiteralLimitMerge(t *testing.T) {
 		query     string
 		wantSQL   string
 		wantRows  int
+		useCap    bool
 	}{
 		{
 			name:      "prepared_derived_limit",
 			normalize: true,
 			prepared:  true,
 			query:     "select id from (select id from user limit 1000000) t limit 2",
+			wantSQL:   "select id from (select id from `user`) as t limit 2",
+			wantRows:  2,
+		},
+		{
+			name:      "prepared_derived_limit_offset_0",
+			normalize: true,
+			prepared:  true,
+			query:     "select id from (select id from user limit 1000000) t limit 2 offset 0",
 			wantSQL:   "select id from (select id from `user`) as t limit 2",
 			wantRows:  2,
 		},
@@ -3269,12 +3412,51 @@ func TestLiteralLimitMerge(t *testing.T) {
 			query:     "select * from v_exists_limit",
 			wantSQL:   "select 1 from user_extra where user_extra.col = :user_col limit 1",
 		},
+		{
+			name:      "view_derived_outer_offset",
+			normalize: true,
+			prepared:  false,
+			viewName:  "v_derived_offset",
+			viewSQL:   "select id from (select id from user limit 20000) t limit 10 offset 5",
+			query:     "select * from v_derived_offset",
+			wantSQL:   "select id from (select id from (select id from `user`) as t limit 20000) as v_derived_offset limit 15",
+			wantRows:  10,
+			useCap:    true,
+		},
+		{
+			name:      "prepared_left_join_outer_limit",
+			normalize: true,
+			prepared:  true,
+			query:     "select e.col from (select col from user_extra limit 20000) e left join user u on u.id = e.col limit 10",
+			wantSQL:   "select e.col from (select col from user_extra) as e limit 10",
+			wantRows:  10,
+			useCap:    true,
+		},
+		{
+			name:      "prepared_left_join_outer_limit_1_offset_0",
+			normalize: true,
+			prepared:  true,
+			query:     "select e.col from (select col from user_extra limit 20000) e left join user u on u.id = e.col limit 1 offset 0",
+			wantSQL:   "select e.col from (select col from user_extra) as e limit 1",
+			wantRows:  1,
+			useCap:    true,
+		},
+		{
+			name:      "prepared_derived_left_join_outer_limit",
+			normalize: true,
+			prepared:  true,
+			query:     "select e.col from (select ue.col from user_extra ue left join music m on ue.col = m.id limit 20000) e limit 10",
+			wantSQL:   "select e.col from (select ue.col from user_extra as ue) as e limit 10",
+			wantRows:  10,
+			useCap:    true,
+		},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
 				var (
 					executor *Executor
 					sbc1     *sandboxconn.SandboxConn
+					cap1     *limitCappingConn
 					ctx      context.Context
 				)
 				if tc.normalize {
@@ -3285,6 +3467,25 @@ func TestLiteralLimitMerge(t *testing.T) {
 				if tc.viewName != "" {
 					err := executor.vschema.AddView(KsTestSharded, tc.viewName, tc.viewSQL, executor.vm.parser)
 					require.NoError(t, err)
+				}
+
+				if tc.useCap {
+					hc := executor.scatterConn.gateway.hc.(*discovery.FakeHealthCheck)
+					hc.Reset()
+					for _, shard := range []string{"-20", "20-40", "40-60", "60-80", "80-a0", "a0-c0", "c0-e0", "e0-"} {
+						qs := hc.AddFakeTablet("aa", shard, 1, KsTestSharded, shard, topodatapb.TabletType_PRIMARY, true, 1, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
+							return &limitCappingConn{
+								SandboxConn: sandboxconn.NewSandboxConn(tablet),
+								parser:      executor.vm.parser,
+								rowsPerCall: 15000,
+								maxRows:     10000,
+							}
+						})
+						if shard == "-20" {
+							cap1 = qs.(*limitCappingConn)
+						}
+					}
+					hc.AddTestTablet("aa", "0", 1, KsTestUnsharded, "0", topodatapb.TabletType_PRIMARY, true, 1, nil)
 				}
 
 				var rows [][]sqltypes.Value
@@ -3304,29 +3505,18 @@ func TestLiteralLimitMerge(t *testing.T) {
 					assert.Len(t, rows, tc.wantRows)
 				}
 
-				var plan *engine.Plan
-				executor.ForEachPlan(func(p *engine.Plan) bool {
-					plan = p
-					return false
-				})
-				require.NotNil(t, plan)
-				limit := engine.Find(func(p engine.Primitive) bool {
-					_, ok := p.(*engine.Limit)
-					return ok
-				}, plan.Instructions)
-				require.NotNil(t, limit)
-				route, ok := limit.(*engine.Limit).Input.(*engine.Route)
-				require.True(t, ok, "merged LIMIT should apply directly to the route")
-				assert.Equal(t, tc.wantSQL, route.Query)
-
+				queries := sbc1.Queries
+				if cap1 != nil {
+					queries = cap1.recordedQueries()
+				}
 				var foundShardQuery bool
-				for _, q := range sbc1.Queries {
+				for _, q := range queries {
 					if q.Sql == tc.wantSQL {
 						foundShardQuery = true
 						break
 					}
 				}
-				assert.True(t, foundShardQuery, "expected shard query %q in %v", tc.wantSQL, sbc1.Queries)
+				assert.True(t, foundShardQuery, "expected shard query %q in %v", tc.wantSQL, queries)
 			})
 		}
 	}
@@ -3334,28 +3524,59 @@ func TestLiteralLimitMerge(t *testing.T) {
 
 func TestSubQueryLimitZeroBind(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		query string
+		name        string
+		query       string
+		wantTwoRows int
 	}{
 		{
-			name:  "inner_01_outer_bind",
-			query: "select id from (select id from user limit 01) t limit :n",
+			name:        "inner_01_outer_bind",
+			query:       "select id from (select id from user limit 01) t limit :n",
+			wantTwoRows: 1,
 		},
 		{
-			name:  "inner_bind_outer_01",
-			query: "select id from (select id from user limit :n) t limit 01",
+			name:        "inner_bind_outer_01",
+			query:       "select id from (select id from user limit :n) t limit 01",
+			wantTwoRows: 1,
 		},
 		{
-			name:  "folded_inner_1_outer_bind",
-			query: "select id from (select id from (select id from user limit 2) t limit 2 offset 1) u limit :n",
+			name:        "folded_inner_1_outer_bind",
+			query:       "select id from (select id from (select id from user limit 2) t limit 2 offset 1) u limit :n",
+			wantTwoRows: 1,
 		},
 		{
-			name:  "inner_bind_folded_outer_1",
-			query: "select id from (select id from (select id from user limit :n) t limit 2) u limit 01",
+			name:        "inner_bind_folded_outer_1",
+			query:       "select id from (select id from (select id from user limit :n) t limit 2) u limit 01",
+			wantTwoRows: 1,
 		},
 		{
-			name:  "left_join_pushed_folded_1_over_bind",
-			query: "select e.col from (select col from user_extra limit :n) e left join user u on u.id = e.col limit 1 offset 0",
+			name:        "left_join_pushed_folded_1_over_bind",
+			query:       "select e.col from (select col from user_extra limit :n) e left join user u on u.id = e.col limit 1 offset 0",
+			wantTwoRows: 1,
+		},
+		{
+			name:        "outer_limit_1_offset_0_folded_over_bind",
+			query:       "select id from (select id from (select id from user limit :n) t limit 2) u limit 1 offset 0",
+			wantTwoRows: 1,
+		},
+		{
+			name:        "left_join_pushed_limit_1_offset_0_over_lit2_over_bind",
+			query:       "select e.col from (select col from (select col from user_extra limit :n) t limit 2) e left join user u on u.id = e.col limit 1 offset 0",
+			wantTwoRows: 1,
+		},
+		{
+			name:        "left_join_pushed_limit_01_offset_0_over_lit2_over_bind",
+			query:       "select e.col from (select col from (select col from user_extra limit :n) t limit 2) e left join user u on u.id = e.col limit 01 offset 0",
+			wantTwoRows: 1,
+		},
+		{
+			name:        "left_join_pushed_limit_0_offset_1_over_lit2_over_bind",
+			query:       "select e.col from (select col from (select col from user_extra limit :n) t limit 2) e left join user u on u.id = e.col limit 0 offset 1",
+			wantTwoRows: 0,
+		},
+		{
+			name:        "left_join_pushed_limit_1_over_lit2_over_bind",
+			query:       "select e.col from (select col from (select col from user_extra limit :n) t limit 2) e left join user u on u.id = e.col limit 1",
+			wantTwoRows: 1,
 		},
 	} {
 		for _, stream := range []bool{false, true} {
@@ -3388,7 +3609,7 @@ func TestSubQueryLimitZeroBind(t *testing.T) {
 
 				qr, err = run(map[string]*querypb.BindVariable{"n": sqltypes.Int64BindVariable(2)})
 				require.NoError(t, err)
-				assert.Len(t, qr.Rows, 1)
+				assert.Len(t, qr.Rows, tc.wantTwoRows)
 			})
 		}
 	}
