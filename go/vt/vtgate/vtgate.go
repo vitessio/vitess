@@ -27,12 +27,12 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
-	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/internal/ingress"
@@ -636,7 +636,8 @@ func (vtg *VTGate) Execute(
 // normalizeClientBindVariables converts client-supplied JSON bind variables
 // (including tuple elements) to VARCHAR so VTGate evaluates them as text
 // strings like MySQL, while preserving JSON semantics for engine-generated
-// bind variables from shard rows.
+// bind variables from shard rows. It reuses value byte slices without copying
+// payloads and does not mutate caller inputs.
 func normalizeClientBindVariables(bindVars map[string]*querypb.BindVariable) map[string]*querypb.BindVariable {
 	var normalized map[string]*querypb.BindVariable
 	for k, bv := range bindVars {
@@ -646,18 +647,27 @@ func normalizeClientBindVariables(bindVars map[string]*querypb.BindVariable) map
 		var updated *querypb.BindVariable
 		switch bv.Type {
 		case querypb.Type_JSON:
-			updated = proto.CloneOf(bv)
-			updated.Type = querypb.Type_VARCHAR
+			updated = &querypb.BindVariable{
+				Type:  querypb.Type_VARCHAR,
+				Value: bv.Value,
+			}
 		case querypb.Type_TUPLE:
+			var values []*querypb.Value
 			for i, val := range bv.Values {
 				if val != nil && val.Type == querypb.Type_JSON {
-					updated = proto.CloneOf(bv)
-					for j := i; j < len(updated.Values); j++ {
-						if updated.Values[j] != nil && updated.Values[j].Type == querypb.Type_JSON {
-							updated.Values[j].Type = querypb.Type_VARCHAR
-						}
+					if values == nil {
+						values = slices.Clone(bv.Values)
 					}
-					break
+					values[i] = &querypb.Value{
+						Type:  querypb.Type_VARCHAR,
+						Value: val.Value,
+					}
+				}
+			}
+			if values != nil {
+				updated = &querypb.BindVariable{
+					Type:   querypb.Type_TUPLE,
+					Values: values,
 				}
 			}
 		}

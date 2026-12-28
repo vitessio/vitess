@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -326,12 +327,28 @@ func TestVTGateJSONBindVariables(t *testing.T) {
 	vtg, _, ctx := createVtgateEnv(t)
 
 	jsonStr := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`"abc"`)}
+	jsonStr2 := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`"def"`)}
 	jsonNum := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`1.50`)}
 	jsonObj := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`{"a":1}`)}
 	jsonTuple := &querypb.BindVariable{
 		Type: querypb.Type_TUPLE,
 		Values: []*querypb.Value{
 			{Type: querypb.Type_JSON, Value: []byte(`"abc"`)},
+			{Type: querypb.Type_INT64, Value: []byte(`1`)},
+		},
+	}
+	multiJSONTuple := &querypb.BindVariable{
+		Type: querypb.Type_TUPLE,
+		Values: []*querypb.Value{
+			{Type: querypb.Type_INT64, Value: []byte(`1`)},
+			{Type: querypb.Type_JSON, Value: []byte(`"a"`)},
+			{Type: querypb.Type_JSON, Value: []byte(`"b"`)},
+		},
+	}
+	jsonThenIntTuple := &querypb.BindVariable{
+		Type: querypb.Type_TUPLE,
+		Values: []*querypb.Value{
+			{Type: querypb.Type_JSON, Value: []byte(`"a"`)},
 			{Type: querypb.Type_INT64, Value: []byte(`1`)},
 		},
 	}
@@ -411,6 +428,31 @@ func TestVTGateJSONBindVariables(t *testing.T) {
 			},
 			want: `[[JSON("[\"\\\"abc\\\"\"]")]]`,
 		},
+		{
+			name: "json_array with multiple client json parameters",
+			sql:  "SELECT JSON_ARRAY(:a, :b)",
+			bindVars: map[string]*querypb.BindVariable{
+				"a": jsonStr,
+				"b": jsonStr2,
+			},
+			want: `[[JSON("[\"\\\"abc\\\"\", \"\\\"def\\\"\"]")]]`,
+		},
+		{
+			name: "json tuple converts json elements after non-json prefix",
+			sql:  `SELECT '"b"' IN ::vals`,
+			bindVars: map[string]*querypb.BindVariable{
+				"vals": multiJSONTuple,
+			},
+			want: "[[INT64(1)]]",
+		},
+		{
+			name: "json tuple preserves non-json elements",
+			sql:  "SELECT '1a' IN ::vals",
+			bindVars: map[string]*querypb.BindVariable{
+				"vals": jsonThenIntTuple,
+			},
+			want: "[[INT64(1)]]",
+		},
 	}
 
 	for _, tc := range tcases {
@@ -441,9 +483,76 @@ func TestVTGateJSONBindVariables(t *testing.T) {
 
 	// Caller-owned bind variable protos must not be mutated in place.
 	assert.Equal(t, querypb.Type_JSON, jsonStr.Type)
+	assert.Equal(t, querypb.Type_JSON, jsonStr2.Type)
 	assert.Equal(t, querypb.Type_JSON, jsonNum.Type)
 	assert.Equal(t, querypb.Type_JSON, jsonObj.Type)
 	assert.Equal(t, querypb.Type_JSON, jsonTuple.Values[0].Type)
+	assert.Equal(t, querypb.Type_INT64, multiJSONTuple.Values[0].Type)
+	assert.Equal(t, querypb.Type_JSON, multiJSONTuple.Values[1].Type)
+	assert.Equal(t, querypb.Type_JSON, multiJSONTuple.Values[2].Type)
+	assert.Equal(t, querypb.Type_JSON, jsonThenIntTuple.Values[0].Type)
+	assert.Equal(t, querypb.Type_INT64, jsonThenIntTuple.Values[1].Type)
+}
+
+// TestNormalizeClientBindVariables verifies that normalizeClientBindVariables
+// rewrites client JSON scalar and tuple elements to VARCHAR without mutating
+// caller inputs and without copying payload byte slices.
+func TestNormalizeClientBindVariables(t *testing.T) {
+	scalarJSON := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte(`{"a":1}`)}
+	intBV := sqltypes.Int64BindVariable(42)
+	intElem := &querypb.Value{Type: querypb.Type_INT64, Value: []byte(`1`)}
+	jsonElemA := &querypb.Value{Type: querypb.Type_JSON, Value: []byte(`"a"`)}
+	jsonElemB := &querypb.Value{Type: querypb.Type_JSON, Value: []byte(`"b"`)}
+	origTuple := &querypb.BindVariable{
+		Type:   querypb.Type_TUPLE,
+		Values: []*querypb.Value{intElem, nil, jsonElemA, jsonElemB},
+	}
+
+	orig := map[string]*querypb.BindVariable{
+		"nil":    nil,
+		"int":    intBV,
+		"scalar": scalarJSON,
+		"tuple":  origTuple,
+	}
+
+	got := normalizeClientBindVariables(orig)
+
+	assert.Nil(t, got["nil"])
+	assert.Same(t, intBV, got["int"])
+
+	require.NotSame(t, scalarJSON, got["scalar"])
+	assert.Equal(t, querypb.Type_VARCHAR, got["scalar"].Type)
+	assert.Equal(t, querypb.Type_JSON, scalarJSON.Type)
+	assert.Same(t, unsafe.SliceData(scalarJSON.Value), unsafe.SliceData(got["scalar"].Value))
+
+	require.NotSame(t, origTuple, got["tuple"])
+	assert.Equal(t, querypb.Type_TUPLE, got["tuple"].Type)
+	require.Len(t, got["tuple"].Values, 4)
+	assert.NotSame(t, unsafe.SliceData(origTuple.Values), unsafe.SliceData(got["tuple"].Values))
+	assert.Same(t, intElem, got["tuple"].Values[0])
+	assert.Nil(t, got["tuple"].Values[1])
+
+	require.NotSame(t, jsonElemA, got["tuple"].Values[2])
+	assert.Equal(t, querypb.Type_VARCHAR, got["tuple"].Values[2].Type)
+	assert.Equal(t, querypb.Type_JSON, jsonElemA.Type)
+	assert.Same(t, unsafe.SliceData(jsonElemA.Value), unsafe.SliceData(got["tuple"].Values[2].Value))
+
+	require.NotSame(t, jsonElemB, got["tuple"].Values[3])
+	assert.Equal(t, querypb.Type_VARCHAR, got["tuple"].Values[3].Type)
+	assert.Equal(t, querypb.Type_JSON, jsonElemB.Type)
+	assert.Same(t, unsafe.SliceData(jsonElemB.Value), unsafe.SliceData(got["tuple"].Values[3].Value))
+
+	// Inputs without JSON scalars or tuple elements are returned unchanged.
+	nonJSON := map[string]*querypb.BindVariable{
+		"int": intBV,
+		"tuple": {
+			Type:   querypb.Type_TUPLE,
+			Values: []*querypb.Value{intElem},
+		},
+	}
+	gotNonJSON := normalizeClientBindVariables(nonJSON)
+	assert.Same(t, nonJSON["int"], gotNonJSON["int"])
+	assert.Same(t, nonJSON["tuple"], gotNonJSON["tuple"])
 }
 
 func testErrorPropagation(t *testing.T, ctx context.Context, vtg *VTGate, sbcs []*sandboxconn.SandboxConn, before func(sbc *sandboxconn.SandboxConn), after func(sbc *sandboxconn.SandboxConn), expected vtrpcpb.Code) {
