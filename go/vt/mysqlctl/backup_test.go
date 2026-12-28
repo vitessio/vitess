@@ -883,6 +883,56 @@ func TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeRemovingData(t *testing
 	}
 }
 
+// fakeBackupEngineRefusingBackups refuses the named backups without removing any data, and
+// restores every other backup as the fake backup engine does.
+type fakeBackupEngineRefusingBackups struct {
+	*FakeBackupEngine
+	refused map[string]bool
+}
+
+func (e fakeBackupEngineRefusingBackups) ExecuteRestore(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle) (*BackupManifest, error) {
+	if !e.refused[bh.Name()] {
+		return e.FakeBackupEngine.ExecuteRestore(ctx, params, bh)
+	}
+	e.ExecuteRestoreCalls = append(e.ExecuteRestoreCalls, FakeBackupEngineExecuteRestoreCall{bh, params})
+	return nil, errors.New("refused before removing any data")
+}
+
+// TestRestoreFallsBackAfterAnEarlierAttemptRemovedTheData verifies that once an attempt has removed
+// the existing data, later attempts fall back to older backups even when the engine refuses one of
+// them before removing anything, since the data they would keep is gone.
+func TestRestoreFallsBackAfterAnEarlierAttemptRemovedTheData(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	BackupRestoreEngineMap[fakeBackupEngineName] = fakeBackupEngineRefusingBackups{
+		FakeBackupEngine: env.backupEngine,
+		refused:          map[string]bool{"middle": true},
+	}
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "oldest", time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandle(t, "middle", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newest", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	// The newest backup fails after the engine removed the data.
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newest" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 3)
+	require.Equal(t, "newest", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+	require.Equal(t, "middle", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
+	require.Equal(t, "oldest", env.backupEngine.ExecuteRestoreCalls[2].BackupHandle.Name())
+}
+
 // TestRestoreFailsAfterExhaustingFallbackAttempts verifies that the fallback is bounded: after
 // maxRestoreAttempts total restores, Restore gives up even if older backups remain.
 func TestRestoreFailsAfterExhaustingFallbackAttempts(t *testing.T) {
@@ -1039,6 +1089,38 @@ func TestRestoreFallbackSkipsBackupsThatNeedARunningMysqld(t *testing.T) {
 	require.Equal(t, "physical-old", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
 }
 
+// TestRestoreFallbackRestoresOlderBackupOfAnEngineThatNeedsARunningMysqld verifies that a restore
+// with an engine that restores into a running mysqld, as mysqlshell does, falls back to an older
+// backup of that engine. Such a restore leaves mysqld running, so the older backup can still be
+// restored.
+func TestRestoreFallbackRestoresOlderBackupOfAnEngineThatNeedsARunningMysqld(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	registerFakeRunningServerEngine(t, env)
+
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandleForEngine(t, "older", runningServerEngineName, time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "newer", runningServerEngineName, time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newer" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: runningServerEngineName}, nil}
+	}
+	// An engine that restores into a running mysqld leaves it running.
+	env.mysqld.Running = true
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 2)
+	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+	require.Equal(t, "older", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
+}
+
 // TestRestoreFallbackTriesBackupWithoutEngineNameAfterRepeatedFailures verifies that skipping
 // backups that need a running mysqld after a failed restore keeps a backup taken before manifests
 // recorded their engine, which the builtin engine restores, selectable on every later attempt.
@@ -1157,7 +1239,7 @@ func TestRestoreFallbackFlag(t *testing.T) {
 	t.Cleanup(func() { restoreFallbackToOlderBackup = previous })
 
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-	registerBackupFlags(fs)
+	registerRestoreFlags(fs)
 	require.False(t, restoreFallbackToOlderBackup)
 
 	require.NoError(t, fs.Parse([]string{"--restore-fallback-to-older-backup"}))

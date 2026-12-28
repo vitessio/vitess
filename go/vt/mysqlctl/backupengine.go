@@ -188,9 +188,9 @@ type RestoreParams struct {
 	// running mysqld. Restore sets it once a restore failed with an engine that stops mysqld, which may
 	// have left it stopped.
 	skipBackupsNeedingRunningMysqld bool
-	// existingDataRemovalStarted is set by Restore for each restore attempt, and the engine sets what it
-	// points to when it is about to remove the tablet's existing data. Restore reads it to know whether
-	// a failed attempt left the tablet without that data.
+	// existingDataRemovalStarted is set by Restore, and the engine sets what it points to when it is
+	// about to remove the tablet's existing data. Restore reads it to know whether a failed attempt
+	// left the tablet without that data.
 	existingDataRemovalStarted *bool
 }
 

@@ -1275,15 +1275,15 @@ Passing `--tablet-types=rdonly,replica` prioritises backups from an `RDONLY` tab
 
 #### <a id="restore-fallback-to-older-backup"/>Restore can fall back to an older backup</a>
 
-A restore fails when the selected backup cannot be restored, for example because a data file is corrupt or unreadable and survives the per-file retry. A new `--restore-fallback-to-older-backup` flag, available on `vttablet`, `vtbackup`, `vtcombo`, `vtctld` and `vttestserver`, makes the restore exclude that backup and try the next-older complete backup instead, for at most 3 attempts in total.
+A restore fails when the selected backup cannot be restored, for example because a data file is corrupt or unreadable and survives the per-file retry. A new `--restore-fallback-to-older-backup` flag, available on `vttablet` and `vtbackup`, the two binaries that restore backups, makes the restore exclude that backup and try the next-older complete backup instead, for at most 3 attempts in total.
 
 The flag is off by default, so restores behave as before. Only a normal full-backup restore falls back. A point-in-time or incremental restore always uses the backups resolved for the requested position and never falls back.
 
-A restore falls back only where something then catches the older backup's data up. A tablet in a `SNAPSHOT` keyspace never falls back, since its replication is not started after a restore. A restore also does not fall back when the backup engine refused it before changing any data, for example when `--builtinbackup-restore-write-mode=direct` rejects the backup's chunks. The existing data stays in place then, as it does without the flag.
+A restore falls back only where something then catches the older backup's data up. A tablet in a `SNAPSHOT` keyspace never falls back, since its replication is not started after a restore. A restore in a shard without a primary does fall back, but nothing catches the older backup's data up there, because the tablet only waits for catch-up when the shard has a primary to replicate from. Leave the flag off when you rebuild such a shard from its backups. A restore also does not fall back when the backup engine refused it before changing any data, for example when `--builtinbackup-restore-write-mode=direct` rejects the backup's chunks. The existing data stays in place then, as it does without the flag.
 
 The fallback covers a failure while restoring the backup's files. A failure in a later step, such as starting `mysqld` or validating the restored data, still fails the restore. A restore that stopped `mysqld` does not fall back to a backup whose engine needs a running `mysqld`, such as `mysqlshell`.
 
-An older backup means more binary log to apply after the restore. The restored tablet can only catch up if the source it replicates from still retains the binary logs from the older backup's position, so enable the flag only when your binary log retention covers more than one backup interval.
+An older backup means more binary log to apply after the restore. The restored tablet can only catch up if the source it replicates from still retains the binary logs from the older backup's position, so enable the flag only when your binary log retention covers more than two backup intervals, since the restore can go back to the third newest backup. If the source no longer retains them, the older backup's data cannot catch up. The restore has succeeded by then, so the tablet does not restore again on its own when it restarts, and it needs a manual `RestoreFromBackup`.
 
 ### <a id="minor-changes-vtadmin"/>VTAdmin</a>
 

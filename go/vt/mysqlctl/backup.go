@@ -115,6 +115,10 @@ func init() {
 	for _, cmd := range []string{"vtcombo", "vttablet", "vttestserver", "vtbackup", "vtctld"} {
 		servenv.OnParseFor(cmd, registerBackupFlags)
 	}
+	// Only these binaries restore backups.
+	for _, cmd := range []string{"vttablet", "vtbackup"} {
+		servenv.OnParseFor(cmd, registerRestoreFlags)
+	}
 }
 
 func FormatRFC3339(t time.Time) string {
@@ -133,6 +137,9 @@ func registerBackupFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &backupStorageCompress, "backup-storage-compress", backupStorageCompress, "if set, the backup files will be compressed.")
 	utils.SetFlagIntVar(fs, &backupCompressBlockSize, "backup-storage-block-size", backupCompressBlockSize, "if backup-storage-compress is true, backup-storage-block-size sets the byte size for each block while compressing (default is 250000).")
 	utils.SetFlagIntVar(fs, &backupCompressBlocks, "backup-storage-number-blocks", backupCompressBlocks, "if backup-storage-compress is true, backup-storage-number-blocks sets the number of blocks that can be processed, in parallel, before the writer blocks, during compression (default is 2). It should be equal to the number of CPUs available for compression.")
+}
+
+func registerRestoreFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only a full-backup restore falls back, and only if replication then catches the restored data up and the failed restore had already started changing data. Point-in-time and incremental restores never fall back.", maxRestoreAttempts))
 }
 
@@ -468,6 +475,9 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		// lastRestoreErr is the error of the most recent failed restore attempt.
 		lastRestoreErr error
 		attempts       int
+		// existingDataRemovalStarted is set once any attempt in this call started removing the
+		// existing data. The engines set it through reParams.
+		existingDataRemovalStarted bool
 	)
 	for {
 		restorePath, err = FindBackupToRestore(ctx, params, bhs)
@@ -507,16 +517,16 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		)
 
 		attempts++
-		var existingDataRemovalStarted bool
 		reParams.existingDataRemovalStarted = &existingDataRemovalStarted
 		manifest, err = re.ExecuteRestore(ctx, reParams, bh)
 		if err == nil {
 			break
 		}
 		// Once the context is done the next attempt could not run either, so it does not fall back.
-		// The next restore replaces the existing data, so this attempt must have started removing it.
+		// The next restore replaces the existing data, so an attempt must have started removing it.
 		// Otherwise the engine refused the restore with that data still in place, and it stays, as it
-		// does without fallback.
+		// does without fallback. Once an attempt removed the data, later attempts fall back whatever
+		// they refuse, since there is no data left to keep.
 		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil || !existingDataRemovalStarted {
 			return backupManifest, err
 		}
