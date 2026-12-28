@@ -3718,9 +3718,11 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 		applied      = "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"
 	)
 
-	received := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: applied}
-	idle := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}
-	ahead := &replicationdatapb.Status{Position: applied, RelayLogPosition: applied}
+	applierRunning := int32(replication.ReplicationStateRunning)
+	received := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: applied, SqlState: applierRunning}
+	idle := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition, SqlState: applierRunning}
+	ahead := &replicationdatapb.Status{Position: applied, RelayLogPosition: applied, SqlState: applierRunning}
+	applierStopped := &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: applied, SqlState: int32(replication.ReplicationStateStopped)}
 
 	tests := []struct {
 		name string
@@ -3780,6 +3782,15 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			waitTimeout: 100 * time.Millisecond,
 			wantWaited:  []string{applied},
 			wantErr:     "retry PlannedReparentShard once it has applied them",
+		},
+		{
+			// The wait cannot notice a stopped applier, so PRS would hold the shard locked for the whole time limit
+			// and then refuse the primary-elect, which it can do at once, as Mysqld.Promote does.
+			name:       "does not wait when the applier of the primary-elect is not running",
+			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
+			statuses:   map[string]*replicationdatapb.Status{primaryElect: applierStopped, "zone1-0000000101": idle, "zone1-0000000102": idle},
+			wantWaited: nil,
+			wantErr:    "retry PlannedReparentShard once it has applied them",
 		},
 		{
 			name:     "does not wait when the primary-elect has applied everything it received",

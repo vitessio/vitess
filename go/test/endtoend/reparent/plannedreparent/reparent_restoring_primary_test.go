@@ -282,8 +282,9 @@ func TestPRSRefusedWhenReplicasHoldUnappliedTransactions(t *testing.T) {
 // PlannedReparentShard takes the no-clear-primary path. Every transaction that the old primary acknowledged was
 // received by all three replicas, but none of them has applied it. Every other tablet has received nothing that
 // the primary-elect has not, so the primary-elect holds all of them once it has applied its relay log. The
-// appliers stay stopped until the mysqld of the primary-elect is waiting for the transactions, so that the PRS
-// can only succeed by waiting.
+// applier of the primary-elect runs, and a lock on the table that the transactions insert into keeps it from
+// applying them. PRS does not wait for a primary-elect whose applier is stopped. The lock stays until the mysqld
+// of the primary-elect is waiting for the transactions, so that the PRS can only succeed by waiting.
 //
 // The PRS has to promote the primary-elect, and every acknowledged transaction has to be on it and, in time, on
 // every other tablet.
@@ -296,6 +297,14 @@ func TestPRSWaitsForPrimaryElectToApplyReceivedTransactions(t *testing.T) {
 	oldPrimary, primaryElect := tablets[0], tablets[1]
 
 	rowsBefore := commitWhileReplicasLag(ctx, t, clusterInstance, tablets, true)
+
+	// The applier of the primary-elect runs, and the lock keeps it from applying the transactions.
+	lockConn, err := utils.GetMySQLConn(ctx, primaryElect)
+	require.NoError(t, err)
+	t.Cleanup(lockConn.Close)
+	_, err = lockConn.ExecuteFetch("LOCK TABLES vt_insert_test READ", 0, false)
+	require.NoError(t, err)
+	utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", primaryElect)
 
 	// The old primary loses its data and restores from the backup, which does not have the transactions.
 	restoreFromBackup(t, clusterInstance, oldPrimary)
@@ -324,8 +333,11 @@ func TestPRSWaitsForPrimaryElectToApplyReceivedTransactions(t *testing.T) {
 	}
 
 	// A replica whose receiver runs while its applier is stopped fails to be pointed at the new primary, so every
-	// applier starts, as it would on a replica that lags.
-	for _, tablet := range tablets[1:] {
+	// applier starts, as it would on a replica that lags. The applier of the primary-elect starts to apply when the
+	// lock is released.
+	_, err = lockConn.ExecuteFetch("UNLOCK TABLES", 0, false)
+	require.NoError(t, err)
+	for _, tablet := range tablets[2:] {
 		utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", tablet)
 	}
 

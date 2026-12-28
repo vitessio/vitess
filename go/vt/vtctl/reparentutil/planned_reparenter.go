@@ -703,9 +703,9 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 
 // waitForPrimaryElectToApplyReceivedTransactions waits, for at most waitReplicasTimeout, until the primary-elect has
 // applied every transaction that it has received. It returns at once when the primary-elect has nothing to apply,
-// when it is not replicating, and when its status cannot be read: checkPrimaryElectContainsAllPositions reports a
-// status that cannot be read, and refuses a primary-elect that is still behind what it received when the wait fails
-// or times out.
+// when it is not replicating, when its applier is not running, and when its status cannot be read.
+// checkPrimaryElectContainsAllPositions reports a status that cannot be read, and refuses a primary-elect that is
+// still behind what it received when the wait fails or times out.
 func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
@@ -729,6 +729,15 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 		return
 	}
 	if executed.AtLeast(received) {
+		return
+	}
+	// The wait does not notice a stopped applier, so it would hold the shard locked for the whole time limit, only
+	// for the check to refuse the primary-elect afterwards. Mysqld.Promote refuses at once in the same case.
+	if replication.ReplicationState(status.SqlState) != replication.ReplicationStateRunning {
+		pr.logger.Warn("not waiting for the primary-elect to apply the transactions that it has received, because its applier is not running",
+			slog.String("tablet", primaryElectAliasStr),
+			slog.String("executed_position", replication.EncodePosition(executed)),
+			slog.String("received_position", replication.EncodePosition(received)))
 		return
 	}
 
