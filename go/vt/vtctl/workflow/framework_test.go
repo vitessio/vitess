@@ -513,6 +513,27 @@ func (tmc *testTMClient) expectReadVReplicationWorkflowRequestOnTargetTablets(re
 }
 
 func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	expected, err := tmc.nextVRQuery(tablet, query)
+	if err != nil {
+		return nil, err
+	}
+	// The hook can be slow, so don't hold the mutex, as other tablets run their
+	// queries at the same time.
+	if expected.beforeReturnHook != nil {
+		expected.beforeReturnHook(ctx, tablet, query)
+	}
+	if expected.returnContextErr && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if strings.Contains(query, "set message = 'FROZEN'") {
+		tmc.frozen.Store(true)
+	}
+	return expected.result, expected.err
+}
+
+// nextVRQuery removes and returns the tablet's next expected query, or returns
+// an error if that isn't query.
+func (tmc *testTMClient) nextVRQuery(tablet *topodatapb.Tablet, query string) (*queryResult, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
 
@@ -529,17 +550,8 @@ func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatap
 	if !matched {
 		return nil, fmt.Errorf("tablet %v:\nunexpected query\n%s\nwant:\n%s", tablet, query, qrs[0].query)
 	}
-	if qrs[0].beforeReturnHook != nil {
-		qrs[0].beforeReturnHook(ctx, tablet, query)
-	}
 	tmc.vrQueries[int(tablet.Alias.Uid)] = qrs[1:]
-	if qrs[0].returnContextErr && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if strings.Contains(query, "set message = 'FROZEN'") {
-		tmc.frozen.Store(true)
-	}
-	return qrs[0].result, qrs[0].err
+	return qrs[0], nil
 }
 
 func (tmc *testTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
