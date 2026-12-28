@@ -470,10 +470,19 @@ func isRefusal(err error) bool {
 }
 
 // openStateConn records if a call opened a transaction or a reserved connection on the tablet. The tablet can open
-// one and then refuse the query of the same call.
+// one and then refuse the query of the same call. It sends the IDs of a stream after the results, so a stream that
+// delivered a result counts as open even if it fails without an ID.
 type openStateConn struct {
 	queryservice.QueryService
 	open bool
+}
+
+// recordResult returns a callback that records the first result of a stream before it calls the given callback.
+func (c *openStateConn) recordResult(callback func(*sqltypes.Result) error) func(*sqltypes.Result) error {
+	return func(qr *sqltypes.Result) error {
+		c.open = true
+		return callback(qr)
+	}
 }
 
 func (c *openStateConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
@@ -483,8 +492,8 @@ func (c *openStateConn) BeginExecute(ctx context.Context, session queryservice.S
 }
 
 func (c *openStateConn) BeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
-	state, err := c.QueryService.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
-	c.open = state.TransactionID != 0
+	state, err := c.QueryService.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, c.recordResult(callback))
+	c.open = c.open || state.TransactionID != 0
 	return state, err
 }
 
@@ -495,8 +504,8 @@ func (c *openStateConn) ReserveExecute(ctx context.Context, session queryservice
 }
 
 func (c *openStateConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
-	state, err := c.QueryService.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, callback)
-	c.open = state.ReservedID != 0
+	state, err := c.QueryService.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, c.recordResult(callback))
+	c.open = c.open || state.ReservedID != 0
 	return state, err
 }
 
@@ -507,8 +516,8 @@ func (c *openStateConn) ReserveBeginExecute(ctx context.Context, session queryse
 }
 
 func (c *openStateConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
-	state, err := c.QueryService.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, callback)
-	c.open = state.ReservedID != 0 || state.TransactionID != 0
+	state, err := c.QueryService.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, c.recordResult(callback))
+	c.open = c.open || state.ReservedID != 0 || state.TransactionID != 0
 	return state, err
 }
 

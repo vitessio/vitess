@@ -295,6 +295,13 @@ func TestGatewayBufferedQueryRetriesSamePrimary(t *testing.T) {
 			return err
 		},
 		calls: func(sbc *sandboxconn.SandboxConn) int64 { return sbc.BeginCount.Load() },
+	}, {
+		name: "BeginStreamExecute",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) error {
+			_, err := tg.BeginStreamExecute(ctx, nil, target, nil, "select 1", nil, 0, nil, func(*sqltypes.Result) error { return nil })
+			return err
+		},
+		calls: func(sbc *sandboxconn.SandboxConn) int64 { return sbc.BeginCount.Load() },
 	}}
 
 	for _, tc := range testcases {
@@ -338,7 +345,8 @@ func TestGatewayBufferedQueryRetriesSamePrimary(t *testing.T) {
 	}
 }
 
-// lateErrorConn is a tablet connection that fails a call only after the tablet has processed it.
+// lateErrorConn is a tablet connection that fails a call only after the tablet has processed it. Like the gRPC client,
+// it returns no IDs for a stream that fails in the callback, because the tablet sends them after the results.
 type lateErrorConn struct {
 	*sandboxconn.SandboxConn
 	// lateErrs delivers the error of each processed call. A closed channel lets the calls succeed.
@@ -364,6 +372,9 @@ func (c *lateErrorConn) BeginExecute(ctx context.Context, session queryservice.S
 
 func (c *lateErrorConn) BeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
 	state, err := c.SandboxConn.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, callback)
+	if err != nil {
+		state = queryservice.TransactionState{}
+	}
 	return state, c.lateError(err)
 }
 
@@ -374,6 +385,9 @@ func (c *lateErrorConn) ReserveExecute(ctx context.Context, session queryservice
 
 func (c *lateErrorConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVars map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
 	state, err := c.SandboxConn.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVars, transactionID, options, callback)
+	if err != nil {
+		state = queryservice.ReservedState{}
+	}
 	return state, c.lateError(err)
 }
 
@@ -384,6 +398,9 @@ func (c *lateErrorConn) ReserveBeginExecute(ctx context.Context, session queryse
 
 func (c *lateErrorConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVars map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
 	state, err := c.SandboxConn.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVars, options, callback)
+	if err != nil {
+		state = queryservice.ReservedTransactionState{}
+	}
 	return state, c.lateError(err)
 }
 
@@ -401,11 +418,14 @@ func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
 		return queryservice.ReservedTransactionState{TransactionID: state.TransactionID}, err
 	}
 	refusal := vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
+	// A streaming join runs the query of its other side in the callback, so it can return the refusal of another shard.
+	refusedCallback := func(*sqltypes.Result) error { return refusal }
 
 	testcases := []struct {
 		name string
 		// lostPrimary marks the primary as not serving before the query fails.
-		lostPrimary    bool
+		lostPrimary bool
+		// lateErr is nil if the callback of the query returns the error.
 		lateErr        error
 		query          func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error)
 		wantTxID       int64
@@ -471,6 +491,23 @@ func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
 		},
 		wantTxID:       1,
 		wantReservedID: 1,
+	}, {
+		name: "BeginStreamExecute refused after the first result",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, err := tg.BeginStreamExecute(ctx, nil, target, nil, query, nil, 0, nil, refusedCallback)
+			return queryservice.ReservedTransactionState{TransactionID: state.TransactionID}, err
+		},
+	}, {
+		name: "ReserveStreamExecute refused after the first result",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			state, err := tg.ReserveStreamExecute(ctx, nil, target, nil, query, nil, 0, nil, refusedCallback)
+			return queryservice.ReservedTransactionState{ReservedID: state.ReservedID}, err
+		},
+	}, {
+		name: "ReserveBeginStreamExecute refused after the first result",
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.ReservedTransactionState, error) {
+			return tg.ReserveBeginStreamExecute(ctx, nil, target, nil, nil, query, nil, nil, refusedCallback)
+		},
 	}}
 
 	for _, tc := range testcases {
@@ -494,6 +531,11 @@ func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
 				hc.BroadcastAll()
 				require.NoError(t, tg.kev.WaitForConsistentKeyspaces(ctx, []string{"ks1"}))
 				synctest.Wait()
+
+				if tc.lateErr != nil {
+					// A stream gets this error before its first result.
+					conn.SetResults([]*sqltypes.Result{})
+				}
 
 				target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
 				var state queryservice.ReservedTransactionState
