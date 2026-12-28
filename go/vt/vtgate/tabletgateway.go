@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -353,6 +354,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	}
 	var tabletLastUsed *topodatapb.Tablet
 	var err error
+	// The tablets to skip after a failed attempt. The value is true if the tablet did not run the query.
 	invalidTablets := make(map[string]bool)
 
 	if len(discovery.AllowedTabletTypes) > 0 {
@@ -382,7 +384,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 				defer retryDone()
 				bufferedOnce = true
 				// A failed reparent can return the previous primary to service.
-				clear(invalidTablets)
+				maps.DeleteFunc(invalidTablets, func(_ string, refused bool) bool { return refused })
 			}
 
 			if bufferErr != nil {
@@ -448,7 +450,9 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		canRetry, err = inner(ctx, target, th.Conn)
 		gw.updateStats(target, startTime, err)
 		if canRetry {
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			// After any other error, the tablet may have run the query or opened a transaction for it.
+			refused := vterrors.Code(err) == vtrpcpb.Code_CLUSTER_EVENT && vterrors.RxOp.MatchString(err.Error())
+			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = refused
 			continue
 		}
 		break

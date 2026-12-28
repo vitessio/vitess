@@ -17,19 +17,24 @@ limitations under the License.
 package vtgate
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/discovery"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/buffer"
+	"vitess.io/vitess/go/vt/vttablet/queryservice"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -288,7 +293,7 @@ func TestGatewayBufferedQueryRetriesSamePrimary(t *testing.T) {
 		require.NoError(t, tg.kev.WaitForConsistentKeyspaces(ctx, []string{"ks1"}))
 		synctest.Wait()
 
-		sbc.MustFailCodes[vtrpcpb.Code_CLUSTER_EVENT] = 1
+		sbc.EphemeralShardErr = vterrors.New(vtrpcpb.Code_CLUSTER_EVENT, vterrors.ShuttingDown)
 		target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
 		done := make(chan error, 1)
 		go func() {
@@ -308,6 +313,116 @@ func TestGatewayBufferedQueryRetriesSamePrimary(t *testing.T) {
 		require.NoError(t, <-done)
 		require.EqualValues(t, 2, sbc.ExecCount.Load())
 	})
+}
+
+// lateErrorConn is a tablet connection that fails a call only after the tablet has processed it.
+type lateErrorConn struct {
+	*sandboxconn.SandboxConn
+	// lateErrs delivers the error of each processed call. A closed channel lets the calls succeed.
+	lateErrs chan error
+}
+
+func (c *lateErrorConn) Execute(ctx context.Context, session queryservice.Session, target *querypb.Target, query string, bindVars map[string]*querypb.BindVariable, transactionID, reservedID int64, options *querypb.ExecuteOptions) (*sqltypes.Result, error) {
+	qr, err := c.SandboxConn.Execute(ctx, session, target, query, bindVars, transactionID, reservedID, options)
+	if lateErr := <-c.lateErrs; lateErr != nil {
+		return nil, lateErr
+	}
+	return qr, err
+}
+
+func (c *lateErrorConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
+	state, qr, err := c.SandboxConn.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
+	if lateErr := <-c.lateErrs; lateErr != nil {
+		return state, nil, lateErr
+	}
+	return state, qr, err
+}
+
+// TestGatewayBufferedQuerySkipsPrimaryThatRanIt verifies that buffering does not send a query again to a primary
+// that may have run it, or that opened a transaction for it, when that primary returns to service.
+func TestGatewayBufferedQuerySkipsPrimaryThatRanIt(t *testing.T) {
+	testcases := []struct {
+		name string
+		// lostPrimary marks the primary as not serving before the query fails.
+		lostPrimary bool
+		lateErr     error
+		query       func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error)
+		wantTxID    int64
+	}{{
+		name:        "connection lost after an autocommit DML",
+		lostPrimary: true,
+		lateErr:     vterrors.New(vtrpcpb.Code_UNAVAILABLE, "error reading from server: EOF"),
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error) {
+			_, err := tg.Execute(ctx, nil, target, "update t set a = a + 1", nil, 0, 0, nil)
+			return queryservice.TransactionState{}, err
+		},
+	}, {
+		name:    "denied table after the transaction started",
+		lateErr: vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, buffer.ClusterEventMoveTables+": enforce denied tables"),
+		query: func(ctx context.Context, tg *TabletGateway, target *querypb.Target) (queryservice.TransactionState, error) {
+			state, _, err := tg.BeginExecute(ctx, nil, target, nil, "update t set a = a + 1", nil, 0, nil)
+			return state, err
+		},
+		wantTxID: 1,
+	}}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				buffer.SetBufferingModeInTestingEnv(true)
+				t.Cleanup(func() { buffer.SetBufferingModeInTestingEnv(false) })
+
+				ctx := utils.LeakCheckContext(t)
+				hc := discovery.NewFakeHealthCheck(make(chan *discovery.TabletHealth))
+				tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "cell")
+				t.Cleanup(func() { tg.Close(ctx) })
+
+				conn := &lateErrorConn{lateErrs: make(chan error)}
+				hc.AddFakeTablet("cell", "1.1.1.1", 1001, "ks1", "-80", topodatapb.TabletType_PRIMARY, true, 10, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
+					conn.SandboxConn = sandboxconn.NewSandboxConn(tablet)
+					return conn
+				})
+				// The keyspace is consistent only after both shards have a serving primary.
+				hc.AddTestTablet("cell", "1.1.1.2", 1002, "ks1", "80-", topodatapb.TabletType_PRIMARY, true, 10, nil)
+				hc.BroadcastAll()
+				require.NoError(t, tg.kev.WaitForConsistentKeyspaces(ctx, []string{"ks1"}))
+				synctest.Wait()
+
+				target := &querypb.Target{Keyspace: "ks1", Shard: "-80", TabletType: topodatapb.TabletType_PRIMARY}
+				var state queryservice.TransactionState
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					state, err = tc.query(ctx, tg, target)
+					done <- err
+				}()
+				synctest.Wait()
+				require.EqualValues(t, 1, conn.ExecCount.Load())
+
+				primary := conn.Tablet()
+				if tc.lostPrimary {
+					hc.SetServing(primary, false)
+					hc.Broadcast(primary)
+					synctest.Wait()
+				}
+				conn.lateErrs <- tc.lateErr
+				close(conn.lateErrs)
+				synctest.Wait()
+				require.Empty(t, done, "the query should be buffered")
+
+				hc.SetServing(primary, false)
+				hc.Broadcast(primary)
+				hc.SetServing(primary, true)
+				hc.Broadcast(primary)
+
+				err := <-done
+				assert.EqualValues(t, 1, conn.ExecCount.Load(), "the primary should get the query only once")
+				assert.Equal(t, tc.wantTxID, conn.TransactionID.Load(), "the primary should open no second transaction")
+				assert.Equal(t, tc.wantTxID, state.TransactionID, "the caller should get the open transaction")
+				require.Error(t, err)
+			})
+		})
+	}
 }
 
 // TestInconsistentStateDetectedBuffering simulates the case where we have used up all our buffering retries and in the
