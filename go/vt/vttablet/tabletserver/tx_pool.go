@@ -470,6 +470,9 @@ func (tp *TxPool) Begin(ctx context.Context, options *querypb.ExecuteOptions, re
 	if setting != nil {
 		conn.TxProperties().RecordQueryDetail(setting.ApplyQuery(), nil)
 	}
+	// Only the non-reserved branch calls limiter.Get; reserved-connection
+	// transactions never acquired a limiter slot and must not release one.
+	conn.txLimiterAcquired = reservedID == 0
 	return conn, sql, sessionStateChanges, nil
 }
 
@@ -655,7 +658,9 @@ func (tp *TxPool) LogActive() {
 
 func (tp *TxPool) txComplete(conn *StatefulConnection, reason tx.ReleaseReason) {
 	conn.LogTransaction(reason)
-	tp.limiter.Release(conn.TxProperties().ImmediateCaller, conn.TxProperties().EffectiveCaller)
+	if conn.txLimiterAcquired {
+		tp.limiter.Release(conn.TxProperties().ImmediateCaller, conn.TxProperties().EffectiveCaller)
+	}
 	conn.CleanTxState()
 }
 

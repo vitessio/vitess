@@ -40,12 +40,19 @@ import (
 // This is used for transactions and reserved connections.
 // NOTE: After use, if must be returned either by doing a Unlock() or a Release().
 type StatefulConnection struct {
-	pool           *StatefulConnectionPool
-	dbConn         *connpool.PooledConn
-	ConnID         tx.ConnID
-	env            tabletenv.Env
-	txProps        *tx.Properties
-	reservedProps  *Properties
+	pool          *StatefulConnectionPool
+	dbConn        *connpool.PooledConn
+	ConnID        tx.ConnID
+	env           tabletenv.Env
+	txProps       *tx.Properties
+	reservedProps *Properties
+
+	// txLimiterAcquired is set when this transaction acquired a per-user
+	// transaction limiter slot in TxPool.Begin and must release it in
+	// txComplete. Reserved-connection transactions never call limiter.Get and
+	// keep this false. Written and read while the connection is held.
+	txLimiterAcquired bool
+
 	tainted        bool
 	enforceTimeout bool
 	timeout        time.Duration
@@ -387,6 +394,7 @@ func (sc *StatefulConnection) UnderlyingDBConn() *connpool.PooledConn {
 // CleanTxState cleans out the current transaction state
 func (sc *StatefulConnection) CleanTxState() {
 	sc.txProps = nil
+	sc.txLimiterAcquired = false
 }
 
 // Stats implements the tx.IStatefulConnection interface

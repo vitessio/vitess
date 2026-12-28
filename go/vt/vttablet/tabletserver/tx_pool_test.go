@@ -1367,3 +1367,163 @@ func TestTempTableIdleTimeoutStartupWarning(t *testing.T) {
 		})
 	}
 }
+
+// TestTxLimiterReservedConnectionTransactionDoesNotRelease verifies that a
+// transaction started on an existing reserved connection, which never called
+// limiter.Get, does not call limiter.Release when it commits or rolls back.
+func TestTxLimiterReservedConnectionTransactionDoesNotRelease(t *testing.T) {
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principal"}
+
+	for _, tc := range []struct {
+		name   string
+		finish func(context.Context, *TxPool, *StatefulConnection) error
+	}{
+		{
+			name: "commit",
+			finish: func(ctx context.Context, txPool *TxPool, conn *StatefulConnection) error {
+				_, err := txPool.Commit(ctx, conn)
+				return err
+			},
+		},
+		{
+			name: "rollback",
+			finish: func(ctx context.Context, txPool *TxPool, conn *StatefulConnection) error {
+				return txPool.Rollback(ctx, conn)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, txPool, limiter, closer := setup(t)
+			t.Cleanup(closer)
+			ctx := callerid.NewContext(t.Context(), ef, im)
+
+			rconn, err := txPool.scp.NewConn(ctx, &querypb.ExecuteOptions{}, nil)
+			require.NoError(t, err)
+			require.NoError(t, rconn.Taint(ctx, txPool.env.Exporter().NewTimings("ReservedTest", "test", "op")))
+			reservedID := rconn.ReservedID()
+			rconn.Unlock()
+
+			txConn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, reservedID, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { txConn.Unlock() })
+			require.NoError(t, tc.finish(ctx, txPool, txConn))
+
+			assert.Empty(t, limiter.Actions(), "reserved-connection transaction must not call the tx limiter")
+		})
+	}
+}
+
+// TestTxLimiterReserveBeginDoesNotRelease verifies that a transaction opened by
+// ReserveBegin, which creates a reserved connection and begins directly without
+// calling limiter.Get, does not call limiter.Release when it commits.
+func TestTxLimiterReserveBeginDoesNotRelease(t *testing.T) {
+	env := newEnv("TabletServerTest")
+	_, txPool, limiter, closer := setupWithEnv(t, env)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principal"}
+	ctx := callerid.NewContext(t.Context(), ef, im)
+
+	te := &TxEngine{
+		env:               env,
+		txPool:            txPool,
+		reservedConnStats: env.Exporter().NewTimings("ReservedConnections", "Reserved connections stats", "operation"),
+		state:             AcceptingReadAndWrite,
+	}
+	connID, _, err := te.ReserveBegin(ctx, &querypb.ExecuteOptions{}, nil)
+	require.NoError(t, err)
+	_, _, err = te.Commit(ctx, connID)
+	require.NoError(t, err)
+
+	assert.Empty(t, limiter.Actions(), "ReserveBegin transaction must not call the tx limiter")
+}
+
+// TestTxLimiterNormalTransactionReleases verifies that a normal transaction
+// still pairs its limiter.Get with a limiter.Release on commit.
+func TestTxLimiterNormalTransactionReleases(t *testing.T) {
+	_, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principal"}
+	ctx := callerid.NewContext(t.Context(), ef, im)
+
+	conn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Release(tx.TxCommit) })
+	_, err = txPool.Commit(ctx, conn)
+	require.NoError(t, err)
+
+	assert.Equal(t, []fakeLimiterEntry{
+		{immediate: im, effective: ef},
+		{immediate: im, effective: ef, isRelease: true},
+	}, limiter.Actions())
+}
+
+// TestTxLimiterReservedConnectionTimeoutKillDoesNotRelease verifies that the
+// timeout transaction killer does not release a limiter slot for a reserved-
+// connection transaction that never called limiter.Get.
+func TestTxLimiterReservedConnectionTimeoutKillDoesNotRelease(t *testing.T) {
+	env := newEnv("TabletServerTest")
+	env.Config().Oltp.TxTimeout = time.Second
+	_, txPool, limiter, closer := setupWithEnv(t, env)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principal"}
+	ctx := callerid.NewContext(t.Context(), ef, im)
+
+	rconn, err := txPool.scp.NewConn(ctx, &querypb.ExecuteOptions{}, nil)
+	require.NoError(t, err)
+	require.NoError(t, rconn.Taint(ctx, txPool.env.Exporter().NewTimings("ReservedTest", "test", "op")))
+	reservedID := rconn.ReservedID()
+	rconn.Unlock()
+
+	startingKills := txPool.env.Stats().KillCounters.Counts()["Transactions"]
+	txConn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, reservedID, nil)
+	require.NoError(t, err)
+	txConn.Unlock()
+
+	assert.Eventually(t, func() bool {
+		return txPool.scp.active.Size() == 0
+	}, 30*time.Second, 100*time.Millisecond, "reserved-connection transaction should be killed and released by the timeout killer")
+	assert.Greater(t, txPool.env.Stats().KillCounters.Counts()["Transactions"], startingKills)
+	assert.Empty(t, limiter.Actions(), "killed reserved-connection transaction must not call the tx limiter")
+}
+
+// TestTxLimiterTaintedTransactionReleasesOnce verifies that a normal
+// transaction tainted mid-transaction still releases its limiter slot exactly
+// once when it completes, and that the next transaction started on the
+// resulting reserved connection does not release again.
+func TestTxLimiterTaintedTransactionReleasesOnce(t *testing.T) {
+	_, txPool, limiter, closer := setup(t)
+	t.Cleanup(closer)
+
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principal"}
+	ctx := callerid.NewContext(t.Context(), ef, im)
+
+	first, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+	require.NoError(t, first.Taint(ctx, txPool.env.Exporter().NewTimings("ReservedTest", "test", "op")))
+	_, err = txPool.Commit(ctx, first)
+	require.NoError(t, err)
+	first.Unlock()
+
+	expected := []fakeLimiterEntry{
+		{immediate: im, effective: ef},
+		{immediate: im, effective: ef, isRelease: true},
+	}
+	assert.Equal(t, expected, limiter.Actions())
+
+	reservedID := first.ReservedID()
+	second, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, reservedID, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { second.Unlock() })
+	_, err = txPool.Commit(ctx, second)
+	require.NoError(t, err)
+
+	assert.Equal(t, expected, limiter.Actions(), "second transaction on the reserved connection must not call the tx limiter")
+}
