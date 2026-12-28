@@ -424,3 +424,9 @@ func AddCommonSwitchTrafficFlags(cmd *cobra.Command, initializeTargetSequences b
 func AddShardSubsetFlag(cmd *cobra.Command, shardsOption *[]string) {
 	cmd.Flags().StringSliceVar(shardsOption, "shards", nil, "(Optional) Specifies a comma-separated list of shards to operate on.")
 }
+
+// AddCleanupShardsFlag adds the --shards flag for the commands that clean up a
+// whole workflow, which refuse a list that leaves out any of its shards.
+func AddCleanupShardsFlag(cmd *cobra.Command, shardsOption *[]string) {
+	cmd.Flags().StringSliceVar(shardsOption, "shards", nil, "(Optional) Specifies a comma-separated list of shards to operate on. It must include every shard that has streams for the workflow, except when deleting a LookupVindex workflow.")
+}

@@ -44,6 +44,7 @@
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
+        - [Cancel, delete and complete refuse a `--shards` list that leaves out some of the workflow's shards](#vreplication-cleanup-shards)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -600,6 +601,18 @@ The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTa
 This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
+
+#### <a id="vreplication-cleanup-shards"/>Cancel, delete and complete refuse a `--shards` list that leaves out some of the workflow's shards</a>
+
+`MoveTables cancel`, `MoveTables complete` and `Workflow delete` now fail, before they change anything, when `--shards` leaves out a target shard that has streams for the workflow, or names a shard that doesn't exist. This also applies to the `shards` field of the `WorkflowDelete` and `MoveTablesComplete` RPCs.
+
+Previously `cancel` and `delete` dropped the target tables on every shard and removed the routing rules, but deleted the workflow's streams only on the listed shards. `complete` ignored `--shards` and cleaned up every shard.
+
+`--shards` still works when it lists all of the workflow's shards, for example for a partial MoveTables or for a multi-tenant migration that was created with `--shards`. `Workflow delete` also still accepts any subset of the shards for a LookupVindex workflow, where it only deletes the streams. **Migration**: remove `--shards` from commands that should clean up the whole workflow.
+
+Both `vtctldclient` and `vtctld` must be upgraded for `complete` to check `--shards`; for `cancel` and `delete`, upgrading `vtctld` is enough.
+
+See [#22669](https://github.com/vitessio/vitess/issues/22669) for details.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 

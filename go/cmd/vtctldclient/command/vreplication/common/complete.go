@@ -64,6 +64,7 @@ func commandComplete(cmd *cobra.Command, args []string) error {
 		KeepRoutingRules:     CompleteOptions.KeepRoutingRules,
 		RenameTables:         CompleteOptions.RenameTables,
 		DryRun:               CompleteOptions.DryRun,
+		Shards:               CompleteOptions.Shards,
 		IgnoreSourceKeyspace: CompleteOptions.IgnoreSourceKeyspace,
 	}
 	resp, err := GetClient().MoveTablesComplete(GetCommandCtx(), req)
