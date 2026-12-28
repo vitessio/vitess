@@ -30,6 +30,7 @@ import (
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
@@ -183,9 +184,36 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				defer cancel()
 				return step(ctx)
 			}
+			// Another tablet may have been promoted during the backup.
+			restoreType := originalType
+			var primaryTerm *vttime.Time
+			replaced := false
+			if originalType == topodatapb.TabletType_PRIMARY {
+				primaryTerm = resumedPrimaryTerm(tablet.PrimaryTermStartTime)
+				if err := withBudget(func(ctx context.Context) (err error) {
+					replaced, err = tm.primaryReplaced(ctx, tablet.Tablet)
+					return err
+				}); err != nil {
+					// The resumed term is older than that of a new primary, so shard
+					// sync ends it if there is one.
+					l.Warn("Cannot check whether another primary was promoted during the backup", slog.Any("error", err))
+				}
+			}
+			if replaced {
+				l.Warn("Another primary was promoted during the backup, so this tablet does not become PRIMARY again")
+				// As in endPrimaryTerm, leave MySQL alone if active reparents are disabled.
+				restoreType = tm.baseTabletType
+				if !mysqlctl.DisableActiveReparents {
+					restoreType = topodatapb.TabletType_REPLICA
+					if err := withBudget(tm.setSuperReadOnlyIfSupported); err != nil {
+						fail(vterrors.Wrapf(err, "failed to make the replaced primary read-only, keeping tablet type %v", topodatapb.TabletType_BACKUP))
+						return
+					}
+				}
+			}
 			// Entering BACKUP turned off semi-sync. A primary turns it back on as
 			// its policy required when the backup started, before it serves again.
-			restoreSemiSync := originalType == topodatapb.TabletType_PRIMARY && primarySemiSync == SemiSyncActionSet
+			restoreSemiSync := restoreType == topodatapb.TabletType_PRIMARY && primarySemiSync == SemiSyncActionSet
 			if restoreSemiSync {
 				if err := withBudget(func(ctx context.Context) error {
 					return tm.MysqlDaemon.SetSemiSyncEnabled(ctx, true, true)
@@ -194,11 +222,10 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 					return
 				}
 			}
-			// Change our type back to the original value.
-			// Original type could be primary so pass in a real value for PrimaryTermStartTime
+			// Change our type back to the original value, unless another primary was promoted.
 			bgCtx := context.Background()
 			err := withBudget(func(topoCtx context.Context) error {
-				return tm.changeTypeLockedWithTopoContext(bgCtx, topoCtx, originalType, DBActionNone, SemiSyncActionNone)
+				return tm.changeTypeLockedWithTopoContext(bgCtx, topoCtx, restoreType, primaryTerm, DBActionNone, SemiSyncActionNone)
 			})
 			// The semi-sync monitor runs only on a primary, so it starts once the
 			// tablet is PRIMARY locally, even if a later step of the change failed.
@@ -206,7 +233,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				tm.SemiSyncMonitor.Open()
 			}
 			if err != nil {
-				fail(vterrors.Wrapf(err, "failed to change tablet type from %v to %v", topodatapb.TabletType_BACKUP, originalType))
+				fail(vterrors.Wrapf(err, "failed to change tablet type from %v to %v", topodatapb.TabletType_BACKUP, restoreType))
 				return
 			}
 
@@ -273,7 +300,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				}
 				return
 			}
-			if err := tm.setReplicationSourceLocked(replCtx, shardPrimary.Alias, 0, "", false, semiSyncAction, 0); err != nil {
+			if err := tm.setReplicationSourceLocked(replCtx, shardPrimary.Alias, 0, "", replaced, semiSyncAction, 0); err != nil {
 				l.Error("Failed to set replication source", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			}
 		}()
@@ -288,6 +315,39 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	returnErr := mysqlctl.Backup(ctx, backupParams)
 
 	return returnErr
+}
+
+// primaryReplaced reports whether the shard record names another primary whose
+// term started after that of tablet, a primary.
+func (tm *TabletManager) primaryReplaced(ctx context.Context, tablet *topodatapb.Tablet) (bool, error) {
+	si, err := tm.TopoServer.GetShard(ctx, tablet.Keyspace, tablet.Shard)
+	if err != nil {
+		return false, err
+	}
+	return si.HasPrimary() && !topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) &&
+		si.GetPrimaryTermStartTime().After(protoutil.TimeFromProto(tablet.PrimaryTermStartTime)), nil
+}
+
+// resumedPrimaryTerm returns the term start time for a primary that resumes the
+// term that started at start. It must not be later than the term of a primary
+// that was promoted in the meantime, or shard sync gives the shard back to the
+// old one. It is one second later than start because VTGate, which compares
+// terms in seconds, may wait for a later term before it stops buffering.
+func resumedPrimaryTerm(start *vttime.Time) *vttime.Time {
+	if start == nil {
+		return nil
+	}
+	return protoutil.TimeToProto(protoutil.TimeFromProto(start).Add(time.Second))
+}
+
+// setSuperReadOnlyIfSupported makes MySQL super read-only. It does nothing if
+// the server does not have super_read_only.
+func (tm *TabletManager) setSuperReadOnlyIfSupported(ctx context.Context) error {
+	_, err := tm.MysqlDaemon.SetSuperReadOnly(ctx, true)
+	if sqlErr, ok := errors.AsType[*sqlerror.SQLError](err); ok && sqlErr.Number() == sqlerror.ERUnknownSystemVariable {
+		return nil
+	}
+	return err
 }
 
 // primarySemiSyncAction returns the semi-sync action that the keyspace's

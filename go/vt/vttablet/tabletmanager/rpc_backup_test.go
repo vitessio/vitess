@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/netutil"
+	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
@@ -866,4 +868,138 @@ func backupPromotedWhileWaiting(ctx context.Context, t *testing.T, tm *TabletMan
 		require.FailNow(t, "Backup did not return")
 	}
 	return err
+}
+
+// TestBackupKeepsPrimaryPromotedDuringBackup checks that a primary that was
+// replaced during its own backup does not take the shard back, whether the
+// shard record names the new primary before or only after the backup ends.
+func TestBackupKeepsPrimaryPromotedDuringBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		recordedLate    bool
+		wantAfterBackup topodatapb.TabletType
+	}{
+		{name: "recorded during the backup", wantAfterBackup: topodatapb.TabletType_REPLICA},
+		{name: "recorded after the backup", recordedLate: true, wantAfterBackup: topodatapb.TabletType_PRIMARY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tm1, fake1, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+			ts := tm1.TopoServer
+			tm1.tmc = newFakeTMClient()
+			tm2 := newTestTM(t, ts, 2, "ks", "0", nil)
+			t.Cleanup(tm2.Stop)
+			fake2 := tm2.MysqlDaemon.(*mysqlctl.FakeMysqlDaemon)
+			fake2.DB().SetNeverFail(true)
+			tablet2 := tm2.Tablet()
+			fake1.SetReplicationSourceInputs = []string{netutil.JoinHostPort(tablet2.MysqlHostname, tablet2.MysqlPort)}
+			fake1.ExpectedExecuteSuperQueryList = []string{"FAKE SET SOURCE", "START REPLICA"}
+			requireShardPrimary := func(uid uint32) {
+				t.Helper()
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					si, err := ts.GetShard(ctx, "ks", "0")
+					require.NoError(c, err)
+					assert.Equal(c, uid, si.PrimaryAlias.GetUid())
+				}, 30*time.Second, 10*time.Millisecond)
+			}
+			term := protoutil.TimeToProto(time.Now().Add(-time.Minute))
+			require.NoError(t, tm1.tmState.changeTabletType(ctx, ctx, topodatapb.TabletType_PRIMARY, term, DBActionSetReadWrite))
+			requireShardPrimary(1)
+
+			useFakeBackupStorage(t)
+			mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+				FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+				during: func() {
+					if tc.recordedLate {
+						tm2.stopShardSync()
+					}
+					_, err := tm2.PromoteReplica(ctx, true)
+					require.NoError(t, err)
+					if !tc.recordedLate {
+						requireShardPrimary(2)
+					}
+				},
+			}
+			require.NoError(t, tm1.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)}))
+			assert.Equal(t, tc.wantAfterBackup, tm1.Tablet().Type)
+			if tc.recordedLate {
+				tm2.startShardSync()
+			}
+
+			require.Eventually(t, func() bool {
+				return tm1.Tablet().Type == topodatapb.TabletType_REPLICA
+			}, 30*time.Second, 10*time.Millisecond)
+			// The demotion sets up replication before it releases the action lock.
+			require.NoError(t, tm1.lock(ctx))
+			defer tm1.unlock()
+			assert.True(t, fake1.Replicating)
+			requireShardPrimary(2)
+			assert.Equal(t, topodatapb.TabletType_PRIMARY, tm2.Tablet().Type)
+			assert.True(t, fake1.SuperReadOnly.Load())
+			assert.False(t, fake1.SemiSyncPrimaryEnabled)
+			if !tc.recordedLate {
+				assert.True(t, fake1.SemiSyncReplicaEnabled)
+			}
+		})
+	}
+}
+
+// TestBackupResumesPrimaryTerm checks that a primary that was not replaced
+// during its backup resumes its term, one second later, instead of starting a
+// new one, also when the shard record can't be read.
+func TestBackupResumesPrimaryTerm(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unreadable bool
+	}{
+		{name: "shard record names the tablet"},
+		{name: "shard record can't be read", unreadable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tm, _, _, factory := newBackupTest(t, topodatapb.TabletType_REPLICA)
+			start := time.Now().Add(-time.Minute)
+			require.NoError(t, tm.tmState.changeTabletType(ctx, ctx, topodatapb.TabletType_PRIMARY, protoutil.TimeToProto(start), DBActionSetReadWrite))
+			require.NoError(t, checkShardRecord(ctx, t, tm.TopoServer, tm.Tablet().Alias, protoutil.TimeToProto(start)))
+			useFakeBackupStorage(t)
+			mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+				FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+				during: func() {
+					if tc.unreadable {
+						factory.AddOperationError(memorytopo.Get, "keyspaces/ks/shards/0/Shard$", errors.New("injected shard read failure"))
+					}
+				},
+			}
+
+			require.NoError(t, tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)}))
+			ti, err := tm.TopoServer.GetTablet(ctx, tm.Tablet().Alias)
+			require.NoError(t, err)
+			assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+			assert.Equal(t, topodatapb.TabletType_PRIMARY, ti.Type)
+			resumed := protoutil.TimeToProto(start.Add(time.Second))
+			assert.Equal(t, protoutil.TimeFromProto(resumed), protoutil.TimeFromProto(ti.PrimaryTermStartTime))
+			if !tc.unreadable {
+				require.NoError(t, checkShardRecord(ctx, t, tm.TopoServer, ti.Alias, resumed))
+			}
+		})
+	}
+}
+
+// TestBackupKeepsReplacedPrimaryDrainedWhenReadOnlyFails checks that a replaced
+// primary that can't be made read-only stays in BACKUP, and that Backup reports
+// it.
+func TestBackupKeepsReplacedPrimaryDrainedWhenReadOnlyFails(t *testing.T) {
+	ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+	useFakeBackupStorage(t)
+	readOnlyErr := errors.New("injected super_read_only failure")
+	mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+		FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+		during: func() {
+			updatePrimaryInfoInShardRecord(ctx, t, tm, &topodatapb.TabletAlias{Cell: "cell1", Uid: 2}, time.Now())
+			fake.SetSuperReadOnlyError = readOnlyErr
+		},
+	}
+
+	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+	require.ErrorContains(t, err, readOnlyErr.Error())
+	assert.Equal(t, topodatapb.TabletType_BACKUP, tm.Tablet().Type)
+	assert.False(t, qsc.IsServing())
 }
