@@ -614,6 +614,17 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
 		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
 	})
+	t.Run("a mark in the transaction at the connection's version", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		ss.TransactionId = 7
+		require.NotNil(t, session.SetSystemVariableToSend(setting.Name, "1", []*querypb.Target{ss.Target}))
+		require.Equal(t, session.SystemVariableVersions[setting.Name], ss.SettingsVersion)
+
+		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
+		assert.True(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
+		assert.Empty(t, ss.UncertainSettings)
+	})
 }
 
 // TestSettingsSinceNonConstantReset checks that a reset value that isn't a
