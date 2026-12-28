@@ -97,7 +97,12 @@ func testVStreamerBinlogReadAhead(t *testing.T, on bool) {
 	execStatements(t, stmts)
 
 	done := make(chan error, 1)
-	go func() { done <- vs.Stream() }()
+	go func() {
+		done <- vs.Stream()
+		// Closed too, so that the deferred receive doesn't block once a
+		// failed check has taken the stream's result.
+		close(done)
+	}()
 	defer func() {
 		cancel()
 		<-done

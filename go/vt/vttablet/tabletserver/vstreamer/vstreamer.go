@@ -313,12 +313,13 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		groupEnd     int
 		groupEndSize int
 		// txnHasJournal stops grouping after a journal transaction: vtgate
-		// ends its stream there.
+		// ends its stream there. It belongs to the transaction, not the
+		// group, so it is cleared only when the transaction ends: held
+		// commits can be sent, or a packet split, in the middle of it.
 		txnHasJournal bool
 	)
 	resetGroup := func() {
 		groupedTxns, groupEnd, groupEndSize = 0, 0, 0
-		txnHasJournal = false
 	}
 	// groupedEventSize is what a non-row event adds toward the packet size
 	// while grouping, so that a run of filtered-out transactions (BEGIN, GTID,
@@ -421,6 +422,10 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			bufferedEvents = nil
 			curSize = 0
 			resetGroup()
+			switch vevent.Type {
+			case binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER:
+				txnHasJournal = false // The transaction has ended.
+			}
 			if len(vevents) == 0 {
 				return nil
 			}
