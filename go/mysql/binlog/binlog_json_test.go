@@ -615,6 +615,18 @@ func TestParseBinaryJSONDiffLengths(t *testing.T) {
 			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 200) + "') as JSON))",
 		},
 		{
+			name:     "value of 250 bytes, the longest one-byte length",
+			data:     diff("$.a", binString(247)),
+			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 247) + "') as JSON))",
+		},
+		{
+			// MySQL doesn't write short lengths this way, but the format
+			// allows it.
+			name:     "value of 3 bytes, a nine-byte length",
+			data:     append([]byte{byte(jsonDiffOpReplace), 3}, "$.a\xfe\x03\x00\x00\x00\x00\x00\x00\x00\x05\x02\x00"...),
+			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(2 as JSON))",
+		},
+		{
 			name:     "value of 303 bytes, a three-byte length",
 			data:     diff("$.a", binString(300)),
 			expected: "JSON_REPLACE(%s, _utf8mb4'$.a', CAST(JSON_QUOTE(_utf8mb4'" + strings.Repeat("x", 300) + "') as JSON))",

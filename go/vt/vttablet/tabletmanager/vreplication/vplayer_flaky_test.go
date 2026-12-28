@@ -4731,9 +4731,8 @@ func TestPlayerPartialJSONLongValue(t *testing.T) {
 	cancel, _ := startVReplication(t, bls, "")
 	defer cancel()
 
-	// MySQL logs a diff only when the update fits in the document's space,
-	// so the document starts out with the long values, which are replaced by
-	// values no longer than them.
+	// MySQL logs a diff only when it is smaller than the whole document, so
+	// the document holds a second long value that the first diff leaves alone.
 	long1, long2 := strings.Repeat("v", 300), strings.Repeat("w", 300)
 	longKey := "k" + strings.Repeat("y", 140)
 	for _, tc := range []struct {
