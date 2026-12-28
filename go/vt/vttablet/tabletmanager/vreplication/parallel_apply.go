@@ -1174,6 +1174,7 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 		curPos:            vp.startPos,
 		maxBatchedCommits: workerCount * maxBatchedCommitsPerWorker,
 	}
+	lastTriggerRefresh := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1217,6 +1218,12 @@ func (vp *vplayer) scheduleLoop(ctx context.Context, relay *relayLog, scheduler 
 				}
 			}
 			continue
+		}
+		// No DDL can be refreshing the triggers too: this goroutine waits for
+		// the ones that the stream executes, below.
+		if time.Since(lastTriggerRefresh) >= triggerRefreshInterval {
+			vp.refreshTriggers(ctx)
+			lastTriggerRefresh = time.Now()
 		}
 		items, err := relay.Fetch()
 		if err != nil {

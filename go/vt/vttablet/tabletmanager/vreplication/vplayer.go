@@ -149,9 +149,9 @@ type vplayer struct {
 	// match. See buildCascadeUnsafeTables.
 	//
 	// Like fkRefs, it is read when the parallel applier starts and after a
-	// DDL that the stream executes. A trigger added outside the stream goes
-	// unseen until then, and need not cause an error, which would make the
-	// stream fall back to the serial applier.
+	// DDL that the stream executes. The triggers are also read again every
+	// triggerRefreshInterval: one added outside the stream need not cause an
+	// error, which would make the stream fall back to the serial applier.
 	cascadeUnsafeTables map[string]string
 	// targetHasTriggers is whether any table on the target has a trigger. It is
 	// read with cascadeUnsafeTables.

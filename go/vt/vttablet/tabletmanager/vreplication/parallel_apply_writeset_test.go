@@ -875,6 +875,49 @@ func TestLoadCrossTableDependenciesTriggerError(t *testing.T) {
 	assert.Equal(t, oldUnsafe, vp.cascadeUnsafeTables)
 }
 
+// TestRefreshTriggers checks that reading the triggers again replaces the ones
+// known before, keeps the tables that a foreign key makes unsafe, and changes
+// nothing when the read fails.
+func TestRefreshTriggers(t *testing.T) {
+	triggerRows := func(rows ...string) *sqltypes.Result {
+		return sqltypes.MakeTestResult(sqltypes.MakeTestFields("table_name|names", "varchar|varchar"), rows...)
+	}
+	const oldTrigger, newTrigger = writesetReasonTriggers + "old_bi", writesetReasonTriggers + "new_bi"
+	testCases := []struct {
+		name            string
+		mysqld          *stubMysqld
+		wantUnsafe      map[string]string
+		wantHasTriggers bool
+	}{{
+		name:            "trigger added and another dropped",
+		mysqld:          &stubMysqld{triggers: triggerRows("t_new|new_bi")},
+		wantUnsafe:      map[string]string{"parent": writesetReasonCascadeUnsafe, "t_new": newTrigger},
+		wantHasTriggers: true,
+	}, {
+		name:       "last trigger dropped",
+		mysqld:     &stubMysqld{},
+		wantUnsafe: map[string]string{"parent": writesetReasonCascadeUnsafe},
+	}, {
+		name:            "read fails",
+		mysqld:          &stubMysqld{triggersErr: assert.AnError},
+		wantUnsafe:      map[string]string{"parent": writesetReasonCascadeUnsafe, "t_old": oldTrigger},
+		wantHasTriggers: true,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			vp, _ := testVPlayer(t)
+			vp.fkRefs = map[string][]fkConstraintRef{"child": {{ParentTable: "parent", DeleteRule: "CASCADE"}}}
+			vp.cascadeUnsafeTables = map[string]string{"parent": writesetReasonCascadeUnsafe, "t_old": oldTrigger}
+			vp.targetHasTriggers = true
+			vp.vr.mysqld = tc.mysqld
+
+			vp.refreshTriggers(t.Context())
+			assert.Equal(t, tc.wantUnsafe, vp.cascadeUnsafeTables)
+			assert.Equal(t, tc.wantHasTriggers, vp.targetHasTriggers)
+		})
+	}
+}
+
 type maxRowsAssertingDBClient struct {
 	result      *sqltypes.Result
 	err         error

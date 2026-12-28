@@ -759,6 +759,61 @@ func TestPlayerTargetTriggers(t *testing.T) {
 	}
 }
 
+// TestPlayerTargetTriggerAddedOutsideStream checks that the parallel applier
+// notices a trigger that is added on the target while the stream runs, and
+// then runs the transactions that fire it one at a time, in one session. The
+// trigger numbers the rows with a counter in a user variable.
+func TestPlayerTargetTriggerAddedOutsideStream(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers, savedInterval := config.ParallelReplicationWorkers, triggerRefreshInterval
+	t.Cleanup(func() {
+		config.ParallelReplicationWorkers, triggerRefreshInterval = savedWorkers, savedInterval
+	})
+	config.ParallelReplicationWorkers = 4
+	triggerRefreshInterval = 10 * time.Millisecond
+
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table if exists trigger_added",
+			fmt.Sprintf("drop table if exists %s.trigger_added", vrepldb),
+		})
+	})
+	for _, prefix := range []string{"", vrepldb + "."} {
+		execStatements(t, []string{"create table " + prefix + "trigger_added(id int, seq int, primary key(id))"})
+	}
+	cancel, _ := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "trigger_added"}}},
+	}, "")
+	defer cancel()
+	execStatements(t, []string{"insert into trigger_added values (0, 0)"})
+	expectData(t, "trigger_added", [][]string{{"0", "0"}})
+
+	logs := logtest.Capture(t, slog.LevelInfo)
+	execStatements(t, []string{
+		fmt.Sprintf("create trigger %s.trigger_added_bi before insert on %s.trigger_added "+
+			"for each row set new.seq = (@trigger_added_seq := ifnull(@trigger_added_seq, 0) + 1)", vrepldb, vrepldb),
+	})
+	record := logs.Wait(t, "Parallel apply: transactions on this table will serialize")
+	assert.Equal(t, "trigger_added", record["table"])
+	assert.Equal(t, writesetReasonTriggers+"trigger_added_bi", record["reason"])
+
+	const rows = 50
+	statements := make([]string, 0, rows)
+	want := [][]string{{"0", "0"}}
+	for id := 1; id <= rows; id++ {
+		statements = append(statements, fmt.Sprintf("insert into trigger_added values (%d, 0)", id))
+		want = append(want, []string{strconv.Itoa(id), strconv.Itoa(id)})
+	}
+	execStatements(t, statements)
+	expectData(t, "trigger_added", want)
+}
+
 // TestPlayerFieldEventWithoutRows checks that the parallel applier doesn't
 // replace a table's plan while an earlier transaction still applies rows with
 // it. When a source DDL that the target ignores is followed by a transaction

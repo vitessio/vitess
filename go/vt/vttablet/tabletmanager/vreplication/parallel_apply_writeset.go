@@ -21,17 +21,20 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"maps"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/vterrors"
 
@@ -1394,6 +1397,37 @@ func (vp *vplayer) loadCrossTableDependencies(ctx context.Context) error {
 	vp.cascadeUnsafeTables = buildCascadeUnsafeTables(fkRefs, triggers)
 	vp.targetHasTriggers = len(triggers) > 0
 	return nil
+}
+
+// triggerRefreshInterval is how often the parallel applier reads the target's
+// triggers again while it runs. It is a variable so that tests can shorten it.
+var triggerRefreshInterval = time.Minute
+
+// triggerRefreshTimeout is when such a read is canceled, because the applier
+// schedules nothing meanwhile. If mysqld does not respond at all, ending the
+// read's connection can take another 15 seconds (see executeWithContext in
+// mysqlctl).
+const triggerRefreshTimeout = 5 * time.Second
+
+// refreshTriggers reads the target's triggers again, to notice one that was
+// added or dropped outside the stream. Unlike a missing key, a missed trigger
+// may cause no error, only different rows. If the read fails, the applier goes
+// on with the triggers it knows, as it would between two reads.
+func (vp *vplayer) refreshTriggers(ctx context.Context) {
+	queryCtx, cancel := context.WithTimeout(ctx, triggerRefreshTimeout)
+	defer cancel()
+	triggers, err := queryTriggers(queryCtx, vp.vr.mysqld, vp.vr.dbClient.DBName())
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("Parallel apply: failed to read the target's triggers again",
+				vp.vr.logAttrs(slog.Any("error", err))...)
+		}
+		return
+	}
+	vp.serialMu.Lock()
+	defer vp.serialMu.Unlock()
+	vp.cascadeUnsafeTables = buildCascadeUnsafeTables(vp.fkRefs, triggers)
+	vp.targetHasTriggers = len(triggers) > 0
 }
 
 // buildCascadeUnsafeTables returns the tables whose changes can implicitly
