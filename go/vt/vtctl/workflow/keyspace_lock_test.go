@@ -52,6 +52,11 @@ type leaseFactory struct {
 	*memorytopo.Factory
 	ttl time.Duration
 
+	// onLock, if set, is called with the path of each lock that Lock is asked
+	// for, before Lock waits for it. LockWithTTL doesn't call it. It must be
+	// set before the run starts.
+	onLock func(path string)
+
 	// hang makes each lock check block until its ctx is done, as with an etcd
 	// that doesn't answer, and then until release, which must be set with
 	// hang, is closed, so that a test can tell when the check ends. checksHung
@@ -89,6 +94,9 @@ type leaseConn struct {
 func (c *leaseConn) Lock(
 	ctx context.Context, dirPath, contents string,
 ) (topo.LockDescriptor, error) {
+	if c.factory.onLock != nil {
+		c.factory.onLock(dirPath)
+	}
 	ld, err := c.Conn.Lock(ctx, dirPath, contents)
 	if err != nil {
 		return nil, err
@@ -257,8 +265,8 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// does not lose the lock, and the drop outlasts the lease.
 		leaseTTL  = 10 * keepAliveInterval
 		dropDelay = 2 * leaseTTL
-		// lockHold outlasts the lease of the source keyspace lock, which the
-		// run takes just after the target keyspace lock is taken.
+		// lockHold is how long another action keeps a lock once the run waits
+		// for it. It outlasts the leases of the locks that the run holds by then.
 		lockHold = 2 * leaseTTL
 	)
 	defaultInterval := keyspaceLockKeepAliveInterval
@@ -400,10 +408,11 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 		// SwitchTraffic.
 		frozen bool
 		// targetLockHeld is whether another action holds the target keyspace
-		// lock for lockHold when the run starts.
+		// lock when the run starts, and for lockHold once the run waits for it.
 		targetLockHeld bool
 		// routingRulesLockHeld is whether another action holds the routing
-		// rules lock for lockHold when the run starts.
+		// rules lock when the run starts, and for lockHold once the run waits
+		// for it.
 		routingRulesLockHeld bool
 		// keepAliveStalled is whether each keep-alive checks its locks only
 		// once, when it starts, as when the topo doesn't answer the checks that
@@ -921,20 +930,27 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, query)
 			}
 
-			// holdLock releases another action's lock after lockHold. The test
-			// environment's topo server keeps the lock for as long as it is held.
-			holdLock := func(_ context.Context, unlock func(*error), err error) {
-				require.NoError(t, err)
-				unlocked := make(chan error, 1)
-				time.AfterFunc(lockHold, func() {
-					var err error
-					unlock(&err)
-					unlocked <- err
+			// releaseAfterWait releases another action's lock on path, with unlock,
+			// lockHold after the run asks for that lock, so a slow start of the
+			// run doesn't shorten its wait. The test environment's topo server
+			// keeps the lock for as long as it is held.
+			releaseAfterWait := func(path string, unlock func(*error)) {
+				var unlockErr error
+				release := sync.OnceFunc(func() { unlock(&unlockErr) })
+				factory.onLock = func(lockPath string) {
+					if lockPath == path {
+						time.AfterFunc(lockHold, release)
+					}
+				}
+				t.Cleanup(func() {
+					release()
+					require.NoError(t, unlockErr)
 				})
-				t.Cleanup(func() { require.NoError(t, <-unlocked) })
 			}
 			if tc.targetLockHeld {
-				holdLock(env.ts.LockKeyspace(ctx, targetKeyspaceName, "other action"))
+				_, unlock, err := env.ts.LockKeyspace(ctx, targetKeyspaceName, "other action")
+				require.NoError(t, err)
+				releaseAfterWait("keyspaces/"+targetKeyspaceName, unlock)
 			}
 			if tc.routingRulesLockHeld {
 				err := env.ts.CreateKeyspaceRoutingRules(ctx, &vschemapb.KeyspaceRoutingRules{
@@ -944,7 +960,9 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 					}},
 				})
 				require.NoError(t, err)
-				holdLock(env.ts.LockRoutingRules(ctx, "other action"))
+				_, unlock, err := env.ts.LockRoutingRules(ctx, "other action")
+				require.NoError(t, err)
+				releaseAfterWait(topo.RoutingRulesPath, unlock)
 			}
 
 			logs := captureLogs(t)
