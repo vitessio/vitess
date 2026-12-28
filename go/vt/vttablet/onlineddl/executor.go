@@ -1441,14 +1441,20 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 
 		if shouldWaitForParallelApply {
 			// With the parallel applier, wait for the stream to catch up before
-			// queuing the RENAME rather than after, as the serial path does. Waiting
-			// with the RENAME queued stalled in stress tests with the parallel
-			// applier; the mechanism is not pinned down (the queued RENAME takes
-			// its metadata locks in name order and waits on the first table held
-			// by LOCK TABLES, the sentry or the original table, so it never gets
-			// to the shadow table's). Either order is correct: LOCK TABLES ... WRITE waits
-			// for the writes to the original table to commit, so this position
-			// covers all of them.
+			// queuing the RENAME rather than after, as the serial path does. Either
+			// order is correct: LOCK TABLES ... WRITE waits for the writes to the
+			// original table to commit, so this position covers all of them.
+			//
+			// The order was changed because early versions of the parallel applier
+			// stalled in stress tests. The queued RENAME does not block the stream:
+			// it takes its metadata locks in name order and waits on the first table
+			// held by LOCK TABLES, the sentry or the original table, so it never
+			// requests the shadow table's. The likely cause is a commit-order
+			// deadlock, which this wait can meet in either order: a transaction waits
+			// for a row lock on the shadow table that a later one holds until its
+			// turn to commit. Those versions retried the lock wait forever. Now the
+			// lock wait times out after a second and the later transactions are rolled
+			// back, see applyScheduler.abortGen in the vreplication package.
 			e.updateMigrationStage(ctx, onlineDDL.UUID, "post-lock: waiting for vreplication to catch up")
 			preRenamePos, err := e.primaryPosition(ctx)
 			if err != nil {
