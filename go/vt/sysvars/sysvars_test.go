@@ -31,6 +31,8 @@ func TestMergeFlags(t *testing.T) {
 		{"another flag", "optimizer_switch", "'index_merge=off'", "'mrr=off'", "'index_merge=off,mrr=off'"},
 		{"the same flag", "optimizer_switch", "'index_merge=off,mrr=off'", "'index_merge=on'", "'mrr=off,index_merge=on'"},
 		{"flag names ignore case", "optimizer_switch", "'mrr=off'", "'MRR=on'", "'MRR=on'"},
+		{"flag names ignore trailing spaces", "optimizer_trace", "'enabled=on'", "'enabled =off'", "'enabled =off'"},
+		{"default with trailing spaces", "optimizer_trace", "'enabled=on'", "'default '", "'default '"},
 		{"a flag reset to its default", "optimizer_switch", "'mrr=off'", "'mrr=default'", "'mrr=default'"},
 		{"default replaces the stored list", "optimizer_switch", "'index_merge=off'", "'mrr=off,default'", "'mrr=off,default'"},
 		{"a stored default stays first", "optimizer_switch", "'default,mrr=off'", "'index_merge=off'", "'default,mrr=off,index_merge=off'"},

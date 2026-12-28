@@ -414,14 +414,17 @@ func flagList(literal string) ([]string, bool) {
 	return strings.Split(inner, ","), true
 }
 
-// flagName returns a flag's name. MySQL ignores case in flag names.
+// flagName returns a flag's name. MySQL ignores case and trailing spaces in
+// flag names.
 func flagName(flag string) string {
 	name, _, _ := strings.Cut(flag, "=")
-	return strings.ToLower(name)
+	return strings.ToLower(strings.TrimRight(name, " "))
 }
 
+// isDefaultFlag reports whether flag is the default command, which MySQL
+// reads with trailing spaces.
 func isDefaultFlag(flag string) bool {
-	return strings.EqualFold(flag, "default")
+	return strings.EqualFold(strings.TrimRight(flag, " "), "default")
 }
 
 // ResetValue returns the SQL that resets the session variable name to the
