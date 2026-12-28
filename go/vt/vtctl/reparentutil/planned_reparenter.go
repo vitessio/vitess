@@ -466,11 +466,16 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 			// everything a peer could lose. Crediting the elect with its received
 			// position is not safe, so this is required and not only conservative.
 			// InitPrimary, which performInitialPromotion uses, does not apply the
-			// relay log. Neither does Mysqld.Promote, which PromoteReplica reaches in
-			// performPotentialPromotion, on release-24.0, and this vtctld can run
-			// against those tablets. An elect that has not applied what it received
-			// discards those transactions at promotion, even when no peer holds them,
-			// so its own received position is kept to check that it has applied them.
+			// relay log and does not stop or reset replication, so what the elect has
+			// received and not applied stays in its relay log. VTOrc discards it later,
+			// when it finds the primary replicating from somewhere else and calls
+			// ResetReplicationParameters, which stops replication without applying the
+			// rest. Mysqld.Promote, which PromoteReplica reaches in
+			// performPotentialPromotion, does not apply the relay log on release-24.0
+			// either, and this vtctld can run against those tablets. There the elect
+			// discards those transactions at promotion. In both cases they are lost
+			// even when no peer holds them, so the elect's own received position is
+			// kept to check that it has applied them.
 			// It can be retried once it has applied them, or the shard recovered with
 			// EmergencyReparentShard.
 			encoded := status.RelayLogPosition
