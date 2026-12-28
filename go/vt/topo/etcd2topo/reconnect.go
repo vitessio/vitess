@@ -43,9 +43,10 @@ import (
 // caller giving up on it counts as a sign of a stalled member.
 const minStallDuration = 3 * time.Second
 
-// maxWriteWait is how long writes in flight can delay closing a connection. It
-// is how long etcd itself works on a write before it gives up, by default.
-const maxWriteWait = 7 * time.Second
+// maxCallWait is how long calls in flight can delay closing a connection. It is
+// how long etcd itself works on a write, or tries to confirm a batch of reads with
+// its leader, before it gives up, by default.
+const maxCallWait = 7 * time.Second
 
 // maxStreamWait is the longest that a connection must have been of no use before a
 // failed stream closes it.
@@ -81,9 +82,9 @@ type connResetter struct {
 	minStall time.Duration
 
 	mu sync.Mutex
-	// writes is the number of writes in flight, on any connection: the peer of a
-	// call isn't known until the call ends.
-	writes int
+	// calls is the number of unary calls in flight, on any connection: the peer of
+	// a call isn't known until the call ends.
+	calls int
 	// conns holds the latest connection to each endpoint address.
 	conns map[string]*trackedConn
 	// streamWaits holds how long the connection to an endpoint address must have
@@ -99,7 +100,7 @@ type trackedConn struct {
 	dialed time.Time
 	// lastServed is when a call that needs the leader last succeeded.
 	lastServed time.Time
-	// stall is why the connection is to be closed once no writes are in flight,
+	// stall is why the connection is to be closed once no calls are in flight,
 	// or nil if it isn't.
 	stall *stall
 }
@@ -174,12 +175,9 @@ func (cr *connResetter) dial(ctx context.Context, addr string) (net.Conn, error)
 // intercept makes a unary call, and closes the connection it used if the call
 // failed because the member is stalled.
 func (cr *connResetter) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	read, isRead := req.(*etcdserverpb.RangeRequest)
-	if !isRead {
-		cr.mu.Lock()
-		cr.writes++
-		cr.mu.Unlock()
-	}
+	cr.mu.Lock()
+	cr.calls++
+	cr.mu.Unlock()
 
 	var p peer.Peer
 	start := time.Now()
@@ -187,21 +185,20 @@ func (cr *connResetter) intercept(ctx context.Context, method string, req, reply
 
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
-	if !isRead {
-		cr.writes--
-	}
+	cr.calls--
 	switch {
 	case p.LocalAddr == nil:
 		// The call never got a connection.
 	case err == nil:
 		// A member answers serializable reads without its leader.
+		read, isRead := req.(*etcdserverpb.RangeRequest)
 		if !isRead || !read.Serializable {
 			cr.markServed(&p)
 		}
 	default:
 		cr.resetIfStalled(&p, start, callerGaveUp(ctx), method, err)
 	}
-	if cr.writes == 0 {
+	if cr.calls == 0 {
 		cr.closeStalled()
 	}
 	return err
@@ -248,9 +245,10 @@ func (rs *resettingStream) RecvMsg(m any) error {
 }
 
 // streamStalled closes the connection that p describes after the member ended a
-// stream with err because it is stalled. The member can take longer to give up on
-// a write, and the etcd client may then retry that write, so writes in flight get
-// up to maxWriteWait to finish first.
+// stream with err because it is stalled. Calls in flight get up to maxCallWait to
+// finish first: the member can take longer to give up on a write, which the etcd
+// client may then retry, and a long read would have to start over. This also delays
+// keeping locks alive, but by much less than the default lease.
 func (cr *connResetter) streamStalled(p *peer.Peer, method string, err error) {
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
@@ -271,8 +269,8 @@ func (cr *connResetter) streamStalled(p *peer.Peer, method string, err error) {
 		return
 	}
 	reason := &stall{method: method, elapsed: elapsed, err: err}
-	if cr.writes > 0 {
-		cr.closeAfterWrites(addr, conn, reason)
+	if cr.calls > 0 {
+		cr.closeAfterCalls(addr, conn, reason)
 		return
 	}
 	cr.close(addr, conn, reason)
@@ -339,12 +337,13 @@ func (cr *connResetter) markServed(p *peer.Peer) {
 // at start, shows that the member is stalled. If the connection has served
 // another call since then, the member is working and only the one call was slow.
 //
-// If the caller gave up, the member may only be slow, and closing the connection
-// would make writes in flight fail that etcd may still commit. Those get up to
-// maxWriteWait to finish first. If the member gave up, writes in flight could also
-// still succeed, if the member recovers soon. But if it doesn't, waiting makes more
-// calls hang, including retries, that might succeed on a new connection. So the
-// connection is closed at once. The caller must hold cr.mu.
+// If the caller gave up, the member may only be slow. Closing the connection would
+// then make writes in flight fail that etcd may still commit, and make the etcd
+// client start longer reads over, perhaps again and again. So calls in flight get up
+// to maxCallWait to finish first. If the member gave up, they could also still
+// succeed, if the member recovers soon. But if it doesn't, waiting makes more calls
+// hang, including retries, that might succeed on a new connection. So the connection
+// is closed at once. The caller must hold cr.mu.
 func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, gaveUp bool, method string, err error) {
 	addr, conn := cr.find(p)
 	if conn == nil || conn.lastServed.After(start) {
@@ -359,22 +358,22 @@ func (cr *connResetter) resetIfStalled(p *peer.Peer, start time.Time, gaveUp boo
 		return
 	}
 	reason := &stall{method: method, elapsed: elapsed, err: err}
-	if gaveUp && cr.writes > 0 {
-		cr.closeAfterWrites(addr, conn, reason)
+	if gaveUp && cr.calls > 0 {
+		cr.closeAfterCalls(addr, conn, reason)
 		return
 	}
 	cr.close(addr, conn, reason)
 }
 
-// closeAfterWrites closes conn once no writes are in flight, or after
-// maxWriteWait, unless it serves a call before then. New calls still use conn in
-// the meantime, and closing it makes those writes fail. The caller must hold cr.mu.
-func (cr *connResetter) closeAfterWrites(addr string, conn *trackedConn, reason *stall) {
+// closeAfterCalls closes conn once no calls are in flight, or after maxCallWait,
+// unless it serves a call before then. New calls still use conn in the meantime,
+// and closing it makes writes among them fail. The caller must hold cr.mu.
+func (cr *connResetter) closeAfterCalls(addr string, conn *trackedConn, reason *stall) {
 	if conn.stall != nil {
 		return
 	}
 	conn.stall = reason
-	time.AfterFunc(maxWriteWait, func() {
+	time.AfterFunc(maxCallWait, func() {
 		cr.mu.Lock()
 		defer cr.mu.Unlock()
 		// Do nothing if the connection has served a call or been closed since.
@@ -384,7 +383,7 @@ func (cr *connResetter) closeAfterWrites(addr string, conn *trackedConn, reason 
 	})
 }
 
-// closeStalled closes the connections that were waiting for writes to finish. The
+// closeStalled closes the connections that were waiting for calls to finish. The
 // caller must hold cr.mu.
 func (cr *connResetter) closeStalled() {
 	for addr, conn := range cr.conns {

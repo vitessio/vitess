@@ -621,25 +621,30 @@ func TestStreamStalledBackoff(t *testing.T) {
 	})
 }
 
-// TestReconnectWithWriteInFlight checks what a stalled call does to a write in
-// flight. If the reader gave up, the member may only be slow, so the write gets to
-// finish, and its success keeps the connection open. The same goes for a failed
-// lock check. If the member itself reports that a read timed out, the client
-// reconnects without waiting for the write.
-func TestReconnectWithWriteInFlight(t *testing.T) {
+// TestReconnectWithCallInFlight checks what a stalled call does to a write or a
+// longer read in flight. If the reader gave up, the member may only be slow, so the
+// call in flight gets to finish, and its success keeps the connection open. The same
+// goes for a failed lock check. If the member itself reports that a read timed out,
+// the client reconnects without waiting for the write.
+func TestReconnectWithCallInFlight(t *testing.T) {
 	testcases := []struct {
 		name            string
 		memberErr       error
 		lockCheck       bool
-		writeErr        error
+		longRead        bool
+		inFlightErr     error
 		wantConnections int
 	}{{
 		name:            "reader gives up and write succeeds",
 		wantConnections: 1,
 	}, {
+		name:            "reader gives up and longer read succeeds",
+		longRead:        true,
+		wantConnections: 1,
+	}, {
 		// This error doesn't show a stall by itself.
 		name:            "reader gives up and write fails",
-		writeErr:        rpctypes.ErrGRPCNoSpace,
+		inFlightErr:     rpctypes.ErrGRPCNoSpace,
 		wantConnections: 2,
 	}, {
 		name:            "lock check fails and write succeeds",
@@ -660,7 +665,20 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 			defer cancel()
 			readCtx, readCancel := context.WithCancel(ctx)
 			defer readCancel()
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			inFlight := func(ctx context.Context) error {
+				close(reached)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return tc.inFlightErr
+			}
 			etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
+				if key == "/long" {
+					return inFlight(ctx)
+				}
 				if key != "/slow" {
 					return nil
 				}
@@ -671,27 +689,23 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 				return hang(ctx, key)
 			})
 			etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
-			reached := make(chan struct{})
-			release := make(chan struct{})
-			etcd.write = func(ctx context.Context) error {
-				close(reached)
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-				return tc.writeErr
-			}
+			etcd.write = inFlight
 			server := newResettingClient(t, etcd, 0)
 
 			done := make(chan error, 1)
 			go func() {
-				_, err := server.Create(ctx, "new", nil)
+				var err error
+				if tc.longRead {
+					_, _, err = server.Get(ctx, "long")
+				} else {
+					_, err = server.Create(ctx, "new", nil)
+				}
 				done <- err
 			}()
 			select {
 			case <-reached:
 			case <-ctx.Done():
-				require.Fail(t, "the write did not reach etcd")
+				require.Fail(t, "the call in flight did not reach etcd")
 			}
 			var err error
 			wantCode := topo.Interrupted
@@ -710,7 +724,7 @@ func TestReconnectWithWriteInFlight(t *testing.T) {
 			} else {
 				require.True(t, topo.IsErrType(err, wantCode), "unexpected error: %v", err)
 				close(release)
-				if err := <-done; tc.writeErr == nil {
+				if err := <-done; tc.inFlightErr == nil {
 					require.NoError(t, err)
 				} else {
 					require.True(t, topo.IsErrType(err, topo.ResourceExhausted), "unexpected error: %v", err)
@@ -807,16 +821,16 @@ func TestCloseDuringLock(t *testing.T) {
 	require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
 }
 
-// TestMaxWriteWait checks that a write that never ends delays closing a stalled
+// TestMaxCallWait checks that a call that never ends delays closing a stalled
 // connection only for so long, and that the wait starts again when the connection
 // serves a call and stalls later.
-func TestMaxWriteWait(t *testing.T) {
+func TestMaxCallWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, member := net.Pipe()
 		defer client.Close()
 		defer member.Close()
 		resetter := newConnResetter()
-		resetter.writes = 1
+		resetter.calls = 1
 		resetter.conns["etcd"] = &trackedConn{Conn: client, dialed: time.Now()}
 		p := &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
 		giveUp := func() {
@@ -838,7 +852,7 @@ func TestMaxWriteWait(t *testing.T) {
 		giveUp()
 		// Another call that gives up doesn't extend the wait.
 		giveUp()
-		time.Sleep(maxWriteWait - minStallDuration - time.Second)
+		time.Sleep(maxCallWait - minStallDuration - time.Second)
 		assert.True(t, isOpen())
 		time.Sleep(time.Second)
 		assert.False(t, isOpen())
@@ -874,7 +888,7 @@ func TestReplacedConnection(t *testing.T) {
 		require.ErrorIs(t, conn.SetDeadline(time.Time{}), net.ErrClosed)
 	})
 
-	t.Run("waiting for writes", func(t *testing.T) {
+	t.Run("waiting for calls", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			client, member := net.Pipe()
 			defer client.Close()
@@ -883,12 +897,12 @@ func TestReplacedConnection(t *testing.T) {
 			previous := &trackedConn{Conn: client}
 			resetter.conns["etcd"] = previous
 			resetter.mu.Lock()
-			resetter.closeAfterWrites("etcd", previous, &stall{})
+			resetter.closeAfterCalls("etcd", previous, &stall{})
 			current := &trackedConn{}
 			resetter.conns["etcd"] = current
 			resetter.mu.Unlock()
 
-			time.Sleep(maxWriteWait)
+			time.Sleep(maxCallWait)
 			synctest.Wait()
 			resetter.mu.Lock()
 			defer resetter.mu.Unlock()
