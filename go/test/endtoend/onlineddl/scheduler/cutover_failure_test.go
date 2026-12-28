@@ -62,19 +62,17 @@ func TestCutOverFailureReleasesLocksPromptly(t *testing.T) {
 	t.Run("create table", func(t *testing.T) {
 		uuid := testOnlineDDLStatement(t, &testOnlineDDLStatementParams{ddlStatement: createTable, ddlStrategy: ddlStrategy, executeStrategy: "vtgate"})
 		onlineddl.CheckMigrationStatus(t, &vtParams, shards, uuid, schema.OnlineDDLStatusComplete)
-		_, err := onlineddl.VtgateExecQuery(t.Context(), &vtParams, "insert ignore into t_cutover_test values (1, 'new_row')")
-		require.NoError(t, err)
+		onlineddl.VtgateExecQuery(t, &vtParams, "insert ignore into t_cutover_test values (1, 'new_row')", "")
 	})
 	// Teardown is registered before the ALTER is submitted, so the table is
-	// dropped even if the submission itself fails. It runs as a defer rather
-	// than t.Cleanup so that t.Context() is still live for the helpers.
+	// dropped even if the submission itself fails.
 	var uuid string
 	defer func() {
 		if uuid != "" {
 			// If the test failed before the ALTER completed, cancel it so that the
 			// DROP below does not queue behind it. On a completed migration this is
 			// a no-op.
-			_, _ = onlineddl.VtgateExecQuery(t.Context(), &vtParams, fmt.Sprintf("alter vitess_migration '%s' cancel", uuid))
+			onlineddl.VtgateExecQuery(t, &vtParams, fmt.Sprintf("alter vitess_migration '%s' cancel", uuid), "")
 		}
 		dropUUID := testOnlineDDLStatement(t, &testOnlineDDLStatementParams{ddlStatement: dropTable, ddlStrategy: ddlStrategy, executeStrategy: "vtgate"})
 		onlineddl.CheckMigrationStatus(t, &vtParams, shards, dropUUID, schema.OnlineDDLStatusComplete)
