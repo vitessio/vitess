@@ -1177,12 +1177,20 @@ func writesetKeysForChangeWithFieldIdx(plan *TablePlan, tableName string, identi
 // order, so that writeset keys generated for child rows will match the
 // parent table's PK-based writeset keys. A constraint whose column pairs may
 // hash FK-equal values apart is returned with HashIncompatible set.
+//
+// The referential rules come from a second query, because the stream applies
+// nothing while it waits for these reads: when it starts, and after a DDL that it
+// executes. With REFERENTIAL_CONSTRAINTS joined in, MySQL 8.0 and 8.4 search far
+// longer for a join order, even without any foreign keys, and then read every
+// foreign key in the database again for each one. The rules must be read last, so
+// that they are never older than the foreign keys: one that is gone by then, or
+// that the second query leaves out, has empty rules, which count as cascading.
 func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintRef, error) {
 	query := fmt.Sprintf(
 		"SELECT kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME, "+
 			"child_cols.DATA_TYPE, COALESCE(child_cols.CHARACTER_SET_NAME, ''), COALESCE(child_cols.COLLATION_NAME, ''), COALESCE(child_cols.COLUMN_TYPE, ''), "+
 			"parent_cols.DATA_TYPE, COALESCE(parent_cols.CHARACTER_SET_NAME, ''), COALESCE(parent_cols.COLLATION_NAME, ''), COALESCE(parent_cols.COLUMN_TYPE, ''), "+
-			"COALESCE(rc.DELETE_RULE, ''), COALESCE(rc.UPDATE_RULE, ''), coll.ID "+
+			"coll.ID "+
 			"FROM information_schema.KEY_COLUMN_USAGE kcu "+
 			"JOIN information_schema.COLUMNS child_cols "+
 			"ON child_cols.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND child_cols.TABLE_NAME = kcu.TABLE_NAME AND child_cols.COLUMN_NAME = kcu.COLUMN_NAME "+
@@ -1191,10 +1199,6 @@ func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintR
 			// The child column's collation ID, to look up whether it pads
 			// (fkColumnsHashAlike only uses it when both sides share it).
 			"LEFT JOIN information_schema.COLLATIONS coll ON coll.COLLATION_NAME = child_cols.COLLATION_NAME "+
-			// LEFT JOIN so a missing REFERENTIAL_CONSTRAINTS row can never drop the FK
-			// edge itself; an empty rule is treated as cascading (fail closed) instead.
-			"LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc "+
-			"ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND rc.TABLE_NAME = kcu.TABLE_NAME "+
 			"WHERE kcu.TABLE_SCHEMA = %s AND kcu.REFERENCED_TABLE_NAME IS NOT NULL "+
 			"ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
 		encodeString(dbName),
@@ -1206,30 +1210,28 @@ func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintR
 	if len(qr.Rows) == 0 {
 		return nil, nil
 	}
+	rules, err := queryFKRules(dbClient, dbName)
+	if err != nil {
+		return nil, err
+	}
 
 	// Group by (childTable, constraintName) — each row is one column
 	// of a potentially multi-column FK. We group by constraint name
 	// rather than parent table because a child table can have multiple
 	// FK constraints referencing the same parent table with different
 	// column sets.
-	type constraintKey struct {
-		childTable     string
-		constraintName string
-	}
 	type constraintEntry struct {
-		key            constraintKey
+		key            fkConstraintKey
 		parentTable    string
 		cols           []string // child column names in ordinal order
 		referencedCols []string // parent column names in ordinal order
-		deleteRule     string   // uppercase referential DELETE_RULE
-		updateRule     string   // uppercase referential UPDATE_RULE
 		// hashIncompatible is set if any column pair fails fkColumnsHashAlike.
 		hashIncompatible bool
 	}
 
 	// Use a slice to preserve order; there are typically very few FK constraints.
 	var constraints []constraintEntry
-	idx := map[constraintKey]int{}
+	idx := map[fkConstraintKey]int{}
 
 	parseDigestMeta := func(offset int, row []sqltypes.Value) fkColumnDigestMeta {
 		return fkColumnDigestMeta{
@@ -1249,10 +1251,10 @@ func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintR
 		childMeta := parseDigestMeta(5, row)
 		parentMeta := parseDigestMeta(9, row)
 		// A NULL (non-text) or unparsable ID leaves 0, an unknown collation.
-		collationID, _ := row[15].ToUint64()
+		collationID, _ := row[13].ToUint64()
 		hashAlike := fkColumnsHashAlike(childMeta, parentMeta, collations.ID(collationID))
 
-		k := constraintKey{childTable: childTable, constraintName: constraintName}
+		k := fkConstraintKey{childTable: childTable, constraintName: constraintName}
 		if i, ok := idx[k]; ok {
 			constraints[i].cols = append(constraints[i].cols, colName)
 			constraints[i].referencedCols = append(constraints[i].referencedCols, referencedColName)
@@ -1264,8 +1266,6 @@ func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintR
 				parentTable:      parentTable,
 				cols:             []string{colName},
 				referencedCols:   []string{referencedColName},
-				deleteRule:       strings.ToUpper(row[13].ToString()),
-				updateRule:       strings.ToUpper(row[14].ToString()),
 				hashIncompatible: !hashAlike,
 			})
 		}
@@ -1277,13 +1277,46 @@ func queryFKRefs(dbClient *vdbClient, dbName string) (map[string][]fkConstraintR
 			ParentTable:           c.parentTable,
 			ChildColumnNames:      c.cols,
 			ReferencedColumnNames: c.referencedCols,
-			DeleteRule:            c.deleteRule,
-			UpdateRule:            c.updateRule,
+			DeleteRule:            rules[c.key].deleteRule,
+			UpdateRule:            rules[c.key].updateRule,
 			HashIncompatible:      c.hashIncompatible,
 		})
 	}
 
 	return result, nil
+}
+
+// fkConstraintKey identifies a foreign key within a database.
+type fkConstraintKey struct {
+	childTable     string
+	constraintName string
+}
+
+// fkRules holds a foreign key's referential rules, in uppercase.
+type fkRules struct {
+	deleteRule string
+	updateRule string
+}
+
+// queryFKRules returns the referential rules of all foreign keys in the given
+// database (see queryFKRefs).
+func queryFKRules(dbClient *vdbClient, dbName string) (map[fkConstraintKey]fkRules, error) {
+	query := "SELECT TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE " +
+		"FROM information_schema.REFERENTIAL_CONSTRAINTS " +
+		"WHERE CONSTRAINT_SCHEMA = " + encodeString(dbName)
+	qr, err := dbClient.ExecuteFetch(query, -1)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "queryFKRules")
+	}
+	rules := make(map[fkConstraintKey]fkRules, len(qr.Rows))
+	for _, row := range qr.Rows {
+		key := fkConstraintKey{childTable: row[0].ToString(), constraintName: row[1].ToString()}
+		rules[key] = fkRules{
+			deleteRule: strings.ToUpper(row[2].ToString()),
+			updateRule: strings.ToUpper(row[3].ToString()),
+		}
+	}
+	return rules, nil
 }
 
 // fkColumnDigestMeta is the information_schema.COLUMNS metadata of one FK

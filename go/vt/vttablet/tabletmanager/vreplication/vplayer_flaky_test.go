@@ -4923,6 +4923,8 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 	config.RelayLogMaxItems = 1
 	config.VStreamPacketSize = 2000
 	config.RelayLogMaxSize = 2000
+	// The start of a run counts towards the deadline too: the relay log fills up
+	// while the applier connects its workers and reads the target's foreign keys.
 	vplayerProgressDeadline = 2 * time.Second
 	// The large transaction's statements must fit in one packet.
 	qr, err := env.Mysqld.FetchSuperQuery(t.Context(), "select @@global.max_allowed_packet")

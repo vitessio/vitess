@@ -18,6 +18,8 @@ package vreplication
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
@@ -626,6 +628,10 @@ func TestWritesetKeysForChangeUsesMakeRowTrusted(t *testing.T) {
 type stubDBClient struct {
 	result *sqltypes.Result
 	err    error
+	// fkRules and fkRulesErr are what the query for foreign keys' referential
+	// rules returns.
+	fkRules    *sqltypes.Result
+	fkRulesErr error
 }
 
 func (s *stubDBClient) DBName() string  { return "db" }
@@ -636,6 +642,9 @@ func (s *stubDBClient) Rollback() error { return nil }
 func (s *stubDBClient) Close()          {}
 func (s *stubDBClient) IsClosed() bool  { return false }
 func (s *stubDBClient) ExecuteFetch(query string, maxrows int) (*sqltypes.Result, error) {
+	if strings.Contains(query, "information_schema.REFERENTIAL_CONSTRAINTS") {
+		return s.fkRules, s.fkRulesErr
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -673,18 +682,27 @@ func TestQueryFKRefs(t *testing.T) {
 
 	qr := sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields(
-			"TABLE_NAME|CONSTRAINT_NAME|COLUMN_NAME|REFERENCED_TABLE_NAME|REFERENCED_COLUMN_NAME|CHILD_DATA_TYPE|CHILD_CHARACTER_SET_NAME|CHILD_COLLATION_NAME|CHILD_COLUMN_TYPE|PARENT_DATA_TYPE|PARENT_CHARACTER_SET_NAME|PARENT_COLLATION_NAME|PARENT_COLUMN_TYPE|DELETE_RULE|UPDATE_RULE|COLLATION_ID",
-			"varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|int64",
+			"TABLE_NAME|CONSTRAINT_NAME|COLUMN_NAME|REFERENCED_TABLE_NAME|REFERENCED_COLUMN_NAME|CHILD_DATA_TYPE|CHILD_CHARACTER_SET_NAME|CHILD_COLLATION_NAME|CHILD_COLUMN_TYPE|PARENT_DATA_TYPE|PARENT_CHARACTER_SET_NAME|PARENT_COLLATION_NAME|PARENT_COLUMN_TYPE|COLLATION_ID",
+			"varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|int64",
 		),
-		"child|fk_child_parent|parent_id|parent|id|int|||int|int|||int|CASCADE|NO ACTION|0",
+		"child|fk_child_parent|parent_id|parent|id|int|||int|int|||int|0",
 		// One column pair that hashes apart flags the whole constraint.
-		"child|fk_child_parent|parent_id2|parent|id2|datetime|||datetime(3)|datetime|||datetime(6)|CASCADE|NO ACTION|0",
-		"other|fk_other_parent|parent_id|parent|id|int|||int|int|||int|NO ACTION|NO ACTION|0",
+		"child|fk_child_parent|parent_id2|parent|id2|datetime|||datetime(3)|datetime|||datetime(6)|0",
+		"other|fk_other_parent|parent_id|parent|id|int|||int|int|||int|0",
+		// The rules only have its name on another table. That must not drop the
+		// constraint itself, or give it that table's rules.
+		"unread|fk_unread_parent|parent_id|parent|id|int|||int|int|||int|0",
 	)
-	client := newVDBClient(&stubDBClient{result: qr}, stats, 100)
+	fkRules := sqltypes.MakeTestResult(
+		sqltypes.MakeTestFields("TABLE_NAME|CONSTRAINT_NAME|DELETE_RULE|UPDATE_RULE", "varchar|varchar|varchar|varchar"),
+		"child|fk_child_parent|cascade|NO ACTION",
+		"other|fk_other_parent|NO ACTION|RESTRICT",
+		"other|fk_unread_parent|NO ACTION|NO ACTION",
+	)
+	client := newVDBClient(&stubDBClient{result: qr, fkRules: fkRules}, stats, 100)
 	refs, err := queryFKRefs(client, "db")
 	require.NoError(t, err)
-	require.Len(t, refs, 2)
+	require.Len(t, refs, 3)
 	require.Len(t, refs["child"], 1)
 	require.Equal(t, "parent", refs["child"][0].ParentTable)
 	require.Equal(t, []string{"parent_id", "parent_id2"}, refs["child"][0].ChildColumnNames)
@@ -692,7 +710,10 @@ func TestQueryFKRefs(t *testing.T) {
 	require.Equal(t, "CASCADE", refs["child"][0].DeleteRule)
 	require.Equal(t, "NO ACTION", refs["child"][0].UpdateRule)
 	require.Equal(t, "NO ACTION", refs["other"][0].DeleteRule)
-	require.Equal(t, "NO ACTION", refs["other"][0].UpdateRule)
+	require.Equal(t, "RESTRICT", refs["other"][0].UpdateRule)
+	require.Len(t, refs["unread"], 1)
+	require.Empty(t, refs["unread"][0].DeleteRule)
+	require.Empty(t, refs["unread"][0].UpdateRule)
 	require.True(t, refs["child"][0].HashIncompatible)
 	require.False(t, refs["other"][0].HashIncompatible)
 }
@@ -856,6 +877,16 @@ func TestQueryFKRefsError(t *testing.T) {
 	refs, err := queryFKRefs(client, "db")
 	require.Error(t, err)
 	require.Nil(t, refs)
+
+	// Reading the referential rules fails after the foreign keys were read.
+	fkRow := make([]sqltypes.Value, 14)
+	client = newVDBClient(&stubDBClient{
+		result:     &sqltypes.Result{Rows: [][]sqltypes.Value{fkRow}},
+		fkRulesErr: assert.AnError,
+	}, stats, 100)
+	refs, err = queryFKRefs(client, "db")
+	require.EqualError(t, err, "queryFKRules: "+assert.AnError.Error())
+	require.Nil(t, refs)
 }
 
 // TestLoadCrossTableDependenciesTriggerError checks that a failure to read the
@@ -966,17 +997,24 @@ func TestQueryFKRefsFetchesAllRows(t *testing.T) {
 
 	qr := sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields(
-			"TABLE_NAME|CONSTRAINT_NAME|COLUMN_NAME|REFERENCED_TABLE_NAME|REFERENCED_COLUMN_NAME|CHILD_DATA_TYPE|CHILD_CHARACTER_SET_NAME|CHILD_COLLATION_NAME|CHILD_COLUMN_TYPE|PARENT_DATA_TYPE|PARENT_CHARACTER_SET_NAME|PARENT_COLLATION_NAME|PARENT_COLUMN_TYPE|DELETE_RULE|UPDATE_RULE|COLLATION_ID",
-			"varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|int64",
+			"TABLE_NAME|CONSTRAINT_NAME|COLUMN_NAME|REFERENCED_TABLE_NAME|REFERENCED_COLUMN_NAME|CHILD_DATA_TYPE|CHILD_CHARACTER_SET_NAME|CHILD_COLLATION_NAME|CHILD_COLUMN_TYPE|PARENT_DATA_TYPE|PARENT_CHARACTER_SET_NAME|PARENT_COLLATION_NAME|PARENT_COLUMN_TYPE|COLLATION_ID",
+			"varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|varchar|int64",
 		),
-		"child|fk_child_parent|parent_id|parent|id|int|||int|int|||int|NO ACTION|NO ACTION|0",
+		"child|fk_child_parent|parent_id|parent|id|int|||int|int|||int|0",
 	)
+	var fkRulesQueries int
 	client := newVDBClient(&maxRowsAssertingDBClient{
 		result: qr,
 		assertQuery: func(query string) {
+			if strings.Contains(query, "FROM information_schema.REFERENTIAL_CONSTRAINTS") {
+				fkRulesQueries++
+				// Another database can have a foreign key with the same names.
+				require.Contains(t, query, "WHERE CONSTRAINT_SCHEMA = 'db'")
+				return
+			}
+			require.NotContains(t, query, "REFERENTIAL_CONSTRAINTS")
 			require.Contains(t, query, "JOIN information_schema.COLUMNS child_cols")
 			require.Contains(t, query, "JOIN information_schema.COLUMNS parent_cols")
-			require.Contains(t, query, "LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc")
 			require.NotContains(t, query, "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA")
 		},
 		assertRows: func(maxrows int) error {
@@ -993,13 +1031,43 @@ func TestQueryFKRefsFetchesAllRows(t *testing.T) {
 	require.Equal(t, "parent", refs["child"][0].ParentTable)
 	require.Equal(t, []string{"parent_id"}, refs["child"][0].ChildColumnNames)
 	require.Equal(t, []string{"id"}, refs["child"][0].ReferencedColumnNames)
+	require.Equal(t, 1, fkRulesQueries)
+}
+
+// partialPlansDBClient records the most partial plans that MySQL considered
+// for any of its queries.
+type partialPlansDBClient struct {
+	*realDBClient
+	partialPlansMax int
+}
+
+func (dbc *partialPlansDBClient) ExecuteFetch(query string, maxrows int) (*sqltypes.Result, error) {
+	qr, err := dbc.realDBClient.ExecuteFetch(query, maxrows)
+	if err != nil {
+		return nil, err
+	}
+	status, err := dbc.realDBClient.ExecuteFetch("show session status like 'Last_query_partial_plans'", 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(status.Rows) != 1 {
+		return nil, fmt.Errorf("got %d rows for Last_query_partial_plans, want 1", len(status.Rows))
+	}
+	partialPlans, err := strconv.Atoi(status.Rows[0][1].ToString())
+	if err != nil {
+		return nil, err
+	}
+	dbc.partialPlansMax = max(dbc.partialPlansMax, partialPlans)
+	return qr, nil
 }
 
 // TestQueryFKRefsFlagsHashIncompatibleFKColumnDefinitions checks, against the
 // real information_schema, which FK column pairs that MySQL accepts are
 // flagged HashIncompatible: a pair hashes alike only if every pair of values
 // the FK check treats as equal gets the same writeset digest. queryFKRefs
-// reads every FK in the database, so none of them may fail it.
+// reads every FK in the database, so none of them may fail it. It also checks
+// the referential rules, and that MySQL plans the queries quickly, because the
+// stream waits for them.
 func TestQueryFKRefsFlagsHashIncompatibleFKColumnDefinitions(t *testing.T) {
 	type tcase struct {
 		name             string
@@ -1038,14 +1106,15 @@ func TestQueryFKRefsFlagsHashIncompatibleFKColumnDefinitions(t *testing.T) {
 		parent, child := fmt.Sprintf("fk_hash_p%d", i), fmt.Sprintf("fk_hash_c%d", i)
 		creates = append(creates,
 			fmt.Sprintf("create table %s.%s (id %s primary key)", vrepldb, parent, tcase.parentType),
-			fmt.Sprintf("create table %s.%s (id int primary key, pid %s, foreign key (pid) references %s(id))", vrepldb, child, tcase.childType, parent),
+			fmt.Sprintf("create table %s.%s (id int primary key, pid %s, foreign key (pid) references %s(id) "+
+				"on delete cascade on update restrict)", vrepldb, child, tcase.childType, parent),
 		)
 		drops = append(drops, "drop table if exists "+vrepldb+"."+child, "drop table if exists "+vrepldb+"."+parent)
 	}
 	execStatements(t, creates)
 	t.Cleanup(func() { execStatements(t, drops) })
 
-	db := &realDBClient{nolog: true}
+	db := &partialPlansDBClient{realDBClient: &realDBClient{nolog: true}}
 	require.NoError(t, db.Connect())
 	t.Cleanup(db.Close)
 	stats := binlogplayer.NewStats()
@@ -1054,10 +1123,15 @@ func TestQueryFKRefsFlagsHashIncompatibleFKColumnDefinitions(t *testing.T) {
 
 	refs, err := queryFKRefs(newVDBClient(db, stats, 100), vrepldb)
 	require.NoError(t, err)
+	// With the rules joined in, MySQL 8.0 and 8.4 consider hundreds of thousands
+	// of partial plans for these tables, and a few thousand without.
+	assert.Less(t, db.partialPlansMax, 50_000, "MySQL must not search long for a join order")
 	for i, tcase := range tcases {
 		childRefs := refs[fmt.Sprintf("fk_hash_c%d", i)]
 		require.Len(t, childRefs, 1, tcase.name)
 		assert.Equal(t, tcase.hashIncompatible, childRefs[0].HashIncompatible, tcase.name)
+		assert.Equal(t, "CASCADE", childRefs[0].DeleteRule, tcase.name)
+		assert.Equal(t, "RESTRICT", childRefs[0].UpdateRule, tcase.name)
 	}
 }
 
