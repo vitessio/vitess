@@ -1741,28 +1741,15 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 		require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
 	}
 
-	// loseKeyspaceLock makes the lock on keyspace, which the switch takes first,
-	// fail its checks, as when it expired during the wait for the other lock.
-	loseKeyspaceLock := func(keyspace string) func(t *testing.T, env *testEnv) {
-		return func(t *testing.T, env *testEnv) {
-			env.topoFactory.AddOperationError(memorytopo.CheckLock,
-				"^keyspaces/"+keyspace+"$", topo.NewError(topo.NoNode, "lease"))
-		}
-	}
-	// completeDuringLockWait deletes the reverse workflow's streams on the first
-	// source shard, as Complete does on every shard after it drops the source
-	// tables, while the switch waits for the source keyspace lock. By then the
-	// switch has read the workflow. With more source shards, the Complete is one
-	// that failed to delete the streams on the others.
-	completeDuringLockWait := func(t *testing.T, env *testEnv) {
-		_, unlock, err := env.ts.LockKeyspace(ctx, sourceKeyspaceName, "MoveTablesComplete")
+	// duringLockWait holds the lock on keyspace, which the switch takes second,
+	// until the switch waits for it and run has returned.
+	duringLockWait := func(t *testing.T, env *testEnv, keyspace string, run func()) {
+		_, unlock, err := env.ts.LockKeyspace(ctx, keyspace, "other action")
 		require.NoError(t, err)
 		// Only the keyspace locks that a switch takes have a TTL.
 		lockCalls := func() int64 {
 			return env.topoFactory.GetCallStats().Counts()["LockWithTTL"]
 		}
-		// The switch locks the target keyspace first, as it is the source of the
-		// reverse workflow, and then waits for the source keyspace lock.
 		waitCalls := lockCalls() + 2
 		done := make(chan struct{})
 		go func() {
@@ -1770,6 +1757,55 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			assert.Eventually(t, func() bool {
 				return lockCalls() >= waitCalls
 			}, 30*time.Second, 10*time.Millisecond, "the switch didn't wait for the lock")
+			run()
+			var err error
+			unlock(&err)
+			assert.NoError(t, err)
+		}()
+		t.Cleanup(func() { <-done })
+	}
+	// loseKeyspaceLock makes the lock on lost, which the switch takes first, fail
+	// its checks once the switch waits for the lock on waited, as when etcd didn't
+	// answer the checks that keep it alive, so that it expired during that wait.
+	loseKeyspaceLock := func(lost, waited string) func(t *testing.T, env *testEnv) {
+		return func(t *testing.T, env *testEnv) {
+			duringLockWait(t, env, waited, func() {
+				env.topoFactory.AddOperationError(memorytopo.CheckLock,
+					"^keyspaces/"+lost+"$", topo.NewError(topo.NoNode, "lease"))
+			})
+		}
+	}
+	// expireLocks runs the switch on a topo server whose keyspace locks expire
+	// after leaseTTL at most, over the same data as the test environment's.
+	expireLocks := func(t *testing.T, env *testEnv, leaseTTL time.Duration) {
+		leaseTS, err := topo.NewWithFactory(
+			&leaseFactory{Factory: env.topoFactory, ttl: leaseTTL},
+			"" /* serverAddress */, "" /* root */)
+		require.NoError(t, err)
+		t.Cleanup(leaseTS.Close)
+		env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
+	}
+	// outlastLeaseDuringLockWait makes the wait for the lock on keyspace, which
+	// the switch takes second, last for twice the lease of the lock that it takes
+	// first.
+	outlastLeaseDuringLockWait := func(keyspace string) func(t *testing.T, env *testEnv) {
+		return func(t *testing.T, env *testEnv) {
+			const leaseTTL = time.Second
+			defaultInterval := keyspaceLockKeepAliveInterval
+			keyspaceLockKeepAliveInterval = leaseTTL / 10
+			t.Cleanup(func() { keyspaceLockKeepAliveInterval = defaultInterval })
+			expireLocks(t, env, leaseTTL)
+			duringLockWait(t, env, keyspace, func() { <-time.After(2 * leaseTTL) })
+		}
+	}
+	// completeDuringLockWait deletes the reverse workflow's streams on the first
+	// source shard, as Complete does on every shard after it drops the source
+	// tables, while the switch waits for the source keyspace lock. By then the
+	// switch has read the workflow. With more source shards, the Complete is one
+	// that failed to delete the streams on the others. The switch locks the target
+	// keyspace first, as it is the source of the reverse workflow.
+	completeDuringLockWait := func(t *testing.T, env *testEnv) {
+		duringLockWait(t, env, sourceKeyspaceName, func() {
 			env.tmc.expectReadVReplicationWorkflowRequest(startingSourceTabletUID,
 				&readVReplicationWorkflowRequestResponse{
 					req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
@@ -1777,11 +1813,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 					},
 					res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{},
 				})
-			var err error
-			unlock(&err)
-			assert.NoError(t, err)
-		}()
-		t.Cleanup(func() { <-done })
+		})
 	}
 	// checkChangedNothing checks that a ReverseTraffic failed with wantErr, and
 	// that it changed no routing rules and no denied tables.
@@ -1861,6 +1893,66 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 		},
 		{
+			name: "forward for read-only tablets with a lock wait that outlasts the lease",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionForward),
+				TabletTypes: roTabletTypes,
+			},
+			setUp: outlastLeaseDuringLockWait(targetKeyspaceName),
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("SwitchTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "Reads Not Switched. Writes Not Switched",
+				CurrentState: "All Reads Switched. Writes Not Switched",
+			},
+		},
+		{
+			name: "forward for primary tablets with a lock wait that outlasts the lease",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"0"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionForward),
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+			},
+			setUp: outlastLeaseDuringLockWait(targetKeyspaceName),
+			expectQueries: func(env *testEnv, source, target *testKeyspace) {
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, copyTableQR)
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, cutoverQR)
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, journalQR)
+				for range target.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, lockTableQR)
+				}
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, deleteReverseWFQR)
+				for range target.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, createReverseWFQR)
+				}
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, createJournalQR)
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, freezeWFQR)
+			},
+			want: &vtctldatapb.WorkflowSwitchTrafficResponse{
+				Summary:      fmt.Sprintf("SwitchTraffic was successful for workflow %s.%s", targetKeyspaceName, workflowName),
+				StartState:   "Reads Not Switched. Writes Not Switched",
+				CurrentState: "Reads Not Switched. Writes Switched",
+			},
+		},
+		{
 			// Reading the shards one at a time under the keyspace locks, which
 			// nothing renews then, would outlast the locks' TTL.
 			name: "forward for read-only tablets with slow reads of many shards",
@@ -1882,14 +1974,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				Timeout:     protoutil.DurationToProto(slowReadsLockTTL),
 			},
 			setUp: func(t *testing.T, env *testEnv) {
-				// Run the switch on a topo server whose locks expire, over the
-				// same data as the test environment's.
-				leaseTS, err := topo.NewWithFactory(
-					&leaseFactory{Factory: env.topoFactory, ttl: slowReadsLockTTL},
-					"" /* serverAddress */, "" /* root */)
-				require.NoError(t, err)
-				t.Cleanup(leaseTS.Close)
-				env.ws = NewServer(vtenv.NewTestEnv(), leaseTS, env.tmc)
+				expireLocks(t, env, slowReadsLockTTL)
 				// The eight reads take 1.6 times the TTL in total.
 				env.tmc.readVReplicationWorkflowDelay = slowReadsLockTTL / 5
 			},
@@ -2195,7 +2280,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				Direction:   int32(DirectionBackward),
 				TabletTypes: roTabletTypes,
 			},
-			setUp:   loseKeyspaceLock(sourceKeyspaceName),
+			setUp:   loseKeyspaceLock(sourceKeyspaceName, targetKeyspaceName),
 			check:   checkChangedNothing(sourceKeyspaceName + " keyspace lock was lost"),
 			wantErr: true,
 		},
@@ -2217,7 +2302,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				Direction:   int32(DirectionBackward),
 				TabletTypes: allTabletTypes,
 			},
-			setUp:   loseKeyspaceLock(targetKeyspaceName),
+			setUp:   loseKeyspaceLock(targetKeyspaceName, sourceKeyspaceName),
 			check:   checkChangedNothing(targetKeyspaceName + " keyspace lock was lost"),
 			wantErr: true,
 		},
@@ -2238,7 +2323,7 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				Direction:   int32(DirectionBackward),
 				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
 			},
-			setUp:   loseKeyspaceLock(targetKeyspaceName),
+			setUp:   loseKeyspaceLock(targetKeyspaceName, sourceKeyspaceName),
 			check:   checkChangedNothing(targetKeyspaceName + " keyspace lock was lost"),
 			wantErr: true,
 		},

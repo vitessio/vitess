@@ -39,10 +39,10 @@ import (
 )
 
 // leaseFactory creates memorytopo connections whose locks expire when they are
-// not checked for longer than ttl, or than the TTL that LockWithTTL is given, as
-// with the etcd topo, where a lock's lease is renewed only when the lock is
-// checked. Checking or releasing an expired lock fails with topo.NoNode, as with
-// etcd.
+// not checked for longer than ttl, or than the TTL that LockWithTTL is given if
+// that is shorter, as with the etcd topo, where a lock's lease is renewed only
+// when the lock is checked. Checking or releasing an expired lock fails with
+// topo.NoNode, as with etcd.
 type leaseFactory struct {
 	*memorytopo.Factory
 	ttl time.Duration
@@ -94,7 +94,7 @@ func (c *leaseConn) LockWithTTL(
 	if err != nil {
 		return nil, err
 	}
-	return newLeaseLock(ld, c.factory, ttl), nil
+	return newLeaseLock(ld, c.factory, min(ttl, c.factory.ttl)), nil
 }
 
 type leaseLock struct {

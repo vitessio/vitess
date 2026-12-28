@@ -1143,20 +1143,29 @@ func unlockKeyspace(
 
 // keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
 // keyspace locks. It must be well below the lock's lease TTL, which with the
-// etcd topo is --topo-etcd-lease-ttl (30s by default). The topo API doesn't
-// expose that TTL, so the interval can't be derived from it. A fixed 1s still
+// etcd topo is --topo-etcd-lease-ttl (30s by default). The locks that switchReads
+// and switchWrites take have their own TTL instead, and the shortest is a
+// --timeout of 1s for switchReads. The topo API doesn't expose the
+// lease's TTL, so the interval can't be derived from it. A fixed 1s still
 // tries to renew a lease about twice per TTL even at etcd's minimum: etcd
 // raises a shorter TTL to 1.5 times its election timeout, rounded up to whole
 // seconds, which is 2s with the default 1s election timeout. It is a variable
 // so that tests can shorten it.
 var keyspaceLockKeepAliveInterval = time.Second
 
-// lockTargetKeyspace locks the target keyspace for dropSources and dropTargets,
-// which already hold the source keyspace lock. The wait for another action to
-// release the target keyspace lock can outlast the source keyspace lock's
-// lease, so it keeps that lock alive while it waits. A dry run holds no locks.
+// lockTargetKeyspace locks the target keyspace for the actions that already hold
+// the source keyspace lock: dropSources, dropTargets, switchReads and
+// switchWrites. The wait for another action to release the target keyspace lock
+// can outlast the source keyspace lock's lease, so it keeps that lock alive while
+// it waits. A dry run holds no locks.
+//
+// Complete and a ReverseTraffic that uses the reverse workflow take the two locks
+// in opposite orders. If each holds one and waits for the other, neither lease
+// lapses, so the first to reach --lock-timeout fails, before it changes anything,
+// and releases its lock. If they reach it together, both fail.
 func lockTargetKeyspace(
 	ctx context.Context, sw iswitcher, ts *trafficSwitcher, action string, dryRun bool,
+	opts ...topo.LockOption,
 ) (context.Context, func(*error), error) {
 	if !dryRun {
 		stopKeepAlive, err := keepKeyspaceLocksAlive(ctx, ts.SourceKeyspaceName())
@@ -1165,7 +1174,7 @@ func lockTargetKeyspace(
 		}
 		defer stopKeepAlive()
 	}
-	return sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), action)
+	return sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), action, opts...)
 }
 
 // keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
@@ -1185,9 +1194,9 @@ func keepWorkflowLocksAlive(
 // keepKeyspaceLocksAlive checks the locks that ctx holds on keyspaces every
 // keyspaceLockKeepAliveInterval, until the returned stop function is called or
 // ctx is done. With the etcd topo, a keyspace lock's lease is renewed only when
-// the lock is checked, so without this the lock is lost --topo-etcd-lease-ttl
-// after it is acquired if the holder does slow work, such as dropping tables,
-// without updating the topo in between.
+// the lock is checked, so without this the lock is lost --topo-etcd-lease-ttl, or
+// the TTL that it was taken with, after it is acquired if the holder does slow
+// work, such as dropping tables, without updating the topo in between.
 //
 // It first checks each lock once, and returns the first failure without
 // starting the checks that follow, so that the caller can stop before it

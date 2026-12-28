@@ -3141,7 +3141,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	// For reshard operations, source and target keyspaces are the same.
 	var targetUnlock func(*error)
 	if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-		ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchReads", topo.WithTTL(ksLockTTL))
+		ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "SwitchReads", req.DryRun, topo.WithTTL(ksLockTTL))
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
@@ -3176,10 +3176,11 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		}
 	}
 
-	// With the etcd topo, the wait for the target keyspace lock can outlast the
-	// source keyspace lock's TTL. Another action, such as Complete, may then
-	// have taken that lock and dropped the tables that we would route traffic
-	// to.
+	// With the etcd topo, the source keyspace lock can still be lost during the
+	// wait for the target keyspace lock, if etcd doesn't answer the checks that
+	// keep it alive for about the lock's TTL. Another action, such as Complete,
+	// may then have taken that lock and dropped the tables that we would route
+	// traffic to.
 	if err := confirmKeyspaceLocksHeld(); err != nil {
 		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
@@ -3291,7 +3292,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 	defer sourceUnlock(&err)
 
 	if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-		lockCtx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchWrites", topo.WithTTL(ksLockTTL))
+		lockCtx, targetUnlock, lockErr := lockTargetKeyspace(ctx, sw, ts, "SwitchWrites", req.DryRun, topo.WithTTL(ksLockTTL))
 		if lockErr != nil {
 			return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
@@ -3319,9 +3320,9 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		}
 	}
 
-	// As in switchReads, the source keyspace lock can expire during the wait for
-	// the target keyspace lock. Stop before we change anything, as there is then
-	// nothing to cancel.
+	// As in switchReads, the source keyspace lock can still be lost during the
+	// wait for the target keyspace lock. Stop before we change anything, as there
+	// is then nothing to cancel.
 	if err := confirmKeyspaceLocksHeld(); err != nil {
 		return handleError("locks were lost", err)
 	}
