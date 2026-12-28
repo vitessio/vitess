@@ -1,0 +1,180 @@
+# Publishes a patch release from its tag: see
+# doc/internal/release/patch-release-automation.md.
+#
+# The release run of release.yml dispatches this workflow once it has pushed
+# the tags. The tag is the only input and the only authorisation: only the
+# release App and, while RC and GA releases are still tagged by hand, the
+# maintainers can create release tags, and nobody else can move or delete
+# them.
+# Every job checks before it acts and never rewrites what is already
+# published, so dispatching this workflow again finishes or repairs a
+# release, with the current code of main.
+#
+# Checking the Docker images, milestones, the release notes on main and
+# Slack land in later changes.
+
+name: Publish
+
+run-name: Publish ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v23.0.10"
+        required: true
+        type: string
+
+permissions: {}
+
+# One publication of a tag at a time; a second dispatch waits for the first.
+concurrency:
+  group: publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      release_branch: ${{ steps.tag.outputs.release_branch }}
+      sha: ${{ steps.tag.outputs.sha }}
+      notes_path: ${{ steps.tag.outputs.notes_path }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      # A copy of this workflow on another branch must not publish anything.
+      - name: Check that this is main
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "publish.yml runs from ${DEFAULT_BRANCH} only, not from ${GITHUB_REF}" >&2
+            exit 1
+          fi
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: tools/release/check-tag.sh
+
+  github:
+    name: Publish the GitHub release
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write # creates, fills and publishes the release
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          path: release
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: release/go.mod
+          cache: false
+
+      - name: Tune the OS
+        timeout-minutes: 5
+        uses: $/.github/actions/tune-os
+
+      - name: Get dependencies
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make ruby ruby-dev
+
+      # The same build and smoke test as the release run's, from the tag.
+      - name: Build the packages
+        working-directory: release
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+          OUT_DIR: ${{ runner.temp }}/packages
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/build-packages.sh"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          NOTES_FILE: release/${{ needs.verify.outputs.notes_path }}
+          PACKAGES_DIR: ${{ runner.temp }}/packages
+          OUT_DIR: ${{ runner.temp }}/github
+        run: tools/release/publish-github.sh
+
+  java:
+    name: Publish the Java client to Maven Central
+    # A version on Maven Central is permanent, so it comes only after the
+    # GitHub release of the tag has been published and checked.
+    needs: [verify, github]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Holds the Central Portal token and the signing key, and admits only
+    # main.
+    environment: maven-central
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          path: release
+          persist-credentials: false
+
+      # A published version can never be changed or deleted, so only
+      # vitessio/vitess uploads; anywhere else the bundle is built and signed
+      # but not uploaded. The runner image ships the JDK and Maven.
+      - name: Publish the Java client
+        working-directory: release
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          DEPLOY: ${{ github.repository == 'vitessio/vitess' }}
+          OUT_DIR: ${{ runner.temp }}/java
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:?the runner image has no JDK 21}"
+          "${GITHUB_WORKSPACE}/tools/release/publish-java.sh"

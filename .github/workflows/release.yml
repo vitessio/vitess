@@ -1,0 +1,580 @@
+# Patch releases, driven from main: see doc/internal/release/patch-release-automation.md.
+#
+# A dry run pins the tip of a release branch, lists the pull requests merged
+# since the previous tag, prepares the release commit and the back-to-dev
+# commit as a git bundle, checks them, then builds and smoke-tests the
+# packages, the vitess/lite image and the Java artifacts from that release
+# commit. Nothing is pushed or published, no job uses a secret, and every
+# job can be re-run freely.
+#
+# A release run (input release=true) is the same dry run plus the push job:
+# once every other job has succeeded it waits for approval in the release
+# environment, then pushes the tags and the back-to-dev commit with the
+# release App's token and dispatches publish.yml, which publishes the
+# release from its tag.
+#
+# Every Monday the workflow starts one dry run for each supported release
+# branch, listed in the schedule job, so a branch that can no longer be
+# released is noticed before release day.
+
+name: Release
+
+run-name: ${{ inputs.release_branch && format(inputs.release && 'Release of {0}' || 'Release dry run of {0}', inputs.release_branch) || 'Start the weekly release dry runs' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: "Release branch to cut the patch from, e.g. release-23.0"
+        required: true
+        type: string
+      sha:
+        description: "Commit the patch is cut from. Must be the current tip of the release branch; leave empty to use the tip at dispatch time."
+        required: false
+        type: string
+        default: ""
+      accept_commits:
+        description: "Full hashes of commits without a pull request that may ship anyway, separated by spaces. The plan lists them when it fails."
+        required: false
+        type: string
+        default: ""
+      release:
+        description: "Release: after the dry run succeeds and the release is approved, push the tag and the back-to-dev commit"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions: {}
+
+# No concurrency group: a dry run writes nothing outside its own run, so two
+# of them never conflict. A workflow-wide group would also keep only one
+# pending run per key, so a scheduled dry run could cancel a release run
+# waiting for approval; the publishing jobs will take a group per tag instead.
+
+jobs:
+  schedule:
+    name: Start the weekly dry runs
+    if: github.event_name == 'schedule' && github.repository == 'vitessio/vitess'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # starts one run of this workflow per release branch
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Start a dry run for each release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # The supported release branches: add release-X.0 once vX.0.0 is
+          # out, remove it at its end of life.
+          RELEASE_BRANCHES: release-23.0 release-24.0
+        run: |
+          for branch in ${RELEASE_BRANCHES}; do
+            if [[ ! "${branch}" =~ ^release-[0-9]+\.0$ ]]; then
+              echo "RELEASE_BRANCHES holds '${branch}', expected release-X.0" >&2
+              exit 1
+            fi
+            gh workflow run release.yml --repo "${REPO}" --ref "${GITHUB_REF_NAME}" -f "release_branch=${branch}"
+          done
+
+  plan:
+    name: Plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      next_version: ${{ steps.plan.outputs.next_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      empty: ${{ steps.plan.outputs.empty }}
+      summary_path: ${{ steps.plan.outputs.summary_path }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      # The plan walks the history between the previous tag and the tip of
+      # the release branch, so it needs all branches and tags.
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Plan the release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Pull requests, milestones and release blockers live upstream; a
+          # fork that rehearses the workflow points this variable there.
+          REPO: ${{ vars.RELEASE_UPSTREAM || github.repository }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          SHA: ${{ inputs.sha }}
+          ACCEPT_COMMITS: ${{ inputs.accept_commits }}
+          OUT_DIR: ${{ runner.temp }}/plan
+        run: tools/release/plan.sh
+
+      - name: Upload the plan
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/plan
+          if-no-files-found: ignore
+          overwrite: true
+          # Longer than a release run can wait for approval (30 days).
+          retention-days: 35
+
+  prepare:
+    name: Prepare the release commits
+    needs: plan
+    if: needs.plan.outputs.empty != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      release_sha: ${{ steps.prepare.outputs.release_sha }}
+      back_to_dev_sha: ${{ steps.prepare.outputs.back_to_dev_sha }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          path: release
+          persist-credentials: false
+
+      # The tools this job runs are not release artifacts, so the Go version
+      # of main serves both checkouts.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Download the plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-plan --dir "${RUNNER_TEMP}/plan"
+
+      # The release commits are authored by the release App, which pushes
+      # them. Its public profile is all that is needed here.
+      - name: Resolve the identity of the release commits
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BOT: ${{ vars.RELEASE_BOT || 'vitess-bot[bot]' }}
+        run: |
+          user_id="$(gh api "/users/$(jq -rn --arg login "${RELEASE_BOT}" '$login | @uri')" --jq .id)"
+          echo "name=${RELEASE_BOT}" >> "${GITHUB_OUTPUT}"
+          echo "email=${user_id}+${RELEASE_BOT}@users.noreply.github.com" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare the release commits
+        id: prepare
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ vars.RELEASE_UPSTREAM || github.repository }}
+          PLAN_DIR: ${{ runner.temp }}/plan
+          OUT_DIR: ${{ runner.temp }}/prep
+          GIT_AUTHOR_NAME: ${{ steps.identity.outputs.name }}
+          GIT_AUTHOR_EMAIL: ${{ steps.identity.outputs.email }}
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/prepare.sh"
+
+      - name: Upload the release commits
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-prep
+          path: ${{ runner.temp }}/prep
+          if-no-files-found: error
+          overwrite: true
+          # The push job downloads it once the release is approved, which can
+          # take up to 30 days.
+          retention-days: 35
+
+  # Checks the bundle against the commit hashes that prepare reported, since
+  # any job of the run could replace the artifact, and renders the diff that
+  # the release approver reads.
+  verify:
+    name: Verify the release commits
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the back-to-dev commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.back_to_dev_sha }}
+
+      - name: Verify the release commits
+        working-directory: release
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BACK_TO_DEV_SHA: ${{ needs.prepare.outputs.back_to_dev_sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          NEXT_VERSION: ${{ needs.plan.outputs.next_version }}
+          OUT_DIR: ${{ runner.temp }}/verify
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/verify.sh"
+
+  build-packages:
+    name: Build the packages
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the release commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.release_sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: release/go.mod
+          cache: false
+
+      - name: Tune the OS
+        timeout-minutes: 5
+        uses: $/.github/actions/tune-os
+
+      - name: Get dependencies
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make ruby ruby-dev
+
+      - name: Build the packages
+        working-directory: release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          OUT_DIR: ${{ runner.temp }}/packages
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/build-packages.sh"
+
+      # The packages are not uploaded: publish.yml builds the published ones
+      # from the tag, so this job only shows that the release commit builds
+      # and that the binaries report the right version. The job summary
+      # lists the packages and their checksums.
+
+  build-image:
+    name: Build the vitess/lite image
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the release commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.release_sha }}
+
+      - name: Build vitess/lite without pushing
+        timeout-minutes: 30
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # The action would attach a build record to the run as an artifact,
+          # which nothing reads; its job summary stays.
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: release
+          file: release/docker/lite/Dockerfile
+          push: false
+          load: true
+          tags: vitess/lite:${{ needs.plan.outputs.tag }}
+
+      # A build that reads its revision from version control reports the
+      # commit with a -dirty suffix when .dockerignore keeps tracked files
+      # out of the build context, so only the commit itself is compared.
+      - name: Smoke test the image
+        env:
+          IMAGE: vitess/lite:${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+        run: |
+          banner="$(docker run --rm "${IMAGE}" vtgate --version)"
+          echo "${banner}"
+          case "${banner}" in
+            *"Version: ${VERSION} "*"Git revision ${RELEASE_SHA}"*) ;;
+            *)
+              echo "vtgate --version in ${IMAGE} does not report version ${VERSION} built from ${RELEASE_SHA}" >&2
+              exit 1
+              ;;
+          esac
+
+  build-java:
+    name: Build the Java artifacts
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the release commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.release_sha }}
+
+      # Everything the release profile does at deploy time except signing and
+      # uploading: jars, sources, javadoc and the Central bundle, which must
+      # hold every artifact. The runner image ships the JDK and Maven.
+      - name: Run the release build
+        working-directory: release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:?the runner image has no JDK 21}"
+          "${GITHUB_WORKSPACE}/tools/release/build-java.sh"
+
+      # Nothing is uploaded: publish.yml builds, signs and uploads the bundle
+      # from the tag.
+
+  # The only job of a release run that writes anything outside the run. The
+  # release environment holds the release App's key, admits only main and
+  # requires an approval from someone other than whoever dispatched the run.
+  push:
+    name: Push the release
+    needs: [plan, prepare, verify, build-packages, build-image, build-java]
+    if: inputs.release && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      actions: write # downloads the release commits, dispatches publish.yml
+      contents: read
+      issues: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh run download "${GITHUB_RUN_ID}" --repo "${REPO}" --name release-prep --dir "${RUNNER_TEMP}/prep"
+
+      - name: Check out the back-to-dev commit
+        uses: $/.github/actions/release-checkout
+        with:
+          base-sha: ${{ needs.plan.outputs.base_sha }}
+          bundle: ${{ runner.temp }}/prep/release.bundle
+          ref: ${{ needs.prepare.outputs.back_to_dev_sha }}
+
+      - name: Create a token of the release App
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Push the tags and the back-to-dev commit
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          UPSTREAM: ${{ vars.RELEASE_UPSTREAM || github.repository }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          BACK_TO_DEV_SHA: ${{ needs.prepare.outputs.back_to_dev_sha }}
+          # The commits must be authored and committed by the App that
+          # pushes them, which prepare.sh took from RELEASE_BOT.
+          AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
+          OUT_DIR: ${{ runner.temp }}/push
+        run: |
+          "${GITHUB_WORKSPACE}/tools/release/push.sh"
+
+      # From here on the tag drives everything; publish.yml can be
+      # dispatched again by hand to finish or repair the release.
+      - name: Start publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          gh workflow run publish.yml --repo "${REPO}" --ref "${GITHUB_REF_NAME}" -f "tag=${TAG}"
+          echo "Started publish.yml for ${TAG}: https://github.com/${REPO}/actions/workflows/publish.yml" >> "${GITHUB_STEP_SUMMARY}"
+
+  summary:
+    name: Summary
+    needs: [plan, prepare, verify, build-packages, build-image, build-java, push]
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Render the summary
+        env:
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          EMPTY: ${{ needs.plan.outputs.empty }}
+          SUMMARY_PATH: ${{ needs.plan.outputs.summary_path }}
+          RESULT_PLAN: ${{ needs.plan.result }}
+          RESULT_PREPARE: ${{ needs.prepare.result }}
+          RESULT_VERIFY: ${{ needs.verify.result }}
+          RESULT_PACKAGES: ${{ needs.build-packages.result }}
+          RESULT_IMAGE: ${{ needs.build-image.result }}
+          RESULT_JAVA: ${{ needs.build-java.result }}
+          RESULT_PUSH: ${{ needs.push.result }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          kind="Release dry run"
+          if [ "${RELEASE}" = "true" ]; then
+            kind="Release"
+          fi
+          {
+            echo "# ${kind} of ${TAG:-?} from ${RELEASE_BRANCH}"
+            echo
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| plan | ${RESULT_PLAN} |"
+            echo "| prepare | ${RESULT_PREPARE} |"
+            echo "| verify | ${RESULT_VERIFY} |"
+            echo "| build-packages | ${RESULT_PACKAGES} |"
+            echo "| build-image | ${RESULT_IMAGE} |"
+            echo "| build-java | ${RESULT_JAVA} |"
+            echo "| push | ${RESULT_PUSH} |"
+            echo
+            if [ "${EMPTY}" != "true" ] && [ "${RESULT_PLAN}" = "success" ]; then
+              if [ -n "${SUMMARY_PATH}" ]; then
+                echo "Release summary: \`${SUMMARY_PATH}\`."
+              else
+                echo "**This release has no summary.** If it needs one, merge \`summary.md\` to ${RELEASE_BRANCH} and dispatch again."
+              fi
+              echo
+            fi
+            if [ "${EMPTY}" = "true" ]; then
+              echo "There is nothing to release on ${RELEASE_BRANCH}."
+            elif [ "${RESULT_PUSH}" = "success" ]; then
+              echo "The tags of ${TAG} and the back-to-dev commit are pushed, and publish.yml publishes the release from the tag."
+            elif [ "${RESULT_PUSH}" = "failure" ] || [ "${RESULT_PUSH}" = "cancelled" ]; then
+              echo "The push job did not finish. The push is atomic, so either nothing or everything was pushed. Re-run the push job: if everything was pushed, it pushes nothing again and starts publishing; if nothing was, it pushes once approved."
+            else
+              echo "Nothing has been pushed or published. The plan, the release commits and the release notes are attached to this run as artifacts; each job's own summary shows the details."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
