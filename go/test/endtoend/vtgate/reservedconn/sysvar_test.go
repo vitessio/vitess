@@ -1257,24 +1257,25 @@ func TestCombinedCatchUpFallsBack(t *testing.T) {
 	assert.Equal(t, connID, id)
 }
 
-// TestFailedSetMarksBehindConnection: a SET's send first catches up a
-// connection that was behind. When the catch-up applies the SET's value
-// alone and MySQL refuses another variable, the SET fails, and the
-// connection gets the session's value back before its next query.
-func TestFailedSetMarksBehindConnection(t *testing.T) {
+// TestSetRunsAfterRefusedCatchUp: a SET's send first catches up a
+// connection that was behind. When MySQL refuses another variable, the SET
+// runs anyway, and the connection stays behind, so a query fails with the
+// refusal until a corrective SET.
+func TestSetRunsAfterRefusedCatchUp(t *testing.T) {
 	session := grpcSession(t, keyspaceName+":-80")
 	grpcExec(t, session, "create temporary table behind_temp(id bigint)")
 	grpcExec(t, session, "set default_week_format = 1")
 	grpcExec(t, session, "set time_zone = '+00:00'")
 
 	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
-	_, err := session.Execute(t.Context(), "set default_week_format = 2", nil, false)
+	grpcExec(t, session, "set default_week_format = 2")
+	_, err := session.Execute(t.Context(), "select id from behind_temp", nil, false)
 	require.ErrorContains(t, err, "Unknown or incorrect time zone")
 
 	grpcExec(t, session, "set time_zone = '+00:00'")
 	grpcExec(t, session, "select id from behind_temp")
 	value, _ := grpcConnValue(t, session, "default_week_format")
-	assert.Equal(t, "1", value)
+	assert.Equal(t, "2", value)
 }
 
 // TestStreamingCatchUp: a streaming query brings a behind reserved connection
