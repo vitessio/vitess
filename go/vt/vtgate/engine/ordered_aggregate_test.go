@@ -1109,7 +1109,7 @@ func TestGroupConcatWithAggrOnEngine(t *testing.T) {
 	}
 }
 
-// TestGroupConcat tests group_concat with partial aggregation on engine.
+// TestGroupConcatSeparator tests that a custom separator joins the shard results as written.
 func TestGroupConcatSeparator(t *testing.T) {
 	fields := sqltypes.MakeTestFields("c1|c2", "int64|varchar")
 	parser := sqlparser.NewTestParser()
@@ -1120,6 +1120,8 @@ func TestGroupConcatSeparator(t *testing.T) {
 		{expr: "group_concat(c2 separator '-')", want: "a-b"},
 		{expr: "group_concat(c2 separator '')", want: "ab"},
 		{expr: "group_concat(c2 separator 'it''s')", want: "ait'sb"},
+		{expr: "group_concat(c2 separator '\\%')", want: "a\\%b"},
+		{expr: "group_concat(c2 separator '\\_')", want: "a\\_b"},
 	}
 	for _, tcase := range tcases {
 		t.Run(tcase.expr, func(t *testing.T) {
@@ -1140,6 +1142,7 @@ func TestGroupConcatSeparator(t *testing.T) {
 	}
 }
 
+// TestGroupConcat tests group_concat with partial aggregation on engine.
 func TestGroupConcat(t *testing.T) {
 	fields := sqltypes.MakeTestFields(
 		"c1|group_concat(c2)",

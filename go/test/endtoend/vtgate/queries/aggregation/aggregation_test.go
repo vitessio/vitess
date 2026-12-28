@@ -669,20 +669,22 @@ func TestGroupConcatAggregation(t *testing.T) {
 	mcmp.Exec("insert into t2(id, shardKey) values (1, 10), (2, 20)")
 
 	mQr, vtQr := mcmp.ExecNoCompare(`SELECT group_concat(name) FROM t1`)
-	compareRow(t, mQr, vtQr, nil, []int{0})
+	compareRow(t, mQr, vtQr, nil, []int{0}, ",")
 	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(value) FROM t1 join t2 on t1.shardKey = t2.shardKey `)
-	compareRow(t, mQr, vtQr, nil, []int{0})
+	compareRow(t, mQr, vtQr, nil, []int{0}, ",")
 	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(value) FROM t1 join t2 on t1.t1_id = t2.shardKey `)
-	compareRow(t, mQr, vtQr, nil, []int{0})
+	compareRow(t, mQr, vtQr, nil, []int{0}, ",")
 	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(value) FROM t1 join t2 on t1.shardKey = t2.id `)
-	compareRow(t, mQr, vtQr, nil, []int{0})
+	compareRow(t, mQr, vtQr, nil, []int{0}, ",")
 	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(value), t1.name FROM t1, t2 group by t1.name`)
-	compareRow(t, mQr, vtQr, []int{1}, []int{0})
+	compareRow(t, mQr, vtQr, []int{1}, []int{0}, ",")
 	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(name, value) FROM t1`)
-	compareRow(t, mQr, vtQr, nil, []int{0})
+	compareRow(t, mQr, vtQr, nil, []int{0}, ",")
+	mQr, vtQr = mcmp.ExecNoCompare(`SELECT group_concat(name separator '|') FROM t1`)
+	compareRow(t, mQr, vtQr, nil, []int{0}, "|")
 }
 
-func compareRow(t *testing.T, mRes *sqltypes.Result, vtRes *sqltypes.Result, grpCols []int, fCols []int) {
+func compareRow(t *testing.T, mRes *sqltypes.Result, vtRes *sqltypes.Result, grpCols []int, fCols []int, sep string) {
 	require.Len(t, vtRes.Rows, len(mRes.Rows), "mysql and vitess result count does not match")
 	for _, row := range vtRes.Rows {
 		var grpKey string
@@ -704,9 +706,9 @@ func compareRow(t *testing.T, mRes *sqltypes.Result, vtRes *sqltypes.Result, grp
 			}
 			foundKey = true
 			for _, col := range fCols {
-				vtFValSplit := strings.Split(row[col].ToString(), ",")
+				vtFValSplit := strings.Split(row[col].ToString(), sep)
 				sort.Strings(vtFValSplit)
-				mFValSplit := strings.Split(mRow[col].ToString(), ",")
+				mFValSplit := strings.Split(mRow[col].ToString(), sep)
 				sort.Strings(mFValSplit)
 				require.True(t, slices.Equal(vtFValSplit, mFValSplit), "mysql and vitess result are not same: vitess:%v, mysql:%v", vtRes.Rows, mRes.Rows)
 			}

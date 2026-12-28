@@ -550,6 +550,10 @@ func TestDecodeStringSQL(t *testing.T) {
 			in:  "'foo \\\\ % _bar'",
 			out: "foo \\ % _bar",
 		},
+		{
+			in:  "'100\\% \\_x'",
+			out: "100\\% \\_x",
+		},
 	}
 	for _, tcase := range testcases {
 		out, err := DecodeStringSQL(tcase.in)

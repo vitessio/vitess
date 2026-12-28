@@ -1240,6 +1240,13 @@ func BufDecodeStringSQL(buf *strings.Builder, val string) error {
 			if idx >= len(in) {
 				return fmt.Errorf("%s: %w", val, ErrInvalidEncodedString)
 			}
+			// Keep \% and \_ as they are, like EncodeStringSQL and MySQL do.
+			if in[idx] == '%' || in[idx] == '_' {
+				buf.WriteByte(ch)
+				buf.WriteByte(in[idx])
+				idx++
+				continue
+			}
 			decoded := SQLDecodeMap[in[idx]]
 			if decoded == DontEscape {
 				return fmt.Errorf("%s: %w", val, ErrInvalidEncodedString)
