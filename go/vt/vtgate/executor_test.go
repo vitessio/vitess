@@ -5282,3 +5282,48 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		)
 	})
 }
+
+// TestSetRefusedWithoutPrivilege: MySQL refuses a set of
+// min_examined_row_limit with 1227 for a user without the privilege to set
+// it. A refusal with any MySQL error applies nothing, so the shard
+// connections keep working with no catch-up, and the lock function runs
+// after a refused catch-up, so release_lock() releases the lock.
+func TestSetRefusedWithoutPrivilege(t *testing.T) {
+	denied := refusal(sqlerror.ERSpecifiedAccessDenied, "Access denied; you need (at least one of) the SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation")
+	t.Run("shard connections", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session, first, other := twoShardSession(t, env, false)
+		firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+
+		firstSbc.SetResults([]*sqltypes.Result{intResult("10")})
+		failSQL(firstSbc, "set min_examined_row_limit = 10", denied)
+		failSQL(otherSbc, "set min_examined_row_limit = 10", denied)
+		require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
+		assert.NotContains(t, session.SystemVariables, "min_examined_row_limit")
+		sent(firstSbc)
+		sent(otherSbc)
+
+		env.exec(t, session, bothShards)
+		assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+		assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
+	})
+	t.Run("only a lock connection", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		first := env.primaries["-20"]
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+		env.exec(t, session, "select get_lock('l', 1) from dual")
+		lockID := session.LockSession.ReservedId
+
+		first.SetResults([]*sqltypes.Result{intResult("10")})
+		env.exec(t, session, "set min_examined_row_limit = 10")
+		assert.Equal(t, "10", session.SystemVariables["min_examined_row_limit"])
+		sent(first)
+
+		failSQL(first, "set min_examined_row_limit = 10", denied)
+		env.exec(t, session, "select release_lock('l') from dual")
+		assertSent(t, first,
+			sentQuery{sql: "set min_examined_row_limit = 10", reservedID: lockID},
+			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
+		)
+	})
+}

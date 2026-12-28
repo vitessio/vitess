@@ -327,3 +327,22 @@ func TestReleaseLockAfterRefusedSet(t *testing.T) {
 	utils.Exec(t, conn, `set time_zone = 'No/Such_Zone'`)
 	utils.AssertMatches(t, conn, `select release_lock('bad set')`, `[[INT64(1)]]`)
 }
+
+// TestReleaseLockAfterPrivilegeRefusedSet: with only a lock connection, the
+// session stores a set of min_examined_row_limit unchecked. MySQL refuses
+// its catch-up with 1227, since vt_app lacks SESSION_VARIABLES_ADMIN, and
+// release_lock() still releases the lock.
+func TestReleaseLockAfterPrivilegeRefusedSet(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	utils.AssertMatches(t, conn, `select get_lock('no privilege', 2)`, `[[INT64(1)]]`)
+	utils.Exec(t, conn, `set min_examined_row_limit = 10`)
+	utils.AssertMatches(t, conn, `select release_lock('no privilege')`, `[[INT64(1)]]`)
+
+	other, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(other.Close)
+	utils.AssertMatches(t, other, `select is_free_lock('no privilege')`, `[[INT64(1)]]`)
+}

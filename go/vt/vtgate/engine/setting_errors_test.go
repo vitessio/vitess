@@ -27,8 +27,9 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-// TestIsSettingRejection checks each MySQL code that refuses a setting, as a
-// tablet reports it, and errors that leave the outcome unknown.
+// TestIsSettingRejection checks that any error MySQL returns, as a tablet
+// reports it, refuses a setting, and that errors that never came back from
+// MySQL leave the outcome unknown.
 func TestIsSettingRejection(t *testing.T) {
 	for _, code := range []sqlerror.ErrorCode{
 		sqlerror.ERUnknownSystemVariable,
@@ -36,18 +37,29 @@ func TestIsSettingRejection(t *testing.T) {
 		sqlerror.ERWrongTypeForVar,
 		sqlerror.ERUnknownTimeZone,
 		sqlerror.ERVariableNotSettableInTransaction,
+		sqlerror.ERSpecifiedAccessDenied,
 	} {
 		err := vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "target: ks.-80.primary: refused (errno %d) (sqlstate HY000)", code)
 		assert.True(t, IsSettingRejection(err), "%d", code)
 		assert.False(t, mayHaveApplied(err), "%d", code)
 	}
+	assert.True(t, IsSettingRejection(sqlerror.NewSQLError(sqlerror.ERDupEntry, sqlerror.SSUnknownSQLState, "duplicate")))
 	for _, err := range []error{
 		vterrors.New(vtrpcpb.Code_DEADLINE_EXCEEDED, "context deadline exceeded"),
+		vterrors.New(vtrpcpb.Code_PERMISSION_DENIED, "table acl error"),
+		vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "resource pool timed out"),
+		vterrors.New(vtrpcpb.Code_CANCELED, "(errno 3024) (sqlstate HY000): Query execution was interrupted, maximum statement execution time exceeded before execution started"),
+		vterrors.New(vtrpcpb.Code_CANCELED, "(errno 1317) (sqlstate 70100): Query execution was interrupted, elapsed time: 1s, killing connection ID 7"),
+		vterrors.New(vtrpcpb.Code_UNAVAILABLE, "server shutdown in progress (errno 1053) (sqlstate 08S01)"),
+		vterrors.New(vtrpcpb.Code_UNKNOWN, "unknown (errno 1105) (sqlstate HY000)"),
 		errors.New("some error"),
-		sqlerror.NewSQLError(sqlerror.ERDupEntry, sqlerror.SSUnknownSQLState, "duplicate"),
 	} {
 		assert.False(t, IsSettingRejection(err), "%v", err)
 		assert.True(t, mayHaveApplied(err), "%v", err)
+	}
+	for _, code := range []sqlerror.ErrorCode{sqlerror.CRServerLost, sqlerror.CRServerGone, sqlerror.CRMalformedPacket} {
+		err := vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "conn error (errno %d) (sqlstate HY000)", code)
+		assert.False(t, IsSettingRejection(err), "%d", code)
 	}
 	lost := sqlerror.NewSQLError(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection")
 	assert.False(t, mayHaveApplied(lost))

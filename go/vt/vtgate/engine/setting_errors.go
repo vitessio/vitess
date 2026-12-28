@@ -17,24 +17,37 @@ limitations under the License.
 package engine
 
 import (
+	"regexp"
+
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-// IsSettingRejection reports whether err is MySQL refusing a variable's
-// value or the variable itself: an unknown variable, a wrong value or type,
-// an unknown time zone, or a variable it refuses inside a transaction.
-// Any other error leaves the outcome of a set unknown.
+// mysqlErrno matches the errno and SQLSTATE that vttablet writes into an
+// error that MySQL returned. vtgate's and vttablet's own errors don't carry
+// it, so they never reached MySQL.
+var mysqlErrno = regexp.MustCompile(`\(errno [0-9]+\) \(sqlstate [0-9a-zA-Z]{5}\)`)
+
+// IsSettingRejection reports whether MySQL refused a set with err. MySQL
+// applies none of a set's assignments when it returns an error, so any error
+// it returns is a refusal, except these, which leave the outcome of the set
+// unknown:
+//   - a client error, 2000 to 2999, such as a lost connection;
+//   - an interrupted or timed-out query, which vttablet also reports when it
+//     kills a query or gives up on one before it runs;
+//   - a server shutdown, and an unknown error.
 func IsSettingRejection(err error) bool {
-	if err == nil {
+	if err == nil || !mysqlErrno.MatchString(err.Error()) {
 		return false
 	}
-	switch SettingErrorCode(err) {
-	case sqlerror.ERUnknownSystemVariable, sqlerror.ERWrongValueForVar, sqlerror.ERWrongTypeForVar,
-		sqlerror.ERUnknownTimeZone, sqlerror.ERVariableNotSettableInTransaction:
-		return true
+	switch code := SettingErrorCode(err); {
+	case code >= sqlerror.CRUnknownError && code < sqlerror.CRUnknownError+1000:
+		return false
+	case code == sqlerror.ERQueryInterrupted, code == sqlerror.ERQueryTimeout,
+		code == sqlerror.ERServerShutdown, code == sqlerror.ERUnknownError:
+		return false
 	}
-	return false
+	return true
 }
 
 // SettingErrorCode returns the MySQL error code err carries.
