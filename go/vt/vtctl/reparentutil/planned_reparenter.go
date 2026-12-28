@@ -388,7 +388,9 @@ func (pr *PlannedReparenter) performInitialPromotion(
 // with the elect's (divergent GTID history). It also fails closed on file-position
 // (non-GTID) tablets, whose per-tablet binlog coordinates cannot be compared across
 // tablets to establish containment. It also returns an error if the elect has received
-// transactions that it has not applied, whether or not another tablet holds them.
+// transactions that it has not applied, whether or not another tablet holds them. An
+// explicitly requested primary on a file-position shard is exempt from that last check,
+// as it is from the comparison with the other tablets.
 //
 // performInitialPromotion calls it because no primary has ever existed, and performPotentialPromotion calls it
 // after it has demoted every tablet of a MySQL GTID shard, because DemotePrimary reports only executed positions.
@@ -515,7 +517,9 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 		return err
 	}
 
-	if electExecuted := positions[primaryElectAliasStr]; !electExecuted.AtLeast(electReceived) {
+	// As in the comparison above, the operator's explicit choice of a primary is honored on a file-position shard.
+	honorExplicitChoice := primaryElectExplicit && electReceived.MatchesFlavor(replication.FilePosFlavorID)
+	if electExecuted := positions[primaryElectAliasStr]; !honorExplicitChoice && !electExecuted.AtLeast(electReceived) {
 		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
 	}
 

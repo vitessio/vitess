@@ -2404,6 +2404,36 @@ func TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimary(t *testing
 	require.NoError(t, err)
 }
 
+// TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimaryWithBacklog verifies that the operator's
+// explicit choice of a primary on a file-position shard is honored for a primary-elect that has received
+// transactions it has not applied, as it is for the comparison with the other tablets. The file positions of
+// one tablet are comparable with each other, so without an explicit choice the primary-elect is refused.
+func TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimaryWithBacklog(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmc := &testutil.TabletManagerClient{
+		ReplicationStatusResults: map[string]struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{
+			"zone1-0000000200": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000001:100", RelayLogPosition: "FilePos/vt-bin.000001:200"}},
+		},
+	}
+	pr := NewPlannedReparenter(nil, tmc, logutil.NewMemoryLogger())
+
+	primaryElect := &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}}
+	tabletMap := map[string]*topo.TabletInfo{
+		"zone1-0000000200": {Tablet: primaryElect},
+	}
+
+	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	require.ErrorContains(t, err, "has received transactions that it has not applied")
+
+	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	require.NoError(t, err)
+}
+
 // TestCheckPrimaryElectContainsAllPositions_SingleFilePosCandidate verifies that a
 // lone file-position candidate can auto-initialize: with no peers, there are no
 // cross-tablet coordinates to compare, so the elect's own file position must not
