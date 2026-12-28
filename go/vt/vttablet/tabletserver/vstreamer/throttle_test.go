@@ -341,13 +341,8 @@ func TestVStreamerFullyThrottledTimeoutReset(t *testing.T) {
 // sending returned io.EOF, while its context stays open, leaves nothing
 // checking the throttler. A stream that reaches its stop position during a
 // copy ends this way, and the copy keeps the context open. A throttler
-// check left running there would also give up once the fully-throttled
-// timeout passed.
+// check left running there would eventually give up on a closed channel.
 func TestVStreamerThrottledEOF(t *testing.T) {
-	// Longer than the stream takes to end once throttled, which is up to two
-	// heartbeats.
-	timeout := 12 * throttleRetryInterval
-	setFullyThrottledTimeout(t, timeout)
 	ts := startThrottleTestStream(t)
 	execStatements(t, []string{"insert into throttle_t1 values (1)"})
 	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
@@ -368,9 +363,9 @@ func TestVStreamerThrottledEOF(t *testing.T) {
 		require.FailNow(t, "stream did not end after io.EOF")
 	}
 	// The stream was throttled before it ended, so a throttler check left
-	// running would retry, and give up, within this window.
+	// running would retry every throttleRetryInterval.
 	checks := ts.checks.Load()
 	require.Never(t, func() bool {
 		return ts.checks.Load() != checks
-	}, timeout+time.Second, 50*time.Millisecond, "throttler checked after the stream ended")
+	}, 4*throttleRetryInterval, 50*time.Millisecond, "throttler checked after the stream ended")
 }
