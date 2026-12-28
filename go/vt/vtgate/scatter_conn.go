@@ -314,14 +314,11 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				// A savepoint statement doesn't depend on the settings, and runs
-				// only on connections in a transaction, so the catch-up waits
-				// for the next query, and a refused one can't stop a rollback
-				// to a savepoint on one shard only.
-				if !isSavepointStatement(queries[i].Sql) {
+				use := settingsUseOf(queries[i].Sql)
+				if use != ignoresSettings {
 					err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
 				}
-				if err == nil {
+				if use.runs(err) {
 					innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
 				}
 				if err != nil {
@@ -337,7 +334,7 @@ func (stc *ScatterConn) executeMultiShard(
 				}
 			case begin:
 				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
-				if err == nil {
+				if settingsUseOf(queries[i].Sql).runs(err) {
 					var state queryservice.TransactionState
 					state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
 					transactionID = state.TransactionID
@@ -921,11 +918,9 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	switch info.actionNeeded {
 	case nothing:
 		err = catchUpSettings(ctx, nil, qs, session, rs, info, opts)
-		// A value MySQL refuses doesn't block the lock function, so
-		// release_lock() still releases the lock. The connection keeps its
-		// value of the refused variable, as on main, and stays behind, so the
-		// next lock function tries the catch-up again.
-		if err == nil || engine.IsSettingRejection(err) {
+		// A lock function doesn't depend on the settings, so
+		// release_lock() still releases the lock after a refused catch-up.
+		if runsAfterRefusal.runs(err) {
 			qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
 		}
 		if err != nil && engine.WasConnectionClosed(err) {
@@ -962,14 +957,45 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 	return qr, err
 }
 
-// isSavepointStatement reports whether sql creates, rolls back to or
-// releases a savepoint.
-func isSavepointStatement(sql string) bool {
+// settingsUse is how a statement on a reserved connection depends on the
+// session's settings.
+type settingsUse int
+
+const (
+	// usesSettings needs the connection caught up: a refused catch-up fails
+	// it.
+	usesSettings settingsUse = iota
+	// runsAfterRefusal doesn't depend on the settings the connection is
+	// behind on, so it runs after MySQL refuses the catch-up, and the
+	// connection stays behind for the next statement that uses them. A SET
+	// runs, so a corrective SET reaches a connection that refuses another
+	// stored value. It still catches up first, so the settings MySQL accepts,
+	// such as sql_mode, which decides whether MySQL refuses an out-of-range
+	// value, hold when it runs. A lock function runs, so release_lock()
+	// releases the lock.
+	runsAfterRefusal
+	// ignoresSettings doesn't depend on the settings, so it runs with no
+	// catch-up, which waits for the next statement: a savepoint statement,
+	// which runs only on connections already in a transaction, so a refused
+	// catch-up can't stop a rollback to a savepoint on one shard only.
+	ignoresSettings
+)
+
+// settingsUseOf returns how sql depends on the session's settings.
+func settingsUseOf(sql string) settingsUse {
 	switch sqlparser.Preview(sql) {
+	case sqlparser.StmtSet:
+		return runsAfterRefusal
 	case sqlparser.StmtSavepoint, sqlparser.StmtSRollback, sqlparser.StmtRelease:
-		return true
+		return ignoresSettings
 	}
-	return false
+	return usesSettings
+}
+
+// runs reports whether a statement runs after its catch-up ended with err.
+// An error with no known outcome, or a lost connection, fails it.
+func (use settingsUse) runs(err error) bool {
+	return err == nil || use != usesSettings && engine.IsSettingRejection(err)
 }
 
 // requireNewQS this checks if we need to fallback to new tablet.
@@ -1151,9 +1177,10 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 //
 // A reset value that isn't a constant is sent in a set of its own, and the
 // other variables in one combined set. When MySQL refuses the combined set,
-// it applies none of it, and each of its variables is sent alone, once. The
-// query fails with a refusal until the client sends a corrective SET, except
-// a lock function, which ExecuteLock runs anyway. A SET
+// it applies none of it, and each of its variables is sent alone, once. A
+// statement that uses the settings fails with a refusal until the client
+// sends a corrective SET, and one that doesn't, as settingsUse lists, runs
+// anyway. A SET
 // is checked on some of the connections the session holds when it runs, not
 // always on this one, so a refusal here comes from a value stored while the
 // session held no connection, one another connection accepted, or one that
@@ -1225,8 +1252,7 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 		}
 	}
 	if refusal != nil {
-		// the connection keeps its settings version, and the query doesn't
-		// run, except a lock function, which ExecuteLock runs anyway
+		// the connection keeps its settings version, so it stays behind
 		return refusal
 	}
 	session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)

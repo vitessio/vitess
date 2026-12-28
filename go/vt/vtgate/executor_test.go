@@ -5212,11 +5212,11 @@ func TestUntargetedSetNullBindKeepsValue(t *testing.T) {
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
-// TestUntargetedSetBehindConnectionMarked: a connection that was behind
-// catches up before the SET's set. When its catch-up applies the SET's value
-// and then MySQL refuses another variable, the SET fails, and the restore
-// marks the connection, so its next catch-up sends the session's value back.
-func TestUntargetedSetBehindConnectionMarked(t *testing.T) {
+// TestUntargetedSetRunsAfterRefusedCatchUp: a connection that was behind
+// catches up before the SET's set. When MySQL refuses another variable, the
+// SET's set runs anyway, as a SET doesn't depend on it, and the connection
+// stays behind, so its next catch-up sends the refused variable again.
+func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 	env := newSettingsEnv(t)
 	session := reservedSession(KsTestSharded)
 	first := env.primaries["-20"]
@@ -5230,18 +5230,26 @@ func TestUntargetedSetBehindConnectionMarked(t *testing.T) {
 
 	failSQL(first, "set default_week_format = 2, time_zone = 'No/Such_Zone'", noSuchZone)
 	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
-	require.ErrorContains(t, env.execErr(session, "set default_week_format = 2"), "Unknown or incorrect time zone")
+	env.exec(t, session, "set default_week_format = 2")
 	assertSent(t, first,
 		sentQuery{sql: "set default_week_format = 2, time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
 		sentQuery{sql: "set default_week_format = 2", reservedID: ss.ReservedId},
 		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
+		sentQuery{sql: "set default_week_format = 2", reservedID: ss.ReservedId},
 	)
-	assert.Equal(t, "1", session.SystemVariables["default_week_format"])
-	assert.Equal(t, map[string]int64{"default_week_format": 0}, ss.UncertainSettings)
+	assert.Equal(t, "2", session.SystemVariables["default_week_format"])
+	assert.Empty(t, ss.UncertainSettings)
+
+	failSQL(first, "set default_week_format = 2, time_zone = 'No/Such_Zone'", noSuchZone)
+	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.ErrorContains(t, env.execErr(session, firstShard), "Unknown or incorrect time zone", "a query that uses the settings still fails")
+	sent(first)
 
 	env.exec(t, session, "set time_zone = '+00:00'")
-	assert.Equal(t, []string{"set default_week_format = 1, time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
+	assert.Equal(t, []string{"set default_week_format = 2, time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
 	assert.Empty(t, ss.UncertainSettings)
+	env.exec(t, session, firstShard)
+	assert.Len(t, sent(first), 1, "the connection is caught up")
 }
 
 // TestUntargetedSetVarSendsToReservedConnections: a SET of a variable a
@@ -5503,7 +5511,8 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 		firstSbc.SetResults([]*sqltypes.Result{intResult("10")})
 		failSQL(firstSbc, "set min_examined_row_limit = 10", denied)
 		failSQL(otherSbc, "set min_examined_row_limit = 10, time_zone = '+01:00'", denied)
-		failSQL(otherSbc, "set min_examined_row_limit = 10", denied)
+		// the catch-up's set and the SET's own, which runs after the refusal
+		failSQL(otherSbc, "set min_examined_row_limit = 10", denied, denied)
 		require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
 		assert.NotContains(t, session.SystemVariables, "min_examined_row_limit")
 		assert.Empty(t, other.UncertainSettings)

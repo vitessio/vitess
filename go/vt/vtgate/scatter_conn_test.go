@@ -2210,7 +2210,8 @@ func TestRestoreSkipsRefusedBehindConnectionInTransaction(t *testing.T) {
 	firstSbc.SetResults([]*sqltypes.Result{intResult("1")})
 	failSQL(firstSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1, time_zone = '+01:00'", notSettableInTx)
-	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+	// the catch-up's set and the SET's own, which runs after the refusal
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx, notSettableInTx)
 	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
 	require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
 	assert.Empty(t, other.UncertainSettings)
@@ -2228,8 +2229,9 @@ func TestRestoreSkipsRefusedBehindConnectionInTransaction(t *testing.T) {
 // TestRestoreMarksMarkedConnection: a connection with marks isn't moved to
 // the SET's version, since its catch-up runs before the set. Here the catch-up
 // applies the new time_zone alone and is refused on the other marked name,
-// and every connection refuses, so the SET restores the old value. The
-// restore marks the connection, so it doesn't keep the new value unmarked.
+// the SET's own set runs anyway, and the other shard refuses, so the SET
+// restores the old value. The restore marks the connection, so it doesn't
+// keep the new value unmarked.
 func TestRestoreMarksMarkedConnection(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
@@ -2248,6 +2250,7 @@ func TestRestoreMarksMarkedConnection(t *testing.T) {
 	assertSent(t, otherSbc,
 		sentQuery{sql: "set sql_safe_updates = default, time_zone = '+01:00'", reservedID: other.ReservedId},
 		sentQuery{sql: "set sql_safe_updates = default", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
 		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
 	)
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
@@ -2327,4 +2330,47 @@ func TestCatchUpLockSessionMark(t *testing.T) {
 		sentQuery{sql: "set time_zone = '+01:00'", reservedID: lockID},
 		sentQuery{sql: "select release_lock('a') from dual", reservedID: lockID},
 	)
+}
+
+// TestCorrectEachValueShardsDisagreeAbout: with -20 targeted, the client sets
+// two values -20 accepts and 40-60 refuses, then targets the keyspace again.
+// Each corrective SET runs on 40-60 after its catch-up is refused on the
+// other value, so correcting them one at a time recovers the session.
+func TestCorrectEachValueShardsDisagreeAbout(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	// a strict sql_mode makes MySQL refuse a value out of range
+	outOfRange := refusal(sqlerror.ERWrongValueForVar, "Variable 'default_week_format' can't be set to the value of '8'")
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+	firstSbc.SetResults([]*sqltypes.Result{intResult("8")})
+	env.exec(t, session, "set default_week_format = 8")
+	env.exec(t, session, "use "+KsTestSharded)
+	sent(firstSbc)
+	sent(otherSbc)
+
+	failSQL(otherSbc, "set default_week_format = 8, time_zone = '+00:00'", outOfRange)
+	failSQL(otherSbc, "set default_week_format = 8", outOfRange)
+	env.exec(t, session, "set time_zone = '+00:00'")
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set default_week_format = 8, time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set default_week_format = 8", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+00:00'", reservedID: other.ReservedId},
+	)
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+
+	env.exec(t, session, "set default_week_format = 1")
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set default_week_format = 1, time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set default_week_format = 1", reservedID: other.ReservedId},
+	)
+	sent(firstSbc)
+
+	env.exec(t, session, bothShards)
+	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
 }
