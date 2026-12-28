@@ -989,29 +989,6 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		return vterrors.Wrapf(err, "failed getting rename connection")
 	}
 	defer renameConn.Recycle()
-<<<<<<< HEAD
-	defer func() {
-		if !renameWasSuccessful {
-			err := renameConn.Conn.Kill("premature exit while renaming tables", 0)
-			if err != nil {
-				log.Warn(fmt.Sprintf("Failed to kill connection being used to rename tables in OnlineDDL migration %s: %v", onlineDDL.UUID, err))
-			}
-		}
-	}()
-||||||| parent of bd1d9b35e3 (OnlineDDL: kill the rename connection before restoring its session variables on a failed cut-over (#22145))
-	defer func() {
-		if !renameWasSuccessful {
-			err := renameConn.Conn.Kill("premature exit while renaming tables", 0)
-			if err != nil {
-				log.Warn("Failed to kill connection being used to rename tables in OnlineDDL migration", e.migrationLogAttrs(onlineDDL,
-					slog.Any("error", err),
-					slog.String("error_code", vterrors.Code(err).String()),
-				)...)
-			}
-		}
-	}()
-=======
->>>>>>> bd1d9b35e3 (OnlineDDL: kill the rename connection before restoring its session variables on a failed cut-over (#22145))
 	// Set large enough `@@lock_wait_timeout` so that it does not interfere with the cut-over operation.
 	// The code will ensure everything that needs to be terminated by `onlineDDL.CutOverThreshold` will be terminated.
 	renameConnRestoreLockWaitTimeout, err := e.initConnectionLockWaitTimeout(ctx, renameConn.Conn, 2*onlineDDL.CutOverThreshold)
@@ -1034,10 +1011,7 @@ func (e *Executor) cutOverVReplMigration(ctx context.Context, s *VReplStream, sh
 		if !renameWasSuccessful {
 			err := renameConn.Conn.Kill("premature exit while renaming tables", 0)
 			if err != nil {
-				log.Warn("Failed to kill connection being used to rename tables in OnlineDDL migration", e.migrationLogAttrs(onlineDDL,
-					slog.Any("error", err),
-					slog.String("error_code", vterrors.Code(err).String()),
-				)...)
+				log.Warn(fmt.Sprintf("Failed to kill connection being used to rename tables in OnlineDDL migration %s: %v", onlineDDL.UUID, err))
 			}
 		}
 	}()
@@ -1379,10 +1353,9 @@ func (e *Executor) initConnectionSessionTimeout(ctx context.Context, conn *connp
 		defer cancel()
 		// ExecOnce rather than Exec: Exec reconnects when the connection is lost and
 		// would run the restore on a fresh session, which has nothing to restore.
-		// And when restoreCtx expires, Exec kills the query first and the connection
-		// only if that doesn't work, so the connection could go back to the pool
-		// with the variable still changed. ExecOnce kills the connection, so that it
-		// is discarded.
+		// And when restoreCtx expires, Exec kills only the query, so the connection
+		// could go back to the pool with the variable still changed. ExecOnce kills
+		// the connection, so that it is discarded.
 		conn.ExecOnce(restoreCtx, restoreQuery, 0, false)
 	}
 	return deferFunc, nil
