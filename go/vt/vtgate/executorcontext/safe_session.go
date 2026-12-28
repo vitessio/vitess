@@ -713,8 +713,11 @@ func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reserve
 //
 // 1766 refuses the variable for the whole transaction whatever the value, so
 // a mark the connection got under the same transaction was refused too, and
-// it drops. A name whose version is above settingsVersion is a change the
-// connection still owes, so the connection doesn't hold the session's value.
+// it drops. 1227 refuses the variable to the user whatever the value, so when
+// the session holds no value of the name, the set that marked the connection
+// was refused too, the connection holds the default, and the mark drops. A
+// name whose version is above settingsVersion is a change the connection
+// still owes, so the connection doesn't hold the session's value.
 func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, settingsVersion uint64, s Setting, code sqlerror.ErrorCode) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -722,10 +725,12 @@ func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, t
 		session.refusedAlone = make(map[refusedSetting]uint64, 1)
 	}
 	session.refusedAlone[refusedSetting{topoproto.TabletAliasString(alias), reservedID, s.Name}] = session.SystemVariableVersions[s.Name]
+	_, stored := session.SystemVariables[s.Name]
+	denied := code == sqlerror.ERSpecifiedAccessDenied && !stored
 	dropped := false
-	if code == sqlerror.ERVariableNotSettableInTransaction && transactionID != 0 {
+	if denied || code == sqlerror.ERVariableNotSettableInTransaction && transactionID != 0 {
 		session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
-			if tx, ok := ss.UncertainSettings[s.Name]; ok && tx == transactionID {
+			if tx, ok := ss.UncertainSettings[s.Name]; ok && (denied || tx == transactionID) {
 				delete(ss.UncertainSettings, s.Name)
 				dropped = true
 			}

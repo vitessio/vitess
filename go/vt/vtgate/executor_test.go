@@ -5457,11 +5457,52 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 			env.exec(t, session, "set min_examined_row_limit = 0")
 			sent(firstSbc)
 			sent(otherSbc)
-			env.exec(t, session, bothShards)
-			assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
-			_ = other
+			if otherErr != nil {
+				// MySQL refuses the timed-out shard's reset as it refused the
+				// set, whatever the value, so the reset drops its mark.
+				failSQL(otherSbc, "set min_examined_row_limit = default", denied, denied)
+			}
+			for range 2 {
+				env.exec(t, session, bothShards)
+				assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+				if otherErr != nil {
+					assert.Empty(t, other.UncertainSettings)
+					assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
+				} else {
+					sent(otherSbc)
+				}
+			}
 		})
 	}
+	// MySQL refuses the set alone on a shard that was behind, then the rest
+	// of its catch-up times out, so the shard's error is the deadline. The
+	// set's mark there drops when MySQL refuses the reset too.
+	t.Run("a refusal then a deadline on one shard", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session, first, other := twoShardSession(t, env, false)
+		firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+		// as a SET targeted at -20 leaves it
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		first.SettingsVersion = session.SettingsVersion
+
+		firstSbc.SetResults([]*sqltypes.Result{intResult("10")})
+		failSQL(firstSbc, "set min_examined_row_limit = 10", denied)
+		failSQL(otherSbc, "set min_examined_row_limit = 10, time_zone = '+01:00'", denied)
+		failSQL(otherSbc, "set min_examined_row_limit = 10", denied)
+		failSQL(otherSbc, "set time_zone = '+01:00'", deadline())
+		require.Error(t, env.execErr(session, "set min_examined_row_limit = 10"))
+		sent(firstSbc)
+		sent(otherSbc)
+
+		failSQL(otherSbc, "set min_examined_row_limit = default", denied, denied)
+		failSQL(otherSbc, "set min_examined_row_limit = default, time_zone = '+01:00'", denied, denied)
+		for range 2 {
+			env.exec(t, session, bothShards)
+			assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+			assert.NotContains(t, other.UncertainSettings, "min_examined_row_limit")
+			assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
+		}
+	})
 }
 
 // TestReleaseLockAfterEchoedRefusal: MySQL's refusal of a value quotes it, so

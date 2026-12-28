@@ -625,6 +625,27 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		assert.True(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
 		assert.Empty(t, ss.UncertainSettings)
 	})
+	// A user without the privilege a variable needs gets 1227 for every value,
+	// so the set that marked the connection was refused too.
+	restricted := Setting{Name: "min_examined_row_limit"}
+	t.Run("a reset refused for a privilege", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		session.MarkUncertain(alias, 5, []string{restricted.Name}, 0)
+
+		assert.True(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERSpecifiedAccessDenied))
+		assert.Empty(t, ss.UncertainSettings)
+	})
+	t.Run("a stored value refused for a privilege", func(t *testing.T) {
+		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+		session, ss := settingsSession(alias)
+		session.SetSystemVariable(restricted.Name, "10")
+		ss.SettingsVersion = session.SettingsVersion
+		session.MarkSystemVariableKept(ss.Target, restricted.Name)
+
+		assert.False(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERSpecifiedAccessDenied))
+		assert.Equal(t, map[string]int64{restricted.Name: 0}, ss.UncertainSettings)
+	})
 }
 
 // TestSettingsSinceNonConstantReset checks that a reset value that isn't a
