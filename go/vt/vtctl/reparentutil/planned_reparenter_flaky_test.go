@@ -3133,8 +3133,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		},
 		{
 			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion
-			// reports executed positions, so the primary-elect shows 1-10). The comparison of the demoted positions
-			// refuses first, and a retry works once the primary-elect has applied its relay log, so the error says so.
+			// reports executed positions, so the primary-elect shows 1-10). The primary-elect has applied everything
+			// that it received, so PRS does not wait, and the check refuses it. A retry works once the primary-elect
+			// has applied its relay log, so the error says so.
 			name: "refuses with the retry advice: another replica has applied what the primary-elect has not",
 			tmc: &testutil.TabletManagerClient{
 				DemotePrimaryResults: map[string]struct {
@@ -3144,6 +3145,14 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
 					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
 					"zone1-0000000102": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
 				},
 			},
 			keyspace: "testkeyspace",
@@ -3734,16 +3743,16 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 		},
 		{
 			// Replica 101 has already applied 11-12 and reported 1-12 when it was demoted, while the primary-elect
-			// reported 1-10. The demoted positions only agree once the primary-elect has applied its relay log.
-			name:       "compares the demoted positions again after the wait",
+			// reported 1-10. The positions only agree once the primary-elect has applied its relay log.
+			name:       "compares the positions after the wait",
 			demoted:    map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": applied, "zone1-0000000102": restoreTestDemotePosition},
 			statuses:   map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": ahead, "zone1-0000000102": idle},
 			wantWaited: []string{applied},
 		},
 		{
 			// The primary-elect applied 11-12 after it was demoted and before PRS read its status, so there is
-			// nothing to wait for. The demotion reported 1-10, which is behind replica 101, so the position that
-			// the primary-elect has now has to replace it.
+			// nothing to wait for. The demotion reported 1-10, which is behind replica 101, and the check reads the
+			// position that the primary-elect has now.
 			name:     "uses the position of a primary-elect that applied everything before the status read",
 			demoted:  map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": applied, "zone1-0000000102": restoreTestDemotePosition},
 			statuses: map[string]*replicationdatapb.Status{primaryElect: ahead, "zone1-0000000101": ahead, "zone1-0000000102": idle},

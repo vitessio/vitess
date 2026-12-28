@@ -33,7 +33,6 @@ import (
 	"vitess.io/vitess/go/vt/concurrency"
 	"vitess.io/vitess/go/vt/logutil"
 	logutilpb "vitess.io/vitess/go/vt/proto/logutil"
-	replicationdatapb "vitess.io/vitess/go/vt/proto/replicationdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
@@ -703,41 +702,34 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 }
 
 // waitForPrimaryElectToApplyReceivedTransactions waits, for at most waitReplicasTimeout, until the primary-elect has
-// applied every transaction that it has received, and returns its executed position once it has. When there is
-// nothing to wait for, that is the position that it has now, which can be ahead of the one that the demotion
-// reported. It returns false when the status or the wait fails: the comparisons that follow then use the positions
-// that the demotion reported, and checkPrimaryElectContainsAllPositions reports a status that cannot be read and
-// refuses a primary-elect that is still behind what it received.
+// applied every transaction that it has received. It returns at once when the primary-elect has nothing to apply,
+// when it is not replicating, and when its status cannot be read: checkPrimaryElectContainsAllPositions reports a
+// status that cannot be read, and refuses a primary-elect that is still behind what it received when the wait fails
+// or times out.
 func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
 	waitReplicasTimeout time.Duration,
-) (replication.Position, bool) {
+) {
 	primaryElectAliasStr := topoproto.TabletAliasString(primaryElect.Alias)
 
-	readPositions := func() (status *replicationdatapb.Status, executed, received replication.Position, err error) {
-		statusCtx, statusCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-		defer statusCancel()
+	statusCtx, statusCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer statusCancel()
 
-		status, err = pr.tmc.ReplicationStatus(statusCtx, primaryElect)
-		if err != nil {
-			return nil, executed, received, err
-		}
-		if executed, err = replication.DecodePosition(status.Position); err != nil {
-			return nil, executed, received, err
-		}
-		received, err = replication.DecodePosition(status.RelayLogPosition)
-
-		return status, executed, received, err
-	}
-
-	status, executed, received, err := readPositions()
+	status, err := pr.tmc.ReplicationStatus(statusCtx, primaryElect)
 	if err != nil {
-		pr.logger.Warn("cannot read the replication position of the primary-elect", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
-		return replication.Position{}, false
+		return
+	}
+	executed, err := replication.DecodePosition(status.Position)
+	if err != nil {
+		return
+	}
+	received, err := replication.DecodePosition(status.RelayLogPosition)
+	if err != nil {
+		return
 	}
 	if executed.AtLeast(received) {
-		return executed, true
+		return
 	}
 
 	pr.logger.Info("waiting for the primary-elect to apply the transactions that it has received",
@@ -750,15 +742,7 @@ func (pr *PlannedReparenter) waitForPrimaryElectToApplyReceivedTransactions(
 
 	if err := pr.tmc.WaitForPosition(waitCtx, primaryElect, status.RelayLogPosition); err != nil {
 		pr.logger.Warn("the primary-elect did not apply the transactions that it has received", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
-		return replication.Position{}, false
 	}
-
-	if _, executed, _, err = readPositions(); err != nil {
-		pr.logger.Warn("cannot read the replication position of the primary-elect after it applied what it received", slog.String("tablet", primaryElectAliasStr), slog.Any("error", err))
-		return replication.Position{}, false
-	}
-
-	return executed, true
 }
 
 func (pr *PlannedReparenter) performPotentialPromotion(
@@ -863,39 +847,27 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 		positionMap[tp.alias] = tp.pos
 	}
 
-	// DemotePrimary reports executed positions, so a primary-elect that has received transactions and has not
-	// applied them yet looks behind a replica that has applied them. Replication is still running, so give the
-	// primary-elect time to apply them, as the graceful path gives it time to catch up to the primary. Nothing can
-	// write now, so the position that it has afterwards replaces the one that the demotion reported when it
-	// contains that one. Only a MySQL GTID position is replaced, because a position of another flavor may not be
-	// comparable with the one that the demotion reported.
-	if executed, ok := pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout); ok {
-		if demoted, found := positionMap[primaryElectAliasStr]; found && executed.MatchesFlavor(replication.Mysql56FlavorID) && executed.AtLeast(demoted) {
-			positionMap[primaryElectAliasStr] = executed
-		}
-	}
-
-	// Make sure no tablet has a more advanced position than the candidate
-	// primary. It's up to the caller to choose a suitable candidate, and to
-	// choose another if this check fails.
-	if err := verifyPrimaryElectDominates(primaryElectAliasStr, positionMap, primaryElectExplicit); err != nil {
-		return err
-	}
-
-	// DemotePrimary reports the executed position, which leaves out the transactions that a replica has
-	// received but not applied. Promoting the primary-elect discards the ones that it has not received
-	// itself, so compare the received positions of the other tablets as well. If the primary-elect has received
-	// transactions that it has not applied, the check refuses too, and the error says how to proceed.
+	// DemotePrimary reports the executed position, which leaves out the transactions that a replica has received but
+	// not applied. Promoting the primary-elect discards the ones that it has not received itself, and the ones that it
+	// has received and not applied, so on a MySQL GTID shard compare the executed position of the primary-elect with
+	// the received positions of the other tablets. Replication is still running and nothing can write, so first give
+	// the primary-elect time to apply what it has received, as the graceful path gives it time to catch up to the
+	// primary. The check refuses a primary-elect that is still behind, and the error says how to proceed.
 	//
-	// The check compares the executed position of the primary-elect with the received positions of the other tablets,
-	// which only holds for MySQL GTIDs. MariaDB reports gtid_slave_pos as the executed position, which leaves out the
-	// transactions that the tablet wrote to its own binlog, such as those of a former primary, while the tablets that
-	// replicated from it include them. The check would refuse a primary-elect that holds everything. The tablets of
-	// any other flavor keep the comparison of the demoted positions above.
+	// The check does not hold for another flavor. MariaDB reports gtid_slave_pos as the executed position, which
+	// leaves out the transactions that the tablet wrote to its own binlog, such as those of a former primary, while
+	// the tablets that replicated from it include them, so the check would refuse a primary-elect that holds
+	// everything. The tablets of any other flavor keep the comparison of the demoted positions. Make sure no tablet
+	// has a more advanced position than the candidate primary. It's up to the caller to choose a suitable
+	// candidate, and to choose another if this check fails.
 	if allMySQLGTIDPositions(positionMap) {
+		pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout)
+
 		if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
 			return err
 		}
+	} else if err := verifyPrimaryElectDominates(primaryElectAliasStr, positionMap, primaryElectExplicit); err != nil {
+		return err
 	}
 
 	// Check that we still have the topology lock.
