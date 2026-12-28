@@ -4598,6 +4598,25 @@ func TestSelectAggregationData(t *testing.T) {
 	}
 }
 
+// TestSelectAggregationHavingInList checks that a HAVING clause which combines
+// an IN list with OR leaves the booleans of later queries alone.
+func TestSelectAggregationHavingInList(t *testing.T) {
+	executor, ctx := createExecutorEnvCallback(t, createExecutorConfigWithNormalizer(), func(shard, ks string, tabletType topodatapb.TabletType, conn *sandboxconn.SandboxConn) {
+		conn.SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(sqltypes.MakeTestFields("count(*)", "int64"), "1")})
+	})
+	session := &vtgatepb.Session{
+		TargetString: "@primary",
+	}
+
+	qr, err := executorExec(ctx, executor, session, "select count(*) from user having count(*) in (1, 2) or count(*) > 5", nil)
+	require.NoError(t, err)
+	assert.Equal(t, `[[INT64(8)]]`, fmt.Sprintf("%v", qr.Rows))
+
+	qr, err = executorExec(ctx, executor, session, "select false", nil)
+	require.NoError(t, err)
+	assert.Equal(t, `[[INT64(0)]]`, fmt.Sprintf("%v", qr.Rows))
+}
+
 func TestSelectAggregationRandom(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 

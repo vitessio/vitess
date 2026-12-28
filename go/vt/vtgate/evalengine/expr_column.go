@@ -18,6 +18,7 @@ package evalengine
 
 import (
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
@@ -34,6 +35,8 @@ type (
 		Collation collations.TypedCollation
 		Original  sqlparser.Expr
 		Nullable  bool
+		pushed    bool           // For a pushed constant
+		boolean   bool           // For a pushed boolean, which the column holds as an integer
 		Values    *EnumSetValues // For ENUM and SET types
 
 		// dynamicTypeOffset is set when the type of this column cannot be calculated
@@ -57,7 +60,13 @@ func (c *Column) IsExpr() {}
 
 // eval implements the expression interface
 func (c *Column) eval(env *ExpressionEnv) (eval, error) {
-	return valueToEval(env.Row[c.Offset], c.Collation, c.Values)
+	e, err := valueToEval(env.Row[c.Offset], c.Collation, c.Values)
+	if c.boolean {
+		if i, ok := e.(*evalInt64); ok {
+			return newEvalBool(i.i != 0), nil
+		}
+	}
+	return e, err
 }
 
 func (c *Column) typeof(env *ExpressionEnv) (ctype, error) {
@@ -105,10 +114,22 @@ func (column *Column) compile(c *compiler) (ctype, error) {
 		typ.Values = column.Values
 	} else if c.dynamicTypes != nil {
 		typ = c.dynamicTypes[column.dynamicTypeOffset]
+	} else if c.typeEnv != nil {
+		t, err := column.typeof(c.typeEnv)
+		if err != nil {
+			return ctype{}, err
+		}
+		typ = t
+	} else if c.probe != nil {
+		return ctype{}, errProbeUntyped
 	} else {
 		return ctype{}, c.unsupported(column)
 	}
 
+	if (c.typeEnv != nil || c.probe != nil) && colldata.Lookup(typ.Col.Collation) == nil {
+		// Only the class is wanted, which no character set decides.
+		typ.Col.Collation = collations.CollationForType(typ.Type, c.collation)
+	}
 	if typ.Col.Collation != collations.CollationBinaryID {
 		typ.Col.Repertoire = collations.RepertoireUnicode
 	}

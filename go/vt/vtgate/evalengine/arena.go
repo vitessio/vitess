@@ -102,6 +102,20 @@ func (a *Arena) newEvalBool(b bool) *evalInt64 {
 	return a.newEvalInt64(0)
 }
 
+// newEvalBoolean allocates the result of a comparison that the interpreter
+// would return as one of its shared booleans. The VM modifies the integers
+// on its stack in place, so the shared ones must stay off it.
+func (a *Arena) newEvalBoolean(b boolean) eval {
+	switch b {
+	case boolTrue:
+		return a.newEvalInt64(1)
+	case boolFalse:
+		return a.newEvalInt64(0)
+	default:
+		return nil
+	}
+}
+
 func (a *Arena) newEvalInt64(i int64) *evalInt64 {
 	if cap(a.aInt64) > len(a.aInt64) {
 		a.aInt64 = a.aInt64[:len(a.aInt64)+1]
@@ -111,6 +125,7 @@ func (a *Arena) newEvalInt64(i int64) *evalInt64 {
 	val := &a.aInt64[len(a.aInt64)-1]
 	val.i = i
 	val.bitLiteral = false
+	val.isBoolean = false
 	return val
 }
 
