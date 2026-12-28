@@ -314,11 +314,11 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				// A savepoint statement in a transaction doesn't depend on the
-				// settings, so the catch-up waits for the next query, and a
-				// refused one can't stop a rollback to a savepoint on one shard
-				// only.
-				if info.transactionID == 0 || !isSavepointStatement(queries[i].Sql) {
+				// A savepoint statement doesn't depend on the settings, and runs
+				// only on connections in a transaction, so the catch-up waits
+				// for the next query, and a refused one can't stop a rollback
+				// to a savepoint on one shard only.
+				if !isSavepointStatement(queries[i].Sql) {
 					err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
 				}
 				if err == nil {
