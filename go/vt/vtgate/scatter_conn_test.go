@@ -2394,3 +2394,33 @@ func TestCorrectEachValueShardsDisagreeAbout(t *testing.T) {
 	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
 	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
 }
+
+// TestCorrectBothValuesShardsDisagreeAbout: as in
+// TestCorrectEachValueShardsDisagreeAbout, but one SET corrects both values.
+func TestCorrectBothValuesShardsDisagreeAbout(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	outOfRange := refusal(sqlerror.ERWrongValueForVar, "Variable 'default_week_format' can't be set to the value of '8'")
+
+	env.exec(t, session, "use `"+KsTestSharded+":-20`")
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+	firstSbc.SetResults([]*sqltypes.Result{intResult("8")})
+	env.exec(t, session, "set default_week_format = 8")
+	env.exec(t, session, "use "+KsTestSharded)
+	sent(firstSbc)
+	sent(otherSbc)
+
+	failSQL(otherSbc, "set default_week_format = 8, time_zone = '+00:00'", outOfRange)
+	failSQL(otherSbc, "set default_week_format = 8", outOfRange)
+	env.exec(t, session, "set time_zone = '+00:00', default_week_format = 1")
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+	assert.Equal(t, "1", session.SystemVariables["default_week_format"])
+	sent(firstSbc)
+	sent(otherSbc)
+
+	env.exec(t, session, bothShards)
+	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
+}
