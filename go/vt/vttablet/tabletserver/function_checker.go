@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/vt/dbconnpool"
 	"vitess.io/vitess/go/vt/logutil"
+	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
@@ -69,8 +70,9 @@ type functionChecker struct {
 
 	// mu is never held while MySQL is asked: forget runs under the schema engine's lock.
 	mu sync.Mutex
-	// builtIn holds the lowercase names that MySQL has built in or loaded, or that its
-	// grammar reserves. A client can't add to those, which bounds the map.
+	// builtIn holds the lowercase spellings of the names that MySQL has built in or
+	// loaded, or that its grammar reserves. A client can't add to those names, and each
+	// has three spellings at most, which bounds the map.
 	builtIn map[string]struct{}
 	// storedSeen is whether MySQL reported a stored function since the last forget.
 	storedSeen bool
@@ -130,6 +132,31 @@ func (fc *functionChecker) firstStored(
 	return fc.askMySQL(ctx, calls)
 }
 
+// logSettingFunctionDryRun logs the settings that only a dry run lets through.
+var logSettingFunctionDryRun = logutil.NewThrottledLogger("SettingFunctionDryRun", time.Minute)
+
+// checkSettings returns an error when a connection setting calls a stored function, or
+// when MySQL can't tell. No caller may set one: settings are applied with no table ACL
+// check. A dry run only logs the error, which holds none of the settings' values.
+func (fc *functionChecker) checkSettings(
+	ctx context.Context, settings []string, parser *sqlparser.Parser,
+) error {
+	if !fc.enabled {
+		return nil
+	}
+	stored, err := fc.firstStored(ctx, planbuilder.SettingFunctionsCalled(settings, parser))
+	if stored != "" {
+		err = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"connection setting must not call function '%s', which is not built into MySQL", stored)
+	}
+	if err != nil && fc.env.Config().EnableTableACLDryRun {
+		logSettingFunctionDryRun.Warn("table ACL dry run: allowing a connection setting that "+
+			"strict table ACL rejects", slog.Any("error", err))
+		return nil
+	}
+	return err
+}
+
 // askMySQL is firstStored for calls whose names MySQL can have built in, over a new
 // connection.
 func (fc *functionChecker) askMySQL(
@@ -146,22 +173,35 @@ func (fc *functionChecker) askMySQL(
 	if _, err := conn.ExecuteFetch(functionCheckSetupQuery, 1, false); err != nil {
 		return "", fc.noAnswer(err, calls[0].Name)
 	}
-	// Skipping on each pass keeps a statement with many spellings of a name to one query.
+	// Skipping on each pass keeps a statement that repeats a name to one query for it.
 	for ; len(calls) > 0; calls = fc.skipBuiltIn(calls[1:]) {
-		name := calls[0].Name
-		// The name has no quotes, as in the statement that sqlparser prints for MySQL.
-		// Quoted, the name of a function in MySQL's grammar means a stored function.
-		_, err := conn.ExecuteFetch("select "+name+"() limit 0", 1, false)
+		name, spelled := calls[0].Name, spelling(calls[0])
+		_, err := conn.ExecuteFetch("select "+spelled+"() limit 0", 1, false)
 		stored, err := isStoredFunction(err)
 		if err != nil {
 			return "", fc.noAnswer(err, name)
 		}
-		fc.remember(name, stored)
+		fc.remember(spelled, stored)
 		if stored {
 			return name, nil
 		}
 	}
 	return "", nil
+}
+
+// spelling returns the call's name as the check must write it before the parenthesis: as
+// MySQL gets it from the client. With quotes or a space, MySQL takes the name of a
+// function in its grammar, such as now, for a stored function. The name must have passed
+// canBeBuiltIn, so it needs no escapes.
+func spelling(call planbuilder.FunctionCall) string {
+	switch {
+	case call.Quoted:
+		return "`" + call.Name + "`"
+	case call.Spaced:
+		return call.Name + " "
+	default:
+		return call.Name
+	}
 }
 
 // isStoredFunction reads MySQL's reply to a call with no arguments, made with
@@ -177,7 +217,8 @@ func isStoredFunction(reply error) (bool, error) {
 	}
 	switch sqlErr.Number() {
 	case sqlerror.ERSPDoesNotExist,
-		sqlerror.ERDBAccessDenied: // The user can't execute functions in every database.
+		sqlerror.ERFuncInexistentNameCollision, // The same, for a name in MySQL's grammar.
+		sqlerror.ERDBAccessDenied:              // The user can't execute functions in every database.
 		return true, nil
 	case sqlerror.ERParseError, // MySQL's grammar has the name, and wants arguments.
 		sqlerror.ERCantInitializeUDF,
@@ -208,7 +249,7 @@ func (fc *functionChecker) skipBuiltIn(
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	for i, call := range calls {
-		if _, ok := fc.builtIn[strings.ToLower(call.Name)]; !ok {
+		if _, ok := fc.builtIn[strings.ToLower(spelling(call))]; !ok {
 			return calls[i:]
 		}
 	}
@@ -217,14 +258,14 @@ func (fc *functionChecker) skipBuiltIn(
 
 // remember records MySQL's answer. It doesn't keep the name of a stored function, since
 // clients can make up any number of those.
-func (fc *functionChecker) remember(name string, stored bool) {
+func (fc *functionChecker) remember(spelled string, stored bool) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	if stored {
 		fc.storedSeen = true
 		return
 	}
-	fc.builtIn[strings.ToLower(name)] = struct{}{}
+	fc.builtIn[strings.ToLower(spelled)] = struct{}{}
 }
 
 // forget drops what the checker knows, since functions can have been loaded or dropped.

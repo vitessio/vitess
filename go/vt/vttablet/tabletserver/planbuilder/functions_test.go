@@ -125,11 +125,26 @@ func TestFunctionsCalled(t *testing.T) {
 func TestSettingFunctionsCalled(t *testing.T) {
 	settings := []string{
 		"set @@time_zone = f()",
-		"select g()",
-		"not sql",
-		"set @@sql_safe_updates = 1",
-		"set @@time_zone = f(), @@sql_mode = p.h()",
+		"set @@sql_safe_updates = 1, @a = 'g()'",
+		"set @@time_zone = f(), @@time_zone = p . h /* c */ (1), @a = q(), @b = sys.k()",
+		// MySQL has built in only the first of these.
+		"set @a = now(), @b = now (), @c = now/* c */(), @d = `now`(), @e = `now` ()",
+		// sqlparser reads the first as st_endpoint, and MySQL doesn't.
+		"set @a = endpoint(1), @b = `m n`(1)",
+		// MySQL's own words are listed too, and it says that they are.
+		"set @c = 1 in ((2)), @d = (3)",
 	}
-	want := []FunctionCall{{Name: "f"}, {Qualifier: "p", Name: "h"}}
+	want := []FunctionCall{
+		{Name: "f"},
+		{Qualifier: "p", Name: "h", Spaced: true},
+		{Name: "q"},
+		{Name: "now"},
+		{Name: "now", Spaced: true},
+		{Name: "now", Quoted: true},
+		{Name: "now", Quoted: true, Spaced: true},
+		{Name: "endpoint"},
+		{Name: "m n", Quoted: true},
+		{Name: "in", Spaced: true},
+	}
 	assert.Equal(t, want, SettingFunctionsCalled(settings, vtenv.NewTestEnv().Parser()))
 }

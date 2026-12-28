@@ -309,6 +309,10 @@ const (
 	// ERCantInitializeUDF is ER_CANT_INITIALIZE_UDF: a loadable function refused the
 	// call, for example because of its arguments.
 	ERCantInitializeUDF = ErrorCode(1123)
+	// ERFuncInexistentNameCollision is ER_FUNC_INEXISTENT_NAME_COLLISION: no stored
+	// function exists, and the name is one that MySQL's grammar has when it is spelled
+	// without quotes and a space.
+	ERFuncInexistentNameCollision = ErrorCode(1630)
 	// ERNoAccessToNativeFct is ER_NO_ACCESS_TO_NATIVE_FCT: the function is built in,
 	// for MySQL's internal use only.
 	ERNoAccessToNativeFct = ErrorCode(3566)

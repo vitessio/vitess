@@ -3288,13 +3288,14 @@ func TestSettingsRejectUnsafeConnectionCharsets(t *testing.T) {
 }
 
 // A setting is applied with no table ACL check, so under strict table ACL one
-// that would read a table through a subquery is rejected before it reaches the
-// backend, on the settings-pool path and on both reservation paths alike.
+// that could read a table through a subquery or a stored function is rejected
+// before it reaches the backend, on the settings-pool path and on both
+// reservation paths alike.
 // Without strict table ACL there is nothing for the check to protect, and a
 // vtgate from before the value was sent still sends a targeted session's SET
 // expression as written, so the setting is accepted as it always was. A table
 // ACL dry run accepts it too, as it lets through any request the ACL would deny.
-func TestSettingsWithSubqueryUnderStrictTableACL(t *testing.T) {
+func TestSettingsUnderStrictTableACL(t *testing.T) {
 	subquerySetting := "set @@sql_select_limit = (select count(*) from test_table)"
 	settingErr := "connection setting must not contain a subquery"
 
@@ -3340,6 +3341,90 @@ func TestSettingsWithSubqueryUnderStrictTableACL(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	functionSetting := "set @@time_zone = f()"
+	functionErr := "connection setting must not call function 'f', which is not built into MySQL"
+	notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "FUNCTION does not exist")
+	shutdown := sqlerror.NewSQLError(sqlerror.ERServerShutdown, sqlerror.SSNetError, "Server shutdown in progress")
+	// applySettings applies settings on each path that takes them, and returns the errors.
+	applySettings := func(t *testing.T, tsv *TabletServer, settings ...string) map[string]error {
+		ctx, options, errs := t.Context(), &querypb.ExecuteOptions{}, map[string]error{}
+		connID, _, err := tsv.te.ReserveBegin(ctx, options, settings)
+		errs["ReserveBegin"] = err
+		if err == nil {
+			require.NoError(t, tsv.te.Release(ctx, connID))
+		}
+		connID, err = tsv.te.Reserve(ctx, options, 0, settings)
+		errs["Reserve"] = err
+		if err == nil {
+			require.NoError(t, tsv.te.Release(ctx, connID))
+		}
+		_, errs["GetConnSetting"] = tsv.qe.GetConnSetting(ctx, settings)
+		return errs
+	}
+
+	t.Run("strict table ACL rejects a stored function", func(t *testing.T) {
+		db := setUpQueryExecutorTest(t)
+		defer db.Close()
+		tsv := newTestTabletServer(t.Context(), enableStrictTableACL, db)
+		defer tsv.StopService()
+
+		db.AddRejectedQuery(functionCheckQuery("f"), notFound)
+		for path, err := range applySettings(t, tsv, functionSetting) {
+			require.EqualError(t, err, functionErr, path)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), path)
+		}
+		for path, err := range applySettings(t, tsv, functionSetting, subquerySetting) {
+			require.EqualError(t, err, settingErr, path)
+		}
+		// sqlparser takes endpoint for st_endpoint, but MySQL can have a stored endpoint.
+		db.AddRejectedQuery(functionCheckQuery("endpoint"), notFound)
+		for path, err := range applySettings(t, tsv, "set @@time_zone = endpoint(1)") {
+			require.ErrorContains(t, err, "must not call function 'endpoint'", path)
+		}
+		db.AddRejectedQuery(functionCheckQuery("f"), shutdown)
+		for path, err := range applySettings(t, tsv, functionSetting) {
+			require.EqualError(t, err, "cannot tell whether function 'f' is built into MySQL", path)
+		}
+		assert.Zero(t, db.GetQueryCalledNum(functionSetting), "a rejected setting must not reach the backend")
+
+		// Without the checker, a setting can't be checked, so none may be applied.
+		tsv.te.functions = nil
+		_, err := tsv.te.Reserve(t.Context(), &querypb.ExecuteOptions{}, 0, []string{functionSetting})
+		require.ErrorContains(t, err, "VT13001")
+	})
+
+	t.Run("a dry run applies and logs a stored function", func(t *testing.T) {
+		db := setUpQueryExecutorTest(t)
+		defer db.Close()
+		db.AddQuery(functionSetting, &sqltypes.Result{})
+		origLogger := logSettingFunctionDryRun
+		t.Cleanup(func() { logSettingFunctionDryRun = origLogger })
+		for _, flags := range []executorFlags{enableTableACLDryRun, enableStrictTableACL | enableTableACLDryRun} {
+			tsv := newTestTabletServer(t.Context(), flags, db)
+			defer tsv.StopService()
+			for _, reply := range []error{notFound, shutdown} {
+				db.AddRejectedQuery(functionCheckQuery("f"), reply)
+				before := db.GetQueryCalledNum(functionSetting)
+				resetLog := func() {
+					logSettingFunctionDryRun = logutil.NewThrottledLogger("SettingFunctionDryRun", time.Minute)
+				}
+				resetLog()
+				for path, err := range applySettings(t, tsv, functionSetting) {
+					require.NoError(t, err, path)
+				}
+				assert.False(t, logSettingFunctionDryRun.GetLastLogTime().IsZero())
+				assert.Equal(t, before+2, db.GetQueryCalledNum(functionSetting))
+
+				// A reservation logs too, and not only the settings pool.
+				resetLog()
+				connID, err := tsv.te.Reserve(t.Context(), &querypb.ExecuteOptions{}, 0, []string{functionSetting})
+				require.NoError(t, err)
+				require.NoError(t, tsv.te.Release(t.Context(), connID))
+				assert.False(t, logSettingFunctionDryRun.GetLastLogTime().IsZero())
+			}
+		}
+	})
 
 	// the dry run logs a setting with a subquery only once the rest of the
 	// settings validation has passed, so a setting rejected for another reason

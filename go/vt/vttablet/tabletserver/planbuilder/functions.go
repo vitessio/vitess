@@ -27,6 +27,11 @@ type FunctionCall struct {
 	Qualifier string
 	// Name is the function's name, unescaped and in the client's case.
 	Name string
+	// Quoted and Spaced say how a connection setting spells the call: with the name in
+	// backquotes, and with a space or a comment before the parenthesis. Then MySQL takes
+	// some of its own functions, such as now, for a stored one. Statements don't need
+	// them, since sqlparser prints neither.
+	Quoted, Spaced bool
 }
 
 // FunctionsCalled returns the distinct function calls in a statement, in the order that
@@ -39,51 +44,72 @@ type FunctionCall struct {
 //   - A function in a column's options or an index expression, which the walk doesn't
 //     visit. MySQL refuses a stored function there.
 func FunctionsCalled(node sqlparser.SQLNode) []FunctionCall {
-	return appendFunctionCalls(nil, make(map[FunctionCall]struct{}), node)
+	var calls []FunctionCall
+	seen := make(map[FunctionCall]struct{})
+	// The visitor returns no error, so neither does the walk.
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch node := node.(type) {
+		case *sqlparser.FuncExpr:
+			call := FunctionCall{Qualifier: node.Qualifier.String(), Name: node.Name.String()}
+			calls = appendFunctionCall(calls, seen, call)
+		case *sqlparser.GTIDFuncExpr:
+			// MySQL 8.4 dropped wait_until_sql_thread_after_gtids, unlike every other
+			// function that has its own node, so a stored function can have its name.
+			calls = appendFunctionCall(calls, seen, FunctionCall{Name: node.Type.ToString()})
+		}
+		return true, nil
+	}, node)
+	return calls
 }
 
-// SettingFunctionsCalled returns the distinct function calls in the connection
-// settings, as FunctionsCalled does for a statement. A setting that doesn't parse as
-// a SET statement is skipped, since the settings validation reports it.
+// SettingFunctionsCalled returns the distinct function calls in the text of connection
+// settings, except to the sys database. A setting can reach MySQL as the client wrote it,
+// so this lists each name before a parenthesis: sqlparser reads endpoint(x) as
+// st_endpoint(x), where MySQL calls a stored function. That includes words of MySQL's
+// grammar, such as IN.
 func SettingFunctionsCalled(settings []string, parser *sqlparser.Parser) []FunctionCall {
 	var calls []FunctionCall
 	seen := make(map[FunctionCall]struct{})
 	for _, setting := range settings {
-		statement, err := parser.Parse(setting)
-		if err != nil {
-			continue
-		}
-		if set, ok := statement.(*sqlparser.Set); ok {
-			calls = appendFunctionCalls(calls, seen, set)
+		tokenizer := parser.NewStringTokenizer(setting)
+		// call is what the last token is the name of. Its name is "" for punctuation.
+		var call FunctionCall
+		var beforeDot string
+		nameEnd := 0
+		for {
+			kind, value := tokenizer.Scan()
+			if kind == 0 || kind == sqlparser.LEX_ERROR {
+				break
+			}
+			switch kind {
+			case sqlparser.COMMENT:
+			case '.':
+				beforeDot, call = call.Name, FunctionCall{}
+			case '(':
+				if call.Name != "" {
+					call.Spaced = tokenizer.Pos != nameEnd+1
+					calls = appendFunctionCall(calls, seen, call)
+				}
+			default:
+				nameEnd = tokenizer.Pos
+				call = FunctionCall{
+					Qualifier: beforeDot, Name: value, Quoted: setting[nameEnd-1] == '`',
+				}
+				beforeDot = ""
+			}
 		}
 	}
 	return calls
 }
 
-// appendFunctionCalls appends the calls in node that aren't in seen, and adds them to
-// it. The set keeps the work linear, since a client chooses how many names it sends.
-func appendFunctionCalls(
-	calls []FunctionCall, seen map[FunctionCall]struct{}, node sqlparser.SQLNode,
+// appendFunctionCall appends a call that isn't in seen, and adds it there. The set keeps
+// the work linear, since a client chooses how many names it sends.
+func appendFunctionCall(
+	calls []FunctionCall, seen map[FunctionCall]struct{}, call FunctionCall,
 ) []FunctionCall {
-	// The visitor returns no error, so neither does the walk.
-	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
-		var call FunctionCall
-		switch node := node.(type) {
-		case *sqlparser.FuncExpr:
-			call = FunctionCall{Qualifier: node.Qualifier.String(), Name: node.Name.String()}
-		case *sqlparser.GTIDFuncExpr:
-			// MySQL 8.4 dropped wait_until_sql_thread_after_gtids, unlike every other
-			// function that has its own node, so a stored function can have its name.
-			call = FunctionCall{Name: node.Type.ToString()}
-		default:
-			return true, nil
-		}
-		if _, ok := seen[call]; ok || call.Qualifier == "sys" {
-			return true, nil
-		}
-		seen[call] = struct{}{}
-		calls = append(calls, call)
-		return true, nil
-	}, node)
-	return calls
+	if _, ok := seen[call]; ok || call.Qualifier == "sys" {
+		return calls
+	}
+	seen[call] = struct{}{}
+	return append(calls, call)
 }

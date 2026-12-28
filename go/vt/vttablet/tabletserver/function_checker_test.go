@@ -96,7 +96,7 @@ func TestFunctionChecker(t *testing.T) {
 		defer db.Close()
 		fc := newTestFunctionChecker(db, true, false)
 
-		for _, code := range []sqlerror.ErrorCode{1044, 1305} {
+		for _, code := range []sqlerror.ErrorCode{1044, 1305, 1630} {
 			name := fmt.Sprintf("f%d", code)
 			reject(db, name, code)
 			for range 2 {
@@ -186,6 +186,41 @@ func TestFunctionChecker(t *testing.T) {
 		assert.True(t, canBeBuiltIn(strings.Repeat("a", 64)))
 		assert.Empty(t, db.QueryLog())
 		assert.False(t, fc.forget(), "such a denial can't be out of date")
+	})
+
+	// MySQL takes a name of its grammar for a stored function when it is quoted, or when
+	// something is between it and the parenthesis.
+	t.Run("each spelling of a name has its own answer", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQuery("select now() limit 0", &sqltypes.Result{})
+		reply := sqlerror.NewSQLError(sqlerror.ERFuncInexistentNameCollision, sqlerror.SSClientError, "")
+		db.AddRejectedQuery("select now () limit 0", reply)
+		db.AddRejectedQuery("select `now`() limit 0", reply)
+		plain := planbuilder.FunctionCall{Name: "now"}
+		stored, err := fc.firstStored(t.Context(), []planbuilder.FunctionCall{plain})
+		require.NoError(t, err)
+		assert.Empty(t, stored)
+		for _, call := range []planbuilder.FunctionCall{
+			{Name: "now", Spaced: true},
+			{Name: "now", Quoted: true},
+		} {
+			stored, err := fc.firstStored(t.Context(), []planbuilder.FunctionCall{plain, call})
+			require.NoError(t, err)
+			assert.Equal(t, "now", stored)
+		}
+		assert.Equal(t, 1, db.GetQueryCalledNum("select now() limit 0"))
+
+		// A quoted name can be built in too, and is remembered as such.
+		db.AddQuery("select `abs`() limit 0", &sqltypes.Result{})
+		for range 2 {
+			stored, err := fc.firstStored(t.Context(), []planbuilder.FunctionCall{{Name: "abs", Quoted: true}})
+			require.NoError(t, err)
+			assert.Empty(t, stored)
+		}
+		assert.Equal(t, 1, db.GetQueryCalledNum("select `abs`() limit 0"))
 	})
 
 	t.Run("a qualified call needs no check", func(t *testing.T) {

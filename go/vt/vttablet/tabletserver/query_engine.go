@@ -612,6 +612,9 @@ func (qe *QueryEngine) GetConnSetting(ctx context.Context, settings []string) (*
 		if err != nil {
 			return nil, err
 		}
+		if err := qe.functions.checkSettings(ctx, settings, parser); err != nil {
+			return nil, err
+		}
 		logDryRunSetting(dryRunSetting, qe.env.Config().SanitizeLogMessages, parser)
 		return smartconnpool.NewSetting(query, resetQuery), nil
 	})

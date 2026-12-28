@@ -252,6 +252,45 @@ func TestTableACL(t *testing.T) {
 	_, err = client.ReserveExecute("select get_lock('acl', 0)", []string{subquerySetting}, nil)
 	require.ErrorContains(t, err, settingErr)
 
+	// A setting can't call a stored function either. MySQL's error for a bad time zone
+	// quotes the value, so it would show what the function returned.
+	settingCases := []struct {
+		setting string
+		err     string
+	}{{
+		setting: "set @@time_zone = hidden_zone()",
+		err:     "connection setting must not call function 'hidden_zone', which is not built into MySQL",
+	}, {
+		// sqlparser takes this for st_endpoint, and MySQL calls the stored function.
+		setting: "set @@time_zone = endpoint(1)",
+		err:     "connection setting must not call function 'endpoint'",
+	}, {
+		// MySQL calls its own now only without quotes and space.
+		setting: "set @@time_zone = `now`()",
+		err:     "connection setting must not call function 'now'",
+	}, {
+		setting: "set @@time_zone = now ()",
+		err:     "connection setting must not call function 'now'",
+	}, {
+		setting: "set @@time_zone = `concat` ('+', '00:00')",
+	}, {
+		setting: "set @@sql_select_limit = if (1 in (1), 10, year(now()))",
+	}}
+	for _, tcase := range settingCases {
+		for _, query := range []string{"select 1", "select get_lock('acl', 0)"} {
+			_, err := client.ReserveExecute(query, []string{tcase.setting}, nil)
+			if tcase.err == "" {
+				require.NoError(t, err, "%s; %s", tcase.setting, query)
+				continue
+			}
+			require.ErrorContains(t, err, tcase.err, "%s; %s", tcase.setting, query)
+			assert.NotContains(t, err.Error(), "'hidden'", "%s; %s", tcase.setting, query)
+		}
+		if tcase.err == "" { // The lock function reserved a connection.
+			require.NoError(t, client.Release())
+		}
+	}
+
 	// A denied call did not run, and a caller that the ACL exempts can still make one.
 	exemptClient := framework.NewExemptClient()
 	qr, err := exemptClient.Execute("select read_no_access(), abs(-1)", nil)
@@ -306,7 +345,9 @@ func createACLFunctions(t *testing.T) {
 	functions := []struct{ name, definition string }{
 		{"read_no_access", "() returns bigint reads sql data return (select max(key1) from vitess_acl_no_access)"},
 		{"write_no_access", "() returns bigint deterministic modifies sql data begin insert into vitess_acl_no_access(key1) values (43); return 43; end"},
-		{"endpoint", "(x int) returns bigint reads sql data return (select max(key1) from vitess_acl_no_access)"},
+		{"hidden_zone", "() returns varchar(10) no sql return 'hidden'"},
+		{"endpoint", "(x int) returns varchar(10) no sql return 'hidden'"},
+		{"now", "() returns varchar(10) no sql return 'hidden'"},
 		{"abs", "(x int) returns bigint no sql return -42"},
 	}
 	create := []string{"insert into vitess_acl_no_access(key1) values (42)"}
