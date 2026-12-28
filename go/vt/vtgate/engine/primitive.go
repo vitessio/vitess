@@ -341,11 +341,12 @@ type (
 
 	// MultiShardErrorsExecutor is an optional interface a VCursor may implement
 	// to run ExecuteMultiShard and also get back the error each shard's query
-	// failed with, aligned by index to rss. A shard that succeeded, or that
-	// failed before or after its query ran, has a nil entry. A SET type-asserts
-	// to it to mark only the shards that may hold its value. It is kept
-	// separate from VCursor so that adding it does not break out-of-tree
-	// VCursor implementations.
+	// failed with, aligned by index to rss. An error from the settings
+	// catch-up before the query counts as the query's. A shard that succeeded,
+	// or that failed before it reached its tablet, has a nil entry. A SET
+	// type-asserts to it to mark only the shards that may hold its value. It
+	// is kept separate from VCursor so that adding it does not break
+	// out-of-tree VCursor implementations.
 	MultiShardErrorsExecutor interface {
 		ExecuteMultiShardWithShardErrors(ctx context.Context, primitive Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, rollbackOnError, canAutocommit, fetchLastInsertID bool) (*sqltypes.Result, []error, []error)
 	}

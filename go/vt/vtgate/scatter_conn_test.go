@@ -156,6 +156,28 @@ func TestExecuteMultiShardWithShardErrors(t *testing.T) {
 	require.NoError(t, shardErrs[2])
 	assert.Empty(t, sbcs[0].Queries)
 	assert.Len(t, sbcs[2].Queries, 1)
+
+	t.Run("a refused catch-up", func(t *testing.T) {
+		for _, sbc := range sbcs {
+			sbc.ClearQueries()
+		}
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			InReservedConn: true,
+			ShardSessions: []*vtgatepb.Session_ShardSession{{
+				Target:      &querypb.Target{Keyspace: ks, Shard: "1", TabletType: topodatapb.TabletType_PRIMARY, Cell: "aa"},
+				TabletAlias: sbcs[1].Tablet().Alias,
+				ReservedId:  7,
+			}},
+		})
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		failSQL(sbcs[1], "set time_zone = '+01:00'", noSuchZone)
+
+		_, errs, shardErrs := sc.ExecuteMultiShardWithShardErrors(ctx, nil, rss[1:2], queries[1:2], session, false, false, nullResultsObserver{}, false)
+		require.Len(t, errs, 1)
+		require.Len(t, shardErrs, 1)
+		require.ErrorContains(t, shardErrs[0], "Unknown or incorrect time zone")
+		assert.Equal(t, []string{"set time_zone = '+01:00'"}, sqls(sent(sbcs[1])))
+	})
 }
 
 func TestFetchLastInsertIDResets(t *testing.T) {

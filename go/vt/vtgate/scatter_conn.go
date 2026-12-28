@@ -161,8 +161,9 @@ func (stc *ScatterConn) ExecuteMultiShard(
 
 // ExecuteMultiShardWithShardErrors is like ExecuteMultiShard, but it also
 // returns the error each shard's query failed with, aligned by index to rss.
-// A shard that succeeded, or that failed before or after its query ran, has
-// a nil entry.
+// An error from the settings catch-up before the query counts as the query's.
+// A shard that succeeded, or that failed before it reached its tablet, has a
+// nil entry.
 func (stc *ScatterConn) ExecuteMultiShardWithShardErrors(
 	ctx context.Context,
 	primitive engine.Primitive,
@@ -231,9 +232,9 @@ func (stc *ScatterConn) ExecuteMultiShardPerShard(
 // succeeds it calls collect with the shard's index into rss and the shard's
 // result; collect is serialized across shards, so implementations do not need
 // their own locking. When shardErrs is not nil, it also stores the error each
-// shard's query failed with at the shard's index. It is the shared core of
-// ExecuteMultiShard (which merges the per-shard results) and
-// ExecuteMultiShardPerShard (which keeps them separate).
+// shard's query or its settings catch-up failed with at the shard's index. It
+// is the shared core of ExecuteMultiShard (which merges the per-shard results)
+// and ExecuteMultiShardPerShard (which keeps them separate).
 func (stc *ScatterConn) executeMultiShard(
 	ctx context.Context,
 	primitive engine.Primitive,
