@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -178,6 +179,38 @@ func TestReferenceUnionAllLookupMiss(t *testing.T) {
 			} {
 				mcmp.AssertMatches(query, "[[INT64(100)]]")
 			}
+		})
+	}
+}
+
+func TestLookupMissWithDifferentOuterAndSubqueryLookups(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	const rowCount = 64
+	userValues := make([]string, 0, rowCount)
+	refValues := make([]string, 0, rowCount)
+	wantRows := make([]string, 0, rowCount)
+	for id := 1; id <= rowCount; id++ {
+		userValues = append(userValues, fmt.Sprintf("(%d, 'outer-hit', 'outer-%d')", id, id))
+		refValues = append(refValues, fmt.Sprintf("(%d)", id))
+		wantRows = append(wantRows, fmt.Sprintf("[INT64(%d)]", id))
+	}
+	mcmp.Exec("insert into user (id, lookup, lookup_unique) values " + strings.Join(userValues, ", "))
+	insertRef := "insert into ref(id) values " + strings.Join(refValues, ", ")
+	_, err := mcmp.MySQLConn.ExecuteFetch(insertRef, rowCount, true)
+	require.NoError(t, err)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insertRef, shardedKs, true)
+		require.NoError(t, err)
+	}
+
+	query := "select u.id from user u where u.lookup = 'outer-hit' and u.id in (select id from user where lookup_unique = 'subquery-miss' union all select id from ref)"
+	want := "[" + strings.Join(wantRows, " ") + "]"
+	for _, workload := range []string{"oltp", "olap"} {
+		mcmp.Run(workload, func(mcmp *utils.MySQLCompare) {
+			utils.Exec(t, mcmp.VtConn, "set workload = "+workload)
+			mcmp.AssertMatchesNoOrder(query, want)
 		})
 	}
 }

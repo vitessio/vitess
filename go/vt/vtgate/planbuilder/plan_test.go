@@ -135,6 +135,16 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
+			if tc.name == "sharded-outer-subquery-union" {
+				uncorrelated, ok := plan.Instructions.(*engine.UncorrelatedSubquery)
+				require.True(t, ok, "expected the reference UNION subquery to remain separate, got %T", plan.Instructions)
+				outerRoutes := collectEngineRoutes(uncorrelated.Outer)
+				require.NotEmpty(t, outerRoutes)
+				for _, route := range outerRoutes {
+					assert.False(t, route.NoRoutesSpecialHandling, "the outer user route must not use the inner UNION's fallback")
+				}
+				return
+			}
 
 			routes := collectEngineRoutes(plan.Instructions)
 			require.NotEmpty(t, routes, "expected at least one route for query %q, got %T", tc.query, plan.Instructions)
@@ -192,6 +202,33 @@ func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDifferentSubqueryAndOuterLookupsRemainSeparate(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	query := "select u.id from user u where u.name = 'a' and u.id in (select user_id from music where id = 1 union all select id from ref)"
+	plan, err := TestBuilder(query, vw, vw.CurrentDb())
+	require.NoError(t, err)
+	uncorrelated, ok := plan.Instructions.(*engine.UncorrelatedSubquery)
+	require.True(t, ok, "expected the UNION subquery to remain separate, got %T", plan.Instructions)
+
+	outerRoutes := collectEngineRoutes(uncorrelated.Outer)
+	require.NotEmpty(t, outerRoutes)
+	for _, route := range outerRoutes {
+		assert.False(t, route.NoRoutesSpecialHandling, "the outer user lookup must not use the music lookup's miss fallback")
+	}
+
+	subqueryRoutes := collectEngineRoutes(uncorrelated.Subquery)
+	require.NotEmpty(t, subqueryRoutes)
+	var keepsReferenceFallback bool
+	for _, route := range subqueryRoutes {
+		keepsReferenceFallback = keepsReferenceFallback || route.NoRoutesSpecialHandling
+	}
+	assert.True(t, keepsReferenceFallback, "the separated reference UNION still needs its own lookup-miss fallback")
 }
 
 func TestUnionMergePlanCompatibility(t *testing.T) {

@@ -684,6 +684,16 @@ func (s *subqueryRouteMerger) mergeShardedRouting(
 }
 
 func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, outer *Route, r Routing, conditions ...engine.Condition) *Route {
+	if inner.ContainsSpecialUnionInput && !s.subq.correlated {
+		outerRouting, isSharded := outer.Routing.(*ShardedRouting)
+		finalRouting, finalIsSharded := r.(*ShardedRouting)
+		if isSharded && (!finalIsSharded || !sameLookupRouting(ctx, outerRouting, finalRouting)) {
+			// Keep an inner reference UNION separate unless the final lookup still
+			// routes the outer sharded rows. A miss in another lookup says nothing
+			// about matching rows in the outer route.
+			return nil
+		}
+	}
 	allCond := append(outer.Conditions, inner.Conditions...)
 	allCond = append(allCond, conditions...)
 	if !s.subq.TopLevel {
@@ -697,7 +707,7 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			Conditions:    allCond,
 		}
 		inheritSpecialUnionInput(route, inner, outer)
-		markUnsafeLookupMissFallback(route, inner, outer, s.subq)
+		markUnsafeLookupMissFallback(ctx, route, inner, outer, s.subq)
 		return route
 	}
 	_, isSharded := r.(*ShardedRouting)
@@ -719,22 +729,40 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 		Conditions:    allCond,
 	}
 	inheritSpecialUnionInput(route, inner, outer)
-	markUnsafeLookupMissFallback(route, inner, outer, s.subq)
+	markUnsafeLookupMissFallback(ctx, route, inner, outer, s.subq)
 	return route
 }
 
-func markUnsafeLookupMissFallback(route, inner, outer *Route, subq *SubQuery) {
+func markUnsafeLookupMissFallback(ctx *plancontext.PlanningContext, route, inner, outer *Route, subq *SubQuery) {
 	routing, ok := outer.Routing.(*ShardedRouting)
 	if !ok {
 		return
 	}
-	if _, isLookup := routing.SelectedVindex().(vindexes.Lookup); isLookup {
+	if positiveFilterRejectsOnEmptySubquery(subq) && !inner.ContainsSpecialUnionInput {
 		return
 	}
-	if positiveFilterRejectsOnEmptySubquery(subq) && !routeContainsSpecialUnionInput(inner) {
+	if finalRouting, ok := route.Routing.(*ShardedRouting); ok && sameLookupRouting(ctx, routing, finalRouting) {
 		return
 	}
 	route.SuppressLookupMissFallback = true
+}
+
+func sameLookupRouting(ctx *plancontext.PlanningContext, outer, final *ShardedRouting) bool {
+	outerVindex, outerIsLookup := outer.SelectedVindex().(vindexes.Lookup)
+	finalVindex, finalIsLookup := final.SelectedVindex().(vindexes.Lookup)
+	if !outerIsLookup || !finalIsLookup || outerVindex != finalVindex {
+		return false
+	}
+	outerExprs, finalExprs := outer.VindexExpressions(), final.VindexExpressions()
+	if len(outerExprs) != len(finalExprs) {
+		return false
+	}
+	for i := range outerExprs {
+		if !ctx.SemTable.EqualsExpr(outerExprs[i], finalExprs[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func positiveFilterRejectsOnEmptySubquery(subq *SubQuery) bool {
