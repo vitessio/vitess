@@ -1406,6 +1406,47 @@ func TestCompilerArenaBoolean(t *testing.T) {
 	}
 }
 
+// TestCompilerCastBoolean checks that a compiled row comparison takes the
+// result of a CAST for a number, like MySQL, when the CAST is over a predicate
+// and leaves its value as it is.
+func TestCompilerCastBoolean(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	for _, tc := range []struct {
+		expression string
+		json       string
+		result     string
+	}{
+		{`column1 in (cast(column0 in (1, column0) as signed), 5)`, `true`, `INT64(0)`},
+		{`column1 in (cast(column0 in (1, column0) as signed), 5)`, `1`, `INT64(1)`},
+		{`(column1, 1) = (cast(column0 = 1 as signed), 1)`, `true`, `INT64(0)`},
+		{`(column1, 1) = (cast(column0 = 1 as signed), 1)`, `1`, `INT64(1)`},
+	} {
+		t.Run(tc.expression+" "+tc.json, func(t *testing.T) {
+			values := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(tc.json))}
+			fields := evalengine.FieldResolver(makeFields(values))
+
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			converted, err := evalengine.Translate(expr, &evalengine.Config{
+				ResolveColumn: fields.Column,
+				ResolveType:   fields.Type,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+			require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.Row = values
+			res, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			require.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
 func TestCompilerNonConstant(t *testing.T) {
 	testCases := []struct {
 		expression string

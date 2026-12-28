@@ -48,10 +48,11 @@ func (tuple TupleExpr) eval(env *ExpressionEnv) (eval, error) {
 
 func (tuple TupleExpr) compile(c *compiler) (ctype, error) {
 	for _, arg := range tuple {
-		_, err := arg.compile(c)
+		t, err := arg.compile(c)
 		if err != nil {
 			return ctype{}, err
 		}
+		c.markBoolean(arg, t)
 	}
 	c.asm.PackTuple(len(tuple))
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
@@ -69,4 +70,15 @@ func (tuple TupleExpr) FormatFast(buf *sqlparser.TrackedBuffer) {
 
 func (tuple TupleExpr) typeof(*ExpressionEnv) (ctype, error) {
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
+}
+
+// markBoolean records on the integer at the top of the stack whether it is a
+// boolean, for a comparison that only learns the types of its operands when
+// it runs. Arithmetic writes its result over its left operand, so the value
+// itself cannot tell.
+func (c *compiler) markBoolean(expr IR, t ctype) {
+	if t.Type == sqltypes.Int64 {
+		_, cast := expr.(*ConvertExpr)
+		c.asm.SetBoolean(1, t.Flag&flagIsBoolean != 0 && !cast)
+	}
 }

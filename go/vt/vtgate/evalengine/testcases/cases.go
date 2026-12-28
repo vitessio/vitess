@@ -72,6 +72,7 @@ var Cases = []TestCase{
 	{Run: TupleComparisons},
 	{Run: Comparisons},
 	{Run: InStatement},
+	{Run: JSONPredicateComparisons, Schema: JSONPredicateComparisons_Schema},
 	{Run: FnField},
 	{Run: FnElt},
 	{Run: FnInsert},
@@ -2081,6 +2082,52 @@ func InStatement(yield Query) {
 		yield(fmt.Sprintf("%s NOT IN (%s, %s)", inputs[1], inputs[0], inputs[2]), nil, false)
 		yield(fmt.Sprintf("%s NOT IN (%s, %s, %s)", inputs[0], inputs[1], inputs[2], inputs[0]), nil, false)
 	})
+}
+
+// JSONPredicateComparisons compares JSON values with predicates and with
+// arithmetic over them where the types are only known at run time. MySQL takes
+// a predicate for a boolean and any other integer for a number, except in an
+// IN of a row over several rows, where it takes a predicate for a number too.
+func JSONPredicateComparisons(yield Query) {
+	predicates := []string{
+		"a IN (1, a)", "a NOT IN (1, a)", "a IN (2, a + 1)", "a = 1", "a",
+	}
+	operands := []string{
+		"%s", "(%s) + 0", "(%s) + 1", "(%s) - 1", "(%s) * 5", "(%s) DIV 1", "(%s) MOD 2", "-(%s)",
+		"NOT (%s)", "(%s) OR 0", "(%s) AND 1", "(%s) XOR 1",
+		"((%s) + 0) OR 0", "((%s) - 1) OR 1", "((%s) OR 1) + 0", "NOT ((%s) + 1)",
+	}
+	comparisons := []string{
+		"j IN (%s, 5)", "(%s) IN (j, 5)",
+		"(j, 1) = (%s, 1)", "(%s, 1) <=> (j, 1)",
+		"(j, 1) IN ((%s, 1))",
+		"(j, 1) IN ((%s, 1), (5, 5))", "(%s, 1) IN ((j, 1), (5, 5))",
+	}
+	for _, a := range []int64{0, 1} {
+		for _, j := range []string{"true", "false", "1", "0"} {
+			row := []sqltypes.Value{sqltypes.NewInt64(a), mustJSON(j)}
+			for _, predicate := range predicates {
+				for _, operand := range operands {
+					for _, comparison := range comparisons {
+						yield(fmt.Sprintf(comparison, fmt.Sprintf(operand, predicate)), row, false)
+					}
+				}
+			}
+		}
+	}
+}
+
+var JSONPredicateComparisons_Schema = []*querypb.Field{
+	{
+		Name:       "a",
+		Type:       sqltypes.Int64,
+		ColumnType: "BIGINT",
+	},
+	{
+		Name:       "j",
+		Type:       sqltypes.TypeJSON,
+		ColumnType: "JSON",
+	},
 }
 
 func FnNow(yield Query) {

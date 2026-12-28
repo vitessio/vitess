@@ -21,6 +21,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/json"
 	"vitess.io/vitess/go/sqltypes"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -485,8 +486,12 @@ func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) 
 	}
 
 	var foundNull, found bool
+	compare := evalCompareAll
+	if _, row := lhs.(*evalTuple); row && len(rhs.t) > 1 {
+		compare = evalCompareRows
+	}
 	for _, rtuple := range rhs.t {
-		numeric, isNull, err := evalCompareAll(lhs, rtuple, true, collationEnv)
+		numeric, isNull, err := compare(lhs, rtuple, true, collationEnv)
 		if err != nil {
 			return boolNULL, err
 		}
@@ -508,6 +513,51 @@ func evalInExpr(collationEnv *collations.Environment, lhs eval, rhs *evalTuple) 
 	default:
 		return boolFalse, nil
 	}
+}
+
+// evalCompareRows compares the row of an IN with one of the several rows in
+// its list. MySQL compares these column by column by the type of the left
+// element and never as JSON, so no element is a boolean: a predicate that
+// faces a JSON value is a number, and a JSON boolean that faces an integer
+// is 1 or 0.
+func evalCompareRows(l, r eval, fulleq bool, collationEnv *collations.Environment) (int, bool, error) {
+	if l == nil || r == nil {
+		return 0, true, nil
+	}
+	if lrow, rrow, ok := compareAsTuples(l, r); ok {
+		var seenNull bool
+		for idx, lel := range lrow.t {
+			n, isNull, err := evalCompareRows(lel, rrow.t[idx], fulleq, collationEnv)
+			switch {
+			case err != nil:
+				return 0, false, err
+			case isNull:
+				seenNull = true
+			case n != 0:
+				return n, false, nil
+			}
+		}
+		return 0, seenNull, nil
+	}
+	lj, _ := l.(*evalJSON)
+	rj, _ := r.(*evalJSON)
+	switch {
+	case rj != nil && rj.Type() == json.TypeBoolean && sqltypes.IsIntegral(l.SQLType()):
+		r = evalToInt64(rj)
+	case rj != nil:
+		l = evalBooleanToNumber(l)
+	case lj != nil:
+		r = evalBooleanToNumber(r)
+	}
+	n, err := evalCompare(l, r, collationEnv)
+	return n, false, err
+}
+
+func evalBooleanToNumber(e eval) eval {
+	if b, ok := e.(*evalInt64); ok && b.isBoolean {
+		return newEvalInt64(b.i)
+	}
+	return e
 }
 
 // eval implements the ComparisonOp interface
@@ -566,6 +616,7 @@ func (expr *InExpr) compile(c *compiler) (ctype, error) {
 	if err != nil {
 		return ctype{}, nil
 	}
+	c.markBoolean(expr.Left, lhs)
 
 	switch rhs := expr.Right.(type) {
 	case TupleExpr:

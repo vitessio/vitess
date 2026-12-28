@@ -404,6 +404,17 @@ func (asm *assembler) BitwiseNot_u() {
 	}, "BIT_NOT UINT64(SP-1)")
 }
 
+// SetBoolean records whether the operand at offset is a boolean, for a
+// comparison that only learns the types of its operands when it runs.
+func (asm *assembler) SetBoolean(offset int, isBool bool) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if arg, ok := env.vm.stack[env.vm.sp-offset].(*evalInt64); ok {
+			arg.isBoolean = isBool
+		}
+		return 1
+	}, "BOOL INT64(SP-%d), %v", offset, isBool)
+}
+
 func (asm *assembler) Cmp_eq() {
 	asm.adjustStack(1)
 	asm.emit(func(env *ExpressionEnv) int {
