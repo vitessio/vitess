@@ -421,10 +421,11 @@ func flagName(flag string) string {
 	return strings.ToLower(strings.TrimRight(name, " "))
 }
 
-// isDefaultFlag reports whether flag is the default command, which MySQL
-// reads with trailing spaces.
+// isDefaultFlag reports whether flag is the default command. MySQL reads a
+// flag with no value as the default command, or as a prefix of it, such as
+// def, and refuses any other.
 func isDefaultFlag(flag string) bool {
-	return strings.EqualFold(strings.TrimRight(flag, " "), "default")
+	return !strings.Contains(flag, "=")
 }
 
 // ResetValue returns the SQL that resets the session variable name to the

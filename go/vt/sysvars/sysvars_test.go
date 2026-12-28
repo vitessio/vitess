@@ -35,6 +35,9 @@ func TestMergeFlags(t *testing.T) {
 		{"default with trailing spaces", "optimizer_trace", "'enabled=on'", "'default '", "'default '"},
 		{"a flag reset to its default", "optimizer_switch", "'mrr=off'", "'mrr=default'", "'mrr=default'"},
 		{"default replaces the stored list", "optimizer_switch", "'index_merge=off'", "'mrr=off,default'", "'mrr=off,default'"},
+		{"a prefix of default replaces the stored list", "optimizer_switch", "'index_merge=off'", "'mrr=off,def'", "'mrr=off,def'"},
+		{"a one-letter prefix of default", "optimizer_trace", "'enabled=on'", "'d'", "'d'"},
+		{"a prefix of a value stays last", "optimizer_switch", "'index_merge=off'", "'mrr=of'", "'index_merge=off,mrr=of'"},
 		{"a stored default stays first", "optimizer_switch", "'default,mrr=off'", "'index_merge=off'", "'default,mrr=off,index_merge=off'"},
 		{"optimizer_trace", "optimizer_trace", "'enabled=on'", "'one_line=on'", "'enabled=on,one_line=on'"},
 		{"optimizer_trace_features", "optimizer_trace_features", "'greedy_search=off'", "'range_optimizer=off'", "'greedy_search=off,range_optimizer=off'"},
@@ -65,5 +68,6 @@ func TestFlagsReset(t *testing.T) {
 	assert.Equal(t, "_binary'default,index_merge=off'", FlagsReset("_binary'index_merge=off'"))
 	assert.Equal(t, "'default'", FlagsReset("''"))
 	assert.Equal(t, "'index_merge=off,default'", FlagsReset("'index_merge=off,default'"), "the list already starts over")
+	assert.Equal(t, "'index_merge=off,def'", FlagsReset("'index_merge=off,def'"), "a prefix of default starts over too")
 	assert.Equal(t, `'mrr=off\''`, FlagsReset(`'mrr=off\''`), "a literal it can't split")
 }
