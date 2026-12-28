@@ -190,6 +190,33 @@ func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
 	}
 }
 
+func TestUnionMergePlanCompatibility(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "union-distinct-order-by",
+			query: "select id from user union select id from ref union select col from user order by id",
+		},
+		{
+			name:  "insert-select-union-distinct",
+			query: "insert into unsharded(id) select id from ref union select id from user where id = 1 union select col from user",
+		},
+	}
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := TestBuilder(tc.query, vw, vw.CurrentDb())
+			require.NoError(t, err)
+		})
+	}
+}
+
 func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 	switch instructions := primitive.(type) {
 	case *engine.Route:
