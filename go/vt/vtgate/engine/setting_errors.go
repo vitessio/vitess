@@ -60,11 +60,11 @@ func SettingErrorCode(err error) sqlerror.ErrorCode {
 	return sqlerror.ERUnknownError
 }
 
-// wasConnectionClosed reports whether err means the tablet lost the
-// connection, so vtgate never uses it again. It is the check of
-// wasConnectionClosed in the vtgate package, except that a MySQL error
-// number in err's text is read as SettingErrorCode reads it.
-func wasConnectionClosed(err error) bool {
+// WasConnectionClosed reports whether err means the tablet lost the
+// connection, so vtgate never uses it again. It reads a MySQL error number
+// in err's text as SettingErrorCode reads it, so a marker MySQL quotes from
+// a refused value doesn't count.
+func WasConnectionClosed(err error) bool {
 	code, ok := sqlerror.ErrorNumber(err)
 	if !ok {
 		code = sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError).Number()

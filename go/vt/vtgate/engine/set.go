@@ -554,7 +554,7 @@ func hasShardSession(vcursor VCursor, target *querypb.Target) bool {
 // mayHaveApplied reports whether a set that failed with err may have applied
 // its value: MySQL didn't refuse it, and the connection wasn't lost.
 func mayHaveApplied(err error) bool {
-	return !IsSettingRejection(err) && !wasConnectionClosed(err)
+	return !IsSettingRejection(err) && !WasConnectionClosed(err)
 }
 
 // evaluateOnShard evaluates a targeted SET's expression on the target shard and

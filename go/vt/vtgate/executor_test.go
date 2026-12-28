@@ -5552,6 +5552,30 @@ func TestReleaseLockAfterEchoedRefusal(t *testing.T) {
 	)
 }
 
+// TestShardConnectionAfterEchoedRefusal: a shard connection that is behind
+// on a value that looks like a lost connection's error number keeps its
+// reservation when MySQL refuses the value in its catch-up, so its temporary
+// tables survive.
+func TestShardConnectionAfterEchoedRefusal(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	value := "'(errno 2013) (sqlstate HY000)'"
+	// as a SET targeted at -20 leaves it
+	session.SetSystemVariable("time_zone", value)
+	first.SettingsVersion = session.SettingsVersion
+	otherID := other.ReservedId
+	reserves := otherSbc.ReserveCount.Load()
+
+	setSQL := "set time_zone = " + value
+	failSQL(otherSbc, setSQL, vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, "Unknown or incorrect time zone: "+value+" (errno 1298) (sqlstate HY000) (CallerID: user): Sql: \""+setSQL+"\", BindVars: {}"))
+	require.ErrorContains(t, env.execErr(session, bothShards), "Unknown or incorrect time zone")
+	assertSent(t, otherSbc, sentQuery{sql: setSQL, reservedID: otherID})
+	assert.Equal(t, otherID, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReservedId)
+	assert.Equal(t, reserves, otherSbc.ReserveCount.Load(), "the connection isn't replaced")
+	sent(firstSbc)
+}
+
 // TestSetUnknownOnOneShard: during an upgrade, shards can run MySQL versions
 // with different variables. MySQL 8.4 has no show_old_temporals, and refuses
 // a set of it with 1193 whatever the value, `default` included, so the shard

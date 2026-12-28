@@ -27,7 +27,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/concurrency"
@@ -405,7 +404,7 @@ func (stc *ScatterConn) runLockQuery(ctx context.Context, session *econtext.Safe
 func checkAndResetShardSession(ctx context.Context, info *shardActionInfo, err error, session *econtext.SafeSession, target *querypb.Target, qs queryservice.QueryService) reset {
 	retry := none
 	if info.reservedID != 0 && info.transactionID == 0 {
-		if wasConnectionClosed(err) {
+		if engine.WasConnectionClosed(err) {
 			retry = shard
 		}
 		if requireNewQS(err, target) {
@@ -923,7 +922,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		if err == nil || engine.IsSettingRejection(err) {
 			qr, err = qs.Execute(ctx, session, rs.Target, query.Sql, query.BindVariables, 0 /* transactionID */, reservedID, opts)
 		}
-		if err != nil && wasConnectionClosed(err) {
+		if err != nil && engine.WasConnectionClosed(err) {
 			// TODO: try to acquire lock again.
 			session.ResetLock()
 			err = vterrors.Wrap(err, "held locks released")
@@ -955,20 +954,6 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		return nil, err
 	}
 	return qr, err
-}
-
-func wasConnectionClosed(err error) bool {
-	sqlErr := sqlerror.NewSQLErrorFromError(err).(*sqlerror.SQLError)
-	message := sqlErr.Error()
-
-	switch sqlErr.Number() {
-	case sqlerror.CRServerGone, sqlerror.CRServerLost:
-		return true
-	case sqlerror.ERQueryInterrupted:
-		return vterrors.TxClosed.MatchString(message)
-	default:
-		return false
-	}
 }
 
 // requireNewQS this checks if we need to fallback to new tablet.
@@ -1211,7 +1196,7 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 					refusal = refusedErr
 				}
 			}
-		case wasConnectionClosed(err):
+		case engine.WasConnectionClosed(err):
 			// the caller drops the connection, and its marks with it
 			return err
 		default:
@@ -1250,7 +1235,7 @@ func sendSetting(ctx context.Context, primitive engine.Primitive, qs queryservic
 			return nil, nil
 		}
 		return err, nil
-	case wasConnectionClosed(err):
+	case engine.WasConnectionClosed(err):
 		return nil, err
 	default:
 		session.MarkUncertain(info.alias, info.reservedID, []string{setting.Name}, info.transactionID)

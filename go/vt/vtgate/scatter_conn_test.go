@@ -44,6 +44,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
@@ -962,11 +963,23 @@ func TestIsConnClosed(t *testing.T) {
 		"tx getting killed by tx killer",
 		sqlerror.NewSQLError(sqlerror.ERQueryInterrupted, sqlerror.SSUnknownSQLState, "transaction 111 in use: for tx killer rollback"),
 		true,
+	}, {
+		"tx ended with no error number",
+		vterrors.New(vtrpcpb.Code_ABORTED, "transaction 111 ended at 2026-01-01 00:00:00.000 (exceeded timeout: 30s)"),
+		true,
+	}, {
+		"connection lost through the tablet",
+		vterrors.New(vtrpcpb.Code_UNAVAILABLE, `target: ks.-80.primary: vttablet: Lost connection to MySQL server during query (errno 2013) (sqlstate HY000) (CallerID: user): Sql: "select 1 from dual", BindVars: {}`),
+		true,
+	}, {
+		"a refused value that quotes a lost connection",
+		vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, `target: ks.-80.primary: vttablet: Unknown or incorrect time zone: '(errno 2013) (sqlstate HY000)' (errno 1298) (sqlstate HY000) (CallerID: user): Sql: "set time_zone = '(errno 2013) (sqlstate HY000)'", BindVars: {}`),
+		false,
 	}}
 
 	for _, tCase := range testCases {
 		t.Run(tCase.name, func(t *testing.T) {
-			assert.Equal(t, tCase.conClosed, wasConnectionClosed(tCase.err))
+			assert.Equal(t, tCase.conClosed, engine.WasConnectionClosed(tCase.err))
 		})
 	}
 }
