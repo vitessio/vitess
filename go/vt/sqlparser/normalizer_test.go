@@ -666,7 +666,7 @@ func TestRewrites(in *testing.T) {
 		foundRows: true,
 	}, {
 		in:       "select @`x y`",
-		expected: "select :__vtudvx_y as `@``x y``` from dual",
+		expected: "select :__vtqudv782079 as `@``x y``` from dual",
 		udv:      1,
 	}, {
 		in:       "select id from t where id = @x and val = @y",

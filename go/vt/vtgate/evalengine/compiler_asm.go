@@ -820,8 +820,10 @@ func (asm *assembler) Convert_TB(offset int) {
 
 func (asm *assembler) Convert_jB(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-offset].(*evalJSON)
-		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.ToBoolean())
+		arg := env.vm.stack[env.vm.sp-offset]
+		if arg != nil {
+			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.(*evalJSON).ToBoolean())
+		}
 		return 1
 	}, "CONV JSON(SP-%d), BOOL", offset)
 }
@@ -1836,7 +1838,7 @@ func (asm *assembler) Fn_ROUND2_i() {
 		i := env.vm.stack[env.vm.sp-2].(*evalInt64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		i.i = roundSigned(i.i, r.i)
+		i.i, env.vm.err = roundSigned(i.i, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")
@@ -1848,7 +1850,7 @@ func (asm *assembler) Fn_ROUND2_u() {
 		u := env.vm.stack[env.vm.sp-2].(*evalUint64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		u.u = roundUnsigned(u.u, r.i)
+		u.u, env.vm.err = roundUnsigned(u.u, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")

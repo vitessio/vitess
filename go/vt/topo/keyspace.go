@@ -27,6 +27,7 @@ import (
 
 	"vitess.io/vitess/go/constants/sidecar"
 	"vitess.io/vitess/go/event"
+	"vitess.io/vitess/go/sets"
 	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
@@ -194,6 +195,10 @@ type FindAllShardsInKeyspaceOptions struct {
 	// Concurrency controls the maximum number of concurrent calls to GetShard.
 	// If <= 0, Concurrency is set to 1.
 	Concurrency int64
+
+	// Shards limits the result to the named shards that exist. If empty, all
+	// the shards in the keyspace are returned.
+	Shards []string
 }
 
 // FindAllShardsInKeyspace reads and returns all the existing shards in a
@@ -222,6 +227,11 @@ func (ts *Server) FindAllShardsInKeyspace(ctx context.Context, keyspace string, 
 		return nil, vterrors.Wrapf(err, "FindAllShardsInKeyspace(%s) invalid keyspace name", keyspace)
 	}
 
+	named := sets.New(opt.Shards...)
+	wanted := func(shard string) bool {
+		return named.Len() == 0 || named.Has(shard)
+	}
+
 	// First try to get all shards using List if we can.
 	buildResultFromList := func(kvpairs []KVInfo) (map[string]*ShardInfo, error) {
 		result := make(map[string]*ShardInfo, len(kvpairs))
@@ -236,6 +246,9 @@ func (ts *Server) FindAllShardsInKeyspace(ctx context.Context, keyspace string, 
 				continue
 			}
 			shardName := path.Base(path.Dir(shardKey)) // The base part of the dir is "-80"
+			if !wanted(shardName) {
+				continue
+			}
 			// Validate the extracted shard name.
 			if _, _, err := ValidateShardName(shardName); err != nil {
 				return nil, vterrors.Wrapf(err, "FindAllShardsInKeyspace(%s): unexpected shard key/path %q contains invalid shard name/range %q",
@@ -302,6 +315,9 @@ func (ts *Server) FindAllShardsInKeyspace(ctx context.Context, keyspace string, 
 	eg.SetLimit(int(opt.Concurrency))
 
 	for _, shard := range shards {
+		if !wanted(shard) {
+			continue
+		}
 		eg.Go(func() error {
 			si, err := ts.GetShard(ctx, keyspace, shard)
 			switch {
