@@ -4675,8 +4675,10 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 		// only on the next query on 40-60, as on main. That case is left to
 		// the change for a session with no reserved connection.
 		other.SettingsPool = true
+		reserves := other.ReserveCount.Load()
 		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
-		assert.Empty(t, sent(other))
+		assert.Equal(t, reserves+1, other.ReserveCount.Load(), "the set reaches the tablet")
+		assert.Empty(t, sent(other), "MySQL runs nothing")
 		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 	})
 	t.Run("not reserved", func(t *testing.T) {
