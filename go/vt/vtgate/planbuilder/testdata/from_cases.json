@@ -4431,6 +4431,7 @@
           "(0:2)",
           "(1:3)"
         ],
+        "ResultColumns": 2,
         "Inputs": [
           {
             "OperatorType": "Join",
@@ -4471,6 +4472,85 @@
         ]
       },
       "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "hash join on the left of an apply join that needs a weight string from it",
+    "query": "select distinct u.foo from user u left join (select col from music limit 10) m on m.col = u.col join user_extra ue on ue.col = u.col",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select distinct u.foo from user u left join (select col from music limit 10) m on m.col = u.col join user_extra ue on ue.col = u.col",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:1)"
+        ],
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "Join",
+            "JoinColumnIndexes": "L:0,L:2",
+            "JoinVars": {
+              "u_col": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Join",
+                "Variant": "HashLeftJoin",
+                "Collation": "binary",
+                "ComparisonType": "FLOAT64",
+                "JoinColumnIndexes": "-2,-1,-3",
+                "Predicate": "u.col = m.col",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select u.col, u.foo, weight_string(u.foo) from `user` as u where 1 != 1",
+                    "Query": "select distinct u.col, u.foo, weight_string(u.foo) from `user` as u"
+                  },
+                  {
+                    "OperatorType": "Limit",
+                    "Count": "10",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select m.col from (select col from music where 1 != 1) as m where 1 != 1",
+                        "Query": "select m.col from (select col from music) as m limit 10"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+                "Query": "select distinct 1 from user_extra as ue where ue.col = :u_col /* INT16 */"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
         "user.user",
         "user.user_extra"
       ]
