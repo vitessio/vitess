@@ -896,7 +896,7 @@ func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice
 		return queryservice.ReservedState{}, nil, err
 	}
 	// A set with no settings needs a reserved connection.
-	if sbc.SettingsPool && !(isSet && transactionID == 0) {
+	if sbc.SettingsPool && !(isSet && len(preQueries) == 0) {
 		reservedID = 0
 	}
 	result, err := sbc.Execute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options)
