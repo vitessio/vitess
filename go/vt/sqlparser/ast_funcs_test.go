@@ -17,7 +17,11 @@ limitations under the License.
 package sqlparser
 
 import (
+	"bufio"
 	"fmt"
+	"os"
+	"path"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -455,6 +459,96 @@ func TestVersionedCommentParsing(t *testing.T) {
 			expected: "select 1 + 2 from dual",
 		},
 		{
+			name:     "comment inside a nested version comment that does not apply",
+			query:    "SELECT /*!80100 1 /*!99999 /* inner */ + 9 */ + 2 */",
+			expected: "select 1 + 2 from dual",
+		},
+		{
+			name:     "statement after a comment inside a nested version comment",
+			query:    "/*!50000 /*!99999 /**/ # */ select 1 /*!99999 /*\n*/ savepoint a # */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:    "nested version comment closed only by its inner comment",
+			query:   "SELECT /*!80100 1 /*!99999 /* inner */ */",
+			isError: true,
+			errMsg:  "syntax error at position 42",
+		},
+		{
+			name:    "nested version comment that applies inside version comment",
+			query:   "SELECT /*!80100 1 /*!50000 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 34 near '/*!50000 + 2 */'",
+		},
+		{
+			// The parser's own version applies, like MySQL's >= comparison.
+			name:    "nested version comment at exactly the parser's version",
+			query:   "SELECT /*!80100 1 /*!80120 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 34 near '/*!80120 + 2 */'",
+		},
+		{
+			// Fewer than five digits are no version, so the comment applies.
+			name:    "nested version comment with a four-digit number",
+			query:   "SELECT /*!80100 1 /*!9999 + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 33 near '/*!9999 + 2 */'",
+		},
+		{
+			name:    "nested version comment without a version inside version comment",
+			query:   "SELECT /*!80100 1 /*! + 2 */ + 3 */",
+			isError: true,
+			errMsg:  "syntax error at position 29 near '/*! + 2 */'",
+		},
+		{
+			name:     "MariaDB executable comment",
+			query:    "SELECT /*M! (select 1 from t), */ 2",
+			expected: "select 2 from dual",
+		},
+		{
+			// After the first keyword, where the parser keeps comments.
+			name:     "MariaDB executable comment with a version",
+			query:    "SELECT /*M!100000 (select 1 from t), */ 2",
+			expected: "select 2 from dual",
+		},
+		{
+			// MySQL ends the comment at its first */, without nesting.
+			name:     "MariaDB executable comment with a comment start in it",
+			query:    "SELECT 1 /*M! /* */, 2",
+			expected: "select 1, 2 from dual",
+		},
+		{
+			name:     "MariaDB executable comment with a quote in it",
+			query:    "SELECT 1 /*M! ' */, 2",
+			expected: "select 1, 2 from dual",
+		},
+		{
+			name:    "unclosed MariaDB executable comment",
+			query:   "SELECT 1 /*M! + 2",
+			isError: true,
+			errMsg:  "syntax error at position 18 near '/*M! + 2'",
+		},
+		{
+			name:     "MariaDB executable comment inside version comment",
+			query:    "SELECT /*!80100 1 /*M! + 2 */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:     "MariaDB executable comment inside version comment that does not apply",
+			query:    "SELECT 1 /*!99999 /*M! + 2 */ */",
+			expected: "select 1 from dual",
+		},
+		{
+			name:     "MariaDB executable comment marker in a string",
+			query:    "SELECT '/*M! x */'",
+			expected: "select '/*M! x */' from dual",
+		},
+		{
+			name:     "plain comment starting with M",
+			query:    "SELECT /*M x */ 1",
+			expected: "select /*M x */ 1 from dual",
+		},
+		{
 			name:    "unclosed version comment",
 			query:   "SELECT /*!80100 1 + 2",
 			isError: true,
@@ -510,5 +604,160 @@ func TestVersionedCommentParsing(t *testing.T) {
 			require.NoError(t, err, "unexpected error for: %s", tt.query)
 			assert.Equal(t, tt.expected, String(stmt))
 		})
+	}
+}
+
+// TestSavepointAndFlushKeepNameBytes checks that savepoint names and FLUSH
+// TABLES names keep bytes that aren't valid UTF-8, which a client that uses a
+// character set such as latin1 sends. Two names that differ only in such bytes
+// must stay different, or ROLLBACK TO goes back to the wrong savepoint.
+func TestSavepointAndFlushKeepNameBytes(t *testing.T) {
+	parser := NewTestParser()
+	for _, name := range []string{"`a\xe9`", "`a\xf1`", "`\xb0\xa1`", "`$\xe9`", "`\xe9``\xf1`", "`aé`"} {
+		for _, query := range []string{
+			"savepoint " + name,
+			"rollback to " + name,
+			"release savepoint " + name,
+			"flush tables " + name + ", " + name + "." + name,
+		} {
+			stmt, err := parser.Parse(query)
+			require.NoError(t, err, "%q", query)
+			assert.Equal(t, query, String(stmt))
+			buf := NewTrackedBuffer(nil)
+			stmt.Format(buf)
+			assert.Equal(t, query, buf.String())
+		}
+	}
+}
+
+// TestSavepointAndFlushQuoteMySQLReservedNames checks that savepoint names and
+// FLUSH TABLES names keep their backticks when MySQL needs them: every word
+// that MySQL reserves, and every name that starts with '$'. Vitess sends these
+// statements to MySQL as it formats them.
+func TestSavepointAndFlushQuoteMySQLReservedNames(t *testing.T) {
+	file, err := os.Open(path.Join("testdata", "mysql_keywords.txt"))
+	require.NoError(t, err)
+	t.Cleanup(func() { file.Close() })
+
+	var quoted []string
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		word, reserved, ok := strings.Cut(scanner.Text(), "\t")
+		if ok && reserved == "1" {
+			quoted = append(quoted, word, strings.ToLower(word))
+		}
+	}
+	require.NoError(t, scanner.Err())
+	quoted = append(quoted, "$", "$$", "$a$", "$a$b", "$a")
+
+	check := func(want string, node SQLNode) {
+		t.Helper()
+		assert.Equal(t, want, String(node))
+		buf := NewTrackedBuffer(nil)
+		node.Format(buf)
+		assert.Equal(t, want, buf.String())
+	}
+	for _, name := range quoted {
+		q := "`" + name + "`"
+		check("savepoint "+q, &Savepoint{Name: NewIdentifierCI(name)})
+		check("rollback to "+q, &SRollback{Name: NewIdentifierCI(name)})
+		check("release savepoint "+q, &Release{Name: NewIdentifierCI(name)})
+		check("flush tables "+q+", "+q+"."+q, &Flush{TableNames: TableNames{
+			NewTableName(name),
+			NewTableNameWithQualifier(name, name),
+		}})
+	}
+	for _, name := range []string{"a$", "a$b", "_$"} {
+		check("savepoint "+name, &Savepoint{Name: NewIdentifierCI(name)})
+		check("flush tables "+name, &Flush{TableNames: TableNames{NewTableName(name)}})
+	}
+}
+
+// TestVariableNames checks the name and the scope of a variable. The quotes around a name
+// are not part of it, and the backticks inside them are.
+func TestVariableNames(t *testing.T) {
+	testcases := []struct {
+		sql   string
+		name  string
+		scope Scope
+	}{
+		{"select @a from t", "a", VariableScope},
+		{"select @`a` from t", "a", VariableScope},
+		{"select @```` from t", "`", VariableScope},
+		{"select @`````` from t", "``", VariableScope},
+		{"select @```a``` from t", "`a`", VariableScope},
+		{"select 1 into @```a``` from t", "`a`", VariableScope},
+		{"set @```` = 1", "`", VariableScope},
+
+		{"set ```` = 1", "`", NoScope},
+		{"set ```a``` = 1", "`a`", NoScope},
+		{"set session ```` = 1", "`", SessionScope},
+
+		{"select @@a from t", "a", SessionScope},
+		{"select @@```` from t", "`", SessionScope},
+		{"select @@```a``` from t", "`a`", SessionScope},
+		{"select @@a.b from t", "a.b", SessionScope},
+		{"select @@`global.a` from t", "global.a", SessionScope},
+		{"select @@transaction_isolation from t", "transaction_isolation", NextTxScope},
+
+		{"select @@session.a from t", "a", SessionScope},
+		{"select @@LOCAL.`a` from t", "a", SessionScope},
+		{"select @@session.transaction_isolation from t", "transaction_isolation", SessionScope},
+		{"select @@global.a from t", "a", GlobalScope},
+		{"select @@Global.`a b` from t", "a b", GlobalScope},
+		{"select @@global.`a``b` from t", "a`b", GlobalScope},
+		{"select @@global.```a``` from t", "`a`", GlobalScope},
+		{"set @@global.```` = 1", "`", GlobalScope},
+		{"set @@vitess_metadata.`a` = 1", "a", VitessMetadataScope},
+	}
+	parser := NewTestParser()
+	for _, tc := range testcases {
+		t.Run(tc.sql, func(t *testing.T) {
+			find := func(sql string) (vars []*Variable) {
+				stmt, err := parser.Parse(sql)
+				require.NoError(t, err)
+				_ = Walk(func(node SQLNode) (bool, error) {
+					if v, ok := node.(*Variable); ok {
+						vars = append(vars, v)
+					}
+					return true, nil
+				}, stmt)
+				return vars
+			}
+			vars := find(tc.sql)
+			require.Len(t, vars, 1)
+			require.Equal(t, tc.name, vars[0].Name.String())
+			require.Equal(t, tc.scope, vars[0].Scope)
+
+			if tc.scope == NoScope || tc.scope == VitessMetadataScope {
+				// The printed variable does not show these scopes.
+				return
+			}
+			again := find("select " + String(vars[0]) + " from t")
+			require.Len(t, again, 1)
+			require.Equal(t, vars[0], again[0], "the printed variable is another variable: %s", String(vars[0]))
+		})
+	}
+}
+
+// TestSelectIntoLocalVariableName checks that SELECT ... INTO keeps the name of a local
+// variable of a stored procedure.
+func TestSelectIntoLocalVariableName(t *testing.T) {
+	sql := "create procedure p () begin select 1 from t into ```a```; end;"
+	stmt, err := NewTestParser().Parse(sql)
+	require.NoError(t, err)
+	require.Contains(t, String(stmt), "into ```a```")
+}
+
+func TestUserDefinedVariableBindName(t *testing.T) {
+	seen := map[string]string{}
+	for _, name := range []string{"a", "_", "`", "a_b", "a b", "a.b", "a`b", "1a", "_a", "café", "caf_", "caf__", "\U00010061", "qudv61", "$"} {
+		bindName := UserDefinedVariableBindName(name)
+		require.NotContains(t, seen, bindName, "%q and %q share a bind variable", name, seen[bindName])
+		seen[bindName] = name
+
+		stmt, err := NewTestParser().Parse("select :" + bindName + " from t")
+		require.NoError(t, err)
+		require.Equal(t, "select :"+bindName+" from t", String(stmt))
 	}
 }

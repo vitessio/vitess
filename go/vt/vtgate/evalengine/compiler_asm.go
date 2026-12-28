@@ -820,8 +820,10 @@ func (asm *assembler) Convert_TB(offset int) {
 
 func (asm *assembler) Convert_jB(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-offset].(*evalJSON)
-		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.ToBoolean())
+		arg := env.vm.stack[env.vm.sp-offset]
+		if arg != nil {
+			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.(*evalJSON).ToBoolean())
+		}
 		return 1
 	}, "CONV JSON(SP-%d), BOOL", offset)
 }

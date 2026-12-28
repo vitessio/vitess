@@ -545,7 +545,10 @@ type S3BackupStorage struct {
 func newS3BackupStorage() *S3BackupStorage {
 	// This initialises a new transport based off http.DefaultTransport the first time and returns the same
 	// transport on subsequent calls so connections can be reused as part of the same transport.
-	tlsClientConf := &tls.Config{InsecureSkipVerify: tlsSkipVerifyCert}
+	tlsClientConf := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: tlsSkipVerifyCert,
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsClientConf
 

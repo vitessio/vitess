@@ -44,7 +44,12 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
-var rowStreamertHeartbeatInterval = 10 * time.Second
+var (
+	rowStreamertHeartbeatInterval = 10 * time.Second
+
+	// rowStreamerBeforeReturn is an optional test hook called before streamQuery returns nil.
+	rowStreamerBeforeReturn func()
+)
 
 type RowStreamerMode int32
 
@@ -83,6 +88,9 @@ type rowStreamer struct {
 	conn    *snapshotConn
 	options *binlogdatapb.VStreamOptions
 	config  *vttablet.VReplicationConfig
+	// throttlerApp is the app name this streamer checks the throttler with: rowstreamer, or
+	// rowstreamer:vtgate-vstream for the copy phase of a VTGate VStream.
+	throttlerApp throttlerapp.Name
 }
 
 func newRowStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engine, query string,
@@ -109,6 +117,8 @@ func newRowStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engi
 		conn:    conn,
 		options: options,
 		config:  config,
+
+		throttlerApp: throttlerAppName(throttlerapp.RowStreamerName, options),
 	}, nil
 }
 
@@ -423,11 +433,14 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		return fmt.Errorf("row stream send error: %w", err)
 	}
 
-	// streamQuery sends heartbeats as long as it operates
 	heartbeatCtx, stopHeartbeats := context.WithCancel(rs.ctx)
-	defer stopHeartbeats()
+	var heartbeatWG sync.WaitGroup
+	defer func() {
+		stopHeartbeats()
+		heartbeatWG.Wait()
+	}()
 	heartbeatInterval := rowStreamertHeartbeatInterval
-	go func() {
+	heartbeatWG.Go(func() {
 		heartbeatTicker := time.NewTicker(heartbeatInterval)
 		defer heartbeatTicker.Stop()
 
@@ -439,7 +452,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 				_ = safeSend(heartbeatCtx, &binlogdatapb.VStreamRowsResponse{Heartbeat: true})
 			}
 		}
-	}()
+	})
 
 	var (
 		response  binlogdatapb.VStreamRowsResponse
@@ -459,7 +472,7 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		}
 
 		// check throttler.
-		if checkResult, ok := rs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(rs.ctx, throttlerapp.RowStreamerName); !ok {
+		if checkResult, ok := rs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(rs.ctx, rs.throttlerApp); !ok {
 			throttleResponseRateLimiter.Do(func() error {
 				return safeSend(rs.ctx, &binlogdatapb.VStreamRowsResponse{Throttled: true, ThrottledReason: checkResult.Summary()})
 			})
@@ -535,6 +548,10 @@ func (rs *rowStreamer) streamQuery(send func(*binlogdatapb.VStreamRowsResponse) 
 		if err != nil {
 			return err
 		}
+	}
+
+	if rowStreamerBeforeReturn != nil {
+		rowStreamerBeforeReturn()
 	}
 
 	return nil

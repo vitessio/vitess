@@ -181,7 +181,7 @@ func (pr *PlannedReparenter) preflightChecks(
 	// it cannot be promoted. Refuse it before any tablet is demoted.
 	if opts.NewPrimaryAlias != nil {
 		if info, ok := tabletMap[topoproto.TabletAliasString(opts.NewPrimaryAlias)]; ok && info.Type == topodatapb.TabletType_RESTORE {
-			return true, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect tablet %v is restoring from a backup and cannot be promoted", topoproto.TabletAliasString(opts.NewPrimaryAlias))
+			return true, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect tablet %v is restoring (tablet type RESTORE) and cannot be promoted", topoproto.TabletAliasString(opts.NewPrimaryAlias))
 		}
 	}
 
@@ -648,7 +648,7 @@ func checkShardPrimaryNotRestoring(shardInfo *topo.ShardInfo, tabletMap map[stri
 	primaryAliasStr := topoproto.TabletAliasString(shardInfo.PrimaryAlias)
 	if info, ok := tabletMap[primaryAliasStr]; ok && info.Type == topodatapb.TabletType_RESTORE {
 		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
-			"shard primary %v is restoring from a backup, so there is no way to check that the primary-elect has all of its transactions; use EmergencyReparentShard instead", primaryAliasStr)
+			"shard primary %v is restoring (tablet type RESTORE), so there is no way to check that the primary-elect has all of its transactions; use EmergencyReparentShard instead", primaryAliasStr)
 	}
 
 	return nil

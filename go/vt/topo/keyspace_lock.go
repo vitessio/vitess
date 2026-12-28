@@ -56,3 +56,18 @@ func CheckKeyspaceLocked(ctx context.Context, keyspace string) error {
 		keyspace: keyspace,
 	})
 }
+
+// KeyspaceLockChecker returns a function that checks that the lock that ctx
+// holds on keyspace is still held. KeyspaceLockChecker, like CheckKeyspaceLocked,
+// waits while another lock is acquired through ctx, but the returned function
+// doesn't, so it can keep the lock's lease alive during that wait. The returned
+// function must not be called once the lock is released.
+func KeyspaceLockChecker(
+	ctx context.Context, keyspace string,
+) (func(context.Context) error, error) {
+	lockDescriptor, err := heldLock(ctx, &keyspaceLock{keyspace: keyspace})
+	if err != nil {
+		return nil, err
+	}
+	return lockDescriptor.Check, nil
+}

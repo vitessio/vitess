@@ -18,6 +18,7 @@ package mysqlctl
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -448,6 +449,38 @@ func TestHostMetrics(t *testing.T) {
 	metric := resp.Metrics["datadir-used-ratio"]
 	assert.Equal(t, "datadir-used-ratio", metric.Name)
 	assert.Empty(t, metric.Error)
+}
+
+// TestGetMycnfTemplateTLSVersion checks that the bundled my.cnf limits
+// mysqld to TLS 1.3 for MySQL 8.0.26 and later, and leaves tls_version
+// unset for older versions, which may lack TLS 1.3.
+func TestGetMycnfTemplateTLSVersion(t *testing.T) {
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	cp := *db.ConnParams()
+	testMysqld := NewMysqld(dbconfigs.NewTestDBConfigs(cp, cp, "fakesqldb"))
+	t.Cleanup(testMysqld.Close)
+
+	// Comment lines start with #, so this finds only the settings.
+	tlsVersionLine := regexp.MustCompile(`(?m)^tls_version\b.*$`)
+	tests := []struct {
+		version ServerVersion
+		want    []string
+	}{
+		{version: ServerVersion{Major: 5, Minor: 7, Patch: 44}},
+		{version: ServerVersion{Major: 8, Minor: 0, Patch: 25}},
+		{version: ServerVersion{Major: 8, Minor: 0, Patch: 26}, want: []string{"tls_version = TLSv1.3"}},
+		{version: ServerVersion{Major: 8, Minor: 4, Patch: 0}, want: []string{"tls_version = TLSv1.3"}},
+		{version: ServerVersion{Major: 9, Minor: 0, Patch: 0}, want: []string{"tls_version = TLSv1.3"}},
+	}
+	for _, tt := range tests {
+		name := fmt.Sprintf("%d.%d.%d", tt.version.Major, tt.version.Minor, tt.version.Patch)
+		t.Run(name, func(t *testing.T) {
+			testMysqld.capabilities = newCapabilitySet(FlavorMySQL, tt.version)
+			template := testMysqld.getMycnfTemplate()
+			assert.Equal(t, tt.want, tlsVersionLine.FindAllString(template, -1))
+		})
+	}
 }
 
 func TestGetMycnfTemplateMySQL9(t *testing.T) {

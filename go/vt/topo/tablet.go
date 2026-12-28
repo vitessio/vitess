@@ -27,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"vitess.io/vitess/go/event"
 	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/protoutil"
@@ -184,7 +186,16 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 		log.Error("unable to get connection for cell", slog.String("cell", alias.Cell), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
+	tablet, err := getTabletFromConn(ctx, conn, alias)
+	if err != nil {
+		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+	}
+	return tablet, err
+}
 
+// getTabletFromConn reads a tablet record from an already-resolved cell
+// connection.
+func getTabletFromConn(ctx context.Context, conn cellReader, alias *topodatapb.TabletAlias) (*TabletInfo, error) {
 	span, ctx := trace.NewSpan(ctx, "TopoServer.GetTablet")
 	span.Annotate("tablet", topoproto.TabletAliasString(alias))
 	defer span.Finish()
@@ -192,7 +203,6 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 	tabletPath := path.Join(TabletsPath, topoproto.TabletAliasString(alias), TabletFile)
 	data, version, err := conn.Get(ctx, tabletPath)
 	if err != nil {
-		log.Error("unable to read tablet record", slog.String("tablet", topoproto.TabletAliasString(alias)), slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 		return nil, err
 	}
 	tablet := &topodatapb.Tablet{}
@@ -204,6 +214,59 @@ func (ts *Server) getTablet(ctx context.Context, alias *topodatapb.TabletAlias, 
 		version: version,
 		Tablet:  tablet,
 	}, nil
+}
+
+// GetPrimaryTablets returns the primary tablet of each shard, in the order
+// of shards.
+func (ts *Server) GetPrimaryTablets(ctx context.Context, shards []*ShardInfo) ([]*TabletInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(shards) == 0 {
+		return nil, nil
+	}
+	span, ctx := trace.NewSpan(ctx, "topo.GetPrimaryTablets")
+	span.Annotate("num_shards", len(shards))
+	defer span.Finish()
+
+	var cells []string
+	for _, shard := range shards {
+		if !shard.HasPrimary() {
+			return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "shard %s/%s does not have a primary", shard.Keyspace(), shard.ShardName())
+		}
+		if !slices.Contains(cells, shard.PrimaryAlias.Cell) {
+			cells = append(cells, shard.PrimaryAlias.Cell)
+		}
+	}
+
+	cis := ts.readCellInfos(ctx, cells, false /*strongRead*/)
+	defer cis.wait()
+	connForCell := ts.connForCellInfos(cis)
+	conns := make(map[string]cellReader, len(cells))
+	for _, cell := range cells {
+		conn, err := connForCell(ctx, cell)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "unable to get connection for cell %s", cell)
+		}
+		conns[cell] = conn
+	}
+
+	group, groupCtx := errgroup.WithContext(ctx)
+	tablets := make([]*TabletInfo, len(shards))
+	for i, shard := range shards {
+		group.Go(func() error {
+			tablet, err := getTabletFromConn(groupCtx, conns[shard.PrimaryAlias.Cell], shard.PrimaryAlias)
+			if err != nil {
+				return vterrors.Wrapf(err, "unable to get primary tablet %s for shard %s/%s", topoproto.TabletAliasString(shard.PrimaryAlias), shard.Keyspace(), shard.ShardName())
+			}
+			tablets[i] = tablet
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return tablets, nil
 }
 
 // GetTabletAliasesByCell returns all the tablet aliases in a cell.

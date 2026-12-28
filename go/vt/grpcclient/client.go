@@ -20,7 +20,6 @@ package grpcclient
 
 import (
 	"context"
-	"crypto/tls"
 	"log/slog"
 	"net"
 	"os"
@@ -193,7 +192,7 @@ func secureCredentials(cert, key, ca, crl, name string) (credentials.TransportCr
 	if (cert == "" || key == "") && ca == "" && crl == "" {
 		return insecure.NewCredentials(), nil
 	}
-	config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name, tls.VersionTLS12)
+	config, err := vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
 	if err != nil {
 		return nil, err
 	}
