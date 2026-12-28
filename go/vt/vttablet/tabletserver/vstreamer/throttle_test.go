@@ -18,6 +18,7 @@ package vstreamer
 
 import (
 	"context"
+	"io"
 	"maps"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,8 @@ type throttleTestStream struct {
 	throttled atomic.Bool
 	// checks counts throttler checks.
 	checks atomic.Int64
+	// eof makes sending return io.EOF, as when a consumer has all it needs.
+	eof    atomic.Bool
 	events chan *binlogdatapb.VEvent
 	cancel context.CancelFunc
 	done   chan error
@@ -58,6 +61,9 @@ func startThrottleTestStream(t *testing.T) *throttleTestStream {
 		done:   make(chan error, 1),
 	}
 	send := func(evs []*binlogdatapb.VEvent) error {
+		if ts.eof.Load() {
+			return io.EOF
+		}
 		for _, ev := range evs {
 			select {
 			case ts.events <- ev:
@@ -329,4 +335,41 @@ func TestVStreamerFullyThrottledTimeoutReset(t *testing.T) {
 		"stream gave up before a full timeout since it was throttled again")
 	ended := ts.requireFullyThrottled(t)
 	require.Less(t, ended.Sub(rethrottled), timeout*3/2, "stream gave up long after the timeout")
+}
+
+// TestVStreamerThrottledEOF checks that a throttled stream that ends because
+// sending returned io.EOF, while its context stays open, leaves nothing
+// checking the throttler. A stream that reaches its stop position during a
+// copy ends this way, and the copy keeps the context open. A throttler
+// check left running there would also give up once the fully-throttled
+// timeout passed.
+func TestVStreamerThrottledEOF(t *testing.T) {
+	// Longer than the stream takes to end once throttled, which is up to two
+	// heartbeats.
+	timeout := 12 * throttleRetryInterval
+	setFullyThrottledTimeout(t, timeout)
+	ts := startThrottleTestStream(t)
+	execStatements(t, []string{"insert into throttle_t1 values (1)"})
+	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
+
+	// Throttled with an event waiting.
+	throttledAt := time.Now()
+	ts.throttled.Store(true)
+	execStatements(t, []string{"insert into throttle_t1 values (2)"})
+	ts.waitThrottledHeartbeat(t)
+
+	// The next heartbeat's send returns io.EOF and ends the stream; its
+	// context stays open.
+	ts.eof.Store(true)
+	select {
+	case err := <-ts.done:
+		ts.done <- err // for the cleanup
+		require.NoError(t, err)
+	case <-time.After(throttleTestWait):
+		require.FailNow(t, "stream did not end after io.EOF")
+	}
+	checks := ts.checks.Load()
+	// Past the fully-throttled timeout.
+	time.Sleep(time.Until(throttledAt.Add(timeout + time.Second)))
+	require.Equal(t, checks, ts.checks.Load(), "throttler checked after the stream ended")
 }
