@@ -1,0 +1,371 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package tabletserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/fakesqldb"
+	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
+
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+)
+
+func newTestFunctionChecker(db *fakesqldb.DB, strict, dryRun bool) *functionChecker {
+	db.AddQuery(functionCheckSetupQuery, &sqltypes.Result{})
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.DB = newDBConfigs(db)
+	cfg.StrictTableACL = strict
+	cfg.EnableTableACLDryRun = dryRun
+	return newFunctionChecker(tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, "FunctionCheckerTest"))
+}
+
+// functionCheckQuery is the query that asks MySQL about a function.
+func functionCheckQuery(name string) string {
+	return fmt.Sprintf("select %s() limit 0", name)
+}
+
+func functionCalls(names ...string) []planbuilder.FunctionCall {
+	calls := make([]planbuilder.FunctionCall, 0, len(names))
+	for _, name := range names {
+		calls = append(calls, planbuilder.FunctionCall{Name: name})
+	}
+	return calls
+}
+
+func TestFunctionChecker(t *testing.T) {
+	reject := func(db *fakesqldb.DB, name string, code sqlerror.ErrorCode) {
+		err := sqlerror.NewSQLError(code, sqlerror.SSUnknownSQLState, "rejected by the test")
+		db.AddRejectedQuery(functionCheckQuery(name), err)
+	}
+
+	t.Run("a built-in function is remembered", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQuery(functionCheckQuery("f0"), &sqltypes.Result{})
+		names := []string{"f0"}
+		for _, code := range []sqlerror.ErrorCode{1064, 1123, 1227, 1582, 1583, 3566} {
+			name := fmt.Sprintf("f%d", code)
+			reject(db, name, code)
+			names = append(names, name)
+		}
+		for range 2 {
+			stored, err := fc.firstStored(t.Context(), functionCalls(names...))
+			require.NoError(t, err)
+			assert.Empty(t, stored)
+		}
+		for _, name := range names {
+			assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery(name)), name)
+		}
+	})
+
+	t.Run("a stored function is not remembered", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		for _, code := range []sqlerror.ErrorCode{1044, 1305} {
+			name := fmt.Sprintf("f%d", code)
+			reject(db, name, code)
+			for range 2 {
+				stored, err := fc.firstStored(t.Context(), functionCalls(name))
+				require.NoError(t, err)
+				assert.Equal(t, name, stored)
+			}
+			assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckQuery(name)))
+		}
+	})
+
+	t.Run("an unexpected error is not an answer", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		reject(db, "upper", sqlerror.ERServerShutdown)
+		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
+		require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
+		assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+
+		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
+		stored, err := fc.firstStored(t.Context(), functionCalls("upper"))
+		require.NoError(t, err)
+		assert.Empty(t, stored)
+	})
+
+	// Without the setup query, the check could find a stored function in the
+	// connection's default database and take it for a built-in one.
+	t.Run("a failed setup is not an answer", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.AddQuery(functionCheckQuery("f"), &sqltypes.Result{})
+		shutdown := sqlerror.NewSQLError(sqlerror.ERServerShutdown, sqlerror.SSNetError, "")
+		db.AddRejectedQuery(functionCheckSetupQuery, shutdown)
+		_, err := fc.firstStored(t.Context(), functionCalls("f"))
+		require.EqualError(t, err, "cannot tell whether function 'f' is built into MySQL")
+		assert.Zero(t, db.GetQueryCalledNum(functionCheckQuery("f")))
+	})
+
+	t.Run("a failed connection is not an answer", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		db.EnableConnFail()
+		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
+		require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
+		assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+	})
+
+	t.Run("spellings of a name share one entry", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
+		stored, err := fc.firstStored(t.Context(), functionCalls("UPPER", "Upper", "uPPer"))
+		require.NoError(t, err)
+		assert.Empty(t, stored)
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
+		assert.Len(t, fc.builtIn, 1)
+	})
+
+	// MySQL has no built-in function with such a name, and strings.ToLower turns some of
+	// them into one that it has: the third name holds a dotted capital I, the fourth a
+	// Kelvin sign.
+	t.Run("a name that no built-in function can have needs no check", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		fc.builtIn = map[string]struct{}{"bin": {}, "mask": {}}
+		names := []string{
+			"résu", "$x$", "b\u0130n", "mas\u212a", "a b", "1a", "a\x00", "a\xff", "a`b",
+			strings.Repeat("a", 65),
+		}
+		for _, name := range names {
+			stored, err := fc.firstStored(t.Context(), functionCalls("bin", name))
+			require.NoError(t, err)
+			assert.Equal(t, truncateFunctionName(name), stored)
+		}
+		assert.False(t, canBeBuiltIn(""))
+		assert.True(t, canBeBuiltIn("json_extract"))
+		assert.True(t, canBeBuiltIn(strings.Repeat("a", 64)))
+		assert.Empty(t, db.QueryLog())
+		assert.False(t, fc.forget(), "such a denial can't be out of date")
+	})
+
+	t.Run("a qualified call needs no check", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		calls := []planbuilder.FunctionCall{{Name: "upper"}, {Qualifier: "p", Name: "f"}}
+		stored, err := fc.firstStored(t.Context(), calls)
+		require.NoError(t, err)
+		assert.Equal(t, "p.f", stored)
+		assert.Empty(t, db.QueryLog())
+
+		calls = []planbuilder.FunctionCall{{Qualifier: "p", Name: strings.Repeat("é", 200)}}
+		stored, err = fc.firstStored(t.Context(), calls)
+		require.NoError(t, err)
+		assert.Equal(t, "p."+strings.Repeat("é", 62), stored)
+	})
+
+	t.Run("no check with strict table ACL and its dry run off", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, false, false)
+
+		calls := []planbuilder.FunctionCall{{Name: "f"}, {Qualifier: "p", Name: "f"}}
+		stored, err := fc.firstStored(t.Context(), calls)
+		require.NoError(t, err)
+		assert.Empty(t, stored)
+		assert.False(t, fc.forget())
+		assert.Empty(t, db.QueryLog())
+	})
+
+	t.Run("the dry run checks too", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, false, true)
+
+		reject(db, "f", sqlerror.ERSPDoesNotExist)
+		stored, err := fc.firstStored(t.Context(), functionCalls("f"))
+		require.NoError(t, err)
+		assert.Equal(t, "f", stored)
+	})
+
+	t.Run("forget drops the answers", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
+		reject(db, "f", sqlerror.ERSPDoesNotExist)
+		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
+		require.NoError(t, err)
+		assert.False(t, fc.forget(), "a built-in function's plan can't be out of date")
+
+		_, err = fc.firstStored(t.Context(), functionCalls("upper", "f"))
+		require.NoError(t, err)
+		assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckQuery("upper")))
+		assert.True(t, fc.forget())
+		assert.False(t, fc.forget())
+	})
+
+	t.Run("a canceled caller still gets the answer", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		// The caller builds a plan that others wait for, so its own cancellation
+		// must not fail them.
+		reject(db, "f", sqlerror.ERSPDoesNotExist)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		stored, err := fc.firstStored(ctx, functionCalls("f"))
+		require.NoError(t, err)
+		assert.Equal(t, "f", stored)
+	})
+}
+
+func TestIsStoredFunction(t *testing.T) {
+	_, err := isStoredFunction(errors.New("not a reply from MySQL"))
+	require.Error(t, err)
+	_, err = isStoredFunction(sqlerror.NewSQLError(sqlerror.ERNoDb, sqlerror.SSNoDB, ""))
+	require.Error(t, err, "the check always has a default database")
+}
+
+// TestFunctionCheckerBounds checks that a caller waits for a bounded time, whatever
+// MySQL doesn't answer, and that it leaves no slot behind.
+func TestFunctionCheckerBounds(t *testing.T) {
+	requireTimeout := func(t *testing.T, fc *functionChecker) {
+		t.Helper()
+		fc.timeout = 100 * time.Millisecond
+		errs := make(chan error, 1)
+		go func() {
+			_, err := fc.firstStored(t.Context(), functionCalls("upper"))
+			errs <- err
+		}()
+		select {
+		case err := <-errs:
+			require.EqualError(t, err, "cannot tell whether function 'upper' is built into MySQL")
+			assert.Equal(t, vtrpcpb.Code_UNAVAILABLE, vterrors.Code(err))
+		case <-time.After(30 * time.Second):
+			require.Fail(t, "the check outlived its timeout")
+		}
+	}
+
+	t.Run("a query", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		release := make(chan struct{})
+		defer close(release)
+		query := functionCheckQuery("upper")
+		db.AddQuery(query, &sqltypes.Result{})
+		db.SetBeforeFunc(query, func() { <-release })
+		requireTimeout(t, fc)
+		assert.Empty(t, fc.connections)
+	})
+
+	t.Run("a connection", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		// The listener accepts connections and never greets the client.
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer listener.Close()
+		addr := listener.Addr().(*net.TCPAddr)
+		params := mysql.ConnParams{Host: addr.IP.String(), Port: addr.Port}
+		fc.env.Config().DB = dbconfigs.NewTestDBConfigs(params, params, "")
+		requireTimeout(t, fc)
+		assert.Empty(t, fc.connections)
+	})
+
+	t.Run("a slot", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		defer db.Close()
+		fc := newTestFunctionChecker(db, true, false)
+
+		for range maxFunctionCheckConnections {
+			fc.connections <- struct{}{}
+		}
+		requireTimeout(t, fc)
+		assert.Empty(t, db.QueryLog(), "a caller without a slot must not connect")
+		assert.Len(t, fc.connections, maxFunctionCheckConnections)
+	})
+}
+
+// TestFunctionCheckerConnections checks how many connections a cold start costs.
+func TestFunctionCheckerConnections(t *testing.T) {
+	db := fakesqldb.New(t)
+	defer db.Close()
+	fc := newTestFunctionChecker(db, true, false)
+	fc.timeout = 30 * time.Second
+
+	// Every caller needs the same two functions, so the first one to get a slot
+	// answers for all that waited.
+	for range maxFunctionCheckConnections {
+		fc.connections <- struct{}{}
+	}
+	const callers = 10
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			_, err := fc.firstStored(t.Context(), functionCalls("lower", "upper"))
+			errs <- err
+		}()
+	}
+	db.AddQuery(functionCheckQuery("lower"), &sqltypes.Result{})
+	db.AddQuery(functionCheckQuery("upper"), &sqltypes.Result{})
+	// With one slot free, the callers go one at a time.
+	<-fc.connections
+	for range callers {
+		require.NoError(t, <-errs)
+	}
+	assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("lower")))
+	assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
+	connIDs := db.QueryConnIDs(functionCheckQuery("lower"))
+	assert.Equal(t, connIDs, db.QueryConnIDs(functionCheckQuery("upper")))
+	require.Len(t, connIDs, 1)
+	closed := func() bool { return !db.IsConnectionOpen(connIDs[0]) }
+	assert.Eventually(t, closed, 30*time.Second, 10*time.Millisecond)
+}
