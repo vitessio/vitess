@@ -729,6 +729,22 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 	assert.Equal(t, tablet.Hostname, th.Tablet.Hostname)
 	assert.Equal(t, tablet.PortMap, th.Tablet.PortMap)
 
+	// Simulate another vttablet shutdown. The tablet is now in the healthcheck, so the
+	// known record must be kept and the tablet must not be dropped from the healthcheck.
+	_, err = ts.UpdateTabletFields(t.Context(), tablet.Alias, func(tb *topodatapb.Tablet) error {
+		tb.Hostname = ""
+		tb.PortMap = nil
+		return nil
+	})
+	require.NoError(t, err)
+
+	tw.loadTablets()
+
+	th, err = hc.GetTabletHealthByAlias(tablet.Alias)
+	require.NoError(t, err)
+	assert.Equal(t, tablet.Hostname, th.Tablet.Hostname)
+	assert.Equal(t, tablet.PortMap, th.Tablet.PortMap)
+
 	tw.Stop()
 }
 
