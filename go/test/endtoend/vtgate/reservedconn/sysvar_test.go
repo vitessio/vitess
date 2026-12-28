@@ -1602,3 +1602,25 @@ func TestCatchUpSendsSQLModeFirst(t *testing.T) {
 	value, _ := grpcConnValue(t, session, "default_week_format")
 	assert.Equal(t, "7", value, "MySQL truncates the value outside strict mode")
 }
+
+// TestCorrectiveSetOfExpression: the session stores a time_zone MySQL
+// refuses, and -80, which holds keyspace ID 0 and so runs the probe of an
+// untargeted SET, still holds '+00:00'. A corrective SET of an expression
+// runs the probe after the refused catch-up, and judges the value against
+// the stored one rather than -80's own, so it stores '+00:00' instead of
+// reporting no change, and the next query runs.
+func TestCorrectiveSetOfExpression(t *testing.T) {
+	session := grpcSession(t, keyspaceName+":-80")
+	grpcExec(t, session, "create temporary table expr_temp(id bigint)")
+	grpcExec(t, session, "use "+keyspaceName)
+	grpcExec(t, session, "set time_zone = '+00:00'")
+
+	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
+	grpcExec(t, session, "set time_zone = concat('+00', ':00')")
+	assert.Equal(t, "'+00:00'", session.SessionPb().SystemVariables["time_zone"])
+
+	grpcExec(t, session, "use `"+keyspaceName+":-80`")
+	grpcExec(t, session, "select id from expr_temp")
+	value, _ := grpcConnValue(t, session, "time_zone")
+	assert.Equal(t, "+00:00", value)
+}

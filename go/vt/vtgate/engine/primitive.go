@@ -223,6 +223,11 @@ type (
 		// reads for a SINGLE transaction's shard limit.
 		SetExecReadQuery(bool)
 
+		// SetRunsAfterRefusedCatchUp sets whether the queries that follow
+		// belong to a SET, so they run after MySQL refuses their
+		// connection's catch-up, as the SET's own set does.
+		SetRunsAfterRefusedCatchUp(bool)
+
 		// LockSession returns the shard of the session's lock connection, or
 		// nil when the session holds none.
 		LockSession() *srvtopo.ResolvedShard

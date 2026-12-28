@@ -278,6 +278,11 @@ func (svs *SysVarReservedConn) VariableName() string {
 
 // Execute implements the SetOp interface method
 func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env *evalengine.ExpressionEnv) error {
+	// The queries that evaluate the value belong to the SET, so they run
+	// after MySQL refuses their connection's catch-up, as its set does, and
+	// a corrective SET reaches a connection that refuses a stored value.
+	vcursor.Session().SetRunsAfterRefusedCatchUp(true)
+	defer vcursor.Session().SetRunsAfterRefusedCatchUp(false)
 	// For those running on advanced vitess settings.
 	if svs.TargetDestination != nil {
 		rss, _, err := vcursor.ResolveDestinations(ctx, svs.Keyspace.Name, nil, []key.ShardDestination{svs.TargetDestination})
@@ -639,6 +644,18 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	if svs.SupportSetVar && vcursor.CanUseSetVar() && sysvars.IsSafeSetVarValue(svs.Expr) {
 		vcursor.Session().SetExecReadQuery(true)
 		defer vcursor.Session().SetExecReadQuery(false)
+	}
+	// A connection whose catch-up MySQL refused holds its old value, so a
+	// value the session stores is judged against the stored one, as for a
+	// literal, not against the connection's.
+	if _, stored := vcursor.Session().GetSysVar(svs.Name); stored {
+		value, err := svs.evaluateOnShard(ctx, vcursor, res, rss[0])
+		if err != nil || value.IsNull() {
+			return false, "", err
+		}
+		var buf strings.Builder
+		value.EncodeSQL(&buf)
+		return svs.changesStored(vcursor, buf.String()), buf.String(), nil
 	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 	if err != nil {

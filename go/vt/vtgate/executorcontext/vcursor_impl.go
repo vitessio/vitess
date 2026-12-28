@@ -1229,6 +1229,11 @@ func (vc *VCursorImpl) SetExecReadQuery(value bool) {
 	vc.SafeSession.SetExecReadQuery(value)
 }
 
+// SetRunsAfterRefusedCatchUp implements the SessionActions interface
+func (vc *VCursorImpl) SetRunsAfterRefusedCatchUp(value bool) {
+	vc.SafeSession.SetRunsAfterRefusedCatchUp(value)
+}
+
 // LockSession implements the SessionActions interface
 func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
 	target := vc.SafeSession.LockSessionTarget()

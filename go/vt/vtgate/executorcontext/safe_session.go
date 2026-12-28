@@ -67,6 +67,11 @@ type (
 		// as the query that started a new transaction on the shard belong to a vindex.
 		execReadQuery bool
 
+		// runsAfterRefusedCatchUp is set while a SET runs the queries that
+		// evaluate its value, which run after a refused catch-up as the SET
+		// does.
+		runsAfterRefusedCatchUp bool
+
 		logging *ExecuteLogger
 
 		// targetTabletAlias is set when using tablet-specific routing via USE keyspace:shard@tablet_type|tablet-alias.
@@ -291,6 +296,22 @@ func (session *SafeSession) SetExecReadQuery(value bool) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.execReadQuery = value
+}
+
+// SetRunsAfterRefusedCatchUp sets whether the queries that follow belong to
+// a SET, so they run after MySQL refuses their connection's catch-up.
+func (session *SafeSession) SetRunsAfterRefusedCatchUp(value bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.runsAfterRefusedCatchUp = value
+}
+
+// RunsAfterRefusedCatchUp reports whether the queries that run now belong
+// to a SET.
+func (session *SafeSession) RunsAfterRefusedCatchUp() bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.runsAfterRefusedCatchUp
 }
 
 // SetQueryTimeout sets the query timeout

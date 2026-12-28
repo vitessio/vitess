@@ -316,7 +316,7 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				use := settingsUseOf(queries[i].Sql)
+				use := settingsUseOf(queries[i].Sql, session)
 				if use != ignoresSettings {
 					err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
 				}
@@ -336,7 +336,7 @@ func (stc *ScatterConn) executeMultiShard(
 				}
 			case begin:
 				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
-				if settingsUseOf(queries[i].Sql).runs(err) {
+				if settingsUseOf(queries[i].Sql, session).runs(err) {
 					var state queryservice.TransactionState
 					state, innerqr, err = qs.BeginExecute(ctx, session, rs.Target, session.SavePoints(), queries[i].Sql, queries[i].BindVariables, reservedID, opts)
 					transactionID = state.TransactionID
@@ -973,8 +973,8 @@ const (
 	// runs, so a corrective SET reaches a connection that refuses another
 	// stored value. It still catches up first, so the settings MySQL accepts,
 	// such as sql_mode, which decides whether MySQL refuses an out-of-range
-	// value, hold when it runs. A lock function runs, so release_lock()
-	// releases the lock.
+	// value, hold when it runs. A query a SET runs to evaluate its value
+	// runs too. A lock function runs, so release_lock() releases the lock.
 	runsAfterRefusal
 	// ignoresSettings doesn't depend on the settings, so it runs with no
 	// catch-up, which waits for the next statement: a savepoint statement,
@@ -983,13 +983,17 @@ const (
 	ignoresSettings
 )
 
-// settingsUseOf returns how sql depends on the session's settings.
-func settingsUseOf(sql string) settingsUse {
+// settingsUseOf returns how sql depends on the session's settings. A query
+// a SET runs to evaluate its value belongs to the SET.
+func settingsUseOf(sql string, session *econtext.SafeSession) settingsUse {
 	switch sqlparser.Preview(sql) {
 	case sqlparser.StmtSet:
 		return runsAfterRefusal
 	case sqlparser.StmtSavepoint, sqlparser.StmtSRollback, sqlparser.StmtRelease:
 		return ignoresSettings
+	}
+	if session.RunsAfterRefusedCatchUp() {
+		return runsAfterRefusal
 	}
 	return usesSettings
 }

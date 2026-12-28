@@ -5203,12 +5203,14 @@ func TestUntargetedSetNullBindKeepsValue(t *testing.T) {
 	env.exec(t, session, "set time_zone = '+01:00'")
 	sent(first)
 
-	// The catch-up's set and the probe each take a result; the probe's has
-	// no rows, as MySQL returns for NULL.
-	first.SetResults([]*sqltypes.Result{{}, {}})
+	// The catch-up's set and the probe each take a result. The session
+	// stores time_zone, so the probe selects the value alone, and MySQL
+	// returns one NULL row for it.
+	nullRow := &sqltypes.Result{Fields: sqltypes.MakeTestFields("v", "varchar"), Rows: [][]sqltypes.Value{{sqltypes.NULL}}}
+	first.SetResults([]*sqltypes.Result{{}, nullRow})
 	_, err := env.executor.Execute(env.ctx, nil, "TestSettingsCatchup", session, "set time_zone = :tz", map[string]*querypb.BindVariable{"tz": sqltypes.NullBindVariable}, false)
 	require.NoError(t, err)
-	assert.Contains(t, sent(first), sentQuery{sql: "select :tz from dual where @@time_zone != :tz", reservedID: shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId}, "a NULL value goes to the probe")
+	assert.Contains(t, sent(first), sentQuery{sql: "select :tz from dual", reservedID: shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReservedId}, "a NULL value goes to the probe")
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 

@@ -2424,3 +2424,37 @@ func TestCorrectBothValuesShardsDisagreeAbout(t *testing.T) {
 	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
 	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
 }
+
+// TestCorrectiveSetOfExpressionOnRefusingProbeShard: -20 holds keyspace ID 0,
+// so the probe of an untargeted SET whose value vtgate can't evaluate runs
+// there. Its catch-up is refused, and the probe runs anyway, as it belongs
+// to the SET, so a corrective SET of an expression stores the new value and
+// the next query runs.
+func TestCorrectiveSetOfExpressionOnRefusingProbeShard(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+
+	env.exec(t, session, "use `"+KsTestSharded+":40-60`")
+	otherSbc.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
+	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
+	env.exec(t, session, "use "+KsTestSharded)
+	sent(firstSbc)
+	sent(otherSbc)
+
+	failSQL(firstSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+00:00")})
+	env.exec(t, session, "set time_zone = concat('+00', ':00')")
+	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
+	assertSent(t, firstSbc,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: first.ReservedId},
+		sentQuery{sql: "select concat('+00', ':00') from dual", reservedID: first.ReservedId},
+		sentQuery{sql: "set time_zone = '+00:00'", reservedID: first.ReservedId},
+		sentQuery{sql: "set time_zone = '+00:00'", reservedID: first.ReservedId},
+	)
+	sent(otherSbc)
+
+	env.exec(t, session, bothShards)
+	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
+}
