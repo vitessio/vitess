@@ -188,6 +188,19 @@ type RestoreParams struct {
 	// running mysqld. Restore sets it once a restore failed with an engine that stops mysqld, which may
 	// have left it stopped.
 	skipBackupsNeedingRunningMysqld bool
+	// existingDataRemovalStarted is set by Restore for each restore attempt, and the engine sets what it
+	// points to when it is about to remove the tablet's existing data. Restore reads it to know whether
+	// a failed attempt left the tablet without that data.
+	existingDataRemovalStarted *bool
+}
+
+// markExistingDataRemovalStarted tells Restore that the engine is about to remove the tablet's existing
+// data. An engine calls it before its first removal, and not earlier, since a restore that fails before
+// it leaves the existing data in place.
+func (p *RestoreParams) markExistingDataRemovalStarted() {
+	if p.existingDataRemovalStarted != nil {
+		*p.existingDataRemovalStarted = true
+	}
 }
 
 func (p *RestoreParams) Copy() RestoreParams {
@@ -818,20 +831,21 @@ func validateMySQLVersionUpgradeCompatible(to string, from string, upgradeSafe b
 	return fmt.Errorf("running MySQL version %q is newer than backup MySQL version %q which is not safe to upgrade", to, from)
 }
 
-func prepareToRestore(ctx context.Context, cnf *Mycnf, mysqld MysqlDaemon, logger logutil.Logger, mysqlShutdownTimeout time.Duration) error {
+func prepareToRestore(ctx context.Context, params RestoreParams) error {
 	// shutdown mysqld if it is running
-	logger.Info("Restore: shutdown mysqld")
-	if err := mysqld.Shutdown(ctx, cnf, true, mysqlShutdownTimeout); err != nil {
+	params.Logger.Info("Restore: shutdown mysqld")
+	if err := params.Mysqld.Shutdown(ctx, params.Cnf, true, params.MysqlShutdownTimeout); err != nil {
 		return err
 	}
 
-	logger.Info("Restore: deleting existing files")
-	if err := removeExistingFiles(cnf); err != nil {
+	params.markExistingDataRemovalStarted()
+	params.Logger.Info("Restore: deleting existing files")
+	if err := removeExistingFiles(params.Cnf); err != nil {
 		return err
 	}
 
-	logger.Info("Restore: reinit config file")
-	if err := mysqld.ReinitConfig(ctx, cnf); err != nil {
+	params.Logger.Info("Restore: reinit config file")
+	if err := params.Mysqld.ReinitConfig(ctx, params.Cnf); err != nil {
 		return err
 	}
 	return nil

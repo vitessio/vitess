@@ -632,6 +632,7 @@ func cleanupMySQL(ctx context.Context, params RestoreParams, shouldDeleteUsers b
 		return err
 	}
 
+	params.markExistingDataRemovalStarted()
 	// drop all databases
 	for _, row := range result.Rows {
 		dbName := row[0].ToString()

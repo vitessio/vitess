@@ -1415,7 +1415,7 @@ func (be *BuiltinBackupEngine) backupManifest(
 
 // executeRestoreFullBackup restores the files from a full backup. The underlying mysql database service is expected to be stopped.
 func (be *BuiltinBackupEngine) executeRestoreFullBackup(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle, bm builtinBackupManifest) error {
-	if err := prepareToRestore(ctx, params.Cnf, params.Mysqld, params.Logger, params.MysqlShutdownTimeout); err != nil {
+	if err := prepareToRestore(ctx, params); err != nil {
 		return err
 	}
 

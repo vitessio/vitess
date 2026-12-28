@@ -749,39 +749,60 @@ func TestRestoreDoesNotFallBackWhenNothingCatchesTheDataUp(t *testing.T) {
 	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
 }
 
-// fakeRefusingBackupEngine refuses every restore before it creates the restore state file, as the
-// engines do when a check of the backup or of the restore setup fails while the existing data is
-// still in place.
+// fakeRefusingBackupEngine refuses every restore without removing any data, as the engines do when
+// a check of the backup or of the restore setup fails, or mysqld does not shut down, while the
+// existing data is still in place. It creates the restore state file first when createsStateFile is
+// set, as the builtin and xtrabackup engines do before they shut mysqld down.
 type fakeRefusingBackupEngine struct {
 	*FakeBackupEngine
+	createsStateFile bool
 }
 
 func (e fakeRefusingBackupEngine) ExecuteRestore(ctx context.Context, params RestoreParams, bh backupstorage.BackupHandle) (*BackupManifest, error) {
 	e.ExecuteRestoreCalls = append(e.ExecuteRestoreCalls, FakeBackupEngineExecuteRestoreCall{bh, params})
-	return nil, errors.New("refused before changing any data")
+	if e.createsStateFile {
+		if err := createStateFile(params.Cnf); err != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("refused before removing any data")
 }
 
-// TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeChangingData verifies that a restore that the
-// engine refused before it created the restore state file is returned to the caller even when
-// fallback is enabled. The existing data is still in place then, and restoring an older backup
-// would replace it.
-func TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeChangingData(t *testing.T) {
-	enableRestoreFallback(t)
-	env := createFakeBackupRestoreEnv(t)
-	BackupRestoreEngineMap[fakeBackupEngineName] = fakeRefusingBackupEngine{env.backupEngine}
+// TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeRemovingData verifies that a restore that
+// the engine refused before it removed any data is returned to the caller even when fallback is
+// enabled, whatever the state of the restore state file. The existing data is still in place then,
+// and restoring an older backup would replace it.
+func TestRestoreDoesNotFallBackWhenTheEngineRefusedBeforeRemovingData(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		createsStateFile bool
+		staleStateFile   bool
+	}{
+		{name: "before the restore state file is created"},
+		{name: "after the restore state file is created", createsStateFile: true},
+		{name: "with the restore state file of an earlier restore", staleStateFile: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			enableRestoreFallback(t)
+			env := createFakeBackupRestoreEnv(t)
+			BackupRestoreEngineMap[fakeBackupEngineName] = fakeRefusingBackupEngine{env.backupEngine, tt.createsStateFile}
+			if tt.staleStateFile {
+				require.NoError(t, createStateFile(env.restoreParams.Cnf))
+			}
 
-	older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
-	newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
-	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
-		BackupHandles: []backupstorage.BackupHandle{older, newer},
+			older := newFakeFullBackupHandle(t, "older", time.Now().Add(-2*time.Hour))
+			newer := newFakeFullBackupHandle(t, "newer", time.Now().Add(-1*time.Hour))
+			env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+				BackupHandles: []backupstorage.BackupHandle{older, newer},
+			}
+
+			_, err := Restore(env.ctx, env.restoreParams)
+			require.ErrorContains(t, err, "refused before removing any data")
+
+			require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+			require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+		})
 	}
-
-	_, err := Restore(env.ctx, env.restoreParams)
-	require.ErrorContains(t, err, "refused before changing any data")
-
-	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
-	require.Equal(t, "newer", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
-	require.False(t, RestoreWasInterrupted(env.restoreParams.Cnf))
 }
 
 // TestRestoreFailsAfterExhaustingFallbackAttempts verifies that the fallback is bounded: after

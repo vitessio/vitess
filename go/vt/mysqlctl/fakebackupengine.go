@@ -83,6 +83,7 @@ func (be *FakeBackupEngine) ExecuteRestore(
 	if err := createStateFile(params.Cnf); err != nil {
 		return nil, err
 	}
+	params.markExistingDataRemovalStarted()
 
 	if be.ExecuteRestoreDuration > 0 {
 		time.Sleep(be.ExecuteRestoreDuration)

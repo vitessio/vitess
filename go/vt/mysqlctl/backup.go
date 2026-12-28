@@ -500,15 +500,17 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		)
 
 		attempts++
+		var existingDataRemovalStarted bool
+		reParams.existingDataRemovalStarted = &existingDataRemovalStarted
 		manifest, err = re.ExecuteRestore(ctx, reParams, bh)
 		if err == nil {
 			break
 		}
 		// Once the context is done the next attempt could not run either, so it does not fall back.
-		// An engine creates the restore state file before it changes any data, so without it the
-		// engine refused the restore with the existing data still in place. That data stays, as it
-		// does without fallback, instead of being replaced by the next restore.
-		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil || !RestoreWasInterrupted(params.Cnf) {
+		// The next restore replaces the existing data, so this attempt must have started removing it.
+		// Otherwise the engine refused the restore with that data still in place, and it stays, as it
+		// does without fallback.
+		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil || !existingDataRemovalStarted {
 			return backupManifest, err
 		}
 		// The selected backup could not be restored. Exclude it and fall back to the next-older
