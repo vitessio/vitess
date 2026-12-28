@@ -314,7 +314,13 @@ func (stc *ScatterConn) executeMultiShard(
 
 			switch info.actionNeeded {
 			case nothing:
-				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				// A savepoint statement in a transaction doesn't depend on the
+				// settings, so the catch-up waits for the next query, and a
+				// refused one can't stop a rollback to a savepoint on one shard
+				// only.
+				if info.transactionID == 0 || !isSavepointStatement(queries[i].Sql) {
+					err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				}
 				if err == nil {
 					innerqr, err = qs.Execute(ctx, session, rs.Target, queries[i].Sql, queries[i].BindVariables, info.transactionID, info.reservedID, opts)
 				}
@@ -954,6 +960,16 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		return nil, err
 	}
 	return qr, err
+}
+
+// isSavepointStatement reports whether sql creates, rolls back to or
+// releases a savepoint.
+func isSavepointStatement(sql string) bool {
+	switch sqlparser.Preview(sql) {
+	case sqlparser.StmtSavepoint, sqlparser.StmtSRollback, sqlparser.StmtRelease:
+		return true
+	}
+	return false
 }
 
 // requireNewQS this checks if we need to fallback to new tablet.

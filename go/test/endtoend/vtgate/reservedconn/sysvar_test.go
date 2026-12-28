@@ -1379,6 +1379,39 @@ func addTestZone(t *testing.T) {
 	})
 }
 
+// TestRollbackToSavepointWithRefusedCatchUp: a ROLLBACK TO SAVEPOINT runs on
+// each shard's connection in the transaction without its catch-up, so a
+// shard whose MySQL refuses the session's time zone still rolls back, and
+// the commit keeps no row the rollback undid.
+func TestRollbackToSavepointWithRefusedCatchUp(t *testing.T) {
+	addTestZone(t)
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+	utils.Exec(t, conn, "delete from test where id in (701, 705)")
+
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		utils.Exec(t, conn, "create temporary table savepoint_temp(id bigint)")
+	}
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "begin")
+	utils.Exec(t, conn, "savepoint sp")
+	// the hash vindex maps 701 to -80 and 705 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (701), (705)")
+	// only -80 has Test/Zone
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "set time_zone = 'Test/Zone'")
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "rollback to savepoint sp")
+	utils.Exec(t, conn, "commit")
+
+	other, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(other.Close)
+	utils.AssertMatches(t, other, "select count(*) from test where id in (701, 705)", "[[INT64(0)]]")
+}
+
 // TestCorrectiveSetInTransaction: a reserved connection that is behind on a
 // value its MySQL refuses joins the session's transaction through its
 // catch-up, so a corrective SET in the transaction fails with that refusal.

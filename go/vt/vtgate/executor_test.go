@@ -5610,3 +5610,34 @@ func TestSetUnknownOnOneShard(t *testing.T) {
 		})
 	}
 }
+
+// TestRollbackToSavepointSkipsCatchUp: a ROLLBACK TO SAVEPOINT in a
+// transaction runs on each shard's connection without its catch-up, so a
+// shard whose MySQL refuses the session's value still rolls back, and no
+// shard keeps writes the rollback undid on the others. The catch-up comes
+// with the next query.
+func TestRollbackToSavepointSkipsCatchUp(t *testing.T) {
+	env := newSettingsEnv(t)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session := reservedSession(KsTestSharded)
+	env.exec(t, session, "begin")
+	env.exec(t, session, "savepoint sp")
+	env.exec(t, session, bothShards)
+	first := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	other := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
+	require.NotZero(t, other.ReservedId)
+	require.NotZero(t, other.TransactionId)
+	// as a SET targeted at -20 leaves it
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	first.SettingsVersion = session.SettingsVersion
+	sent(firstSbc)
+	sent(otherSbc)
+
+	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	env.exec(t, session, "rollback to savepoint sp")
+	assertSent(t, firstSbc, sentQuery{sql: "rollback to sp", reservedID: first.ReservedId})
+	assertSent(t, otherSbc, sentQuery{sql: "rollback to sp", reservedID: other.ReservedId})
+
+	require.ErrorContains(t, env.execErr(session, bothShards), "Unknown or incorrect time zone")
+	assert.Equal(t, []string{"set time_zone = 'No/Such_Zone'"}, sqls(sent(otherSbc)), "the next query catches up")
+}
