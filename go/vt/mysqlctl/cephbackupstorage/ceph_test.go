@@ -265,7 +265,7 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 			releaseUpload := make(chan struct{})
 			var receivedOnce, releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseUpload) }) }
-			t.Cleanup(release)
+			defer release()
 
 			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Query().Has("location") {
@@ -280,7 +280,13 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 				if r.Method == http.MethodPut {
 					_, _ = io.Copy(io.Discard, r.Body)
 					receivedOnce.Do(func() { close(uploadReceived) })
-					<-releaseUpload
+					select {
+					case <-releaseUpload:
+					case <-r.Context().Done():
+						return
+					case <-t.Context().Done():
+						return
+					}
 					w.Header().Set("ETag", `"etag-1"`)
 					w.WriteHeader(http.StatusOK)
 					return
