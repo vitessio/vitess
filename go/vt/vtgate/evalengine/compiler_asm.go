@@ -404,6 +404,17 @@ func (asm *assembler) BitwiseNot_u() {
 	}, "BIT_NOT UINT64(SP-1)")
 }
 
+// SetBoolean records whether the operand at offset is a boolean, for a
+// comparison that only learns the types of its operands when it runs.
+func (asm *assembler) SetBoolean(offset int, isBool bool) {
+	asm.emit(func(env *ExpressionEnv) int {
+		if arg, ok := env.vm.stack[env.vm.sp-offset].(*evalInt64); ok {
+			arg.isBoolean = isBool
+		}
+		return 1
+	}, "BOOL INT64(SP-%d), %v", offset, isBool)
+}
+
 func (asm *assembler) Cmp_eq() {
 	asm.adjustStack(1)
 	asm.emit(func(env *ExpressionEnv) int {
@@ -3252,7 +3263,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3264,7 +3275,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")

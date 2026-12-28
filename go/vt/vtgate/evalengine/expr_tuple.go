@@ -41,17 +41,18 @@ func (tuple TupleExpr) eval(env *ExpressionEnv) (eval, error) {
 		if err != nil {
 			return nil, err
 		}
-		tup = append(tup, e)
+		tup = append(tup, evalOperand(expr, e))
 	}
 	return &evalTuple{t: tup}, nil
 }
 
 func (tuple TupleExpr) compile(c *compiler) (ctype, error) {
 	for _, arg := range tuple {
-		_, err := arg.compile(c)
+		t, err := arg.compile(c)
 		if err != nil {
 			return ctype{}, err
 		}
+		c.compileOperand(arg, t)
 	}
 	c.asm.PackTuple(len(tuple))
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
@@ -69,4 +70,23 @@ func (tuple TupleExpr) FormatFast(buf *sqlparser.TrackedBuffer) {
 
 func (tuple TupleExpr) typeof(*ExpressionEnv) (ctype, error) {
 	return ctype{Type: sqltypes.Tuple, Col: collationBinary}, nil
+}
+
+// evalOperand returns e, the result of expr, as an operand of a comparison
+// that only learns the types of its operands when it runs. Functions such as
+// CAST and FLOOR can return the value of a predicate as it is, but MySQL
+// takes their results for numbers.
+func evalOperand(expr IR, e eval) eval {
+	if isBoolean(expr) {
+		return e
+	}
+	return evalBooleanToNumber(e)
+}
+
+// compileOperand is evalOperand for the value at the top of the stack. It
+// also marks the predicates, whose results carry no mark of their own there.
+func (c *compiler) compileOperand(expr IR, t ctype) {
+	if t.Type == sqltypes.Int64 {
+		c.asm.SetBoolean(1, isBoolean(expr))
+	}
 }

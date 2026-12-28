@@ -705,6 +705,31 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `NULL`,
 		},
 		{
+			// The VM changes its left operand in place, so the result of an
+			// IN that is not a table lookup cannot be a value shared with
+			// other evaluations.
+			expression: `(column0 in (1, column0)) + 1`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(2)`,
+		},
+		{
+			expression: `((column0 not in (1, column0)) or column0) + (column0 not in (1, column0))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			// A JSON comparison still takes that result for a boolean, until
+			// arithmetic makes another number of it.
+			expression: `cast('true' as json) in ((column0 in (1, column0)), 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `cast('2' as json) in ((column0 in (1, column0)) + 1, 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
 			expression: `1 + 0b1001`,
 			result:     `INT64(10)`,
 		},
@@ -1341,6 +1366,112 @@ func runTest(t *testing.T, expr sqlparser.Expr, cfg *evalengine.Config, tc struc
 	} else {
 		require.NotNil(t, vc.lastInsertID)
 		require.Equal(t, tc.result, *vc.lastInsertID)
+	}
+}
+
+// TestCompilerArenaBoolean checks that the boolean a compiled IN leaves in
+// the arena does not make a boolean of the integer that takes its place in
+// the next evaluation.
+func TestCompilerArenaBoolean(t *testing.T) {
+	values := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`))}
+
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver(makeFields(values))
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType:   fields.Type,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}
+
+	env := evalengine.EmptyExpressionEnv(venv)
+	env.Row = values
+
+	for _, tc := range []struct {
+		expression string
+		result     string
+	}{
+		{`column0 in (1, column0)`, `INT64(1)`},
+		{`(column1, column1, column1, column1) = (column0, column0, column0, column0)`, `INT64(1)`},
+	} {
+		expr, err := venv.Parser().ParseExpr(tc.expression)
+		require.NoError(t, err)
+
+		converted, err := evalengine.Translate(expr, cfg)
+		require.NoError(t, err)
+
+		res, err := env.Evaluate(converted)
+		require.NoError(t, err)
+		require.Equal(t, tc.result, res.String())
+	}
+}
+
+// TestCompilerNumberFromPredicate checks that an IN and a row comparison take
+// the result of a function over a predicate for a number, like MySQL, also when
+// the function returns the value of the predicate as it is and when constant
+// folding replaces the call.
+func TestCompilerNumberFromPredicate(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+
+	operands := []struct {
+		format  string
+		boolean bool
+	}{
+		{"%s", true},
+		{"cast(%s as signed)", false},
+		{"ceil(%s)", false},
+		{"floor(%s)", false},
+		{"abs(%s)", false},
+		{"regexp_instr(%s, '1')", false},
+		{"coalesce(%s, 7)", false},
+	}
+	comparisons := []string{
+		"column1 in (%s, 5)",
+		"%s in (column1, 5)",
+		"(column1, 1) = (%s, 1)",
+		"(%s, 1) <=> (column1, 1)",
+	}
+
+	for _, predicate := range []string{"(column0 = 1)", "(column0 in (1, column0))", "(1 = 1)", "true"} {
+		for _, operand := range operands {
+			for _, comparison := range comparisons {
+				expression := fmt.Sprintf(comparison, fmt.Sprintf(operand.format, predicate))
+				t.Run(expression, func(t *testing.T) {
+					expr, err := venv.Parser().ParseExpr(expression)
+					require.NoError(t, err)
+
+					for _, document := range []string{"true", "1"} {
+						row := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(document))}
+						fields := evalengine.FieldResolver(makeFields(row))
+
+						converted, err := evalengine.Translate(expr, &evalengine.Config{
+							ResolveColumn: fields.Column,
+							ResolveType:   fields.Type,
+							Collation:     collations.CollationUtf8mb4ID,
+							Environment:   venv,
+						})
+						require.NoError(t, err)
+						require.IsType(t, &evalengine.CompiledExpr{}, converted)
+
+						expected := "INT64(0)"
+						if operand.boolean == (document == "true") {
+							expected = "INT64(1)"
+						}
+
+						env := evalengine.EmptyExpressionEnv(venv)
+						env.Row = row
+
+						compiled, err := env.Evaluate(converted)
+						require.NoError(t, err)
+						assert.Equal(t, expected, compiled.String(), "compiled, with JSON %s", document)
+
+						interpreted, err := env.EvaluateAST(converted)
+						require.NoError(t, err)
+						assert.Equal(t, expected, interpreted.String(), "interpreted, with JSON %s", document)
+					}
+				})
+			}
+		}
 	}
 }
 
