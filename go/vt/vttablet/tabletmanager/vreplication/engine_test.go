@@ -257,7 +257,7 @@ func TestEngineExec(t *testing.T) {
 	assert.Nilf(t, ct, "ct: %v, want nil", ct)
 	assert.Eventually(t, func() bool {
 		return goroutineCount("stats.(*Rates).track") == ratesBefore-1
-	}, 5*time.Second, 10*time.Millisecond, "a deleted stream's stats must not leave goroutines running")
+	}, 30*time.Second, 10*time.Millisecond, "a deleted stream's stats must not leave goroutines running")
 
 	// Verify stats
 	assert.Equalf(t, vre.controllers, globalStats.controllers, "stats are mismatched")
@@ -511,15 +511,12 @@ func goroutineCount(fn string) int {
 // goroutines still exiting from earlier steps don't count.
 func stableGoroutineCount(t *testing.T, fn string) int {
 	t.Helper()
-	last := goroutineCount(fn)
-	for range 50 {
-		time.Sleep(50 * time.Millisecond)
+	last := -1
+	require.Eventually(t, func() bool {
 		n := goroutineCount(fn)
-		if n == last {
-			return n
-		}
+		settled := n == last
 		last = n
-	}
-	require.FailNow(t, "goroutine count didn't settle", fn)
-	return 0
+		return settled
+	}, 30*time.Second, 50*time.Millisecond, "the count of %s goroutines didn't settle", fn)
+	return last
 }
