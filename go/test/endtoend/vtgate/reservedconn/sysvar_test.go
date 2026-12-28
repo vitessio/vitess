@@ -1437,10 +1437,10 @@ func TestRollbackToSavepointWithRefusedCatchUp(t *testing.T) {
 }
 
 // TestCorrectiveSetInTransaction: a reserved connection that is behind on a
-// value its MySQL refuses joins the session's transaction through its
-// catch-up, so a corrective SET in the transaction fails with that refusal.
-// After a rollback, the corrective SET goes through, and every connection
-// gets its value.
+// value its MySQL refuses joins the session's transaction for a corrective
+// SET. The query that opens the transaction there belongs to the SET, so it
+// runs after the refused catch-up, the SET goes through, and every
+// connection gets its value.
 func TestCorrectiveSetInTransaction(t *testing.T) {
 	addTestZone(t)
 	conn, err := mysql.Connect(t.Context(), &vtParams)
@@ -1457,12 +1457,6 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 	utils.Exec(t, conn, "use "+keyspaceName)
 
 	utils.Exec(t, conn, "begin")
-	for range 2 {
-		_, err = utils.ExecAllowError(t, conn, "set time_zone = '+05:00'")
-		require.ErrorContains(t, err, "Unknown or incorrect time zone")
-	}
-	utils.Exec(t, conn, "rollback")
-
 	utils.Exec(t, conn, "set time_zone = '+05:00'")
 	for _, shard := range []string{"-80", "80-"} {
 		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
@@ -1470,6 +1464,7 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 		value, _ := connValue(t, conn, "time_zone")
 		assert.Equal(t, "+05:00", value, shard)
 	}
+	utils.Exec(t, conn, "rollback")
 }
 
 // TestSetVarOnReservedConnections: on a vtgate that advertises MySQL
