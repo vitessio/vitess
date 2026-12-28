@@ -3729,6 +3729,10 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 		// statuses is what each tablet reports before the primary-elect applies its relay log.
 		statuses map[string]*replicationdatapb.Status
 		waitErr  error
+		// waitDelay is how long the primary-elect takes to apply its relay log, and waitTimeout is how long PRS waits
+		// for it, 30 seconds when it is not set.
+		waitDelay   time.Duration
+		waitTimeout time.Duration
 
 		wantWaited []string
 		wantErr    string
@@ -3764,6 +3768,18 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			waitErr:    context.DeadlineExceeded,
 			wantWaited: []string{applied},
 			wantErr:    "retry PlannedReparentShard once it has applied them",
+		},
+		{
+			// The primary-elect needs three seconds to apply its relay log, and PRS waits for 100 milliseconds. Every
+			// tablet is demoted while PRS waits, so the time limit of the wait is what ends it and lets the check
+			// refuse the primary-elect.
+			name:        "stops waiting for the primary-elect when the time limit passes",
+			demoted:     map[string]string{primaryElect: restoreTestDemotePosition, "zone1-0000000101": restoreTestDemotePosition, "zone1-0000000102": restoreTestDemotePosition},
+			statuses:    map[string]*replicationdatapb.Status{primaryElect: received, "zone1-0000000101": idle, "zone1-0000000102": idle},
+			waitDelay:   3 * time.Second,
+			waitTimeout: 100 * time.Millisecond,
+			wantWaited:  []string{applied},
+			wantErr:     "retry PlannedReparentShard once it has applied them",
 		},
 		{
 			name:     "does not wait when the primary-elect has applied everything it received",
@@ -3808,6 +3824,7 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 					DemotePrimaryResults:     demoteResults,
 					ReplicationStatusResults: statusResults,
 					WaitForPositionResults:   map[string]map[string]error{primaryElect: {applied: tt.waitErr}},
+					WaitForPositionDelays:    map[string]time.Duration{primaryElect: tt.waitDelay},
 				},
 				primaryElect:  primaryElect,
 				appliedStatus: ahead,
@@ -3823,8 +3840,13 @@ func TestPlannedReparenter_performPotentialPromotion_waitsForPrimaryElect(t *tes
 			require.NoError(t, lockErr)
 			defer unlock(&lockErr)
 
+			waitTimeout := tt.waitTimeout
+			if waitTimeout == 0 {
+				waitTimeout = 30 * time.Second
+			}
+
 			pr := NewPlannedReparenter(nil, tmc, logutil.NewMemoryLogger())
-			err := pr.performPotentialPromotion(lockCtx, "testkeyspace", "-", tabletMap[primaryElect].Tablet, tabletMap, false, PlannedReparentOptions{WaitReplicasTimeout: 30 * time.Second})
+			err := pr.performPotentialPromotion(lockCtx, "testkeyspace", "-", tabletMap[primaryElect].Tablet, tabletMap, false, PlannedReparentOptions{WaitReplicasTimeout: waitTimeout})
 
 			assert.Equal(t, tt.wantWaited, tmc.waitedPositions())
 			if tt.wantErr != "" {
