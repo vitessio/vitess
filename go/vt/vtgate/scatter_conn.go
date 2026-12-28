@@ -155,12 +155,32 @@ func (stc *ScatterConn) ExecuteMultiShard(
 	resultsObserver econtext.ResultsObserver,
 	fetchLastInsertID bool,
 ) (qr *sqltypes.Result, errs []error) {
+	qr, errs, _ = stc.ExecuteMultiShardWithShardErrors(ctx, primitive, rss, queries, session, autocommit, ignoreMaxMemoryRows, resultsObserver, fetchLastInsertID)
+	return qr, errs
+}
+
+// ExecuteMultiShardWithShardErrors is like ExecuteMultiShard, but it also
+// returns the error each shard's query failed with, aligned by index to rss.
+// A shard that succeeded, or that failed before or after its query ran, has
+// a nil entry.
+func (stc *ScatterConn) ExecuteMultiShardWithShardErrors(
+	ctx context.Context,
+	primitive engine.Primitive,
+	rss []*srvtopo.ResolvedShard,
+	queries []*querypb.BoundQuery,
+	session *econtext.SafeSession,
+	autocommit bool,
+	ignoreMaxMemoryRows bool,
+	resultsObserver econtext.ResultsObserver,
+	fetchLastInsertID bool,
+) (qr *sqltypes.Result, errs []error, shardErrs []error) {
+	shardErrs = make([]error, len(rss))
 	if len(rss) != len(queries) {
-		return nil, []error{vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] got mismatched number of queries and shards")}
+		return nil, []error{vterrors.Errorf(vtrpcpb.Code_INTERNAL, "[BUG] got mismatched number of queries and shards")}, shardErrs
 	}
 
 	qr = new(sqltypes.Result)
-	allErrors := stc.executeMultiShard(ctx, primitive, rss, queries, session, autocommit, resultsObserver, fetchLastInsertID,
+	allErrors := stc.executeMultiShard(ctx, primitive, rss, queries, session, autocommit, resultsObserver, fetchLastInsertID, shardErrs,
 		func(_ int, innerqr *sqltypes.Result) {
 			// Don't append more rows if row count is exceeded.
 			if ignoreMaxMemoryRows || len(qr.Rows) <= maxMemoryRows {
@@ -170,10 +190,10 @@ func (stc *ScatterConn) ExecuteMultiShard(
 	)
 
 	if !ignoreMaxMemoryRows && len(qr.Rows) > maxMemoryRows {
-		return nil, []error{vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", maxMemoryRows)}
+		return nil, []error{vterrors.NewErrorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.NetPacketTooLarge, "in-memory row count exceeded allowed limit of %d", maxMemoryRows)}, shardErrs
 	}
 
-	return qr, allErrors.GetErrors()
+	return qr, allErrors.GetErrors(), shardErrs
 }
 
 // ExecuteMultiShardPerShard is like ExecuteMultiShard but returns each shard's
@@ -197,7 +217,7 @@ func (stc *ScatterConn) ExecuteMultiShardPerShard(
 	}
 
 	results = make([]*sqltypes.Result, len(rss))
-	allErrors := stc.executeMultiShard(ctx, primitive, rss, queries, session, autocommit, resultsObserver, fetchLastInsertID,
+	allErrors := stc.executeMultiShard(ctx, primitive, rss, queries, session, autocommit, resultsObserver, fetchLastInsertID, nil,
 		func(i int, innerqr *sqltypes.Result) {
 			results[i] = innerqr
 		},
@@ -210,8 +230,10 @@ func (stc *ScatterConn) ExecuteMultiShardPerShard(
 // transactions, reserved connections and retries. For each shard whose query
 // succeeds it calls collect with the shard's index into rss and the shard's
 // result; collect is serialized across shards, so implementations do not need
-// their own locking. It is the shared core of ExecuteMultiShard (which merges the
-// per-shard results) and ExecuteMultiShardPerShard (which keeps them separate).
+// their own locking. When shardErrs is not nil, it also stores the error each
+// shard's query failed with at the shard's index. It is the shared core of
+// ExecuteMultiShard (which merges the per-shard results) and
+// ExecuteMultiShardPerShard (which keeps them separate).
 func (stc *ScatterConn) executeMultiShard(
 	ctx context.Context,
 	primitive engine.Primitive,
@@ -221,6 +243,7 @@ func (stc *ScatterConn) executeMultiShard(
 	autocommit bool,
 	resultsObserver econtext.ResultsObserver,
 	fetchLastInsertID bool,
+	shardErrs []error,
 	collect func(i int, innerqr *sqltypes.Result),
 ) *concurrency.AllErrorRecorder {
 	// mu serializes the results observer and the collect callback across shards.
@@ -345,6 +368,9 @@ func (stc *ScatterConn) executeMultiShard(
 			// We need to new shard info irrespective of the error.
 			newInfo := info.updateTransactionAndReservedID(transactionID, reservedID, alias, innerqr)
 			if err != nil {
+				if shardErrs != nil {
+					shardErrs[i] = err
+				}
 				return newInfo, err
 			}
 			mu.Lock()

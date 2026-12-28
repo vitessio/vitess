@@ -357,7 +357,8 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		}
 		// The expression was evaluated on rss[0] only, so the set runs only
 		// there.
-		if err := vterrors.Aggregate(svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)); err != nil {
+		errs, _ := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)
+		if err := vterrors.Aggregate(errs); err != nil {
 			// The statement failed, so the session must not store its value,
 			// unless a transaction with no reserved connection may hold it:
 			// it can't be marked, as sendToConnections explains.
@@ -436,11 +437,11 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 // outside them would stay on the connection when it goes back to the pool. A
 // failed send restores the previous value. A connection that was behind may
 // have applied the value in its catch-up before the set, so the restore
-// marks it. Any other connection may have applied the value unless its own
-// error shows MySQL refused it or the connection was lost, so it is marked.
-// The errors of several shard sessions don't say which shard each came from,
-// so every shard session is marked, unless each one failed with an error
-// that shows it didn't apply the value.
+// marks it. When a shard session may hold the value, because its set
+// succeeded or failed with an error that doesn't show MySQL refused it or
+// the connection was lost, every shard session is marked. One whose own
+// error shows MySQL refused the value holds the restored one, so it isn't,
+// unless the value stays stored, as below.
 //
 // A transaction with no reserved connection can't be marked. The tablet
 // applies the session's settings to it with each query, and a restored value
@@ -469,7 +470,7 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if restore == nil {
 		return nil
 	}
-	shardErrs := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
+	shardErrs, errsByShard := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
 	shardErr := vterrors.Aggregate(shardErrs)
 	if shardErr == nil {
 		return nil
@@ -480,7 +481,10 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 		restore()
 	}
 	if shardsMayHold {
-		for _, rs := range rss {
+		for i, rs := range rss {
+			if !kept && errsByShard != nil && IsSettingRejection(errsByShard[i]) {
+				continue
+			}
 			if kept {
 				vcursor.Session().MarkSysVarKept(rs.Target, svs.Name)
 			} else {
@@ -551,8 +555,9 @@ func (svs *SysVarReservedConn) evaluateOnShard(ctx context.Context, vcursor VCur
 }
 
 // execSetStatement executes `set <name> = <value>` on the given shard sessions,
-// and returns the error of each that failed.
-func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) []error {
+// and returns the error of each that failed. When vcursor can tell which
+// shard each error came from, it also returns them aligned by index to rss.
+func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCursor, rss []*srvtopo.ResolvedShard, env *evalengine.ExpressionEnv, value string) (errs []error, errsByShard []error) {
 	queries := make([]*querypb.BoundQuery, len(rss))
 	for i := range rss {
 		queries[i] = &querypb.BoundQuery{
@@ -560,8 +565,12 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 			BindVariables: env.BindVars,
 		}
 	}
-	_, errs := vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
-	return errs
+	if executor, ok := vcursor.(MultiShardErrorsExecutor); ok {
+		_, errs, errsByShard = executor.ExecuteMultiShardWithShardErrors(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
+		return errs, errsByShard
+	}
+	_, errs = vcursor.ExecuteMultiShard(ctx, nil /*primitive*/, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, false /*fetchLastInsertID*/)
+	return errs, nil
 }
 
 // checkAndUpdateSysVar evaluates the assignment on a shard. It returns whether it

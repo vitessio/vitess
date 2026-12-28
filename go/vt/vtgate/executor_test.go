@@ -4374,9 +4374,11 @@ func TestUntargetedSetSendFails(t *testing.T) {
 		name      string
 		otherErr  error
 		wantError string
+		// otherMarked is whether 40-60 may hold the value
+		otherMarked bool
 	}{
 		{name: "refusal", otherErr: noSuchZone, wantError: "Unknown or incorrect time zone"},
-		{name: "deadline", otherErr: deadline(), wantError: "deadline"},
+		{name: "deadline", otherErr: deadline(), wantError: "deadline", otherMarked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newSettingsEnv(t)
@@ -4392,9 +4394,14 @@ func TestUntargetedSetSendFails(t *testing.T) {
 			require.ErrorContains(t, env.execErr(session, "set time_zone = '+02:00'"), tc.wantError)
 			assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 			assert.EqualValues(t, 1, session.SystemVariableVersions["time_zone"])
-			// -20 accepted the value
+			// -20 accepted the value. 40-60 is marked unless MySQL refused
+			// it there.
 			assert.Equal(t, map[string]int64{"time_zone": 0}, first.UncertainSettings)
-			assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
+			if tc.otherMarked {
+				assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
+			} else {
+				assert.Empty(t, other.UncertainSettings)
+			}
 			sent(firstSbc)
 			sent(otherSbc)
 
@@ -5176,9 +5183,10 @@ func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
 		}, sent(firstSbc))
 		assertSent(t, otherSbc, sentQuery{sql: "set optimizer_switch = 'bogus=on'", reservedID: other.ReservedId})
 		assert.NotContains(t, session.SystemVariables, "optimizer_switch")
-		// -20 accepted the value the session doesn't store
+		// -20 accepted the value the session doesn't store, and 40-60
+		// refused it.
 		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, first.UncertainSettings)
-		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, other.UncertainSettings)
+		assert.Empty(t, other.UncertainSettings)
 	})
 	t.Run("transaction with no reserved connection", func(t *testing.T) {
 		env := newSettingsEnv(t)
@@ -5424,6 +5432,36 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 			sentQuery{sql: bothSelect, reservedID: other.ReservedId},
 		)
 	})
+	// A shard that refused the set isn't marked when another shard may hold
+	// the value, so a later query there doesn't reset a value it never took.
+	for name, otherErr := range map[string]error{"a deadline on another shard": deadline(), "another shard accepts": nil} {
+		t.Run(name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session, first, other := twoShardSession(t, env, false)
+			firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+
+			firstSbc.SetResults([]*sqltypes.Result{intResult("10")})
+			failSQL(firstSbc, "set min_examined_row_limit = 10", denied)
+			if otherErr != nil {
+				failSQL(otherSbc, "set min_examined_row_limit = 10", otherErr)
+			}
+			require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
+			assert.Empty(t, first.UncertainSettings)
+			sent(firstSbc)
+			sent(otherSbc)
+
+			// MySQL refuses the reset too, so with a mark every query fails
+			// there, and a corrective SET sends nothing to clear it.
+			failSQL(firstSbc, "set min_examined_row_limit = default", denied, denied)
+			firstSbc.SetResults([]*sqltypes.Result{{}})
+			env.exec(t, session, "set min_examined_row_limit = 0")
+			sent(firstSbc)
+			sent(otherSbc)
+			env.exec(t, session, bothShards)
+			assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+			_ = other
+		})
+	}
 }
 
 // TestReleaseLockAfterEchoedRefusal: MySQL's refusal of a value quotes it, so

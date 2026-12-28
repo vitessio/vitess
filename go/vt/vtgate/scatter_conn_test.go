@@ -116,6 +116,48 @@ func TestExecuteFailOnAutocommit(t *testing.T) {
 	utils.MustMatch(t, []*querypb.BoundQuery{queries[1]}, sbc1.Queries, "")
 }
 
+// TestExecuteMultiShardWithShardErrors checks that each shard's error comes
+// back at the shard's index, and that a shard that succeeded, or failed
+// before its query ran, has a nil entry.
+func TestExecuteMultiShardWithShardErrors(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	ks := "TestExecuteMultiShardWithShardErrors"
+	createSandbox(ks)
+	hc := discovery.NewFakeHealthCheck(nil)
+	sc := newTestScatterConn(ctx, hc, newSandboxForCells(ctx, []string{"aa"}), "aa")
+	var rss []*srvtopo.ResolvedShard
+	var sbcs []*sandboxconn.SandboxConn
+	for _, shard := range []string{"0", "1", "2"} {
+		sbc := hc.AddTestTablet("aa", shard, 1, ks, shard, topodatapb.TabletType_PRIMARY, true, 1, nil)
+		sbcs = append(sbcs, sbc)
+		rss = append(rss, &srvtopo.ResolvedShard{
+			Target:  &querypb.Target{Keyspace: ks, Shard: shard, TabletType: topodatapb.TabletType_PRIMARY},
+			Gateway: sbc,
+		})
+	}
+	queries := []*querypb.BoundQuery{{Sql: "query0"}, {Sql: "query1"}, {Sql: "query2"}}
+	// Shard 0 fails before its query runs: in autocommit mode it has a
+	// transaction. Shard 1's query fails. Shard 2's succeeds.
+	session := econtext.NewSafeSession(&vtgatepb.Session{
+		InTransaction: true,
+		ShardSessions: []*vtgatepb.Session_ShardSession{{
+			Target:        &querypb.Target{Keyspace: ks, Shard: "0", TabletType: topodatapb.TabletType_PRIMARY, Cell: "aa"},
+			TransactionId: 123,
+		}},
+	})
+	sbcs[1].MustFailCodes[vtrpcpb.Code_INVALID_ARGUMENT] = 1
+
+	_, errs, shardErrs := sc.ExecuteMultiShardWithShardErrors(ctx, nil, rss, queries, session, true /*autocommit*/, false, nullResultsObserver{}, false)
+	require.Len(t, errs, 2)
+	require.Len(t, shardErrs, 3)
+	require.NoError(t, shardErrs[0])
+	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(shardErrs[1]))
+	assert.Contains(t, errs, shardErrs[1])
+	require.NoError(t, shardErrs[2])
+	assert.Empty(t, sbcs[0].Queries)
+	assert.Len(t, sbcs[2].Queries, 1)
+}
+
 func TestFetchLastInsertIDResets(t *testing.T) {
 	// This test verifies that each ExecuteMultiShard call passes the requested
 	// FetchLastInsertID to the shards without mutating the shared session options.
