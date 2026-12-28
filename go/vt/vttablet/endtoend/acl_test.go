@@ -138,6 +138,10 @@ func TestTableACL(t *testing.T) {
 		query: "select `endpoint`(1)",
 		err:   storedFuncErr + "'endpoint'",
 	}, {
+		// MySQL 8 dropped the SQL_CACHE option, and takes this for a call.
+		query: "select sql_cache (1, 2)",
+		err:   storedFuncErr + "'sql_cache'",
+	}, {
 		// Only the qualified name reaches a stored function that has the name of
 		// a built-in one.
 		query: "select vttest.abs(1)",
@@ -348,6 +352,7 @@ func createACLFunctions(t *testing.T) {
 		{"hidden_zone", "() returns varchar(10) no sql return 'hidden'"},
 		{"endpoint", "(x int) returns varchar(10) no sql return 'hidden'"},
 		{"now", "() returns varchar(10) no sql return 'hidden'"},
+		{"sql_cache", "(a int, b int) returns bigint reads sql data return (select max(key1) from vitess_acl_no_access)"},
 		{"abs", "(x int) returns bigint no sql return -42"},
 	}
 	create := []string{"insert into vitess_acl_no_access(key1) values (42)"}

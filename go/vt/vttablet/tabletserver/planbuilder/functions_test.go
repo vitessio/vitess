@@ -56,6 +56,12 @@ func TestFunctionsCalled(t *testing.T) {
 		query: "select WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS(f())",
 		want:  []FunctionCall{{Name: "wait_until_sql_thread_after_gtids"}, {Name: "f"}},
 	}, {
+		// MySQL 8 has no SQL_CACHE option, so there it is a name.
+		query: "select sql_cache (1, 2)",
+		want:  []FunctionCall{{Name: "sql_cache"}},
+	}, {
+		query: "select sql_no_cache (1)",
+	}, {
 		query: "select count(*), a member of (j), sum(a) over w from t window w as (order by f())",
 		want:  onlyF,
 	}, {

@@ -71,7 +71,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("a built-in function is remembered", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		db.AddQuery(functionCheckQuery("f0"), &sqltypes.Result{})
@@ -93,7 +93,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("a stored function is not remembered", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		for _, code := range []sqlerror.ErrorCode{1044, 1305, 1630} {
@@ -110,7 +110,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("an unexpected error is not an answer", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		reject(db, "upper", sqlerror.ERServerShutdown)
@@ -128,7 +128,7 @@ func TestFunctionChecker(t *testing.T) {
 	// connection's default database and take it for a built-in one.
 	t.Run("a failed setup is not an answer", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		db.AddQuery(functionCheckQuery("f"), &sqltypes.Result{})
@@ -141,7 +141,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("a failed connection is not an answer", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		db.EnableConnFail()
@@ -152,7 +152,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("spellings of a name share one entry", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
@@ -168,7 +168,7 @@ func TestFunctionChecker(t *testing.T) {
 	// Kelvin sign.
 	t.Run("a name that no built-in function can have needs no check", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		fc.builtIn = map[string]struct{}{"bin": {}, "mask": {}}
@@ -192,7 +192,7 @@ func TestFunctionChecker(t *testing.T) {
 	// something is between it and the parenthesis.
 	t.Run("each spelling of a name has its own answer", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		db.AddQuery("select now() limit 0", &sqltypes.Result{})
@@ -214,9 +214,10 @@ func TestFunctionChecker(t *testing.T) {
 		assert.Equal(t, 1, db.GetQueryCalledNum("select now() limit 0"))
 
 		// A quoted name can be built in too, and is remembered as such.
+		quoted := []planbuilder.FunctionCall{{Name: "abs", Quoted: true}}
 		db.AddQuery("select `abs`() limit 0", &sqltypes.Result{})
 		for range 2 {
-			stored, err := fc.firstStored(t.Context(), []planbuilder.FunctionCall{{Name: "abs", Quoted: true}})
+			stored, err := fc.firstStored(t.Context(), quoted)
 			require.NoError(t, err)
 			assert.Empty(t, stored)
 		}
@@ -225,7 +226,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("a qualified call needs no check", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		calls := []planbuilder.FunctionCall{{Name: "upper"}, {Qualifier: "p", Name: "f"}}
@@ -242,7 +243,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("no check with strict table ACL and its dry run off", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, false, false)
 
 		calls := []planbuilder.FunctionCall{{Name: "f"}, {Qualifier: "p", Name: "f"}}
@@ -255,7 +256,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("the dry run checks too", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, false, true)
 
 		reject(db, "f", sqlerror.ERSPDoesNotExist)
@@ -266,7 +267,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("forget drops the answers", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		reject(db, "upper", sqlerror.ERWrongParamcountToNativeFct)
@@ -284,7 +285,7 @@ func TestFunctionChecker(t *testing.T) {
 
 	t.Run("a canceled caller still gets the answer", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		// The caller builds a plan that others wait for, so its own cancellation
@@ -327,11 +328,11 @@ func TestFunctionCheckerBounds(t *testing.T) {
 
 	t.Run("a query", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		release := make(chan struct{})
-		defer close(release)
+		t.Cleanup(func() { close(release) })
 		query := functionCheckQuery("upper")
 		db.AddQuery(query, &sqltypes.Result{})
 		db.SetBeforeFunc(query, func() { <-release })
@@ -341,13 +342,13 @@ func TestFunctionCheckerBounds(t *testing.T) {
 
 	t.Run("a connection", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		// The listener accepts connections and never greets the client.
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		defer listener.Close()
+		t.Cleanup(func() { listener.Close() })
 		addr := listener.Addr().(*net.TCPAddr)
 		params := mysql.ConnParams{Host: addr.IP.String(), Port: addr.Port}
 		fc.env.Config().DB = dbconfigs.NewTestDBConfigs(params, params, "")
@@ -357,7 +358,7 @@ func TestFunctionCheckerBounds(t *testing.T) {
 
 	t.Run("a slot", func(t *testing.T) {
 		db := fakesqldb.New(t)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
 
 		for range maxFunctionCheckConnections {
@@ -372,7 +373,7 @@ func TestFunctionCheckerBounds(t *testing.T) {
 // TestFunctionCheckerConnections checks how many connections a cold start costs.
 func TestFunctionCheckerConnections(t *testing.T) {
 	db := fakesqldb.New(t)
-	defer db.Close()
+	t.Cleanup(db.Close)
 	fc := newTestFunctionChecker(db, true, false)
 	fc.timeout = 30 * time.Second
 

@@ -56,6 +56,12 @@ func FunctionsCalled(node sqlparser.SQLNode) []FunctionCall {
 			// MySQL 8.4 dropped wait_until_sql_thread_after_gtids, unlike every other
 			// function that has its own node, so a stored function can have its name.
 			calls = appendFunctionCall(calls, seen, FunctionCall{Name: node.Type.ToString()})
+		case *sqlparser.Select:
+			// MySQL 8 dropped this option, and calls a stored function of that name for
+			// SELECT SQL_CACHE (1, 2).
+			if node.Cache != nil && *node.Cache {
+				calls = appendFunctionCall(calls, seen, FunctionCall{Name: "sql_cache"})
+			}
 		}
 		return true, nil
 	}, node)
