@@ -4477,7 +4477,7 @@ func (asm *assembler) Interval(l int) {
 			return 1
 		}
 
-		args := env.vm.stack[env.vm.sp-l-1:]
+		args := env.vm.stack[env.vm.sp-l-1 : env.vm.sp]
 		idx, err := findInterval(args)
 		if err != nil {
 			env.vm.err = err
