@@ -248,6 +248,96 @@ func TestAddFileApproximateSize(t *testing.T) {
 	}
 }
 
+// TestAddFileCloseWaitsForSmallUpload checks that Close() waits for small
+// uploads (single-PUT and multipart <64MiB) so callers bound in-flight buffers.
+func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
+	tests := []struct {
+		name string
+		size int64
+	}{
+		{name: "single-PUT 1MiB", size: testMiB},
+		{name: "multipart 6MiB", size: 6 * testMiB},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			uploadReceived := make(chan struct{})
+			releaseUpload := make(chan struct{})
+			var receivedOnce, releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseUpload) }) }
+			t.Cleanup(release)
+
+			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Query().Has("location") {
+					writeLocationResponse(w)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>`))
+					return
+				}
+				if r.Method == http.MethodPut {
+					_, _ = io.Copy(io.Discard, r.Body)
+					receivedOnce.Do(func() { close(uploadReceived) })
+					<-releaseUpload
+					w.Header().Set("ETag", `"etag-1"`)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`))
+					return
+				}
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			})
+			bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			wc, err := bh.AddFile(ctx, "data", tt.size)
+			require.NoError(t, err)
+
+			_, err = wc.Write(make([]byte, tt.size))
+			require.NoError(t, err)
+
+			closed := make(chan struct{})
+			var closeErr error
+			go func() {
+				defer close(closed)
+				closeErr = wc.Close()
+			}()
+
+			select {
+			case <-uploadReceived:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for server to read upload body")
+			}
+
+			assert.Never(t, func() bool {
+				select {
+				case <-closed:
+					return true
+				default:
+					return false
+				}
+			}, 100*time.Millisecond, 10*time.Millisecond, "Close() returned before in-flight upload finished")
+
+			release()
+
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for Close() after releasing upload")
+			}
+			require.NoError(t, closeErr)
+			require.NoError(t, bh.EndBackup(ctx))
+		})
+	}
+}
+
 // TestAddFileCancelUnblocksPrefixRead checks that canceling ctx unblocks an idle prefix read.
 func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
 	bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {

@@ -96,13 +96,28 @@ func (bh *CephBackupHandle) Name() string {
 	return bh.name
 }
 
+// waitCloseWriter wraps an io.PipeWriter and waits for the upload goroutine
+// in Close so concurrent uploads stay bounded by caller concurrency.
+type waitCloseWriter struct {
+	*io.PipeWriter
+	done <-chan struct{}
+}
+
+func (w *waitCloseWriter) Close() error {
+	err := w.PipeWriter.Close()
+	<-w.done
+	return err
+}
+
 // AddFile implements BackupHandle.
 func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesize int64) (io.WriteCloser, error) {
 	if bh.readOnly {
 		return nil, errors.New("AddFile cannot be called on read-only backup")
 	}
 	reader, writer := io.Pipe()
+	done := make(chan struct{})
 	bh.waitGroup.Go(func() {
+		defer close(done)
 		stop := context.AfterFunc(ctx, func() {
 			reader.CloseWithError(ctx.Err())
 		})
@@ -141,6 +156,9 @@ func (bh *CephBackupHandle) AddFile(ctx context.Context, filename string, filesi
 			bh.RecordError(filename, err)
 		}
 	})
+	if filesize >= 0 && filesize < minUploadPartSize {
+		return &waitCloseWriter{PipeWriter: writer, done: done}, nil
+	}
 	// Give our caller the write end of the pipe.
 	return writer, nil
 }
