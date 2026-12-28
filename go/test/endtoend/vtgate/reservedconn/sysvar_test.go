@@ -1580,3 +1580,25 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 		utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
 	})
 }
+
+// TestCatchUpSendsSQLModeFirst: a connection in a strict sql_mode catches up
+// to a session that set a non-strict one and then a value MySQL accepts only
+// outside strict mode. MySQL refuses the combined set, as it checks the value
+// in the connection's strict mode, so each variable goes alone, sql_mode
+// first, and the query runs.
+func TestCatchUpSendsSQLModeFirst(t *testing.T) {
+	session := grpcSession(t, keyspaceName+":-80")
+	grpcExec(t, session, "create temporary table strict_temp1(id bigint)")
+	grpcExec(t, session, "use `"+keyspaceName+":80-`")
+	grpcExec(t, session, "create temporary table strict_temp2(id bigint)")
+	grpcExec(t, session, "use "+keyspaceName)
+	grpcExec(t, session, "set sql_mode = 'STRICT_ALL_TABLES'")
+	grpcExec(t, session, "use `"+keyspaceName+":-80`")
+	grpcExec(t, session, "set sql_mode = ''")
+	grpcExec(t, session, "set default_week_format = 8")
+	grpcExec(t, session, "use `"+keyspaceName+":80-`")
+
+	grpcExec(t, session, "select id from strict_temp2")
+	value, _ := grpcConnValue(t, session, "default_week_format")
+	assert.Equal(t, "7", value, "MySQL truncates the value outside strict mode")
+}

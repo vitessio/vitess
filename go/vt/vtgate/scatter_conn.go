@@ -17,10 +17,12 @@ limitations under the License.
 package vtgate
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1229,7 +1231,12 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 				session.AcceptSetting(info.alias, info.reservedID, setting)
 			}
 		case engine.IsSettingRejection(err):
-			// MySQL applied none of the set, so each variable goes alone
+			// MySQL applied none of the set, so each variable goes alone,
+			// sql_mode first: MySQL refuses some values in a strict mode
+			// that it accepts in the session's.
+			slices.SortStableFunc(combined, func(a, b econtext.Setting) int {
+				return cmp.Compare(sendOrder(a), sendOrder(b))
+			})
 			for _, setting := range combined {
 				refusedErr, err := sendSetting(ctx, primitive, qs, session, rs, info, opts, setting)
 				if err != nil {
@@ -1257,6 +1264,14 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 	}
 	session.RecordSettingsVersion(info.alias, info.reservedID, cu.Version)
 	return nil
+}
+
+// sendOrder orders sql_mode before every other setting.
+func sendOrder(s econtext.Setting) int {
+	if s.Name == "sql_mode" {
+		return 0
+	}
+	return 1
 }
 
 // sendSetting sends one setting by itself. It returns MySQL's refusal when
