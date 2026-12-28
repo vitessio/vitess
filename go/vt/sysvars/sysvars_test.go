@@ -37,6 +37,8 @@ func TestMergeFlags(t *testing.T) {
 		{"default replaces the stored list", "optimizer_switch", "'index_merge=off'", "'mrr=off,default'", "'mrr=off,default'"},
 		{"a prefix of default replaces the stored list", "optimizer_switch", "'index_merge=off'", "'mrr=off,def'", "'mrr=off,def'"},
 		{"a one-letter prefix of default", "optimizer_trace", "'enabled=on'", "'d'", "'d'"},
+		{"a stored prefix of default is written in full", "optimizer_switch", "'index_merge=off,def'", "'mrr=off'", "'index_merge=off,default,mrr=off'"},
+		{"a stored one-letter prefix of default is written in full", "optimizer_trace", "'d'", "'one_line=on'", "'default,one_line=on'"},
 		{"a prefix of a value stays last", "optimizer_switch", "'index_merge=off'", "'mrr=of'", "'index_merge=off,mrr=of'"},
 		{"a stored default stays first", "optimizer_switch", "'default,mrr=off'", "'index_merge=off'", "'default,mrr=off,index_merge=off'"},
 		{"optimizer_trace", "optimizer_trace", "'enabled=on'", "'one_line=on'", "'enabled=on,one_line=on'"},

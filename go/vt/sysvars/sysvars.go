@@ -394,6 +394,13 @@ func MergeFlags(name, stored, assigned string) string {
 		named[flagName(flag)] = true
 	}
 	merged := slices.DeleteFunc(storedFlags, func(flag string) bool { return named[flagName(flag)] })
+	// MySQL accepts a prefix of the default command only at the end of a
+	// list, so a stored one is written out in full before flags follow it.
+	for i, flag := range merged {
+		if isDefaultFlag(flag) {
+			merged[i] = "default"
+		}
+	}
 	return "'" + strings.Join(append(merged, assignedFlags...), ",") + "'"
 }
 
