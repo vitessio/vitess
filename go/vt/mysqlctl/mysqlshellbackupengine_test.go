@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -345,6 +346,81 @@ func TestCleanupMySQL(t *testing.T) {
 
 			require.Equal(t, len(tt.expectedDropDBs)+len(tt.expectedDropUsers), mysql.ExpectedExecuteSuperQueryCurrent,
 				"unexpected number of queries executed")
+		})
+	}
+}
+
+// TestMySQLShellRestoreMarksExistingDataRemovalOnlyOnceItStarts verifies that ExecuteRestore tells
+// Restore it is about to remove the tablet's existing data only once it gets to the first removal.
+// Restore falls back to an older backup based on that, so a restore that failed before removing
+// anything must not set it, and one that failed while removing data must.
+func TestMySQLShellRestoreMarksExistingDataRemovalOnlyOnceItStarts(t *testing.T) {
+	originalLocation := mysqlShellBackupLocation
+	mysqlShellBackupLocation = t.TempDir()
+	t.Cleanup(func() { mysqlShellBackupLocation = originalLocation })
+
+	errSemiSync := errors.New("semi-sync cannot be disabled")
+	errDropDatabase := errors.New("drop database failed")
+
+	tests := []struct {
+		name            string
+		semiSyncErr     error
+		dropDatabaseErr error
+		expectedErr     error
+		expectedMarked  bool
+	}{
+		{
+			name:           "disabling semi-sync fails before any data is removed",
+			semiSyncErr:    errSemiSync,
+			expectedErr:    errSemiSync,
+			expectedMarked: false,
+		},
+		{
+			name:            "dropping a database fails",
+			dropDatabaseErr: errDropDatabase,
+			expectedErr:     errDropDatabase,
+			expectedMarked:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakedb := fakesqldb.New(t)
+			defer fakedb.Close()
+			mysql := NewFakeMysqlDaemon(fakedb)
+			defer mysql.Close()
+
+			mysql.SetSemiSyncEnabledFunc = func(primary, replica bool) error { return tt.semiSyncErr }
+			mysql.FetchSuperQueryMap = map[string]*sqltypes.Result{
+				"SHOW DATABASES": {Rows: [][]sqltypes.Value{{sqltypes.NewVarChar("vt_test")}}},
+			}
+			if tt.dropDatabaseErr != nil {
+				mysql.ExecuteSuperQueryErrorMap = map[string]error{
+					"DROP DATABASE IF EXISTS `vt_test`": tt.dropDatabaseErr,
+				}
+			}
+
+			manifest, err := json.Marshal(MySQLShellBackupManifest{
+				BackupLocation: path.Join(mysqlShellBackupLocation, "backup"),
+			})
+			require.NoError(t, err)
+			bh := &FakeBackupHandle{
+				ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(manifest)), nil
+				},
+			}
+
+			var removalStarted bool
+			params := RestoreParams{
+				Cnf:                        &Mycnf{DataDir: path.Join(t.TempDir(), "data")},
+				Mysqld:                     mysql,
+				Logger:                     logutil.NewMemoryLogger(),
+				existingDataRemovalStarted: &removalStarted,
+			}
+
+			_, err = (&MySQLShellBackupEngine{}).ExecuteRestore(t.Context(), params, bh)
+			require.ErrorContains(t, err, tt.expectedErr.Error())
+			assert.Equal(t, tt.expectedMarked, removalStarted)
 		})
 	}
 }
