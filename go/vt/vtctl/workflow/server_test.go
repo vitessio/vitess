@@ -4522,7 +4522,7 @@ func TestMirrorTraffic(t *testing.T) {
 				TabletTypes: tabletTypes,
 				Percent:     50.0,
 			},
-			wantMirrorTrafficErr: "FindAllShardsInKeyspace(no_ks): List: node doesn't exist: keyspaces/no_ks/shards",
+			wantMirrorTrafficErr: "FindAllShardsInKeyspace(no_ks): GetKeyspace: node doesn't exist: keyspaces/no_ks/Keyspace",
 			wantMirrorRules:      make(map[string]map[string]float32),
 		},
 		{
