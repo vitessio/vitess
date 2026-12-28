@@ -5551,3 +5551,38 @@ func TestReleaseLockAfterEchoedRefusal(t *testing.T) {
 		sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 	)
 }
+
+// TestSetUnknownOnOneShard: during an upgrade, shards can run MySQL versions
+// with different variables. MySQL 8.4 has no show_old_temporals, and refuses
+// a set of it with 1193 whatever the value, `default` included, so the shard
+// that refused it isn't marked, and the queries on both shards keep working.
+// A shard that took the value resets it before its next query. A shard that
+// timed out on the set and then refuses the reset with 1193 couldn't have
+// taken the value either, so its mark drops.
+func TestSetUnknownOnOneShard(t *testing.T) {
+	unknown := refusal(sqlerror.ERUnknownSystemVariable, "Unknown system variable 'show_old_temporals'")
+	for name, otherErr := range map[string]error{"the other shard accepts": nil, "the other shard times out": deadline()} {
+		t.Run(name, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session, first, other := twoShardSession(t, env, false)
+			firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+
+			failSQL(firstSbc, "set show_old_temporals = 1", unknown)
+			if otherErr != nil {
+				failSQL(otherSbc, "set show_old_temporals = 1", otherErr)
+				failSQL(otherSbc, "set show_old_temporals = default", unknown, unknown)
+			}
+			require.ErrorContains(t, env.execErr(session, "set show_old_temporals = 1"), "Unknown system variable")
+			assert.Empty(t, first.UncertainSettings)
+			sent(firstSbc)
+			sent(otherSbc)
+
+			for range 2 {
+				env.exec(t, session, bothShards)
+				assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+				assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
+				assert.Empty(t, other.UncertainSettings)
+			}
+		})
+	}
+}

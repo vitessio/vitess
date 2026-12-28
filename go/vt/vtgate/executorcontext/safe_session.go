@@ -713,11 +713,12 @@ func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reserve
 //
 // 1766 refuses the variable for the whole transaction whatever the value, so
 // a mark the connection got under the same transaction was refused too, and
-// it drops. 1227 refuses the variable to the user whatever the value, so when
-// the session holds no value of the name, the set that marked the connection
-// was refused too, the connection holds the default, and the mark drops. A
-// name whose version is above settingsVersion is a change the connection
-// still owes, so the connection doesn't hold the session's value.
+// it drops. Some codes refuse the variable on the connection whatever the
+// value, as refusedWhateverTheValue lists, so when the session holds no
+// value of the name, the set that marked the connection was refused too, the
+// connection holds the default, and the mark drops. A name whose version is
+// above settingsVersion is a change the connection still owes, so the
+// connection doesn't hold the session's value.
 func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, settingsVersion uint64, s Setting, code sqlerror.ErrorCode) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -726,7 +727,7 @@ func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, t
 	}
 	session.refusedAlone[refusedSetting{topoproto.TabletAliasString(alias), reservedID, s.Name}] = session.SystemVariableVersions[s.Name]
 	_, stored := session.SystemVariables[s.Name]
-	denied := code == sqlerror.ERSpecifiedAccessDenied && !stored
+	denied := refusedWhateverTheValue(code) && !stored
 	dropped := false
 	if denied || code == sqlerror.ERVariableNotSettableInTransaction && transactionID != 0 {
 		session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
@@ -740,6 +741,19 @@ func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, t
 		return false
 	}
 	return dropped
+}
+
+// refusedWhateverTheValue reports whether MySQL refuses a set with code
+// whatever the value, `default` included: the user lacks the privilege to set
+// the variable, or the server, such as one of another MySQL version, has no
+// session variable of the name or can't set it.
+func refusedWhateverTheValue(code sqlerror.ErrorCode) bool {
+	switch code {
+	case sqlerror.ERSpecifiedAccessDenied, sqlerror.ERUnknownSystemVariable,
+		sqlerror.ERGlobalVariable, sqlerror.ERIncorrectGlobalLocalVar:
+		return true
+	}
+	return false
 }
 
 // MarkSystemVariableUncertain marks name on the reserved connection the

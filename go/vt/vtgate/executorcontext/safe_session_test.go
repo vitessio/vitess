@@ -625,16 +625,28 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		assert.True(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
 		assert.Empty(t, ss.UncertainSettings)
 	})
-	// A user without the privilege a variable needs gets 1227 for every value,
-	// so the set that marked the connection was refused too.
+	// MySQL refuses the variable with these codes for every value, so the set
+	// that marked the connection was refused too: 1227 to a user without the
+	// privilege, and 1193, 1229 and 1238 on a server that has no session
+	// variable of the name or can't set it.
 	restricted := Setting{Name: "min_examined_row_limit"}
-	t.Run("a reset refused for a privilege", func(t *testing.T) {
+	for _, code := range []sqlerror.ErrorCode{sqlerror.ERSpecifiedAccessDenied, sqlerror.ERUnknownSystemVariable, sqlerror.ERGlobalVariable, sqlerror.ERIncorrectGlobalLocalVar} {
+		t.Run(fmt.Sprintf("a reset refused with %d", code), func(t *testing.T) {
+			alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+			session, ss := settingsSession(alias)
+			session.MarkUncertain(alias, 5, []string{restricted.Name}, 0)
+
+			assert.True(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, code))
+			assert.Empty(t, ss.UncertainSettings)
+		})
+	}
+	t.Run("a reset refused for its value", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
 		session, ss := settingsSession(alias)
 		session.MarkUncertain(alias, 5, []string{restricted.Name}, 0)
 
-		assert.True(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERSpecifiedAccessDenied))
-		assert.Empty(t, ss.UncertainSettings)
+		assert.False(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERWrongValueForVar))
+		assert.Equal(t, map[string]int64{restricted.Name: 0}, ss.UncertainSettings)
 	})
 	t.Run("a stored value refused for a privilege", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
