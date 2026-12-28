@@ -347,11 +347,12 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 			storedValue = buf.String()
 		}
 		target := rss[0].Target
-		// With no connection on the target, the set goes before the value is
-		// stored, and reserves one. Stored first, the value would reach the
-		// tablet as a setting, and the tablet returns OK for a set with
-		// settings without running it, so MySQL wouldn't check the value.
-		if !hasShardSession(vcursor, target) {
+		// With no connection on the target, a set that changes the value goes
+		// before the value is stored, and reserves one. Stored first, the
+		// value would reach the tablet as a setting, and the tablet returns OK
+		// for a set with settings without running it, so MySQL wouldn't check
+		// the value. A value the session already holds sends nothing.
+		if !hasShardSession(vcursor, target) && svs.changesStored(vcursor, storedValue) {
 			errs, _ := svs.execSetStatement(ctx, vcursor, rss[:1], env, storedValue)
 			if err := vterrors.Aggregate(errs); err != nil {
 				if mayHaveApplied(err) {

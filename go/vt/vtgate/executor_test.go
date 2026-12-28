@@ -4735,21 +4735,28 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 // transaction doesn't join it, and a single-shard transaction carries on.
 func TestUnchangedSetInTransaction(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mode   vtgatepb.TransactionMode
-		target string
+		name         string
+		mode         vtgatepb.TransactionMode
+		target       string
+		noConnection bool
 	}{
 		{name: "untargeted", mode: vtgatepb.TransactionMode_MULTI},
 		{name: "untargeted single", mode: vtgatepb.TransactionMode_SINGLE},
 		{name: "targeted", mode: vtgatepb.TransactionMode_MULTI, target: KsTestSharded + ":40-60"},
 		{name: "targeted single", mode: vtgatepb.TransactionMode_SINGLE, target: KsTestSharded + ":40-60"},
+		{name: "targeted with no connection", mode: vtgatepb.TransactionMode_MULTI, target: KsTestSharded + ":40-60", noConnection: true},
+		{name: "targeted single with no connection", mode: vtgatepb.TransactionMode_SINGLE, target: KsTestSharded + ":40-60", noConnection: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newSettingsEnv(t)
 			first, other := env.primaries["-20"], env.primaries["40-60"]
 			session := reservedSession(KsTestSharded)
 			session.SetSystemVariable("time_zone", "'+01:00'")
-			env.exec(t, session, bothShards)
+			if tc.noConnection {
+				env.exec(t, session, firstShard)
+			} else {
+				env.exec(t, session, bothShards)
+			}
 			session.TransactionMode = tc.mode
 			env.exec(t, session, "begin")
 			env.exec(t, session, firstShard)
@@ -4761,7 +4768,13 @@ func TestUnchangedSetInTransaction(t *testing.T) {
 			session.TargetString = KsTestSharded
 			assert.Empty(t, sqls(sent(first)))
 			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
-			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+			if tc.noConnection {
+				for _, ss := range session.ShardSessions {
+					assert.NotEqual(t, "40-60", ss.Target.Shard, "the target gets no connection")
+				}
+			} else {
+				assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+			}
 
 			env.exec(t, session, firstShard)
 			env.exec(t, session, "commit")
