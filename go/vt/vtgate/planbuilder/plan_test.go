@@ -113,6 +113,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"positive-in-outer-subquery", "select id from ref union all select u.id from user u where u.id in (select user_id from music where id = 1)", true},
 		{"positive-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select 1 from music where id = 1 and user_id = u.id)", true},
 		{"not-exists-outer-subquery", "select id from ref union all select u.id from user u where not exists (select 1 from music where id = 1 and user_id = u.id)", false},
+		{"not-in-then-reference-exists", "select id from ref union all select u.id from user u where u.id not in (select user_id from music where id = 1) and exists (select 1 from ref)", false},
 		{"non-top-level-exists-followed-by-safe-in", "select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select user_id from music where id = 1)", true},
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
@@ -136,7 +137,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
-			if tc.name == "not-exists-outer-subquery" {
+			if tc.name == "not-exists-outer-subquery" || tc.name == "not-in-then-reference-exists" {
 				_, ok := plan.Instructions.(*engine.Concatenate)
 				require.True(t, ok, "expected the unsafe subquery route to remain separate from the reference arm, got %T", plan.Instructions)
 				return
@@ -270,6 +271,8 @@ func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 		return []*engine.Route{instructions}
 	case *engine.VindexLookup:
 		return collectEngineRoutes(instructions.SendTo)
+	case *engine.Join:
+		return append(collectEngineRoutes(instructions.Left), collectEngineRoutes(instructions.Right)...)
 	case *engine.Concatenate:
 		var routes []*engine.Route
 		for _, source := range instructions.Sources {
@@ -279,6 +282,24 @@ func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 	default:
 		return nil
 	}
+}
+
+func TestLookupMissSuppressionDoesNotMergeAcrossLeftJoin(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	query := "select d.id from (select id from ref union all select id from music where id = 1) d left join (select u.id from user u where u.id not in (select user_id from music where id = 1)) e on d.id = e.id"
+	plan, err := TestBuilder(query, vw, vw.CurrentDb())
+	require.NoError(t, err)
+	require.IsType(t, &engine.Join{}, plan.Instructions, "the left join must remain separate from the suppressed lookup route")
+
+	var preservesReferenceFallback bool
+	for _, route := range collectEngineRoutes(plan.Instructions) {
+		preservesReferenceFallback = preservesReferenceFallback || route.NoRoutesSpecialHandling
+	}
+	assert.True(t, preservesReferenceFallback, "the independent reference UNION route must retain its lookup-miss fallback")
 }
 
 func (s *planTestSuite) TestPlan() {

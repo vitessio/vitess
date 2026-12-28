@@ -35,22 +35,28 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
-// A safe positive filter must clear suppression inherited from an earlier
-// merge, while a filter whose inner route contains a reference UNION stays
-// suppressed.
-func TestMarkUnsafeLookupMissFallbackRecomputesSuppression(t *testing.T) {
+// Positive filters clear suppression only when their own lookup is the final
+// routing lookup.
+func TestMarkUnsafeLookupMissFallbackRequiresMatchingPositiveLookup(t *testing.T) {
 	outer := &Route{Routing: &ShardedRouting{}}
-	inner := &Route{}
+	inner := &Route{Routing: &AnyShardRouting{}}
 	subq := &SubQuery{TopLevel: true, FilterType: opcode.PulloutIn}
 
-	route := &Route{SuppressLookupMissFallback: true}
-	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
-	assert.False(t, route.SuppressLookupMissFallback)
-
-	inner.ContainsSpecialUnionInput = true
-	route.SuppressLookupMissFallback = true
+	route := &Route{Routing: &ShardedRouting{}, SuppressLookupMissFallback: true}
 	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
 	assert.True(t, route.SuppressLookupMissFallback)
+
+	lookup, err := vindexes.CreateVindex("lookup_unique", "", map[string]string{
+		"table": "lkp",
+		"from":  "from",
+		"to":    "toc",
+	})
+	require.NoError(t, err)
+	lookupRouting := &ShardedRouting{Selected: &VindexOption{FoundVindex: lookup}}
+	inner.Routing = lookupRouting
+	route.Routing = &ShardedRouting{Selected: &VindexOption{FoundVindex: lookup}}
+	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
+	assert.False(t, route.SuppressLookupMissFallback)
 }
 
 type mockVSchema struct {

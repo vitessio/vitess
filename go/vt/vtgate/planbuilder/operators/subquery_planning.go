@@ -739,10 +739,15 @@ func markUnsafeLookupMissFallback(ctx *plancontext.PlanningContext, route, inner
 		return
 	}
 	if positiveFilterRejectsOnEmptySubquery(subq) && !inner.ContainsSpecialUnionInput {
-		// This merge adds a positive filter whose lookup miss makes the whole
-		// route empty. It supersedes any suppression inherited from an earlier
-		// merge on this route.
-		route.SuppressLookupMissFallback = false
+		if route.SuppressLookupMissFallback {
+			innerRouting, innerIsSharded := inner.Routing.(*ShardedRouting)
+			finalRouting, finalIsSharded := route.Routing.(*ShardedRouting)
+			if innerIsSharded && finalIsSharded && sameLookupRouting(ctx, innerRouting, finalRouting) {
+				// Clear inherited suppression only when this positive subquery
+				// supplies the final lookup, so its miss proves the route empty.
+				route.SuppressLookupMissFallback = false
+			}
+		}
 		return
 	}
 	finalRouting, ok := route.Routing.(*ShardedRouting)

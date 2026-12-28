@@ -178,8 +178,10 @@ func TestReferenceUnionAllLookupMiss(t *testing.T) {
 				"select id from ref union all select id from user where lookup_non_planable in ('not there', 'also missing')",
 				"select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there')",
 				"select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there') and u.id in (select id from user where lookup_unique = 'also not there')",
+				"select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there') and exists (select 1 from ref)",
 				"select id from ref union all select u.id from user u where not exists (select 1 from user m where m.lookup_unique = 'not there' and m.id = u.id)",
 				"select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select id from user where lookup_unique = 'not there')",
+				"select d.id from (select id from ref union all select id from user where lookup_unique = 'not there') d left join (select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there')) e on d.id = e.id",
 			} {
 				mcmp.AssertMatches(query, "[[INT64(100)]]")
 			}
@@ -217,4 +219,34 @@ func TestLookupMissWithDifferentOuterAndSubqueryLookups(t *testing.T) {
 			mcmp.AssertMatchesNoOrder(query, want)
 		})
 	}
+}
+
+// An unrelated positive EXISTS must not clear suppression for a NOT IN lookup
+// route and cause the UNION to return only one shard's qualifying user rows.
+func TestLookupMissSuppressionDoesNotLeakAcrossPositiveExists(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	const rowCount = 64
+	userValues := make([]string, 0, rowCount)
+	wantFullRows := make([]string, 0, rowCount+1)
+	for id := 1; id <= rowCount; id++ {
+		userValues = append(userValues, fmt.Sprintf("(%d, 'user', 'user-%d')", id, id))
+		wantFullRows = append(wantFullRows, fmt.Sprintf("[INT64(%d)]", id))
+	}
+	mcmp.Exec("insert into user (id, lookup, lookup_unique) values " + strings.Join(userValues, ", "))
+	insertRef := "insert into ref(id) values (100)"
+	_, err := mcmp.MySQLConn.ExecuteFetch(insertRef, 1, true)
+	require.NoError(t, err)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insertRef, shardedKs, true)
+		require.NoError(t, err)
+	}
+
+	query := "select id from ref union all select u.id from user u where u.id not in (select id from user where lookup_unique = 'not there') and exists (select 1 from ref) order by id"
+	wantFullRows = append(wantFullRows, "[INT64(100)]")
+	// The outer NOT IN routing limitation is a separate planner issue. This
+	// regression allows its prior empty lookup result, but rejects arbitrary
+	// shard fallback, which would return a different partial user set.
+	mcmp.AssertMatchesAnyNoCompare(query, "["+strings.Join(wantFullRows, " ")+"]", "[[INT64(100)]]")
 }
