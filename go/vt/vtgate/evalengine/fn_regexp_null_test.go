@@ -118,6 +118,17 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("["), err: errBracket},
 		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `TEXT("abc")`},
 
+		// A pattern can match the empty string at the end of the subject, but
+		// REGEXP_REPLACE does not change an empty subject.
+		{expr: `REGEXP_SUBSTR(:s, :p, 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("$"), result: `VARCHAR("")`},
+		{expr: `REGEXP_SUBSTR(:s, '$', 4)`, s: sqltypes.StringBindVariable("abc"), result: `VARCHAR("")`},
+		{expr: `REGEXP_SUBSTR(:s, '$', 1)`, s: sqltypes.StringBindVariable(""), result: `VARCHAR("")`},
+		{expr: `REGEXP_SUBSTR(:s, 'b', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("$"), result: `TEXT("abcX")`},
+		{expr: `REGEXP_REPLACE(:s, '$', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abcX")`},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("$"), result: `TEXT("")`},
+		{expr: `REGEXP_REPLACE(:s, '$', 'X')`, s: sqltypes.StringBindVariable(""), result: `TEXT("")`},
+
 		// A pattern that compiles, or a NULL pattern or match type, gives NULL.
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("a"), result: `NULL`},
 		{expr: `:s REGEXP 'a'`, s: null, result: `NULL`},

@@ -841,6 +841,11 @@ type builtinRegexpReplace struct {
 }
 
 func regexpReplace(m *icuregex.Matcher, inputRunes, replRunes []rune, pos, occ int64, c colldata.Charset) ([]byte, bool, error) {
+	// MySQL replaces nothing in an empty subject, also when the pattern matches it
+	if len(inputRunes) == 0 {
+		return nil, false, nil
+	}
+
 	var err error
 	found := false
 	if occ > 0 {

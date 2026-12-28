@@ -5134,11 +5134,6 @@ func (asm *assembler) Fn_REGEXP_SUBSTR(m *icuregex.Matcher, merged collations.Ty
 				env.vm.sp -= offset
 				return 1
 			}
-			if pos-1 == limit {
-				env.vm.stack[env.vm.sp-offset-1] = nil
-				env.vm.sp -= offset
-				return 1
-			}
 		}
 
 		occ := int64(1)
@@ -5211,13 +5206,6 @@ func (asm *assembler) Fn_REGEXP_SUBSTR_slow(merged collations.TypedCollation, fl
 			return 1
 		}
 
-		// MySQL checks the match type and compiles the pattern first
-		if offset > 1 && pos-1 == int64(len(runes)) {
-			env.vm.stack[env.vm.sp-offset-1] = nil
-			env.vm.sp -= offset
-			return 1
-		}
-
 		m := icuregex.NewMatcher(p)
 		m.Reset(runes[pos-1:])
 
@@ -5260,11 +5248,6 @@ func (asm *assembler) Fn_REGEXP_REPLACE(m *icuregex.Matcher, merged collations.T
 			limit := int64(len(inputRunes))
 			pos, env.vm.err = position(env.vm.stack[env.vm.sp-offset+2].(*evalInt64), limit, "regexp_replace")
 			if env.vm.err != nil {
-				env.vm.sp -= offset
-				return 1
-			}
-			if pos-1 == limit {
-				env.vm.stack[env.vm.sp-offset-1] = env.vm.arena.newEvalRaw(input.bytes, sqltypes.Text, resultCollation(merged))
 				env.vm.sp -= offset
 				return 1
 			}
@@ -5332,13 +5315,6 @@ func (asm *assembler) Fn_REGEXP_REPLACE_slow(merged collations.TypedCollation, f
 		p, err := compileRegex(pattern, c, flags)
 		if err != nil {
 			env.vm.err = err
-			env.vm.sp -= offset
-			return 1
-		}
-
-		// MySQL checks the match type and compiles the pattern first
-		if offset > 2 && pos-1 == int64(len(inputRunes)) {
-			env.vm.stack[env.vm.sp-offset-1] = env.vm.arena.newEvalRaw(input.bytes, sqltypes.Text, resultCollation(merged))
 			env.vm.sp -= offset
 			return 1
 		}
