@@ -1367,3 +1367,61 @@ func TestTempTableIdleTimeoutStartupWarning(t *testing.T) {
 		})
 	}
 }
+
+// TestTxPoolReservedConnDoesNotReleaseLimiter verifies that transactions started
+// on reserved connections (which do not call TxLimiter.Get) do not call
+// TxLimiter.Release when they complete, while normal transactions still record
+// a matching Get/Release pair.
+func TestTxPoolReservedConnDoesNotReleaseLimiter(t *testing.T) {
+	_, txPool, limiter, closer := setup(t)
+	defer closer()
+
+	im := &querypb.VTGateCallerID{Username: "user"}
+	ef := &vtrpcpb.CallerID{Principal: "principle"}
+	ctx := callerid.NewContext(t.Context(), ef, im)
+
+	// Normal transaction must acquire and release a limiter slot.
+	normalConn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, 0, nil)
+	require.NoError(t, err)
+	_, err = txPool.Commit(ctx, normalConn)
+	require.NoError(t, err)
+
+	// Reserve a connection and run Commit, Rollback, and ReserveBegin-style
+	// direct begin + RollbackAndRelease on it; none should release a limiter slot.
+	conn, err := txPool.scp.NewConn(ctx, &querypb.ExecuteOptions{}, nil)
+	require.NoError(t, err)
+	require.NoError(t, conn.Taint(ctx, txPool.env.Exporter().NewTimings("ReservedTest", "test", "op")))
+	reservedID := conn.ReservedID()
+	conn.Unlock()
+
+	txConn, _, _, err := txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, reservedID, nil)
+	require.NoError(t, err)
+	_, err = txPool.Commit(ctx, txConn)
+	require.NoError(t, err)
+	txConn.Unlock()
+
+	txConn, _, _, err = txPool.Begin(ctx, &querypb.ExecuteOptions{}, false, reservedID, nil)
+	require.NoError(t, err)
+	err = txPool.Rollback(ctx, txConn)
+	require.NoError(t, err)
+	txConn.Unlock()
+
+	relocked, err := txPool.GetAndLock(ctx, reservedID, "reserve begin")
+	require.NoError(t, err)
+	_, _, err = txPool.begin(ctx, &querypb.ExecuteOptions{}, false, relocked)
+	require.NoError(t, err)
+	txPool.RollbackAndRelease(ctx, relocked)
+
+	require.Equal(t, []fakeLimiterEntry{
+		{
+			immediate: im,
+			effective: ef,
+			isRelease: false,
+		},
+		{
+			immediate: im,
+			effective: ef,
+			isRelease: true,
+		},
+	}, limiter.Actions())
+}

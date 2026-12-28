@@ -55,6 +55,7 @@ type (
 		Autocommit      bool
 		Conclusion      string
 		LogToFile       bool
+		LimiterAcquired bool
 
 		Stats *servenv.TimingsWrapper
 	}

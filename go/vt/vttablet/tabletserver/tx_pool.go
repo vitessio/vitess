@@ -430,6 +430,7 @@ func (tp *TxPool) Begin(ctx context.Context, options *querypb.ExecuteOptions, re
 
 	var conn *StatefulConnection
 	var err error
+	var limiterAcquired bool
 	if reservedID != 0 {
 		// Use the TxPool wrapper (not tp.scp directly) so a BEGIN on a
 		// reserved connection that a keepalive touch is momentarily holding
@@ -447,6 +448,7 @@ func (tp *TxPool) Begin(ctx context.Context, options *querypb.ExecuteOptions, re
 		if !tp.limiter.Get(immediateCaller, effectiveCaller) {
 			return nil, "", "", vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "per-user transaction pool connection limit exceeded")
 		}
+		limiterAcquired = true
 		conn, err = tp.createConn(ctx, options, setting)
 		defer func() {
 			if err != nil {
@@ -465,6 +467,7 @@ func (tp *TxPool) Begin(ctx context.Context, options *querypb.ExecuteOptions, re
 		conn.Release(tx.ConnInitFail)
 		return nil, "", "", err
 	}
+	conn.TxProperties().LimiterAcquired = limiterAcquired
 	// If we have applied any settings on the connection, then we need to record the query
 	// in case we need to redo the transaction because of a failure.
 	if setting != nil {
@@ -655,7 +658,9 @@ func (tp *TxPool) LogActive() {
 
 func (tp *TxPool) txComplete(conn *StatefulConnection, reason tx.ReleaseReason) {
 	conn.LogTransaction(reason)
-	tp.limiter.Release(conn.TxProperties().ImmediateCaller, conn.TxProperties().EffectiveCaller)
+	if conn.TxProperties().LimiterAcquired {
+		tp.limiter.Release(conn.TxProperties().ImmediateCaller, conn.TxProperties().EffectiveCaller)
+	}
 	conn.CleanTxState()
 }
 
