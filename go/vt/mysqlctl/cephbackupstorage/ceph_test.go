@@ -86,8 +86,9 @@ func TestCalculatePartSize(t *testing.T) {
 		want     uint64
 	}{
 		{name: "unknown negative", filesize: -1, want: minUploadPartSize},
-		{name: "zero", filesize: 0, want: minUploadPartSize},
-		{name: "small file", filesize: 10 * testMiB, want: minUploadPartSize},
+		{name: "zero", filesize: 0, want: singlePutThreshold},
+		{name: "small file", filesize: 10 * testMiB, want: singlePutThreshold},
+		{name: "just under 64MiB", filesize: minUploadPartSize - 1, want: singlePutThreshold},
 		{name: "100MiB estimate", filesize: 100 * testMiB, want: minUploadPartSize},
 		{name: "1TiB estimate", filesize: testTiB, want: uint64((testTiB-1)/targetUploadParts + 1)},
 		{name: "clamped at 5GiB", filesize: 50 * testTiB, want: maxUploadPartSize},
@@ -249,23 +250,40 @@ func TestAddFileApproximateSize(t *testing.T) {
 }
 
 // TestAddFileCloseWaitsForSmallUpload checks that Close() waits for small
-// uploads (single-PUT and multipart <64MiB) so callers bound in-flight buffers.
+// uploads (<64MiB) so callers bound in-flight buffers, and does not wait for
+// estimates of 64MiB or more.
 func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 	tests := []struct {
-		name string
-		size int64
+		name         string
+		declared     int64
+		actual       int64
+		holdComplete bool
+		waitClose    bool
 	}{
-		{name: "single-PUT 1MiB", size: testMiB},
-		{name: "multipart 6MiB", size: 6 * testMiB},
+		{name: "single-PUT 1MiB", declared: testMiB, actual: testMiB, waitClose: true},
+		{name: "multipart 6MiB", declared: 6 * testMiB, actual: 6 * testMiB, holdComplete: true, waitClose: true},
+		{name: "large estimate 64MiB writing 1MiB", declared: minUploadPartSize, actual: testMiB, waitClose: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			uploadReceived := make(chan struct{})
+			uploadHeld := make(chan struct{})
 			releaseUpload := make(chan struct{})
-			var receivedOnce, releaseOnce sync.Once
+			var heldOnce, releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseUpload) }) }
 			defer release()
+
+			waitForRelease := func(r *http.Request) bool {
+				heldOnce.Do(func() { close(uploadHeld) })
+				select {
+				case <-releaseUpload:
+					return true
+				case <-r.Context().Done():
+					return false
+				case <-t.Context().Done():
+					return false
+				}
+			}
 
 			bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Query().Has("location") {
@@ -279,12 +297,7 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 				}
 				if r.Method == http.MethodPut {
 					_, _ = io.Copy(io.Discard, r.Body)
-					receivedOnce.Do(func() { close(uploadReceived) })
-					select {
-					case <-releaseUpload:
-					case <-r.Context().Done():
-						return
-					case <-t.Context().Done():
+					if !tt.holdComplete && !waitForRelease(r) {
 						return
 					}
 					w.Header().Set("ETag", `"etag-1"`)
@@ -292,6 +305,9 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 					return
 				}
 				if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+					if tt.holdComplete && !waitForRelease(r) {
+						return
+					}
 					w.Header().Set("Content-Type", "application/xml")
 					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>keyspace</Bucket><Key>keyspace/0/backup1/data</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`))
 					return
@@ -303,10 +319,10 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 
-			wc, err := bh.AddFile(ctx, "data", tt.size)
+			wc, err := bh.AddFile(ctx, "data", tt.declared)
 			require.NoError(t, err)
 
-			_, err = wc.Write(make([]byte, tt.size))
+			_, err = wc.Write(make([]byte, tt.actual))
 			require.NoError(t, err)
 
 			closed := make(chan struct{})
@@ -317,19 +333,28 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 			}()
 
 			select {
-			case <-uploadReceived:
+			case <-uploadHeld:
 			case <-ctx.Done():
-				t.Fatal("timed out waiting for server to read upload body")
+				t.Fatal("timed out waiting for server to hold upload")
 			}
 
-			assert.Never(t, func() bool {
+			if tt.waitClose {
+				assert.Never(t, func() bool {
+					select {
+					case <-closed:
+						return true
+					default:
+						return false
+					}
+				}, 100*time.Millisecond, 10*time.Millisecond, "Close() returned before in-flight upload finished")
+			} else {
 				select {
 				case <-closed:
-					return true
-				default:
-					return false
+					require.NoError(t, closeErr)
+				case <-ctx.Done():
+					t.Fatal("Close() waited for large-estimate upload to finish")
 				}
-			}, 100*time.Millisecond, 10*time.Millisecond, "Close() returned before in-flight upload finished")
+			}
 
 			release()
 

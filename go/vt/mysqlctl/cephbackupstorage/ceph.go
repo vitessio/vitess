@@ -434,8 +434,12 @@ func init() {
 	backupstorage.BackupStorageMap["ceph"] = &CephBackupStorage{}
 }
 
-// calculatePartSize returns a multipart part size clamped to [64MiB, 5GiB].
+// calculatePartSize returns 5MiB for known estimates under 64MiB so uploads
+// stream earlier, and otherwise clamps ceil(filesize/5000) to [64MiB, 5GiB].
 func calculatePartSize(filesize int64) uint64 {
+	if filesize >= 0 && filesize < minUploadPartSize {
+		return singlePutThreshold
+	}
 	partSize := int64(minUploadPartSize)
 	if filesize > 0 {
 		estimated := (filesize-1)/targetUploadParts + 1
