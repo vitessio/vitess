@@ -28,6 +28,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine/opcode"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
 func isMergeable(ctx *plancontext.PlanningContext, query sqlparser.TableStatement, op Operator) bool {
@@ -695,7 +696,8 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			ResultColumns: outer.ResultColumns,
 			Conditions:    allCond,
 		}
-		inheritSpecialUnionInput(ctx, route, inner, outer)
+		inheritSpecialUnionInput(route, inner, outer)
+		markUnsafeLookupMissFallback(route, outer)
 		return route
 	}
 	_, isSharded := r.(*ShardedRouting)
@@ -716,8 +718,19 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 		ResultColumns: s.outer.ResultColumns,
 		Conditions:    allCond,
 	}
-	inheritSpecialUnionInput(ctx, route, inner, outer)
+	inheritSpecialUnionInput(route, inner, outer)
+	markUnsafeLookupMissFallback(route, outer)
 	return route
+}
+
+func markUnsafeLookupMissFallback(route, outer *Route) {
+	routing, ok := outer.Routing.(*ShardedRouting)
+	if !ok {
+		return
+	}
+	if _, isLookup := routing.SelectedVindex().(vindexes.Lookup); !isLookup {
+		route.SuppressLookupMissFallback = true
+	}
 }
 
 // rewriteASTExpression rewrites the subquery expression that is used in the merged output

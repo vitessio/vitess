@@ -104,6 +104,8 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"sharded-merge", "select id from ref union all select id from music where id = 1 union all select id from music where id = 1", true},
 		// Independent sharded lookup arms stay separate but must not lose the reference arm.
 		{"reference-multiple-sharded-lookups", "select id from ref union all select id from music where id = 1 union all select music_id from music_extra where music_id = 1", true},
+		// Compatible lookup routes must keep the reference fallback through a join merge.
+		{"lookup-join-preserves-reference-fallback", "select d.id from (select id from ref union all select id from music where id = 1) d left join (select id from music where id = 1) m on d.id = m.id", true},
 		// Merging an empty arm must not erase an earlier reference input.
 		{"none-merge", "select id from ref union all select id from music where id = 1 union all select id from music where 1 = 0", true},
 		{"none-other-sharded-table", "select id from ref union all select id from music where id = 1 union all select id from user where 1 = 0", true},
@@ -156,6 +158,33 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 					}
 					return nil
 				}())
+			}
+		})
+	}
+}
+
+func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	queries := []string{
+		"select id from user u where u.col in (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)",
+		"delete from user u where exists (select e.col from user_extra e where e.user_id = u.id union all select m.col from music m where m.user_id = u.id union all select 7 from dual)",
+	}
+	for i, query := range queries {
+		t.Run(query, func(t *testing.T) {
+			plan, err := TestBuilder(query, vw, vw.CurrentDb())
+			require.NoError(t, err)
+			if i == 1 {
+				require.IsType(t, &engine.Delete{}, plan.Instructions)
+				return
+			}
+			routes := collectEngineRoutes(plan.Instructions)
+			require.NotEmpty(t, routes)
+			for _, route := range routes {
+				assert.False(t, route.NoRoutesSpecialHandling, "correlated outer route must not use arbitrary-shard lookup-miss fallback")
 			}
 		})
 	}

@@ -44,6 +44,9 @@ type (
 		// ContainsSpecialUnionInput records a reference or dual UNION input.
 		// Runtime fallback also requires the final routing to use a lookup vindex.
 		ContainsSpecialUnionInput bool
+		// SuppressLookupMissFallback records that a merged subquery supplied the
+		// lookup routing for a sharded outer query that had no lookup of its own.
+		SuppressLookupMissFallback bool
 
 		Routing Routing
 
@@ -120,12 +123,15 @@ type (
 	}
 )
 
-func inheritSpecialUnionInput(ctx *plancontext.PlanningContext, route *Route, sources ...*Route) {
+func inheritSpecialUnionInput(route *Route, sources ...*Route) {
 	for _, source := range sources {
-		if source != nil && source.ContainsSpecialUnionInput {
-			markSpecialUnionInput(ctx, route, true)
-			return
+		if source == nil {
+			continue
 		}
+		if source.ContainsSpecialUnionInput {
+			route.ContainsSpecialUnionInput = true
+		}
+		route.SuppressLookupMissFallback = route.SuppressLookupMissFallback || source.SuppressLookupMissFallback
 	}
 }
 

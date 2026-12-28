@@ -575,7 +575,7 @@ func routeToEngineRoute(ctx *plancontext.PlanningContext, op *operators.Route, h
 		RoutingParameters:       rp,
 		TruncateColumnCount:     op.ResultColumns,
 		FetchLastInsertID:       ctx.SemTable.ShouldFetchLastInsertID(),
-		NoRoutesSpecialHandling: op.ContainsSpecialUnionInput && isLookup,
+		NoRoutesSpecialHandling: op.ContainsSpecialUnionInput && isLookup && !op.SuppressLookupMissFallback,
 	}
 	if hints != nil {
 		e.ScatterErrorsAsWarnings = hints.scatterErrorsAsWarnings
