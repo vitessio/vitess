@@ -39,6 +39,17 @@ const (
 	eol                 = "$"
 )
 
+// TestResharderRejectsEmptyWorkflowName ensures that the legacy Reshard create
+// refuses an empty workflow name.
+func TestResharderRejectsEmptyWorkflowName(t *testing.T) {
+	ctx := t.Context()
+	env := newTestResharderEnv(t, ctx, []string{"0"}, []string{"-80", "80-"})
+	t.Cleanup(env.close)
+
+	err := env.wr.Reshard(ctx, env.keyspace, "", env.sources, env.targets, true, "", "", defaultOnDDL, true, false, false)
+	require.ErrorContains(t, err, "workflow name cannot be empty")
+}
+
 func TestResharderOneToMany(t *testing.T) {
 	ctx := t.Context()
 	env := newTestResharderEnv(t, ctx, []string{"0"}, []string{"-80", "80-"})
