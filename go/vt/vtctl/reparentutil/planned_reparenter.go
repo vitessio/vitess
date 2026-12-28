@@ -194,24 +194,37 @@ func (pr *PlannedReparenter) preflightChecks(
 		}
 	}
 
+	currentPrimary := FindCurrentPrimary(tabletMap, pr.logger)
+
 	// A shard whose record names a restoring primary takes the no-clear-primary path,
 	// which promotes without catching the primary-elect up to the old primary. Refuse
 	// it before election so that the restoring primary is reported even when the
 	// primary-elect fails an election check, such as a stopped replica or a backup.
-	if FindCurrentPrimary(tabletMap, pr.logger) == nil && ev.ShardInfo.PrimaryTermStartTime != nil {
+	if currentPrimary == nil && ev.ShardInfo.PrimaryTermStartTime != nil {
 		if err := checkShardPrimaryNotRestoring(&ev.ShardInfo, tabletMap); err != nil {
 			return true, err
 		}
 	}
 
-	event.DispatchUpdate(ev, "electing a primary candidate")
-	opts.NewPrimaryAlias, err = ElectNewPrimary(ctx, pr.tmc, &ev.ShardInfo, tabletMap, innodbBufferPoolData, opts, pr.logger)
-	if err != nil {
-		return true, err
-	}
+	// When --new-primary names the tablet that is already the current primary,
+	// reparentShardLocked only repairs the replicas and promotes nothing. Election
+	// checks inspect the candidate's replication status, which on a primary can be
+	// taking a backup (--allow-primary) or report unknown lag or ERNotReplica when
+	// replication is stopped or unconfigured. None of that affects repairing the
+	// replicas, so skip election and keep the requested alias.
+	reuseCurrentPrimary := opts.NewPrimaryAlias != nil && currentPrimary != nil &&
+		topoproto.TabletAliasEqual(opts.NewPrimaryAlias, currentPrimary.Alias)
 
-	pr.logger.Info("elected new primary candidate", slog.String("tablet", topoproto.TabletAliasString(opts.NewPrimaryAlias)))
-	event.DispatchUpdate(ev, "elected new primary candidate")
+	if !reuseCurrentPrimary {
+		event.DispatchUpdate(ev, "electing a primary candidate")
+		opts.NewPrimaryAlias, err = ElectNewPrimary(ctx, pr.tmc, &ev.ShardInfo, tabletMap, innodbBufferPoolData, opts, pr.logger)
+		if err != nil {
+			return true, err
+		}
+
+		pr.logger.Info("elected new primary candidate", slog.String("tablet", topoproto.TabletAliasString(opts.NewPrimaryAlias)))
+		event.DispatchUpdate(ev, "elected new primary candidate")
+	}
 
 	primaryElectAliasStr := topoproto.TabletAliasString(opts.NewPrimaryAlias)
 

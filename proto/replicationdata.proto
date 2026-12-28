@@ -88,7 +88,6 @@ message PrimaryStatus {
   string file_position = 2;
   string server_uuid = 3;
   string server_version = 4;
-  optional bool backup_running = 5;
 }
 
 // ShardPeerHealth is one tablet's most recent liveness observation of a single shard peer —

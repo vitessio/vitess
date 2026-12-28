@@ -112,10 +112,6 @@ func (m *PrimaryStatus) CloneVT() *PrimaryStatus {
 	r.FilePosition = m.FilePosition
 	r.ServerUuid = m.ServerUuid
 	r.ServerVersion = m.ServerVersion
-	if rhs := m.BackupRunning; rhs != nil {
-		tmpVal := *rhs
-		r.BackupRunning = &tmpVal
-	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -597,16 +593,6 @@ func (m *PrimaryStatus) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
-	}
-	if m.BackupRunning != nil {
-		i--
-		if *m.BackupRunning {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x28
 	}
 	if len(m.ServerVersion) > 0 {
 		i -= len(m.ServerVersion)
@@ -1148,9 +1134,6 @@ func (m *PrimaryStatus) SizeVT() (n int) {
 	l = len(m.ServerVersion)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
-	}
-	if m.BackupRunning != nil {
-		n += 2
 	}
 	n += len(m.unknownFields)
 	return n
@@ -2383,27 +2366,6 @@ func (m *PrimaryStatus) UnmarshalVT(dAtA []byte) error {
 			}
 			m.ServerVersion = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
-		case 5:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field BackupRunning", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return protohelpers.ErrIntOverflow
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			b := bool(v != 0)
-			m.BackupRunning = &b
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

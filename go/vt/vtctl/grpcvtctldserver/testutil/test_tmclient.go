@@ -1131,7 +1131,7 @@ func (fake *TabletManagerClient) ReplicationStatus(ctx context.Context, tablet *
 	}
 
 	if result, ok := fake.ReplicationStatusResults[key]; ok {
-		if _, ok = fake.TabletsBackupState[key]; ok && result.Position != nil {
+		if _, ok = fake.TabletsBackupState[key]; ok {
 			result.Position.BackupRunning = fake.TabletsBackupState[key]
 		}
 		return result.Position, result.Error
@@ -1160,9 +1160,6 @@ func (fake *TabletManagerClient) PrimaryStatus(ctx context.Context, tablet *topo
 	}
 
 	if result, ok := fake.PrimaryStatusResults[key]; ok {
-		if backupRunning, ok := fake.TabletsBackupState[key]; ok && result.Status != nil {
-			result.Status.BackupRunning = &backupRunning
-		}
 		return result.Status, result.Error
 	}
 

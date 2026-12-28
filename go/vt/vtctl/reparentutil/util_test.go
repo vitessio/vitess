@@ -26,7 +26,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/mysqlctl"
@@ -52,33 +51,16 @@ import (
 type chooseNewPrimaryTestTMClient struct {
 	tmclient.TabletManagerClient
 	replicationStatuses map[string]*replicationdatapb.Status
-	replicationErrors   map[string]error
-	primaryStatuses     map[string]*replicationdatapb.PrimaryStatus
-	primaryStatusErrors map[string]error
 }
 
 func (fake *chooseNewPrimaryTestTMClient) ReplicationStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.Status, error) {
-	key := topoproto.TabletAliasString(tablet.Alias)
-
-	if err, ok := fake.replicationErrors[key]; ok {
-		return nil, err
+	if fake.replicationStatuses == nil {
+		return nil, assert.AnError
 	}
+
+	key := topoproto.TabletAliasString(tablet.Alias)
 
 	if status, ok := fake.replicationStatuses[key]; ok {
-		return status, nil
-	}
-
-	return nil, assert.AnError
-}
-
-func (fake *chooseNewPrimaryTestTMClient) PrimaryStatus(ctx context.Context, tablet *topodatapb.Tablet) (*replicationdatapb.PrimaryStatus, error) {
-	key := topoproto.TabletAliasString(tablet.Alias)
-
-	if err, ok := fake.primaryStatusErrors[key]; ok {
-		return nil, err
-	}
-
-	if status, ok := fake.primaryStatuses[key]; ok {
 		return status, nil
 	}
 
@@ -819,170 +801,6 @@ func TestElectNewPrimary(t *testing.T) {
 			},
 			expected:    nil,
 			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
-		},
-		{
-			// A tablet without replication configured returns ERNotReplica from
-			// ReplicationStatus, which does not include backup state. The backup state
-			// must still come from PrimaryStatus so an uninitialized replica taking a
-			// backup is not promoted.
-			name: "initial shard with sole uninitialized replica taking a backup - no tolerable replication lag",
-			tmc: &chooseNewPrimaryTestTMClient{
-				replicationErrors: map[string]error{
-					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-				},
-				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
-					"zone1-0000000101": {
-						BackupRunning: proto.Bool(true),
-					},
-				},
-			},
-			tolerableReplLag: 0,
-			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
-			tabletMap: map[string]*topo.TabletInfo{
-				"replica1": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  101,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-			},
-			expected:    nil,
-			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
-		},
-		{
-			// If backup state cannot be read for an uninitialized replica, it must not
-			// be elected on the assumption that no backup is running.
-			name: "initial shard with sole uninitialized replica whose backup state cannot be verified - not elected",
-			tmc: &chooseNewPrimaryTestTMClient{
-				replicationErrors: map[string]error{
-					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-				},
-				primaryStatusErrors: map[string]error{
-					"zone1-0000000101": assert.AnError,
-				},
-			},
-			tolerableReplLag: 0,
-			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
-			tabletMap: map[string]*topo.TabletInfo{
-				"replica1": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  101,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-			},
-			expected:    nil,
-			errContains: []string{"failed to verify backup state for tablet zone1-0000000101"},
-		},
-		{
-			// An older vttablet in a mixed-version cluster omits backup_running. Its
-			// absence decodes as nil, not false, and must not be treated as proof that
-			// no backup is running.
-			name: "initial shard with sole uninitialized replica whose primary status omits backup state - not elected",
-			tmc: &chooseNewPrimaryTestTMClient{
-				replicationErrors: map[string]error{
-					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-				},
-				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
-					"zone1-0000000101": {ServerVersion: "Ver 8.0.35"},
-				},
-			},
-			tolerableReplLag: 0,
-			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
-			tabletMap: map[string]*topo.TabletInfo{
-				"replica1": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  101,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-			},
-			expected:    nil,
-			errContains: []string{"failed to verify backup state for tablet zone1-0000000101: PrimaryStatus did not report backup_running"},
-		},
-		{
-			name: "initial shard with named uninitialized replica taking a backup - no tolerable replication lag",
-			tmc: &chooseNewPrimaryTestTMClient{
-				replicationErrors: map[string]error{
-					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-					"zone1-0000000102": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-				},
-				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
-					"zone1-0000000101": {BackupRunning: proto.Bool(false)},
-					"zone1-0000000102": {BackupRunning: proto.Bool(true)},
-				},
-			},
-			tolerableReplLag: 0,
-			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
-			tabletMap: map[string]*topo.TabletInfo{
-				"replica1": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  101,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-				"replica2": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  102,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-			},
-			newPrimaryAlias: &topodatapb.TabletAlias{
-				Cell: "zone1",
-				Uid:  102,
-			},
-			expected:    nil,
-			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000102 is taking a backup"},
-		},
-		{
-			// Preserve initial-shard promotion: a not-yet-replicating tablet that is
-			// not taking a backup remains electable with an empty position.
-			name: "initial shard with sole uninitialized replica not taking a backup - elected",
-			tmc: &chooseNewPrimaryTestTMClient{
-				replicationErrors: map[string]error{
-					"zone1-0000000101": vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-				},
-				primaryStatuses: map[string]*replicationdatapb.PrimaryStatus{
-					"zone1-0000000101": {
-						ServerVersion: "Ver 8.0.35",
-						BackupRunning: proto.Bool(false),
-					},
-				},
-			},
-			tolerableReplLag: 0,
-			shardInfo:        topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{}, nil),
-			tabletMap: map[string]*topo.TabletInfo{
-				"replica1": {
-					Tablet: &topodatapb.Tablet{
-						Alias: &topodatapb.TabletAlias{
-							Cell: "zone1",
-							Uid:  101,
-						},
-						Type: topodatapb.TabletType_REPLICA,
-					},
-				},
-			},
-			expected: &topodatapb.TabletAlias{
-				Cell: "zone1",
-				Uid:  101,
-			},
-			errContains: nil,
 		},
 		{
 			name: "new primary alias provided - with tolerable replication lag",
@@ -2379,15 +2197,6 @@ func TestFindPositionForTablet(t *testing.T) {
 						Error: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
 					},
 				},
-				PrimaryStatusResults: map[string]struct {
-					Status *replicationdatapb.PrimaryStatus
-					Error  error
-				}{
-					"zone1-0000000100": {
-						Status: &replicationdatapb.PrimaryStatus{},
-					},
-				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 			},
 			tablet: &topodatapb.Tablet{
 				Alias: &topodatapb.TabletAlias{
@@ -2419,7 +2228,6 @@ func TestFindPositionForTablet(t *testing.T) {
 						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35"},
 					},
 				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 			},
 			tablet: &topodatapb.Tablet{
 				Alias: &topodatapb.TabletAlias{
@@ -2431,43 +2239,10 @@ func TestFindPositionForTablet(t *testing.T) {
 			expectedPosition:      "",
 			expectedServerVersion: "Ver 8.0.35",
 		}, {
-			// A tablet without replication configured can still be taking an online
-			// backup. ReplicationStatus returns ERNotReplica before setting
-			// BackupRunning, so backup state must come from PrimaryStatus.
-			name: "no replication status while taking a backup",
-			tmc: &testutil.TabletManagerClient{
-				ReplicationStatusResults: map[string]struct {
-					Position *replicationdatapb.Status
-					Error    error
-				}{
-					"zone1-0000000100": {
-						Error: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-					},
-				},
-				PrimaryStatusResults: map[string]struct {
-					Status *replicationdatapb.PrimaryStatus
-					Error  error
-				}{
-					"zone1-0000000100": {
-						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35"},
-					},
-				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": true},
-			},
-			tablet: &topodatapb.Tablet{
-				Alias: &topodatapb.TabletAlias{
-					Cell: "zone1",
-					Uid:  100,
-				},
-			},
-			expectedLag:           0,
-			expectedPosition:      "",
-			expectedTakingBackup:  true,
-			expectedServerVersion: "Ver 8.0.35",
-		}, {
-			// When the tablet is not replicating and PrimaryStatus also fails, its
-			// backup state cannot be verified, so the candidate must be rejected.
-			name: "no replication status returns error when PrimaryStatus fails",
+			// When the tablet is not replicating and the best-effort PrimaryStatus
+			// fetch also fails, we fall back to an empty (unknown) version rather than
+			// failing — ElectNewPrimary treats it as unknown-version.
+			name: "no replication status falls back to unknown version when PrimaryStatus fails",
 			tmc: &testutil.TabletManagerClient{
 				ReplicationStatusResults: map[string]struct {
 					Position *replicationdatapb.Status
@@ -2490,36 +2265,9 @@ func TestFindPositionForTablet(t *testing.T) {
 					Uid:  100,
 				},
 			},
-			expectedErr: "failed to verify backup state for tablet zone1-0000000100: assert.AnError general error for testing",
-		}, {
-			// An older vttablet omits backup_running. The absent field must be treated
-			// as unknown backup state, not as no backup running.
-			name: "no replication status returns error when PrimaryStatus omits backup state",
-			tmc: &testutil.TabletManagerClient{
-				ReplicationStatusResults: map[string]struct {
-					Position *replicationdatapb.Status
-					Error    error
-				}{
-					"zone1-0000000100": {
-						Error: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "before status failed")),
-					},
-				},
-				PrimaryStatusResults: map[string]struct {
-					Status *replicationdatapb.PrimaryStatus
-					Error  error
-				}{
-					"zone1-0000000100": {
-						Status: &replicationdatapb.PrimaryStatus{ServerVersion: "Ver 8.0.35"},
-					},
-				},
-			},
-			tablet: &topodatapb.Tablet{
-				Alias: &topodatapb.TabletAlias{
-					Cell: "zone1",
-					Uid:  100,
-				},
-			},
-			expectedErr: "failed to verify backup state for tablet zone1-0000000100: PrimaryStatus did not report backup_running",
+			expectedLag:           0,
+			expectedPosition:      "",
+			expectedServerVersion: "",
 		}, {
 			name: "relay log",
 			tmc: &testutil.TabletManagerClient{

@@ -1106,15 +1106,6 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 						Error: mysql.ErrNotReplica,
 					},
 				},
-				PrimaryStatusResults: map[string]struct {
-					Status *replicationdatapb.PrimaryStatus
-					Error  error
-				}{
-					"zone1-0000000100": {
-						Status: &replicationdatapb.PrimaryStatus{},
-					},
-				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 			},
 			tabletMap: map[string]*topo.TabletInfo{
 				"zone1-0000000100": {
@@ -3360,6 +3351,37 @@ func restoreTestDemoteResults(aliases ...string) map[string]struct {
 	return results
 }
 
+// currentPrimaryRepairTMC returns a TMC that can complete PlannedReparentShard with
+// --new-primary naming the current primary (partial promotion recovery), reporting
+// the given replication status for that primary. The caller's replication status
+// would fail election if PRS read it.
+func currentPrimaryRepairTMC(status *replicationdatapb.Status, statusErr error) *callRecordingTMC {
+	return newCallRecordingTMC(&testutil.TabletManagerClient{
+		ReplicationStatusResults: map[string]struct {
+			Position *replicationdatapb.Status
+			Error    error
+		}{
+			"zone1-0000000100": {Position: status, Error: statusErr},
+		},
+		GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000100", "zone1-0000000200"),
+		PrimaryPositionResults: map[string]struct {
+			Position string
+			Error    error
+		}{
+			"zone1-0000000100": {Position: restoreTestDemotePosition},
+		},
+		SetReplicationSourceResults: map[string]error{
+			"zone1-0000000200": nil,
+		},
+		SetReadWriteResults: map[string]error{
+			"zone1-0000000100": nil,
+		},
+		PopulateReparentJournalResults: map[string]error{
+			"zone1-0000000100": nil,
+		},
+	})
+}
+
 func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 	t.Parallel()
 
@@ -3583,6 +3605,65 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 					Shard:    "-",
 				},
 			},
+		},
+		{
+			// A primary taking an online backup (--allow-primary) reports that in
+			// its replication status. With --new-primary naming the current primary,
+			// PRS only repairs the replicas and must not reject it in election.
+			name: "success: current primary is taking a backup",
+			tmc: currentPrimaryRepairTMC(&replicationdatapb.Status{
+				Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+				BackupRunning: true,
+			}, nil),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts: PlannedReparentOptions{
+				NewPrimaryAlias: restoreTestAlias(100),
+			},
+			assertTMC: assertNoPrimaryChangingCalls,
+		},
+		{
+			// A primary whose replication is stopped reports unknown replication
+			// lag. It is still the primary, so repairing the replicas must succeed.
+			name: "success: current primary reports unknown replication lag",
+			tmc: currentPrimaryRepairTMC(&replicationdatapb.Status{
+				Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+				ReplicationLagUnknown: true,
+			}, nil),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts: PlannedReparentOptions{
+				NewPrimaryAlias: restoreTestAlias(100),
+			},
+			assertTMC: assertNoPrimaryChangingCalls,
+		},
+		{
+			// A primary whose replication is unconfigured returns ERNotReplica
+			// from ReplicationStatus. It is still the primary, so repairing the
+			// replicas must succeed.
+			name: "success: current primary has replication unconfigured",
+			tmc:  currentPrimaryRepairTMC(nil, mysql.ErrNotReplica),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts: PlannedReparentOptions{
+				NewPrimaryAlias: restoreTestAlias(100),
+			},
+			assertTMC: assertNoPrimaryChangingCalls,
 		},
 		{
 			name: "success: graceful promotion", // "Case (3)"
@@ -3839,7 +3920,6 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 						Status: &replicationdatapb.PrimaryStatus{Position: ""},
 					},
 				},
-				TabletsBackupState: map[string]bool{"zone1-0000000100": false},
 				SetReplicationSourceResults: map[string]error{
 					"zone1-0000000100": nil, // called during reparentTablets to make this tablet a replica of newPrimary
 				},
