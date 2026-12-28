@@ -112,6 +112,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		// Positive membership filters empty their sharded arm on a lookup miss, so preserve the reference arm.
 		{"positive-in-outer-subquery", "select id from ref union all select u.id from user u where u.id in (select user_id from music where id = 1)", true},
 		{"positive-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select 1 from music where id = 1 and user_id = u.id)", true},
+		{"aggregate-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select count(*) from music m where m.id = 1 and m.user_id = u.id having count(*) = 0)", true},
 		{"not-exists-outer-subquery", "select id from ref union all select u.id from user u where not exists (select 1 from music where id = 1 and user_id = u.id)", false},
 		{"not-in-then-reference-exists", "select id from ref union all select u.id from user u where u.id not in (select user_id from music where id = 1) and exists (select 1 from ref)", false},
 		{"non-top-level-exists-followed-by-safe-in", "select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select user_id from music where id = 1)", true},
@@ -140,6 +141,11 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 			if tc.name == "not-exists-outer-subquery" || tc.name == "not-in-then-reference-exists" {
 				_, ok := plan.Instructions.(*engine.Concatenate)
 				require.True(t, ok, "expected the unsafe subquery route to remain separate from the reference arm, got %T", plan.Instructions)
+				return
+			}
+			if tc.name == "aggregate-exists-outer-subquery" {
+				_, ok := plan.Instructions.(*engine.Concatenate)
+				require.True(t, ok, "expected aggregate EXISTS route to remain separate from the reference arm, got %T", plan.Instructions)
 				return
 			}
 			if tc.name == "sharded-outer-subquery-union" {

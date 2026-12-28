@@ -250,3 +250,30 @@ func TestLookupMissSuppressionDoesNotLeakAcrossPositiveExists(t *testing.T) {
 	// shard fallback, which would return a different partial user set.
 	mcmp.AssertMatchesAnyNoCompare(query, "["+strings.Join(wantFullRows, " ")+"]", "[[INT64(100)]]")
 }
+
+// A scalar aggregate can produce a row on empty input, so positive EXISTS must
+// not enable arbitrary-shard fallback for the merged lookup route.
+func TestLookupMissAggregateExistsPreservesAllUnionRows(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	const rowCount = 64
+	userValues := make([]string, 0, rowCount)
+	wantRows := make([]string, 0, rowCount+1)
+	for id := 1; id <= rowCount; id++ {
+		userValues = append(userValues, fmt.Sprintf("(%d, 'aggregate', 'aggregate-%d')", id, id))
+		wantRows = append(wantRows, fmt.Sprintf("[INT64(%d)]", id))
+	}
+	mcmp.Exec("insert into user (id, lookup, lookup_unique) values " + strings.Join(userValues, ", "))
+	insertRef := "insert into ref(id) values (100)"
+	_, err := mcmp.MySQLConn.ExecuteFetch(insertRef, 1, true)
+	require.NoError(t, err)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insertRef, shardedKs, true)
+		require.NoError(t, err)
+	}
+
+	query := "select id from ref union all select u.id from user u where exists (select count(*) from user m where m.lookup_unique = 'no-such-lookup-value' and m.id = u.id having count(*) = 0) order by id"
+	wantRows = append(wantRows, "[INT64(100)]")
+	mcmp.AssertMatchesNoOrder(query, "["+strings.Join(wantRows, " ")+"]")
+}

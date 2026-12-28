@@ -694,6 +694,19 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			return nil
 		}
 	}
+	if positiveFilterHasAggregate(s.subq) {
+		if finalRouting, ok := r.(*ShardedRouting); ok {
+			if _, isLookup := finalRouting.SelectedVindex().(vindexes.Lookup); isLookup {
+				outerRouting, outerIsSharded := outer.Routing.(*ShardedRouting)
+				if !outerIsSharded || !sameLookupRouting(ctx, outerRouting, finalRouting) {
+					// A row-producing aggregate can make a positive filter true on
+					// lookup miss. Keep it out of a different lookup route so the
+					// outer rows are still read using their own routing.
+					return nil
+				}
+			}
+		}
+	}
 	allCond := append(outer.Conditions, inner.Conditions...)
 	allCond = append(allCond, conditions...)
 	if !s.subq.TopLevel {
@@ -782,10 +795,18 @@ func sameLookupRouting(ctx *plancontext.PlanningContext, outer, final *ShardedRo
 }
 
 func positiveFilterRejectsOnEmptySubquery(subq *SubQuery) bool {
-	if subq.Negated || subq.IsArgument || !subq.TopLevel {
+	if !isPositiveMembershipFilter(subq) || subq.originalSubquery == nil {
 		return false
 	}
-	return subq.FilterType == opcode.PulloutIn || subq.FilterType == opcode.PulloutExists
+	return !sqlparser.ContainsAggregation(subq.originalSubquery)
+}
+
+func positiveFilterHasAggregate(subq *SubQuery) bool {
+	return isPositiveMembershipFilter(subq) && subq.originalSubquery != nil && sqlparser.ContainsAggregation(subq.originalSubquery)
+}
+
+func isPositiveMembershipFilter(subq *SubQuery) bool {
+	return !subq.Negated && !subq.IsArgument && subq.TopLevel && (subq.FilterType == opcode.PulloutIn || subq.FilterType == opcode.PulloutExists)
 }
 
 // rewriteASTExpression rewrites the subquery expression that is used in the merged output

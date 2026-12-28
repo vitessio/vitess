@@ -38,9 +38,15 @@ import (
 // Positive filters clear suppression only when their own lookup is the final
 // routing lookup.
 func TestMarkUnsafeLookupMissFallbackRequiresMatchingPositiveLookup(t *testing.T) {
+	stmt, err := sqlparser.NewTestParser().Parse("select 1 from music")
+	require.NoError(t, err)
 	outer := &Route{Routing: &ShardedRouting{}}
 	inner := &Route{Routing: &AnyShardRouting{}}
-	subq := &SubQuery{TopLevel: true, FilterType: opcode.PulloutIn}
+	subq := &SubQuery{
+		TopLevel:         true,
+		FilterType:       opcode.PulloutIn,
+		originalSubquery: &sqlparser.Subquery{Select: stmt.(*sqlparser.Select)},
+	}
 
 	route := &Route{Routing: &ShardedRouting{}, SuppressLookupMissFallback: true}
 	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
@@ -57,6 +63,41 @@ func TestMarkUnsafeLookupMissFallbackRequiresMatchingPositiveLookup(t *testing.T
 	route.Routing = &ShardedRouting{Selected: &VindexOption{FoundVindex: lookup}}
 	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
 	assert.False(t, route.SuppressLookupMissFallback)
+}
+
+func TestPositiveFilterRejectsOnEmptySubqueryExcludesAggregates(t *testing.T) {
+	parser := sqlparser.NewTestParser()
+	stmt, err := parser.Parse("select count(*) from music having count(*) = 0")
+	require.NoError(t, err)
+	aggregateSubquery := &SubQuery{
+		FilterType:       opcode.PulloutExists,
+		TopLevel:         true,
+		originalSubquery: &sqlparser.Subquery{Select: stmt.(*sqlparser.Select)},
+	}
+	assert.False(t, positiveFilterRejectsOnEmptySubquery(aggregateSubquery))
+
+	stmt, err = parser.Parse("select 1 from music")
+	require.NoError(t, err)
+	plainSubquery := &SubQuery{
+		FilterType:       opcode.PulloutExists,
+		TopLevel:         true,
+		originalSubquery: &sqlparser.Subquery{Select: stmt.(*sqlparser.Select)},
+	}
+	assert.True(t, positiveFilterRejectsOnEmptySubquery(plainSubquery))
+}
+
+func TestTryMergeCTERejectsSuppressionAcrossReferenceSeed(t *testing.T) {
+	seed := &Route{Routing: &AnyShardRouting{}}
+	// This models the route produced by merging an unsafe negated subquery into
+	// the recursive term before the CTE merge is considered.
+	term := &Route{
+		Routing:                    &ShardedRouting{},
+		SuppressLookupMissFallback: true,
+	}
+	definition := &semantics.CTE{}
+
+	require.Nil(t, tryMergeCTE(nil, seed, term, &RecurseCTE{Def: definition}))
+	assert.False(t, definition.Merged, "refusing the merge must not mark the recursive CTE as merged")
 }
 
 type mockVSchema struct {
