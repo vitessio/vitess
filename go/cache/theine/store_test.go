@@ -78,10 +78,12 @@ func TestProcessDeque(t *testing.T) {
 // hashmaps but left the policy full of entries no lookup could reach, so new entries
 // for the same hot keys were rejected in favor of their own stale copies.
 func TestCloseResetsPolicy(t *testing.T) {
-	store := NewStore[keyint, cachedint](2000, false)
+	// Large enough for every shard to have a window, even with 128 shards.
+	const capacity = 20000
+	store := NewStore[keyint, cachedint](capacity, false)
 	t.Cleanup(store.Close)
 
-	const hotKeys = 1000
+	const hotKeys = capacity / 2
 	nextCold := keyint(hotKeys)
 	runRound := func() int {
 		hits := 0
@@ -92,7 +94,7 @@ func TestCloseResetsPolicy(t *testing.T) {
 				store.Set(k, cachedint(k), 0, 0)
 			}
 		}
-		for range 2000 {
+		for range capacity {
 			if _, ok := store.Get(nextCold, 0); !ok {
 				store.Set(nextCold, cachedint(nextCold), 0, 0)
 			}
@@ -110,8 +112,10 @@ func TestCloseResetsPolicy(t *testing.T) {
 
 	before := warmHits()
 	require.Greater(t, before, hotKeys*8/10, "hot keys should be cached before Close")
+	require.NotZero(t, store.UsedCapacity(), "the windows should hold entries before Close")
 
 	store.Close()
+	require.Zero(t, store.UsedCapacity(), "Close should empty the windows")
 	store.EnsureOpen()
 
 	after := warmHits()
@@ -131,14 +135,26 @@ func TestCloseDetachesStaleEntries(t *testing.T) {
 
 	var stale []*Entry[keyint, cachedint]
 	require.Eventually(t, func() bool {
+		// Read the keys a few times so that entries already in probation get promoted to protected.
+		for range 3 {
+			for k := range keyint(4000) {
+				store.Get(k, 0)
+			}
+		}
+		store.drainRead()
+
 		store.mlock.Lock()
 		defer store.mlock.Unlock()
 		stale = stale[:0]
-		for e := store.policy.slru.probation.Front(); e != nil && len(stale) < 10; e = e.Next() {
-			stale = append(stale, e)
+		for _, l := range []*List[keyint, cachedint]{store.policy.slru.probation, store.policy.slru.protected} {
+			n := 0
+			for e := l.Front(); e != nil && n < 5; e = e.Next() {
+				stale = append(stale, e)
+				n++
+			}
 		}
 		return len(stale) == 10
-	}, 30*time.Second, 10*time.Millisecond, "entries should reach the SLRU")
+	}, 30*time.Second, 10*time.Millisecond, "entries should reach both SLRU lists")
 
 	store.Close()
 	store.EnsureOpen()
