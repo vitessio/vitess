@@ -113,6 +113,7 @@ func TestAddFileApproximateSize(t *testing.T) {
 		{name: "100MiB declared, 103MiB actual", declared: 100 * testMiB, actual: 103 * testMiB},
 		{name: "128MiB declared, 130MiB actual", declared: 128 * testMiB, actual: 130 * testMiB},
 		{name: "10MiB declared, 5MiB actual", declared: 10 * testMiB, actual: 5 * testMiB},
+		{name: "10MiB declared, 6MiB actual", declared: 10 * testMiB, actual: 6 * testMiB},
 	}
 
 	chunk := make([]byte, testMiB)
@@ -241,7 +242,14 @@ func TestAddFileApproximateSize(t *testing.T) {
 			assert.Equal(t, tt.actual, completedBytes)
 			assert.Equal(t, tt.actual <= singlePutThreshold, singlePut)
 			if !singlePut {
-				assert.Equal(t, min(tt.actual, minUploadPartSize), partSizes[1])
+				wantPart := int64(minUploadPartSize)
+				if tt.declared < minUploadPartSize {
+					wantPart = singlePutThreshold
+				}
+				assert.Equal(t, min(tt.actual, wantPart), partSizes[1])
+				if tt.declared < minUploadPartSize && tt.actual > wantPart {
+					assert.Equal(t, tt.actual-wantPart, partSizes[2])
+				}
 			}
 			assert.Equal(t, wantHash.Sum(nil), gotHash.Sum(nil))
 			mu.Unlock()
