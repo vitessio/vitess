@@ -175,10 +175,11 @@ func (l *leaseLock) expired() bool {
 // keyspace lock while they wait for the target keyspace lock, which another
 // action holds for longer than the lease. If the keep-alive's checks stall, so
 // that a lock expires, they change nothing when that happens during this wait.
-// When it happens while MoveTablesCancel drops the tables, it fails at the
-// denied tables update, and doesn't report a missing keyspace. When it happens
-// after the last topo update that checks the lock, they, and a Migrate's
-// complete and cancel, finish and return a warning.
+// When it happens while they drop the tables, or while MoveTablesComplete
+// refreshes the source tablets after that, they fail at the next denied tables
+// update, whose keyspace the error names, and MoveTablesCancel doesn't report a
+// missing keyspace. When it happens after the last topo update that checks the
+// lock, they, and a Migrate's complete and cancel, finish and return a warning.
 //
 // It also checks that a multi-tenant MoveTablesCancel keeps its locks while it
 // waits for the routing rules lock, which another action holds for longer than
@@ -571,6 +572,52 @@ func TestWorkflowCleanupKeepsKeyspaceLocks(t *testing.T) {
 				rr, err := env.ts.GetRoutingRules(ctx)
 				require.NoError(t, err)
 				require.NotEmpty(t, rr.Rules)
+			},
+		},
+		{
+			name: "MoveTablesComplete stops when the locks expire during the drops",
+			sourceQueries: []*queryResult{
+				slowDrop(sourceKeyspaceName),
+			},
+			frozen:           true,
+			keepAliveStalled: true,
+			leasesLost:       2,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				_, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				require.EqualError(t, err, fmt.Sprintf(
+					"failed to update the denied tables in the %s keyspace: "+
+						"node doesn't exist: lease", sourceKeyspaceName))
+			},
+		},
+		{
+			// The source denied tables update checks the source keyspace lock
+			// before the lease expires, and then refreshes the source tablet.
+			name: "MoveTablesComplete stops when the locks expire during the source refresh",
+			sourceQueries: []*queryResult{
+				drop(sourceKeyspaceName),
+			},
+			frozen:           true,
+			keepAliveStalled: true,
+			leasesLost:       2,
+			run: func(t *testing.T, ctx context.Context, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, nil, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				env.tmc.refreshStateDelay = dropDelay
+				_, err := env.ws.MoveTablesComplete(ctx,
+					&vtctldatapb.MoveTablesCompleteRequest{
+						TargetKeyspace: targetKeyspaceName,
+						Workflow:       workflowName,
+					})
+				// Each of the two target shards fails.
+				require.EqualError(t, err, fmt.Sprintf(
+					"failed to update the denied tables in the %s keyspace: "+
+						"node doesn't exist: lease\nnode doesn't exist: lease", targetKeyspaceName))
 			},
 		},
 		{
