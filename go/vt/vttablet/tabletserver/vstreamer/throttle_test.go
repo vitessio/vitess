@@ -353,7 +353,6 @@ func TestVStreamerThrottledEOF(t *testing.T) {
 	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
 
 	// Throttled with an event waiting.
-	throttledAt := time.Now()
 	ts.throttled.Store(true)
 	execStatements(t, []string{"insert into throttle_t1 values (2)"})
 	ts.waitThrottledHeartbeat(t)
@@ -368,8 +367,10 @@ func TestVStreamerThrottledEOF(t *testing.T) {
 	case <-time.After(throttleTestWait):
 		require.FailNow(t, "stream did not end after io.EOF")
 	}
+	// The stream was throttled before it ended, so a throttler check left
+	// running would retry, and give up, within this window.
 	checks := ts.checks.Load()
-	// Past the fully-throttled timeout.
-	time.Sleep(time.Until(throttledAt.Add(timeout + time.Second)))
-	require.Equal(t, checks, ts.checks.Load(), "throttler checked after the stream ended")
+	require.Never(t, func() bool {
+		return ts.checks.Load() != checks
+	}, timeout+time.Second, 50*time.Millisecond, "throttler checked after the stream ended")
 }
