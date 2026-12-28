@@ -61,6 +61,15 @@ func TestIsSettingRejection(t *testing.T) {
 		err := vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "conn error (errno %d) (sqlstate HY000)", code)
 		assert.False(t, IsSettingRejection(err), "%d", code)
 	}
+	// MySQL's own 1317 and 3024, as vttablet writes them, when vttablet kills
+	// the query or MySQL's statement time limit stops it
+	for _, err := range []error{
+		vterrors.New(vtrpcpb.Code_CANCELED, `target: ks.-80.primary: vttablet: Query execution was interrupted (errno 1317) (sqlstate 70100) (CallerID: user): Sql: "set time_zone = '+01:00'", BindVars: {}`),
+		vterrors.New(vtrpcpb.Code_DEADLINE_EXCEEDED, `target: ks.-80.primary: vttablet: Query execution was interrupted, maximum statement execution time exceeded (errno 3024) (sqlstate HY000) (CallerID: user): Sql: "set time_zone = '+01:00'", BindVars: {}`),
+	} {
+		assert.False(t, IsSettingRejection(err), "%v", err)
+		assert.True(t, mayHaveApplied(err), "%v", err)
+	}
 	lost := sqlerror.NewSQLError(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection")
 	assert.False(t, mayHaveApplied(lost))
 	assert.False(t, IsSettingRejection(nil))

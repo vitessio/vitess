@@ -4474,20 +4474,22 @@ func TestUntargetedSetOnSettingsPoolTransaction(t *testing.T) {
 
 			first.SetResults([]*sqltypes.Result{evalResult("No/Such_Zone")})
 			if bad {
-				failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+				failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
 			}
 			err := env.execErr(session, "set time_zone = 'No/Such_Zone'")
 			got := sent(first)
-			require.Len(t, got, 3)
 			assert.Equal(t, noSuchZoneProbe, got[0].sql)
 			// the pre-query carries the new value
 			assert.Equal(t, "set time_zone = 'No/Such_Zone'", got[1].sql)
-			assert.Equal(t, "set time_zone = 'No/Such_Zone'", got[2].sql)
 			if bad {
+				// the tablet returns the failed pre-query without the set
+				require.Len(t, got, 2)
 				require.ErrorContains(t, err, "Unknown or incorrect time zone")
 				assert.NotContains(t, session.SystemVariables, "time_zone")
 				return
 			}
+			require.Len(t, got, 3)
+			assert.Equal(t, "set time_zone = 'No/Such_Zone'", got[2].sql)
 			require.NoError(t, err)
 			assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 			assert.Equal(t, []string{"set time_zone = 'No/Such_Zone'"}, session.SetPreQueries())
@@ -4545,8 +4547,10 @@ func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
 			// query, in the pre-queries or the catch-up, where MySQL refuses
 			// it until a corrective SET.
 			failSQL(refuser, "set time_zone = 'No/Such_Zone'", noSuchZone)
-			_ = env.execErr(session, bothShards)
-			assert.Contains(t, sqls(sent(refuser)), "set time_zone = 'No/Such_Zone'")
+			require.ErrorContains(t, env.execErr(session, bothShards), "Unknown or incorrect time zone")
+			refused := sqls(sent(refuser))
+			assert.Contains(t, refused, "set time_zone = 'No/Such_Zone'")
+			assert.NotContains(t, refused, bothSelect, "the query doesn't run after the refusal")
 		})
 	}
 	t.Run("every shard refuses", func(t *testing.T) {
@@ -4644,17 +4648,14 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 		sent(first)
 
 		env.exec(t, session, "use `"+KsTestSharded+":40-60`")
-		// With no connection on 40-60, the tablet runs the set on its
-		// settings pool. It answers a set there with OK, without running
-		// it, so MySQL checks the value only on the next query on 40-60.
-		// That case is left to the change for a session with no reserved
-		// connection.
+		// With no connection on 40-60, the set goes with the session's
+		// settings, and the tablet takes it on its settings pool. It answers
+		// a set there with OK, without running it, so MySQL checks the value
+		// only on the next query on 40-60, as on main. That case is left to
+		// the change for a session with no reserved connection.
 		other.SettingsPool = true
 		env.exec(t, session, "set time_zone = 'No/Such_Zone'")
-		assert.Equal(t, []sentQuery{
-			{sql: "set time_zone = 'No/Such_Zone'"},
-			{sql: "set time_zone = 'No/Such_Zone'"},
-		}, sent(other), "the set runs on the target")
+		assert.Empty(t, sent(other))
 		assert.Equal(t, "'No/Such_Zone'", session.SystemVariables["time_zone"])
 	})
 	t.Run("not reserved", func(t *testing.T) {
