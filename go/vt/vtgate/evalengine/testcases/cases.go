@@ -1773,7 +1773,7 @@ func FnRepeat(yield Query) {
 }
 
 // largeLengths are lengths and positions above MaxInt64 as unsigned, hex and bit literals.
-var largeLengths = []string{"18446744073709551615", "9223372036854775808", "0xffffffffffffffff", "0b" + strings.Repeat("1", 64)}
+var largeLengths = []string{"18446744073709551615", "9223372036854775808", "0xffffffffffffffff", "0x01ffffffffffffffff", "0b" + strings.Repeat("1", 64)}
 
 func FnLeft(yield Query) {
 	counts := append([]string{"-1", "1.9", "3", "10", "'1.9'"}, largeLengths...)
