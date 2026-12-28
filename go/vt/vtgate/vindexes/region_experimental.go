@@ -107,7 +107,7 @@ func (ge *RegionExperimental) Map(ctx context.Context, vcursor VCursor, rowsColV
 			continue
 		}
 		// Compute region prefix.
-		rn, err := numericKeyToUint64(row[0])
+		rn, err := numericKeyToUint64(row[0], false)
 		if err != nil {
 			destinations = append(destinations, key.DestinationNone{})
 			continue
@@ -123,7 +123,7 @@ func (ge *RegionExperimental) Map(ctx context.Context, vcursor VCursor, rowsColV
 		dest := r
 		if len(row) == 2 {
 			// Compute hash.
-			hn, err := numericKeyToUint64(row[1])
+			hn, err := numericKeyToUint64(row[1], false)
 			if err != nil {
 				destinations = append(destinations, key.DestinationNone{})
 				continue

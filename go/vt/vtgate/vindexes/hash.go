@@ -115,7 +115,7 @@ func (vind *Hash) ReverseMap(_ VCursor, ksids [][]byte) ([]sqltypes.Value, error
 }
 
 func (vind *Hash) Hash(id sqltypes.Value) ([]byte, error) {
-	num, err := numericKeyToUint64(id)
+	num, err := numericKeyToUint64(id, true)
 	if err != nil {
 		return nil, err
 	}

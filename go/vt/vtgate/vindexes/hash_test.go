@@ -176,9 +176,11 @@ func TestHashReverseMapNeg(t *testing.T) {
 	require.EqualError(t, err, "invalid keyspace id: 166b40b44aba4bd6166b40b44aba4bd6")
 }
 
-// A numeric vindex key given as a DECIMAL, as negative text or as an
-// integral FLOAT must map to the same shard as the integer itself, since
-// MySQL compares them equal to the integer column. Non-integral and
+// A numeric vindex key given as a DECIMAL, as text or as an integral
+// FLOAT must map to the same shard as the integer itself, since MySQL
+// compares them equal to the integer column. Only hash accepts a
+// negative key; the other vindexes refuse it, as they did before, so a
+// negative key in any form maps to no shard there. Non-integral and
 // out-of-range keys map to no shard.
 func TestNumericVindexesIntegralKey(t *testing.T) {
 	cases := map[string]map[string]string{
@@ -188,19 +190,20 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 		"numeric_static_map": {"json": `{"1": 2}`},
 	}
 	equivalent := []struct {
-		key  sqltypes.Value
-		want sqltypes.Value
+		key      sqltypes.Value
+		want     sqltypes.Value
+		negative bool
 	}{
-		{sqltypes.NewDecimal("1.00"), sqltypes.NewInt64(1)},
-		{sqltypes.NewDecimal("-13.0"), sqltypes.NewInt64(-13)},
-		{sqltypes.NewVarChar("-13"), sqltypes.NewInt64(-13)},
-		{sqltypes.NewVarChar("1.00"), sqltypes.NewInt64(1)},
-		{sqltypes.NewVarChar("1.00e2"), sqltypes.NewInt64(100)},
-		{sqltypes.NewVarChar("100e-2"), sqltypes.NewInt64(1)},
-		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13)},
-		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000)},
-		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615)},
-		{sqltypes.NewDecimal("-9223372036854775808.00"), sqltypes.NewInt64(-9223372036854775808)},
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewDecimal("-13.0"), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewVarChar("-13"), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewVarChar("1.00"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewVarChar("1.00e2"), sqltypes.NewInt64(100), false},
+		{sqltypes.NewVarChar("100e-2"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000), false},
+		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615), false},
+		{sqltypes.NewDecimal("-9223372036854775808.00"), sqltypes.NewInt64(-9223372036854775808), true},
 	}
 	for name, params := range cases {
 		vindex, err := CreateVindex(name, name, params)
@@ -212,6 +215,10 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 			want, err := single.Map(t.Context(), nil, []sqltypes.Value{tc.want})
 			require.NoError(t, err, name)
 			assert.Equalf(t, want[0].String(), got[0].String(), "%s Map(%v)", name, tc.key)
+			if tc.negative && name != "hash" {
+				assert.Equalf(t, key.DestinationNone{}.String(), got[0].String(), "%s Map(%v)", name, tc.key)
+				continue
+			}
 
 			ksid, ok := want[0].(key.DestinationKeyspaceID)
 			require.True(t, ok, name)
@@ -241,9 +248,15 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 	region, err := CreateVindex("region_experimental", "region", map[string]string{"region_bytes": "1"})
 	require.NoError(t, err)
 	multi := region.(MultiColumn)
-	got, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("-13")}})
+	got, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("13")}})
 	require.NoError(t, err)
-	want, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(1), sqltypes.NewInt64(-13)}})
+	want, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(1), sqltypes.NewInt64(13)}})
 	require.NoError(t, err)
 	assert.Equal(t, want[0].String(), got[0].String())
+
+	// The region vindexes refuse negative keys like the other non-hash
+	// vindexes.
+	got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("-13")}})
+	require.NoError(t, err)
+	assert.Equal(t, key.DestinationNone{}.String(), got[0].String())
 }

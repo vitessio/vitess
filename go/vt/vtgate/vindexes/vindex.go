@@ -253,17 +253,26 @@ func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 // vindexes). MySQL compares an integer column equal to the same integer
 // given as a DECIMAL (1.00), a FLOAT/DOUBLE (1e0) or text ('-13', as
 // produced by e.g. IF(0, 'x', -13)), so those forms must map to the same
-// shard as the integer itself instead of to no shard. A negative key keeps
-// the bit pattern of the signed value, as Hash has always done. A key that
-// is not an integer in the range [math.MinInt64, math.MaxUint64] is an
-// error, and the caller maps it to no destination. Byte-based vindexes and
-// lookups do not use this conversion: their keys keep their original
-// encoding.
-func numericKeyToUint64(id sqltypes.Value) (uint64, error) {
+// shard as the integer itself instead of to no shard.
+//
+// Only hash accepts a negative key, keeping the bit pattern of the signed
+// value as it has always done; the other vindexes refuse negative keys
+// (allowNegative false), as they did before this conversion existed. A
+// table whose primary vindex is one of those cannot have received a
+// negative key through vtgate, and accepting one would route it by its
+// signed bit pattern to a shard where MySQL would store a different value
+// (e.g. INSERT IGNORE of -13 into a BIGINT UNSIGNED column stores 0, on a
+// different shard), making the row unreachable by routed queries.
+//
+// A key that is not an integer in the range [0, math.MaxUint64] (or
+// [math.MinInt64, math.MaxUint64] when allowNegative) is an error, and the
+// caller maps it to no destination. Byte-based vindexes and lookups do
+// not use this conversion: their keys keep their original encoding.
+func numericKeyToUint64(id sqltypes.Value, allowNegative bool) (uint64, error) {
 	switch {
 	case id.IsSigned():
 		num, err := strconv.ParseInt(id.ToString(), 10, 64)
-		if err != nil {
+		if err != nil || (num < 0 && !allowNegative) {
 			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
 		}
 		return uint64(num), nil
@@ -279,7 +288,7 @@ func numericKeyToUint64(id sqltypes.Value) (uint64, error) {
 		// as the integer the float represents.
 		f, err := id.ToFloat64()
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
-			f < math.MinInt64 || f >= 1<<64 {
+			f < math.MinInt64 || f >= 1<<64 || (f < 0 && !allowNegative) {
 			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
 		}
 		if f < 0 {
@@ -290,14 +299,14 @@ func numericKeyToUint64(id sqltypes.Value) (uint64, error) {
 		// DECIMAL and text keys: parse the exact decimal text so that
 		// 1.00 and -13.0 are the integers 1 and -13, while 1.5 is not
 		// an integer key at all.
-		return parseIntegralDecimal(id.ToString())
+		return parseIntegralDecimal(id.ToString(), allowNegative)
 	}
 }
 
 // parseIntegralDecimal parses s as an exact decimal number and returns it
-// as a uint64 bit pattern if it is an integer in
-// [math.MinInt64, math.MaxUint64].
-func parseIntegralDecimal(s string) (uint64, error) {
+// as a uint64 bit pattern if it is an integer in [0, math.MaxUint64], or
+// in [math.MinInt64, math.MaxUint64] when allowNegative.
+func parseIntegralDecimal(s string, allowNegative bool) (uint64, error) {
 	orig := s
 	s = strings.TrimSpace(s)
 	neg := false
@@ -349,6 +358,9 @@ func parseIntegralDecimal(s string) (uint64, error) {
 		digits = digits[:len(digits)+shift]
 	}
 	if neg {
+		if !allowNegative {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
 		num, err := strconv.ParseInt("-"+digits, 10, 64)
 		if err != nil {
 			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
@@ -372,20 +384,7 @@ func canonicalNumericKey(id sqltypes.Value, num uint64) sqltypes.Value {
 	if id.IsSigned() || id.IsUnsigned() {
 		return id
 	}
-	if num > math.MaxInt64 && isNegativeNumericKey(id) {
-		// A negative key keeps its signed form ("-13"), distinct from
-		// the unsigned key with the same bit pattern.
-		return sqltypes.NewInt64(int64(num))
-	}
 	return sqltypes.NewUint64(num)
-}
-
-func isNegativeNumericKey(id sqltypes.Value) bool {
-	if id.IsFloat() {
-		f, err := id.ToFloat64()
-		return err == nil && f < 0
-	}
-	return strings.HasPrefix(strings.TrimSpace(id.ToString()), "-")
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.

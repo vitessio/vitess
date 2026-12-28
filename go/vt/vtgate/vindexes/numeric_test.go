@@ -142,22 +142,20 @@ func TestNumericRangeMap(t *testing.T) {
 		end   sqltypes.Value
 		want  string
 	}{
-		// Ordinary intervals keep their key range, including
-		// intervals wholly below zero, whose bit patterns are
-		// contiguous at the top of the keyspace.
 		{sqltypes.NewInt64(1), sqltypes.NewInt64(10), "DestinationKeyRange(0000000000000001-000000000000000a)"},
-		{sqltypes.NewInt64(-10), sqltypes.NewInt64(-1), "DestinationKeyRange(fffffffffffffff6-ffffffffffffffff)"},
-		// An interval crossing zero hashes to a reversed key range
-		// that intersects no shard, so it must scatter instead of
-		// silently omitting rows. Equal bounds scatter too, since
-		// their key range would be empty.
-		{sqltypes.NewInt64(-1), sqltypes.NewInt64(10), "DestinationAllShards()"},
-		{sqltypes.NewDecimal("-1.00"), sqltypes.NewDecimal("10.00"), "DestinationAllShards()"},
-		{sqltypes.NewInt64(5), sqltypes.NewInt64(5), "DestinationAllShards()"},
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewDecimal("10.00"), "DestinationKeyRange(0000000000000001-000000000000000a)"},
+		{sqltypes.NewInt64(5), sqltypes.NewInt64(5), "DestinationKeyRange(0000000000000005-0000000000000005)"},
 	} {
 		got, err := sequential.RangeMap(t.Context(), nil, tc.start, tc.end)
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Equalf(t, tc.want, got[0].String(), "RangeMap(%v, %v)", tc.start, tc.end)
 	}
+
+	// Numeric refuses negative keys, so a negative bound is an error,
+	// as on main.
+	_, err := sequential.RangeMap(t.Context(), nil, sqltypes.NewInt64(-1), sqltypes.NewInt64(10))
+	require.Error(t, err)
+	_, err = sequential.RangeMap(t.Context(), nil, sqltypes.NewDecimal("-1.00"), sqltypes.NewDecimal("10.00"))
+	require.Error(t, err)
 }

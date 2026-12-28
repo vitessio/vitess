@@ -160,7 +160,7 @@ func (vind *NumericStaticMap) Map(ctx context.Context, vcursor VCursor, ids []sq
 }
 
 func (vind *NumericStaticMap) Hash(id sqltypes.Value) ([]byte, error) {
-	num, err := numericKeyToUint64(id)
+	num, err := numericKeyToUint64(id, false)
 	if err != nil {
 		return nil, err
 	}

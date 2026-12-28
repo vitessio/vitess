@@ -318,8 +318,6 @@ func TestNumericStaticMapFallbackEquivalentKeys(t *testing.T) {
 			{sqltypes.NewDecimal("2.00"), sqltypes.NewInt64(2)},
 			{sqltypes.NewVarChar("2.00"), sqltypes.NewInt64(2)},
 			{sqltypes.NewFloat64(2), sqltypes.NewInt64(2)},
-			{sqltypes.NewDecimal("-13.00"), sqltypes.NewInt64(-13)},
-			{sqltypes.NewVarChar("-13"), sqltypes.NewInt64(-13)},
 			{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615)},
 		} {
 			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{tc.key})
@@ -333,6 +331,17 @@ func TestNumericStaticMapFallbackEquivalentKeys(t *testing.T) {
 			verified, err := singleCol.Verify(t.Context(), nil, []sqltypes.Value{tc.key}, [][]byte{[]byte(ksid)})
 			require.NoError(t, err, fallback)
 			assert.Equalf(t, []bool{true}, verified, "%s fallback Verify(%v)", fallback, tc.key)
+		}
+
+		// Negative keys are refused, as before, in every form.
+		for _, negative := range []sqltypes.Value{
+			sqltypes.NewInt64(-13),
+			sqltypes.NewDecimal("-13.00"),
+			sqltypes.NewVarChar("-13"),
+		} {
+			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{negative})
+			require.NoError(t, err, fallback)
+			assert.Equalf(t, key.DestinationNone{}.String(), got[0].String(), "%s fallback Map(%v)", fallback, negative)
 		}
 	}
 }
