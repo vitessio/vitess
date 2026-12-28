@@ -3162,15 +3162,15 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 		return nil
 	}
 
-	// Read the workflow's streams again now that we hold the locks. The workflow
+	// Check the workflow's streams again now that we hold the locks. The workflow
 	// was read before then, and Complete, which can hold a different workflow
-	// lock, may have dropped the source tables and deleted the workflow while we
-	// waited. Do this before we check the locks, so that the check also covers
-	// this read.
+	// lock, may have dropped the source tables and deleted some or all of the
+	// streams while we waited. Do this before we check the locks, so that the
+	// check also covers this read.
 	if !req.DryRun {
-		if _, err := BuildTargets(ctx, s.ts, s.tmc, ts.targetKeyspace, ts.workflow); err != nil {
+		if err := ts.confirmStreamShardsUnchanged(ctx); err != nil {
 			return defaultErrorHandler(ts.Logger(),
-				"failed to read the workflow again after locking the keyspaces", err)
+				"failed to check the workflow's streams after locking the keyspaces", err)
 		}
 	}
 
@@ -3309,11 +3309,11 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 		return nil
 	}
 
-	// As in switchReads, the workflow may have been completed and deleted while
-	// we waited for the locks.
+	// As in switchReads, the workflow may have been completed, at least in part,
+	// while we waited for the locks.
 	if !req.DryRun {
-		if _, err := BuildTargets(ctx, s.ts, s.tmc, ts.targetKeyspace, ts.workflow); err != nil {
-			return handleError("failed to read the workflow again after locking the keyspaces", err)
+		if err := ts.confirmStreamShardsUnchanged(ctx); err != nil {
+			return handleError("failed to check the workflow's streams after locking the keyspaces", err)
 		}
 	}
 

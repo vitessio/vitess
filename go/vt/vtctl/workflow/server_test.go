@@ -1749,9 +1749,11 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 				"^keyspaces/"+keyspace+"$", topo.NewError(topo.NoNode, "lease"))
 		}
 	}
-	// completeDuringLockWait deletes the reverse workflow's streams, as Complete
-	// does after it drops the source tables, while the switch waits for the
-	// source keyspace lock. By then the switch has read the workflow.
+	// completeDuringLockWait deletes the reverse workflow's streams on the first
+	// source shard, as Complete does on every shard after it drops the source
+	// tables, while the switch waits for the source keyspace lock. By then the
+	// switch has read the workflow. With more source shards, the Complete is one
+	// that failed to delete the streams on the others.
 	completeDuringLockWait := func(t *testing.T, env *testEnv) {
 		_, unlock, err := env.ts.LockKeyspace(ctx, sourceKeyspaceName, "MoveTablesComplete")
 		require.NoError(t, err)
@@ -1808,8 +1810,12 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 	// slowReadsLockTTL is the keyspace locks' TTL in the case with slow reads.
 	const slowReadsLockTTL = 2 * time.Second
 
-	completedErr := fmt.Sprintf("failed to read the workflow again after locking the keyspaces: "+
+	completedErr := fmt.Sprintf("failed to check the workflow's streams after locking the keyspaces: "+
 		"no streams found in keyspace %s for %s", sourceKeyspaceName, ReverseWorkflowName(workflowName))
+
+	partlyCompletedErr := fmt.Sprintf("failed to check the workflow's streams after locking the keyspaces: "+
+		"the streams in keyspace %s for %s were on shards -80,80- and are now on shards 80-",
+		sourceKeyspaceName, ReverseWorkflowName(workflowName))
 
 	testcases := []struct {
 		name                           string
@@ -2267,6 +2273,38 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// Writes are switched too, so the reverse workflow is switched.
+			name: "backward for read-only tablets with a workflow partly completed during the lock wait",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: roTabletTypes,
+			},
+			setUp: func(t *testing.T, env *testEnv) {
+				env.updateTableRoutingRules(t, ctx, allTabletTypes, []string{tableName},
+					sourceKeyspaceName, targetKeyspaceName, targetKeyspaceName)
+				completeDuringLockWait(t, env)
+			},
+			expectQueries: func(env *testEnv, source, target *testKeyspace) {
+				env.tmc.reverse.Store(true)
+				env.tmc.expectVRQueryResultOnKeyspaceTablets(source.KeyspaceName, copyTableQR)
+				for range source.ShardNames { // Per stream
+					env.tmc.expectVRQueryResultOnKeyspaceTablets(target.KeyspaceName, journalQR)
+				}
+			},
+			check:   checkChangedNothing(partlyCompletedErr),
+			wantErr: true,
+		},
+		{
 			// Only the write switch runs.
 			name: "backward for primary tablets with a workflow completed during the lock wait",
 			sourceKeyspace: &testKeyspace{
@@ -2285,6 +2323,27 @@ func TestMoveTablesTrafficSwitching(t *testing.T) {
 			},
 			setUp:   completeDuringLockWait,
 			check:   checkChangedNothing(completedErr),
+			wantErr: true,
+		},
+		{
+			// Only the write switch runs.
+			name: "backward for primary tablets with a workflow partly completed during the lock wait",
+			sourceKeyspace: &testKeyspace{
+				KeyspaceName: sourceKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			targetKeyspace: &testKeyspace{
+				KeyspaceName: targetKeyspaceName,
+				ShardNames:   []string{"-80", "80-"},
+			},
+			req: &vtctldatapb.WorkflowSwitchTrafficRequest{
+				Keyspace:    targetKeyspaceName,
+				Workflow:    workflowName,
+				Direction:   int32(DirectionBackward),
+				TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+			},
+			setUp:   completeDuringLockWait,
+			check:   checkChangedNothing(partlyCompletedErr),
 			wantErr: true,
 		},
 		{
