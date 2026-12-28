@@ -153,6 +153,9 @@ type vplayer struct {
 	// unseen until then, and need not cause an error, which would make the
 	// stream fall back to the serial applier.
 	cascadeUnsafeTables map[string]string
+	// targetHasTriggers is whether any table on the target has a trigger. It is
+	// read with cascadeUnsafeTables.
+	targetHasTriggers bool
 	// postDDLDroppedTables records dropped table names from executed DDLs so the
 	// parallel scheduler can clear post-DDL barriers without mutating tablePlans.
 	postDDLDroppedTables map[string]struct{}

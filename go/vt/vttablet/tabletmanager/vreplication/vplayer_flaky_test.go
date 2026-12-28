@@ -632,7 +632,9 @@ func TestPlayerForeignKeyCheck(t *testing.T) {
 // to another table. The trigger deletes the children of a deleted parent, and
 // is only on the target, so the source's row events never mention those
 // deletes. The child table has no trigger of its own: its transactions must
-// still keep their order with the parent's.
+// still keep their order with the parent's. Another trigger numbers the rows
+// of a table with a counter in a user variable, so it needs every transaction
+// to run in the same session.
 func TestPlayerTargetTriggers(t *testing.T) {
 	doNotLogDBQueries = true
 	t.Cleanup(func() { doNotLogDBQueries = false })
@@ -650,15 +652,19 @@ func TestPlayerTargetTriggers(t *testing.T) {
 	// Each round inserts a child, deletes the parent of the child inserted
 	// lag rounds before, and inserts another child of that deleted parent. In
 	// the source's order the delete takes the first child but not the second.
+	// It also inserts a row for the target to number.
 	const parents, lag = 400, 5
 	parentRows := make([]string, 0, parents)
 	for id := 1; id <= parents; id++ {
 		parentRows = append(parentRows, fmt.Sprintf("(%d)", id))
 	}
-	statements := make([]string, 0, 3*parents)
-	var want [][]string
+	statements := make([]string, 0, 4*parents)
+	var want, wantCounter [][]string
 	for id := 1; id <= parents; id++ {
-		statements = append(statements, fmt.Sprintf("insert into trigger_child values (%d, %d)", id, id))
+		statements = append(statements,
+			fmt.Sprintf("insert into trigger_child values (%d, %d)", id, id),
+			fmt.Sprintf("insert into trigger_counter values (%d, 0)", id))
+		wantCounter = append(wantCounter, []string{strconv.Itoa(id), strconv.Itoa(id)})
 		if id <= lag {
 			continue
 		}
@@ -678,14 +684,15 @@ func TestPlayerTargetTriggers(t *testing.T) {
 			config.ParallelReplicationWorkers = workers
 			t.Cleanup(func() {
 				execStatements(t, []string{
-					"drop table if exists trigger_parent, trigger_child",
-					fmt.Sprintf("drop table if exists %s.trigger_parent, %s.trigger_child", vrepldb, vrepldb),
+					"drop table if exists trigger_parent, trigger_child, trigger_counter",
+					fmt.Sprintf("drop table if exists %s.trigger_parent, %s.trigger_child, %s.trigger_counter", vrepldb, vrepldb, vrepldb),
 				})
 			})
 			for _, prefix := range []string{"", vrepldb + "."} {
 				execStatements(t, []string{
 					"create table " + prefix + "trigger_parent(id int, primary key(id))",
 					"create table " + prefix + "trigger_child(id int, parent_id int, primary key(id), key(parent_id))",
+					"create table " + prefix + "trigger_counter(id int, seq int, primary key(id))",
 					"insert into " + prefix + "trigger_parent values " + strings.Join(parentRows, ", "),
 				})
 			}
@@ -694,6 +701,8 @@ func TestPlayerTargetTriggers(t *testing.T) {
 					"for each row delete from %s.trigger_child where parent_id = old.id", vrepldb, vrepldb, vrepldb),
 				fmt.Sprintf("create trigger %s.trigger_parent_bi before insert on %s.trigger_parent "+
 					"for each row set new.id = new.id", vrepldb, vrepldb),
+				fmt.Sprintf("create trigger %s.trigger_counter_bi before insert on %s.trigger_counter "+
+					"for each row set new.seq = (@trigger_seq := ifnull(@trigger_seq, 0) + 1)", vrepldb, vrepldb),
 			})
 			logs := logtest.Capture(t, slog.LevelInfo)
 
@@ -719,15 +728,17 @@ func TestPlayerTargetTriggers(t *testing.T) {
 				assert.True(c, got.AtLeast(target))
 			}, 60*time.Second, 20*time.Millisecond)
 
-			qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf("select id, parent_id from %s.trigger_child order by id", vrepldb))
-			require.NoError(t, err)
-			got := make([][]string, 0, len(qr.Rows))
-			for _, row := range qr.Rows {
-				got = append(got, []string{row[0].ToString(), row[1].ToString()})
+			for table, want := range map[string][][]string{"trigger_child": want, "trigger_counter": wantCounter} {
+				qr, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf("select * from %s.%s order by id", vrepldb, table))
+				require.NoError(t, err)
+				got := make([][]string, 0, len(qr.Rows))
+				for _, row := range qr.Rows {
+					got = append(got, []string{row[0].ToString(), row[1].ToString()})
+				}
+				assert.Equal(t, want, got, table)
 			}
-			assert.Equal(t, want, got)
 
-			// The applier serialized only the table that has the trigger, and
+			// The applier serialized only the tables that have a trigger, and
 			// didn't fall back to the serial one.
 			reasons := map[any]any{}
 			for _, record := range logs.Records(t) {
@@ -738,6 +749,7 @@ func TestPlayerTargetTriggers(t *testing.T) {
 			wantReasons := map[any]any{}
 			if workers > 1 {
 				wantReasons["trigger_parent"] = writesetReasonTriggers + "trigger_parent_ad, trigger_parent_bi"
+				wantReasons["trigger_counter"] = writesetReasonTriggers + "trigger_counter_bi"
 			}
 			assert.Equal(t, wantReasons, reasons)
 			globalStats.mu.Lock()

@@ -1392,6 +1392,7 @@ func (vp *vplayer) loadCrossTableDependencies(ctx context.Context) error {
 	vp.fkRefs = fkRefs
 	vp.parentFKRefs = buildParentFKRefs(fkRefs)
 	vp.cascadeUnsafeTables = buildCascadeUnsafeTables(fkRefs, triggers)
+	vp.targetHasTriggers = len(triggers) > 0
 	return nil
 }
 

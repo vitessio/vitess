@@ -2720,40 +2720,106 @@ func TestScheduleItems_DDLIsForceGlobal(t *testing.T) {
 	}
 
 	// An executed DDL may change the schema or FK topology, so every later
-	// transaction in the same relay fetch must serialize, even one on a table
-	// the DDL does not touch (which the post-DDL stale plan barrier would not
-	// catch).
+	// transaction in the same relay fetch must run alone. No commitLoop runs
+	// here, so no stale plan barrier can be what serializes it. The DDL may also
+	// create a trigger, which the applier does not know about until the DDL
+	// commits, so the transaction runs on the main connection.
 	for _, onDdl := range []binlogdatapb.OnDDLAction{binlogdatapb.OnDDLAction_EXEC, binlogdatapb.OnDDLAction_EXEC_IGNORE} {
 		t.Run("SerializesLaterTxnInSameFetch/"+onDdl.String(), func(t *testing.T) {
 			vp, _ := testVPlayer(t)
 			ctx := testCtx(t)
+			recording := useRecordingMainConn(vp)
 			scheduler := newApplyScheduler(ctx)
 			state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
 			vp.vr.source.OnDdl = onDdl
 			vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
-			vp.tablePlans["t2"] = &TablePlan{TargetName: "t2", Fields: []*querypb.Field{{Name: "id", Type: querypb.Type_INT64}}, PKIndices: []bool{true}}
-			vp.tablePlansVersion.Store(1)
+			setIDValPlan(t, vp)
 
-			require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
-				gtidEvent(5),
-				{Type: binlogdatapb.VEventType_DDL, Statement: "create table t3(id bigint primary key)", Timestamp: 200},
-				gtidEvent(6),
-				{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-					TableName:  "t2",
-					RowChanges: []*binlogdatapb.RowChange{{After: &querypb.Row{Values: []byte("1"), Lengths: []int64{1}}}},
-				}, Timestamp: 300},
-				{Type: binlogdatapb.VEventType_COMMIT},
-			}}))
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+					gtidEvent(5),
+					{Type: binlogdatapb.VEventType_DDL, Statement: "create trigger t1_bi before insert on t1 for each row set new.val = 'a'", Timestamp: 200},
+					gtidEvent(6),
+					deleteRow(1),
+					{Type: binlogdatapb.VEventType_COMMIT},
+				}})
+			}()
 
 			ddlTxn, err := scheduler.nextReady(ctx)
 			require.NoError(t, err)
 			require.Equal(t, binlogdatapb.VEventType_DDL, ddlTxn.payload.events[0].Type)
+			require.Never(t, func() bool { return len(errCh) > 0 }, 100*time.Millisecond, 5*time.Millisecond,
+				"the transaction must wait for the DDL to commit")
 			require.NoError(t, scheduler.markCommitted(ddlTxn))
+			select {
+			case err := <-errCh:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "timed out waiting for the transaction after the DDL")
+			}
 
-			rowTxn, err := scheduler.nextReady(ctx)
-			require.NoError(t, err)
-			require.Equal(t, binlogdatapb.VEventType_ROW, rowTxn.payload.events[0].Type)
-			assert.True(t, rowTxn.forceGlobal)
+			assert.Equal(t, int64(1), vp.parallelOrder.Load(), "only the DDL is scheduled")
+			require.Len(t, recording.queries, 2)
+			assert.Contains(t, recording.queries[0], "delete from t1")
+			assert.Contains(t, recording.queries[1], "update _vt.vreplication set pos=")
+		})
+	}
+}
+
+// useRecordingMainConn replaces the main connection of vp with one that
+// records the statements it executes, without batching.
+func useRecordingMainConn(vp *vplayer) *recordingDBClient {
+	recording := &recordingDBClient{}
+	vp.vr.dbClient = newVDBClient(recording, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
+	vp.dbClient = vp.vr.dbClient
+	vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+		return vp.vr.dbClient.ExecuteFetch(sql, 1)
+	}
+	vp.commit = vp.vr.dbClient.Commit
+	return recording
+}
+
+// TestScheduleItemsStopOnMainConnIsNotAnError tests that a stream that stops
+// while a transaction is applied on the main connection does not report that
+// as an error.
+func TestScheduleItemsStopOnMainConnIsNotAnError(t *testing.T) {
+	tests := []struct {
+		name string
+		// queryErr is what the transaction's statement returns.
+		queryErr error
+		canceled bool
+		want     error
+	}{
+		// Without batching, the connection returns io.EOF when the stream stops
+		// while it retries after a lock wait timeout.
+		{name: "EOF", queryErr: io.EOF, want: io.EOF},
+		// errors.Is does not find a cancellation that vterrors wrapped.
+		{name: "wrapped cancellation", queryErr: vterrors.Wrapf(context.Canceled, "reading the schema"), canceled: true, want: context.Canceled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(testCtx(t))
+			defer cancel()
+			vp, _ := testVPlayer(t)
+			useRecordingMainConn(vp)
+			setIDValPlan(t, vp)
+			vp.targetHasTriggers = true
+			vp.cascadeUnsafeTables = map[string]string{"t1": writesetReasonTriggers + "t1_bi"}
+			vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+				if tt.canceled {
+					cancel()
+				}
+				return nil, tt.queryErr
+			}
+
+			err := vp.scheduleItems(ctx, newApplyScheduler(ctx), &parallelScheduleState{}, [][]*binlogdatapb.VEvent{{
+				{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
+				deleteRow(1),
+				{Type: binlogdatapb.VEventType_COMMIT},
+			}})
+			assert.Equal(t, tt.want, err)
+			assert.Empty(t, vp.vr.stats.ErrorCounts.Counts())
 		})
 	}
 }
@@ -8085,6 +8151,7 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 				}
 				return vp.vr.dbClient.Execute(sql)
 			}
+			vp.commit = vp.vr.dbClient.Commit
 
 			scheduler := newApplyScheduler(ctx)
 			state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
@@ -8136,8 +8203,11 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			// The next fetches have a row event for the table, without a FIELD
 			// event, and then one for the other table. scheduleRow returns
 			// whether the row's transaction is forced global, and commits it
-			// and anything scheduled before it.
+			// and anything scheduled before it. With a trigger on the target,
+			// a transaction that is forced global runs on the main connection
+			// and is not scheduled.
 			scheduleRow := func(table string, values string, lengths ...int64) bool {
+				ordered := vp.parallelOrder.Load()
 				require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
 					{Type: binlogdatapb.VEventType_GTID, Gtid: nextGTID()},
 					{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
@@ -8146,6 +8216,10 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 					}, Timestamp: 200},
 					{Type: binlogdatapb.VEventType_COMMIT},
 				}}))
+				if vp.parallelOrder.Load() == ordered {
+					require.True(t, vp.targetHasTriggers)
+					return true
+				}
 				for {
 					txn, err := scheduler.nextReady(ctx)
 					require.NoError(t, err)

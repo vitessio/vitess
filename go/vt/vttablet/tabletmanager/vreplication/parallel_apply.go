@@ -1251,7 +1251,8 @@ type parallelScheduleState struct {
 	curBytes int64
 	// streaming is set while the open transaction is applied as it arrives,
 	// on the main connection, because its row data passed the stream's byte
-	// budget (see applyOverBudgetEvents). It is cleared when it commits.
+	// budget, or while a transaction that fires triggers is applied there (see
+	// applyEventsOnMainConn). It is cleared when it commits.
 	streaming bool
 	// curRowOnly tracks whether the current transaction contains only ROW
 	// events. Set to true on the first ROW event, false on FIELD/DDL/OTHER/
@@ -1587,6 +1588,7 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	fkRefs := vp.fkRefs
 	parentFKRefs := vp.parentFKRefs
 	cascadeUnsafeTables := vp.cascadeUnsafeTables
+	targetHasTriggers := vp.targetHasTriggers
 	pendingFieldRefreshTables := maps.Clone(vp.pendingFieldRefreshTables)
 	if ddlExecEnabled {
 		state.postDDLDroppedTables = cloneDroppedTables(vp.postDDLDroppedTables)
@@ -1648,7 +1650,6 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 		if len(state.curEvents) == 0 && !commitOnly {
 			return nil
 		}
-		order := vp.parallelOrder.Add(1)
 		timestamp := state.curTimestamp
 		lastTs, lastCT := computeLastEventTimestamp(state.curEvents)
 		if commit != nil && commit.Timestamp != 0 {
@@ -1668,7 +1669,6 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 		// query/commit/client are left nil here; the worker will
 		// set them to its own connection before sending to commitCh.
 		txn := acquireApplyTxn()
-		txn.order = order
 		txn.bytes = state.curBytes
 		if !state.batchMissingCommitMeta {
 			txn.sequenceNumber = state.curSequence
@@ -1746,6 +1746,22 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 				}
 			}
 		}
+		// A transaction that may fire a trigger runs alone, so run it on the
+		// stream's main connection, as the serial applier does: a trigger that
+		// keeps state in its session, such as a counter in a user variable, then
+		// sees the same session every time. That includes the transactions that
+		// run alone for another reason, because the triggers of a table that has
+		// no plan yet are not known here, nor are those that a DDL earlier in
+		// this fetch creates (forceSerialize). Only a COMMIT ends a transaction
+		// that has rows, so the check for one is just a safeguard.
+		if txn.forceGlobal && (targetHasTriggers || forceSerialize) && commit != nil {
+			releaseApplyTxn(txn)
+			if err := vp.applyEventsOnMainConn(ctx, scheduler, state); err != nil {
+				return err
+			}
+			return vp.commitStreamedTxn(ctx, state, commit)
+		}
+		txn.order = vp.parallelOrder.Add(1)
 		// Increment pendingFieldRefreshTables BEFORE scheduler.enqueue so the
 		// counter is visible to commitLoop's matching decrement (parallel_apply.go
 		// ~L2148-2160). Otherwise a worker could pick up this txn and commitLoop
@@ -2183,7 +2199,15 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 			}
 			if state.streaming || (scheduler.maxOutstandingBytes > 0 &&
 				state.curBytes > scheduler.maxOutstandingBytes) {
-				if err := vp.applyOverBudgetEvents(ctx, scheduler, state); err != nil {
+				// The transaction is too large to hold in memory whole until
+				// its COMMIT arrives. Only the SQL that the connection records
+				// for a retry is kept, as by the serial applier.
+				if !state.streaming {
+					log.Info("Parallel apply: applying a transaction as it arrives, past the byte budget",
+						vp.vr.logAttrs(slog.Int64("bytes", state.curBytes),
+							slog.Int64("budget", scheduler.maxOutstandingBytes))...)
+				}
+				if err := vp.applyEventsOnMainConn(ctx, scheduler, state); err != nil {
 					return err
 				}
 			}
@@ -2193,14 +2217,11 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	return nil
 }
 
-// applyOverBudgetEvents applies the events of the open transaction once its
-// row data passes the stream's byte budget, so that a transaction of any size
-// is not held in memory whole until its COMMIT arrives. Once the earlier
-// transactions have committed, it applies the events received so far on the
-// main connection, as the serial applier does, and then each event as it
-// arrives, until commitStreamedTxn commits the transaction. Only the SQL that
-// the connection records for a retry is kept, as by the serial applier.
-func (vp *vplayer) applyOverBudgetEvents(
+// applyEventsOnMainConn applies the events received so far of the open
+// transaction on the main connection, as the serial applier does, once the
+// earlier transactions have committed. The caller applies the transaction's
+// later events, if any, the same way, and commits it with commitStreamedTxn.
+func (vp *vplayer) applyEventsOnMainConn(
 	ctx context.Context, scheduler *applyScheduler, state *parallelScheduleState,
 ) error {
 	if !state.streaming {
@@ -2218,15 +2239,21 @@ func (vp *vplayer) applyOverBudgetEvents(
 		vp.serialMu.Unlock()
 		if inTransaction {
 			return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "parallel apply: main connection "+
-				"in a transaction before applying a transaction as it arrives")
+				"in a transaction before applying a transaction on it")
 		}
 		state.streaming = true
-		log.Info("Parallel apply: applying a transaction as it arrives, past the byte budget",
-			vp.vr.logAttrs(slog.Int64("bytes", state.curBytes),
-				slog.Int64("budget", scheduler.maxOutstandingBytes))...)
 	}
 	for _, event := range state.curEvents {
 		if err := vp.applyEvent(ctx, event, false); err != nil {
+			// The stream stopped, which is not an error. A wrapped
+			// cancellation would not be recognized as one, so return the
+			// context's own error.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err == io.EOF {
+				return err
+			}
 			return vp.applyEventError(err, event, state.curPos, !state.curPos.IsZero())
 		}
 	}
@@ -2236,16 +2263,16 @@ func (vp *vplayer) applyOverBudgetEvents(
 	return nil
 }
 
-// commitStreamedTxn commits a transaction that applyOverBudgetEvents applied
-// as it arrived: like the serial applier, it saves the position with the
-// transaction and commits it on the main connection, at the transaction's
-// COMMIT. It returns io.EOF when the stream reached its stop position.
+// commitStreamedTxn commits a transaction that applyEventsOnMainConn applied:
+// like the serial applier, it saves the position with the transaction and
+// commits it on the main connection, at the transaction's COMMIT. It returns
+// io.EOF when the stream reached its stop position.
 func (vp *vplayer) commitStreamedTxn(
 	ctx context.Context, state *parallelScheduleState, commit *binlogdatapb.VEvent,
 ) error {
 	if len(state.curEvents) != 0 {
 		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "parallel apply: %d events of a "+
-			"transaction applied as it arrives were not applied", len(state.curEvents))
+			"transaction applied on the main connection were not applied", len(state.curEvents))
 	}
 	// The COMMIT saves the position (vp.pos, set by the transaction's GTID)
 	// and refreshes the idle timer, which the commitLoop reads under

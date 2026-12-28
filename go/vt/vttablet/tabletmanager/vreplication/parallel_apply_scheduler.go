@@ -36,7 +36,7 @@ var errSchedulerAbandonedPendingWork = errors.New("parallel apply scheduler clos
 // replica_pending_jobs_size_max, which bounds the same queue for MySQL's
 // multithreaded replica. It also caps, separately, the row data that a stream
 // holds for a transaction that is still arriving: past it, the transaction is
-// applied as it arrives (see applyOverBudgetEvents).
+// applied as it arrives (see applyEventsOnMainConn).
 const maxOutstandingTxnBytes = 128 * 1024 * 1024
 
 type applyTxn struct {
