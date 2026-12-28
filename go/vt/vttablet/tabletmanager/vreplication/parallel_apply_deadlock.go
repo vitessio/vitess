@@ -61,18 +61,8 @@ func (vp *vplayer) resolveCommitOrderLockWait(ctx context.Context, scheduler *ap
 	}
 	scheduler.requestAbortAfter(txn.order)
 	vp.vr.stats.ErrorCounts.Add([]string{"CommitOrderDeadlock"}, 1)
-	// Log the error's code rather than its text, which holds the statement
-	// with its row values, and the tables the transaction writes: the error
-	// does not say which of its statements waited.
-	attrs := vp.vr.logAttrs(
-		slog.Int64("order", txn.order),
-		slog.Int("attempt", attempt),
-		slog.Any("tables", rowEventTables(txn.payload.events)),
-	)
-	if sqlErr, ok := sqlerror.NewSQLErrorFromError(cause).(*sqlerror.SQLError); ok {
-		attrs = append(attrs, slog.Int("errno", int(sqlErr.Num)), slog.String("sqlstate", sqlErr.State))
-	}
-	log.Info("Parallel apply lock wait: aborting later uncommitted transactions", attrs...)
+	log.Info("Parallel apply lock wait: aborting later uncommitted transactions",
+		append(vp.lockWaitLogAttrs(txn, cause), slog.Int("attempt", attempt))...)
 	if attempt == 0 {
 		return nil
 	}
@@ -82,6 +72,30 @@ func (vp *vplayer) resolveCommitOrderLockWait(ctx context.Context, scheduler *ap
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// logCommitLockWait counts and logs a worker transaction whose position update
+// or COMMIT hit a lock wait timeout or deadlock, before it is rolled back and
+// applied again (see commitWithRetry in commitLoop).
+func (vp *vplayer) logCommitLockWait(txn *applyTxn, cause error) {
+	vp.vr.stats.ErrorCounts.Add([]string{"CommitLockWait"}, 1)
+	log.Warn("Parallel apply: a commit waited too long for a lock, applying its transaction again",
+		vp.lockWaitLogAttrs(txn, cause)...)
+}
+
+// lockWaitLogAttrs returns the log attributes of a lock wait error of txn: the
+// error's code rather than its text, which holds the statement with its row
+// values, and the tables the transaction writes, as the error does not say
+// which of its statements waited.
+func (vp *vplayer) lockWaitLogAttrs(txn *applyTxn, cause error) []slog.Attr {
+	attrs := vp.vr.logAttrs(
+		slog.Int64("order", txn.order),
+		slog.Any("tables", rowEventTables(txn.payload.events)),
+	)
+	if sqlErr, ok := sqlerror.NewSQLErrorFromError(cause).(*sqlerror.SQLError); ok {
+		attrs = append(attrs, slog.Int("errno", int(sqlErr.Num)), slog.String("sqlstate", sqlErr.State))
+	}
+	return attrs
 }
 
 // rowEventTables returns the distinct tables of the row events in events.

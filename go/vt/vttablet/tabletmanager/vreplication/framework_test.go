@@ -772,13 +772,21 @@ func (dbc *realDBClient) Begin() error {
 	return err
 }
 
+// Commit closes the connection on any error, like the DBClient that vttablet
+// uses. Rollback does too.
 func (dbc *realDBClient) Commit() error {
 	_, err := dbc.ExecuteFetch("commit", 10000)
+	if err != nil {
+		dbc.Close()
+	}
 	return err
 }
 
 func (dbc *realDBClient) Rollback() error {
 	_, err := dbc.ExecuteFetch("rollback", 10000)
+	if err != nil {
+		dbc.Close()
+	}
 	return err
 }
 

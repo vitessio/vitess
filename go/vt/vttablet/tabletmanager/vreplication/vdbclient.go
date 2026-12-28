@@ -125,11 +125,27 @@ func (vc *vdbClient) Commit() error {
 	if err := vc.DBClient.Commit(); err != nil {
 		return err
 	}
+	vc.recordCommit()
+	return nil
+}
+
+// commitKeepConn is Commit, but unlike DBClient.Commit it closes the
+// connection only on a connection error, so the caller can apply the
+// transaction again after its COMMIT timed out waiting for a lock.
+func (vc *vdbClient) commitKeepConn() error {
+	if _, err := vc.DBClient.ExecuteFetch("commit", 1); err != nil {
+		return err
+	}
+	vc.recordCommit()
+	return nil
+}
+
+// recordCommit resets the transaction's state after its COMMIT.
+func (vc *vdbClient) recordCommit() {
 	vc.InTransaction = false
 	vc.queries = nil
 	vc.batchSize = 0
 	vc.stats.Timings.Record(binlogplayer.BlplTransaction, vc.startTime)
-	return nil
 }
 
 // CommitTrxQueryBatch sends the current transaction's query batch -- which
@@ -265,7 +281,8 @@ func (vc *vdbClient) ExecuteWithRetry(ctx context.Context, query string) (*sqlty
 // last BEGIN, in one batch when batching, leaving the transaction open. They
 // start with the foreign_key_checks value that they first ran with. The
 // parallel applier uses it to apply a transaction again after rolling it
-// back to resolve a commit-order deadlock.
+// back, to resolve a commit-order deadlock or because its commit waited too
+// long for a lock.
 func (vc *vdbClient) replayTrx() (err error) {
 	begin := -1
 	for i, query := range slices.Backward(vc.queries) {

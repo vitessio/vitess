@@ -236,9 +236,9 @@ func (w *applyWorker) bindFunctions() {
 			// resolveCommitOrderLockWait).
 			return vdbc.Execute(sql)
 		}
-		w.commit = func() error {
-			return vdbc.Commit()
-		}
+		// The commitLoop applies the transaction again on this connection
+		// when its COMMIT times out waiting for a lock.
+		w.commit = vdbc.commitKeepConn
 	}
 }
 

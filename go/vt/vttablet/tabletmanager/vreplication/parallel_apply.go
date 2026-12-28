@@ -97,8 +97,9 @@ type applyTxnPayload struct {
 	// whether an abort covers it.
 	applyGen int64
 	// aborted is set by the commitLoop when it rolled this worker
-	// transaction back for a commit-order deadlock abort; it is applied again
-	// when its turn to commit comes.
+	// transaction back, for a commit-order deadlock abort or because its
+	// commit waited too long for a lock; it is applied again when its turn to
+	// commit comes.
 	aborted bool
 	// updatePosOnly is true for position-only saves (idle timeout flush).
 	// The commitLoop calls updatePos without applying any events.
@@ -3115,9 +3116,10 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 
 	// reapply applies an aborted transaction again, now that it is its turn
 	// to commit, by replaying its recorded statements on its connection. It
-	// is the earliest uncommitted transaction, so a lock wait means a later
-	// one holds the lock: abort those, including the buffered ones and the
-	// ones waiting in commitCh, and replay again.
+	// is the earliest uncommitted transaction, so a lock wait means that a later
+	// one holds the lock, or something outside the stream does: abort the later
+	// ones, including the buffered ones and the ones waiting in commitCh, and
+	// replay again.
 	reapply := func(txn *applyTxn) error {
 		payload := txn.payload
 		for attempt := 0; ; attempt++ {
@@ -3138,7 +3140,7 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 				return ctx.Err()
 			}
 			if !isLockWaitError(err) {
-				return vterrors.Wrapf(err, "failed to apply transaction %d again after a commit-order deadlock abort", txn.order)
+				return vterrors.Wrapf(err, "failed to apply transaction %d again after a lock wait rolled it back", txn.order)
 			}
 			if err := vp.resolveCommitOrderLockWait(ctx, scheduler, txn, attempt, err); err != nil {
 				return err
@@ -3148,6 +3150,70 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 			}
 			if err := abortCoveredPending(); err != nil {
 				return err
+			}
+		}
+	}
+
+	// commitWithRetry commits the transaction whose turn it is, after applying
+	// it again if it was rolled back. When a worker transaction's position
+	// update or COMMIT times out waiting for a lock, it rolls the transaction
+	// back and applies and commits all of it again: after a COMMIT that timed
+	// out, behind a global read lock, MySQL has already rolled the rows back,
+	// so sending only the position update again would save it without them. No
+	// other transaction of the stream holds the lock, as only the one whose
+	// turn it is updates the position. The stream's main connection can, when it
+	// saves time_throttled, and so can something outside the stream. Like the
+	// serial applier's, the retries go on until the lock is released or the
+	// stream stops.
+	commitWithRetry := func(txn *applyTxn) error {
+		payload := txn.payload
+		client := payload.client
+		if payload.commitOnly || client == nil {
+			return commitTxn(txn)
+		}
+		for {
+			if payload.aborted {
+				if err := reapply(txn); err != nil {
+					return err
+				}
+			}
+			// A transaction whose events were all skipped never began, so it
+			// has nothing to apply again.
+			began := client.InTransaction
+			recorded := 0
+			if began {
+				recorded = len(client.queries)
+			}
+			workflowState := vp.vr.getState()
+			err := commitTxn(txn)
+			if err == nil || !isLockWaitError(err) {
+				return err
+			}
+			vp.logCommitLockWait(txn, err)
+			activeCommitClient.Store(client)
+			err = ctx.Err()
+			if err == nil {
+				err = client.Rollback()
+			}
+			activeCommitClient.Store(nil)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return vterrors.Wrapf(err, "failed to roll back transaction %d after its commit waited for a lock", txn.order)
+			}
+			// Leave the position update and the COMMIT out of the replay.
+			client.queries = client.queries[:recorded]
+			payload.aborted = began
+			// Reaching the stop position sets the state in the same
+			// transaction. Undo that too, or the retry would not log it, and the
+			// stream would look stopped meanwhile.
+			vp.vr.storeState(workflowState)
+			vp.vr.stats.State.Store(workflowState.String())
+			select {
+			case <-time.After(dbLockRetryDelay):
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 	}
@@ -3173,13 +3239,7 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 				break
 			}
 			delete(pending, nextOrder)
-			if next.payload.aborted {
-				if err := reapply(next); err != nil {
-					pending[nextOrder] = next
-					return applyError(err, next.payload)
-				}
-			}
-			if err := commitTxn(next); err != nil {
+			if err := commitWithRetry(next); err != nil {
 				// Re-add the failed txn so the defer cleanup can
 				// signal its done channel and release it to the pool.
 				pending[nextOrder] = next

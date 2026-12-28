@@ -7482,7 +7482,7 @@ func TestCommitLoop_ReapplyFailureIsWrapped(t *testing.T) {
 	close(commitCh)
 
 	err = vp.commitLoop(ctx, scheduler, commitCh)
-	require.ErrorContains(t, err, "error applying event while processing position 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5: failed to apply transaction 1 again after a commit-order deadlock abort: no transaction to replay")
+	require.ErrorContains(t, err, "error applying event while processing position 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5: failed to apply transaction 1 again after a lock wait rolled it back: no transaction to replay")
 	assert.Equal(t, map[string]int64{"Apply": 1}, vp.vr.stats.ErrorCounts.Counts())
 }
 
@@ -9634,6 +9634,260 @@ func testCommitOrderDeadlockReapplyAbortsTxnInCommitCh(t *testing.T, batched boo
 	require.NoError(t, err)
 	require.Equal(t, "[[INT32(2) INT32(10)] [INT32(3) INT32(15)] [INT32(4) INT32(12)] [INT32(6) INT32(60)]]", fmt.Sprintf("%v", qr.Rows))
 	require.Positive(t, vp.vr.stats.ErrorCounts.Counts()["CommitOrderDeadlock"], "the replay must have waited on transaction 2's locks")
+}
+
+// hookedDBClient is a realDBClient that calls hook before each statement it
+// executes, each one of a batch included, and committed after each successful
+// COMMIT, with the number of position updates in the transaction.
+type hookedDBClient struct {
+	*realDBClient
+	hook       func(query string)
+	committed  func(posUpdates int)
+	posUpdates int
+}
+
+func (dbc *hookedDBClient) Begin() error {
+	_, err := dbc.ExecuteFetch("begin", 1)
+	return err
+}
+
+func (dbc *hookedDBClient) ExecuteFetch(query string, maxrows int) (*sqltypes.Result, error) {
+	dbc.hook(query)
+	qr, err := dbc.realDBClient.ExecuteFetch(query, maxrows)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case query == "begin":
+		dbc.posUpdates = 0
+	case strings.HasPrefix(query, "update _vt.vreplication set pos="):
+		dbc.posUpdates++
+	case query == "commit":
+		dbc.committed(dbc.posUpdates)
+		dbc.posUpdates = 0
+	}
+	return qr, nil
+}
+
+func (dbc *hookedDBClient) ExecuteFetchMulti(query string, maxrows int) ([]*sqltypes.Result, error) {
+	queries, err := sqlparser.NewTestParser().SplitStatementToPieces(query)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]*sqltypes.Result, 0, len(queries))
+	for _, query := range queries {
+		qr, err := dbc.ExecuteFetch(query, maxrows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, qr)
+	}
+	return results, nil
+}
+
+// TestCommitLockWaitAppliesTransactionAgain checks, on a real MySQL, that the
+// stream goes on when the position update or the COMMIT of a worker
+// transaction waits for a lock past the worker connection's timeout: the
+// transaction is applied again until it commits, with its rows and position,
+// once. Another connection takes the lock right before the statement: the lock
+// on the stream's row, as the throttler's time_throttled write does on the
+// stream's main connection, or a global read lock, as a backup does. After a
+// COMMIT that times out behind the latter, MySQL has already rolled the rows
+// back.
+func TestCommitLockWaitAppliesTransactionAgain(t *testing.T) {
+	const posUpdate = "update _vt.vreplication set pos="
+	rowLock := []string{"begin", "update _vt.vreplication set time_throttled = 1 where id = %d"}
+	globalLock := []string{"flush tables with read lock"}
+	testCases := []struct {
+		name string
+		// lockBefore is the prefix of the first transaction's statement that
+		// has to wait, and lock the statements that take the lock, with %d for
+		// the stream's id.
+		lockBefore string
+		lock       []string
+		// skipped is whether the first transaction has only a statement that
+		// the applier skips, so its position is all there is to save.
+		skipped bool
+		// stop is whether the first transaction reaches the stop position.
+		stop bool
+	}{
+		{name: "position update", lockBefore: posUpdate, lock: rowLock},
+		{name: "commit", lockBefore: "commit", lock: globalLock},
+		{name: "commit at the stop position", lockBefore: "commit", lock: globalLock, stop: true},
+		{name: "position update without rows", lockBefore: posUpdate, lock: rowLock, skipped: true},
+	}
+	for i, tc := range testCases {
+		for _, batched := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batched=%v", tc.name, batched), func(t *testing.T) {
+				tableName := fmt.Sprintf("parallel_apply_commit_lock_wait_%d_%v", i, batched)
+				testCommitLockWaitAppliesTransactionAgain(t, tableName, batched, tc.lockBefore, tc.lock, tc.skipped, tc.stop)
+			})
+		}
+	}
+}
+
+func testCommitLockWaitAppliesTransactionAgain(
+	t *testing.T, tableName string, batched bool, lockBefore string, lock []string, skipped, stop bool,
+) {
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+	vp, qualifiedTableName := newCommitOrderDeadlockVPlayer(t, ctx, tableName)
+	vp.vr.storeState(binlogdatapb.VReplicationWorkflowState_Running)
+	vp.batchMode = batched
+	vp.vr.workflowConfig.ExperimentalFlags &^= vttablet.VReplicationExperimentalFlagVPlayerBatching
+	if batched {
+		vp.vr.workflowConfig.ExperimentalFlags |= vttablet.VReplicationExperimentalFlagVPlayerBatching
+	}
+
+	// Closing this connection releases the lock.
+	locker, err := env.Mysqld.GetDbaConnection(ctx)
+	require.NoError(t, err)
+	t.Cleanup(locker.Close)
+	locked := make(chan error, 1)
+	takeLock := sync.OnceFunc(func() {
+		for _, query := range lock {
+			query = strings.ReplaceAll(query, "%d", strconv.Itoa(int(vp.vr.id)))
+			if _, err := locker.ExecuteFetch(query, 1, false); err != nil {
+				locked <- err
+				return
+			}
+		}
+		locked <- nil
+	})
+	var posUpdatesMu sync.Mutex
+	var posUpdates []int
+	vp.vr.vre.dbClientFactoryFiltered = func() binlogplayer.DBClient {
+		return &hookedDBClient{
+			realDBClient: &realDBClient{nolog: true},
+			hook: func(query string) {
+				if strings.HasPrefix(query, lockBefore) {
+					takeLock()
+				}
+			},
+			committed: func(count int) {
+				posUpdatesMu.Lock()
+				defer posUpdatesMu.Unlock()
+				posUpdates = append(posUpdates, count)
+			},
+		}
+	}
+
+	positions := make([]replication.Position, 0, 2)
+	for _, gno := range []int{5, 6} {
+		pos, err := binlogplayer.DecodePosition(fmt.Sprintf("MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-%d", gno))
+		require.NoError(t, err)
+		positions = append(positions, pos)
+	}
+	// An insert fails when it is applied a second time without a rollback.
+	first := rowEventTxn(1, []uint64{1}, positions[0], tableName, [2][]int{nil, {5, 50}}, [2][]int{nil, {6, 60}})
+	want := []string{"1:10", "3:15", "5:50", "6:60"}
+	if skipped {
+		first.payload.events = []*binlogdatapb.VEvent{{
+			Type: binlogdatapb.VEventType_INSERT, Statement: "insert into mysql.rds_heartbeat2 values (1)",
+		}}
+		want = []string{"1:10", "3:15"}
+	}
+	txns := []*applyTxn{first}
+	if stop {
+		vp.stopPos = positions[0]
+		vp.saveStop = true
+	} else {
+		// The next transaction uses the worker's other connection.
+		txns = append(txns, rowEventTxn(2, []uint64{2}, positions[1], tableName, [2][]int{nil, {7, 70}}))
+		want = append(want, "7:70")
+	}
+
+	logs := logtest.Capture(t, slog.LevelWarn)
+	scheduler := newApplyScheduler(ctx)
+	commitCh := make(chan *applyTxn, 4)
+	worker, err := newApplyWorker(ctx, vp.vr)
+	require.NoError(t, err)
+	t.Cleanup(worker.close)
+	// Registered after the connections' cleanups so it runs before them.
+	var loops sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		locker.Close()
+		loops.Wait()
+	})
+	for _, txn := range txns {
+		require.NoError(t, scheduler.enqueue(txn))
+	}
+	commitErr := make(chan error, 1)
+	workerErr := make(chan error, 1)
+	loops.Go(func() { commitErr <- vp.commitLoop(ctx, scheduler, commitCh) })
+	loops.Go(func() { workerErr <- vp.workerLoop(ctx, scheduler, commitCh, worker) })
+
+	select {
+	case err := <-locked:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "timed out waiting for the statement that has to wait")
+	}
+	// Keep the lock until a second attempt has waited for it too. Behind the
+	// global read lock, that one waits when it applies the rows.
+	require.Eventually(t, func() bool {
+		counts := vp.vr.stats.ErrorCounts.Counts()
+		return len(commitErr) > 0 || counts["CommitLockWait"]+counts["CommitOrderDeadlock"] >= 2
+	}, 30*time.Second, 10*time.Millisecond, "the commit must be tried again")
+	require.Empty(t, commitErr, "the commitLoop must not fail")
+	scheduler.mu.Lock()
+	require.Zero(t, scheduler.lastCommittedOrder)
+	scheduler.mu.Unlock()
+	if stop {
+		assert.Equal(t, "Running", vp.vr.stats.State.Load(), "the stream has not stopped yet")
+	}
+	locker.Close()
+
+	last := int64(len(txns))
+	require.Eventually(t, func() bool {
+		scheduler.mu.Lock()
+		defer scheduler.mu.Unlock()
+		return scheduler.lastCommittedOrder == last || len(commitErr) > 0
+	}, 30*time.Second, 10*time.Millisecond, "every transaction must commit")
+	if stop {
+		select {
+		case err := <-commitErr:
+			require.ErrorIs(t, err, io.EOF)
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the commitLoop must end at the stop position")
+		}
+	}
+	require.Empty(t, commitErr, "the commitLoop must not fail")
+	require.Empty(t, workerErr, "the worker must not fail")
+
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(), "select id, uk from "+qualifiedTableName+" order by id")
+	require.NoError(t, err)
+	got := make([]string, 0, len(qr.Rows))
+	for _, row := range qr.Rows {
+		got = append(got, row[0].ToString()+":"+row[1].ToString())
+	}
+	assert.Equal(t, want, got)
+	posUpdatesMu.Lock()
+	assert.Equal(t, slices.Repeat([]int{1}, len(txns)), posUpdates,
+		"each transaction commits once, with one position update")
+	posUpdatesMu.Unlock()
+	qr, err = env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+		"select pos, state, (select count(*) from _vt.vreplication_log where vrepl_id = v.id and state = 'Stopped') "+
+			"from _vt.vreplication v where id = %d", vp.vr.id))
+	require.NoError(t, err)
+	require.Len(t, qr.Rows, 1)
+	savedPos, err := binlogplayer.DecodePosition(qr.Rows[0][0].ToString())
+	require.NoError(t, err)
+	assert.Equal(t, positions[len(txns)-1], savedPos)
+	if stop {
+		assert.Equal(t, "Stopped", vp.vr.stats.State.Load())
+		assert.Equal(t, "Stopped", qr.Rows[0][1].ToString())
+		assert.Equal(t, "1", qr.Rows[0][2].ToString(), "the stop is logged with the transaction that commits")
+	}
+
+	counts := vp.vr.stats.ErrorCounts.Counts()
+	assert.Positive(t, counts["CommitLockWait"])
+	assert.Zero(t, counts["Apply"])
+	record := logs.Wait(t, "Parallel apply: a commit waited too long for a lock, applying its transaction again")
+	assert.EqualValues(t, vp.vr.id, record["stream_id"])
+	assert.EqualValues(t, int(sqlerror.ERLockWaitTimeout), record["errno"])
+	assert.NotContains(t, record, "error")
 }
 
 // TestCommitOrderDeadlockStress runs transactions that change primary keys
