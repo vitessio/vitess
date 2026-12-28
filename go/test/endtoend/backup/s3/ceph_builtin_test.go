@@ -79,7 +79,7 @@ func TestCephBackupAndRestore(t *testing.T) {
 		_ = bs.Close()
 	})
 
-	if host := u.Hostname(); host == "localhost" || host == "127.0.0.1" {
+	if host := u.Hostname(); os.Getenv("GITHUB_ACTIONS") != "" && (host == "localhost" || host == "127.0.0.1") {
 		missingDir := fmt.Sprintf("missing-ceph-e2e-%d/0", time.Now().UnixNano())
 		bhs, err := bs.ListBackups(ctx, missingDir)
 		require.NoError(t, err)

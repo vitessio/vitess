@@ -420,7 +420,7 @@ func init() {
 func calculatePartSize(filesize int64) uint64 {
 	partSize := int64(minUploadPartSize)
 	if filesize > 0 {
-		estimated := (filesize + targetUploadParts - 1) / targetUploadParts
+		estimated := (filesize-1)/targetUploadParts + 1
 		if estimated > partSize {
 			partSize = estimated
 		}

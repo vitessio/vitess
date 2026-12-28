@@ -23,6 +23,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,8 +89,9 @@ func TestCalculatePartSize(t *testing.T) {
 		{name: "zero", filesize: 0, want: minUploadPartSize},
 		{name: "small file", filesize: 10 * testMiB, want: minUploadPartSize},
 		{name: "100MiB estimate", filesize: 100 * testMiB, want: minUploadPartSize},
-		{name: "1TiB estimate", filesize: testTiB, want: uint64((testTiB + targetUploadParts - 1) / targetUploadParts)},
+		{name: "1TiB estimate", filesize: testTiB, want: uint64((testTiB-1)/targetUploadParts + 1)},
 		{name: "clamped at 5GiB", filesize: 50 * testTiB, want: maxUploadPartSize},
+		{name: "MaxInt64 estimate", filesize: math.MaxInt64, want: maxUploadPartSize},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
