@@ -332,14 +332,15 @@ func TestPRSWaitsForPrimaryElectToApplyReceivedTransactions(t *testing.T) {
 	default:
 	}
 
-	// A replica whose receiver runs while its applier is stopped fails to be pointed at the new primary, so every
-	// applier starts, as it would on a replica that lags. The applier of the primary-elect starts to apply when the
-	// lock is released.
-	_, err = lockConn.ExecuteFetch("UNLOCK TABLES", 0, false)
-	require.NoError(t, err)
+	// A replica whose receiver runs while its applier is stopped fails to be pointed at the new primary, so the
+	// other appliers start, as they would on a replica that lags, while the lock still holds back the applier of the
+	// primary-elect. PRS cannot reach them first. The applier of the primary-elect starts to apply when the lock is
+	// released.
 	for _, tablet := range tablets[2:] {
 		utils.RunSQL(ctx, t, "START REPLICA SQL_THREAD", tablet)
 	}
+	_, err = lockConn.ExecuteFetch("UNLOCK TABLES", 0, false)
+	require.NoError(t, err)
 
 	var res prsResult
 	select {
