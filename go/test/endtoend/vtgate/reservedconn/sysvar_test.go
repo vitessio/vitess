@@ -1442,27 +1442,57 @@ func TestSetVarOnReservedConnections(t *testing.T) {
 // TestSetRefusedWithoutPrivilege: vt_app lacks SESSION_VARIABLES_ADMIN, so
 // MySQL refuses a set of min_examined_row_limit with 1227. The refused SET
 // applies nothing, so the reserved connections keep working after it, and a
-// later SET works.
+// later SET works, also on a connection that was behind at the refused SET.
 func TestSetRefusedWithoutPrivilege(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.Exec(t, conn, "create temporary table no_privilege(id bigint)")
+	connect := func(t *testing.T) *mysql.Conn {
+		conn, err := mysql.Connect(t.Context(), &vtParams)
+		require.NoError(t, err)
+		t.Cleanup(conn.Close)
+		return conn
 	}
-	utils.Exec(t, conn, "use "+keyspaceName)
-	_, err = utils.ExecAllowError(t, conn, "set min_examined_row_limit = 10")
-	require.ErrorContains(t, err, "SESSION_VARIABLES_ADMIN")
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+	t.Run("connections at the session's settings", func(t *testing.T) {
+		conn := connect(t)
+		for _, shard := range []string{"-80", "80-"} {
+			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+			utils.Exec(t, conn, "create temporary table no_privilege(id bigint)")
+		}
+		utils.Exec(t, conn, "use "+keyspaceName)
+		_, err := utils.ExecAllowError(t, conn, "set min_examined_row_limit = 10")
+		require.ErrorContains(t, err, "SESSION_VARIABLES_ADMIN")
+		for _, shard := range []string{"-80", "80-"} {
+			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
+		}
+		utils.Exec(t, conn, "use "+keyspaceName)
+		utils.Exec(t, conn, "set time_zone = '+01:00'")
+		for _, shard := range []string{"-80", "80-"} {
+			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
+			value, _ := connValue(t, conn, "time_zone")
+			assert.Equal(t, "+01:00", value, shard)
+		}
+	})
+	t.Run("a connection behind", func(t *testing.T) {
+		conn := connect(t)
+		for _, shard := range []string{"-80", "80-"} {
+			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+			utils.Exec(t, conn, "create temporary table no_privilege(id bigint)")
+		}
+		// a targeted SET reaches -80 only, so 80- is behind
+		utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+		utils.Exec(t, conn, "set sort_buffer_size = 300000")
+		utils.Exec(t, conn, "use "+keyspaceName)
+		_, err := utils.ExecAllowError(t, conn, "set min_examined_row_limit = 10")
+		require.ErrorContains(t, err, "SESSION_VARIABLES_ADMIN")
+		for _, shard := range []string{"-80", "80-"} {
+			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
+			value, _ := connValue(t, conn, "sort_buffer_size")
+			assert.Equal(t, "300000", value, shard)
+		}
+		utils.Exec(t, conn, "use "+keyspaceName)
+		utils.Exec(t, conn, "set min_examined_row_limit = 0")
+		utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
 		utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
-	}
-	utils.Exec(t, conn, "use "+keyspaceName)
-	utils.Exec(t, conn, "set time_zone = '+01:00'")
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.AssertMatches(t, conn, "select @@time_zone from no_privilege union all select @@time_zone", `[[VARCHAR("+01:00")]]`)
-	}
+	})
 }

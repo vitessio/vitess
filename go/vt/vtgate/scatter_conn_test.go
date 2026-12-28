@@ -1956,12 +1956,12 @@ func TestMarkedResendOnlyName(t *testing.T) {
 	env.exec(t, session, "commit")
 }
 
-// TestRestoreMarksBehindConnectionInTransaction: inside a transaction, a SET
-// that every connection refuses marks the connection that was behind under
-// its transaction, since its catch-up ran before the refusal. Its next
-// catch-up meets 1766 under the same transaction, so the mark drops and the
-// query runs.
-func TestRestoreMarksBehindConnectionInTransaction(t *testing.T) {
+// TestRestoreSkipsRefusedBehindConnectionInTransaction: inside a
+// transaction, a SET that every connection refuses with 1766 doesn't mark the
+// connection that was behind, since its catch-up sent the value alone and
+// MySQL refused it there too. Its next catch-up sends only what it still
+// owes, and the query runs.
+func TestRestoreSkipsRefusedBehindConnectionInTransaction(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, true)
 	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
@@ -1980,11 +1980,14 @@ func TestRestoreMarksBehindConnectionInTransaction(t *testing.T) {
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
 	require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
-	assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID}, other.UncertainSettings)
+	assert.Empty(t, other.UncertainSettings)
 	sent(otherSbc)
 
-	failSQL(otherSbc, "set explicit_defaults_for_timestamp = default", notSettableInTx)
 	env.exec(t, session, otherShard)
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
+		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
+	)
 	assert.Empty(t, other.UncertainSettings)
 	env.exec(t, session, "commit")
 }

@@ -37,6 +37,7 @@ import (
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/srvtopo"
 	"vitess.io/vitess/go/vt/sysvars"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/engine"
 )
@@ -73,7 +74,21 @@ type (
 		// Note: This is stored in the Go wrapper, not in the protobuf Session.
 		targetTabletAlias *topodatapb.TabletAlias
 
+		// refusedAlone holds, for each reserved connection and name MySQL
+		// refused sent alone in a catch-up, the version of the name's value
+		// it refused. MySQL applied nothing, so a SET's restore doesn't mark
+		// the connection for that value.
+		refusedAlone map[refusedSetting]uint64
+
 		*vtgatepb.Session
+	}
+
+	// refusedSetting is a name on the reserved connection reservedID on the
+	// tablet alias.
+	refusedSetting struct {
+		alias      string
+		reservedID int64
+		name       string
 	}
 
 	ExecuteLogger struct {
@@ -703,6 +718,10 @@ func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reserve
 func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, settingsVersion uint64, s Setting, code sqlerror.ErrorCode) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.refusedAlone == nil {
+		session.refusedAlone = make(map[refusedSetting]uint64, 1)
+	}
+	session.refusedAlone[refusedSetting{topoproto.TabletAliasString(alias), reservedID, s.Name}] = session.SystemVariableVersions[s.Name]
 	dropped := false
 	if code == sqlerror.ERVariableNotSettableInTransaction && transactionID != 0 {
 		session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
@@ -1010,8 +1029,9 @@ func (session *SafeSession) SetSystemVariable(name string, expr string) {
 // the value. When the value changes, it returns a func that restores the
 // previous value and version, for a send that failed. The restore also marks
 // each of those reserved connections it didn't move: the catch-up before the
-// set may have applied the value there, whatever error the send then met. It
-// returns nil when nothing changed.
+// set may have applied the value there, whatever error the send then met,
+// unless MySQL refused the value sent alone in that catch-up. It returns nil
+// when nothing changed.
 func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target) (restore func()) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -1021,6 +1041,7 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 	if !session.setSystemVariableLocked(name, expr) {
 		return nil
 	}
+	version := session.SystemVariableVersions[name]
 	sent := make([]*vtgatepb.Session_ShardSession, 0, len(targets))
 	for _, target := range targets {
 		sent = append(sent, session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType))
@@ -1052,6 +1073,10 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 			delete(session.SystemVariableVersions, name)
 		}
 		for _, ss := range behind {
+			key := refusedSetting{topoproto.TabletAliasString(ss.TabletAlias), ss.ReservedId, name}
+			if refusedVersion, ok := session.refusedAlone[key]; ok && refusedVersion == version {
+				continue
+			}
 			markUncertainLocked(ss, name, ss.TransactionId)
 		}
 	}

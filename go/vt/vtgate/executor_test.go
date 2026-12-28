@@ -5326,4 +5326,29 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 			sentQuery{sql: "select release_lock('l') from dual", reservedID: lockID},
 		)
 	})
+	t.Run("a connection behind", func(t *testing.T) {
+		env := newSettingsEnv(t)
+		session, first, other := twoShardSession(t, env, false)
+		firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+		// as a SET targeted at -20 leaves it
+		session.SetSystemVariable("time_zone", "'+01:00'")
+		first.SettingsVersion = session.SettingsVersion
+
+		firstSbc.SetResults([]*sqltypes.Result{intResult("10")})
+		failSQL(firstSbc, "set min_examined_row_limit = 10", denied)
+		failSQL(otherSbc, "set min_examined_row_limit = 10, time_zone = '+01:00'", denied)
+		failSQL(otherSbc, "set min_examined_row_limit = 10", denied)
+		require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
+		assert.NotContains(t, session.SystemVariables, "min_examined_row_limit")
+		assert.Empty(t, other.UncertainSettings)
+		sent(firstSbc)
+		sent(otherSbc)
+
+		env.exec(t, session, bothShards)
+		assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
+		assertSent(t, otherSbc,
+			sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
+			sentQuery{sql: bothSelect, reservedID: other.ReservedId},
+		)
+	})
 }
