@@ -685,3 +685,34 @@ func TestSettingsSinceNonConstantReset(t *testing.T) {
 	cu = session.SettingsSince(0, map[string]int64{"profiling": 0})
 	assert.Equal(t, "set profiling = default, sql_safe_updates = 1, time_zone = '+01:00'", cu.SQL, "default is a constant")
 }
+
+// TestAppendOrUpdateKeepsVersionOnSameConnection: a transaction that begins
+// on a reserved connection after a refused catch-up leaves the connection
+// behind, so its next query catches up again. A new reservation applied
+// every setting as pre-queries, so it is current.
+func TestAppendOrUpdateKeepsVersionOnSameConnection(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	session, ss := settingsSession(alias)
+	session.SetSystemVariable("time_zone", "'+01:00'")
+	require.NotZero(t, session.SettingsVersion)
+
+	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{transactionID: 5, reservedID: 5, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
+	assert.Zero(t, ss.SettingsVersion, "the same connection stays behind")
+
+	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{reservedID: 8, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
+	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, "a new reservation is current")
+}
+
+// TestUnversionedValueUnchangedInTransaction: outside a transaction, a SET of
+// a stored value with no version counts as a change. In a transaction it
+// doesn't, as MySQL refuses a set of explicit_defaults_for_timestamp there
+// even when the value is the connection's.
+func TestUnversionedValueUnchangedInTransaction(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{InReservedConn: true, InTransaction: true, SystemVariables: map[string]string{"explicit_defaults_for_timestamp": "0"}})
+	assert.Nil(t, session.SetSystemVariableToSend("explicit_defaults_for_timestamp", "0", nil))
+	assert.NotContains(t, session.SystemVariableVersions, "explicit_defaults_for_timestamp")
+
+	session.Session.InTransaction = false
+	assert.NotNil(t, session.SetSystemVariableToSend("explicit_defaults_for_timestamp", "0", nil))
+	assert.Contains(t, session.SystemVariableVersions, "explicit_defaults_for_timestamp")
+}

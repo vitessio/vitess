@@ -903,11 +903,14 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 	if existingSession != nil {
 		existingSession.TransactionId = info.TransactionID()
 		if existingSession.ReservedId != info.ReservedID() {
-			// the marks belong to the shard session's previous reserved connection
+			// The marks belong to the shard session's previous reserved
+			// connection, and a new one applied the session's settings as
+			// pre-queries. The same connection keeps its version: a query
+			// on it after a refused catch-up leaves it behind.
 			existingSession.UncertainSettings = nil
+			existingSession.SettingsVersion = session.SettingsVersion
 		}
 		existingSession.ReservedId = info.ReservedID()
-		existingSession.SettingsVersion = session.SettingsVersion
 		if !existingSession.RowsAffected {
 			existingSession.RowsAffected = info.RowsAffected()
 		}
@@ -1102,8 +1105,10 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 }
 
 // setSystemVariableLocked stores the variable, and reports whether its value
-// changed. A stored value with no version counts as changed: a vtgate that
-// keeps no versions stored it, so a connection may not hold it.
+// changed. Outside a transaction, a stored value with no version counts as
+// changed: a vtgate that keeps no versions stored it, so a connection may
+// not hold it. In a transaction it doesn't, since MySQL refuses a set of
+// some variables there whatever the value.
 func (session *SafeSession) setSystemVariableLocked(name string, expr string) bool {
 	if old, ok := session.SystemVariables[name]; ok {
 		// A session that isn't reserved carries a list of flags only in a
@@ -1116,7 +1121,7 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 			expr = merged
 		}
 		_, versioned := session.SystemVariableVersions[name]
-		if old == expr && (versioned || sysvars.IsVitessAware(name)) {
+		if old == expr && (versioned || sysvars.IsVitessAware(name) || session.Session.InTransaction) {
 			return false
 		}
 		if merged != expr && session.LockSession != nil {
