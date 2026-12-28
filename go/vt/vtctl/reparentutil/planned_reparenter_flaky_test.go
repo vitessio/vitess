@@ -3219,6 +3219,39 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			errShouldContain: "contains transactions not found in primary-elect",
 		},
 		{
+			// Every tablet has executed nothing, so the demoted positions are equal empty MySQL sets, and only the
+			// check of the received positions sees the transactions that replica 101 has received. The check runs
+			// on MySQL GTID shards, and an empty MySQL set is a MySQL GTID position.
+			name: "refuses: a replica has received transactions on a shard where every tablet has executed nothing",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/"}},
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/"}},
+				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/", RelayLogPosition: "MySQL56/"}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "MySQL56/", RelayLogPosition: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
+		},
+		{
 			// DemotePrimary on a file-position tablet returns that tablet's own binlog
 			// coordinates, which are not comparable across tablets. The elect's
 			// coordinates (higher file/offset) would make AtLeast falsely report it as
