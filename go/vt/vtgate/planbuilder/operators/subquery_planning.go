@@ -697,7 +697,7 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			Conditions:    allCond,
 		}
 		inheritSpecialUnionInput(route, inner, outer)
-		markUnsafeLookupMissFallback(route, outer)
+		markUnsafeLookupMissFallback(route, inner, outer, s.subq)
 		return route
 	}
 	_, isSharded := r.(*ShardedRouting)
@@ -719,18 +719,29 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 		Conditions:    allCond,
 	}
 	inheritSpecialUnionInput(route, inner, outer)
-	markUnsafeLookupMissFallback(route, outer)
+	markUnsafeLookupMissFallback(route, inner, outer, s.subq)
 	return route
 }
 
-func markUnsafeLookupMissFallback(route, outer *Route) {
+func markUnsafeLookupMissFallback(route, inner, outer *Route, subq *SubQuery) {
 	routing, ok := outer.Routing.(*ShardedRouting)
 	if !ok {
 		return
 	}
-	if _, isLookup := routing.SelectedVindex().(vindexes.Lookup); !isLookup {
-		route.SuppressLookupMissFallback = true
+	if _, isLookup := routing.SelectedVindex().(vindexes.Lookup); isLookup {
+		return
 	}
+	if positiveFilterRejectsOnEmptySubquery(subq) && !routeContainsSpecialUnionInput(inner) {
+		return
+	}
+	route.SuppressLookupMissFallback = true
+}
+
+func positiveFilterRejectsOnEmptySubquery(subq *SubQuery) bool {
+	if subq.Negated || subq.IsArgument || !subq.TopLevel {
+		return false
+	}
+	return subq.FilterType == opcode.PulloutIn || subq.FilterType == opcode.PulloutExists
 }
 
 // rewriteASTExpression rewrites the subquery expression that is used in the merged output

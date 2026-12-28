@@ -36,6 +36,7 @@ type SubQuery struct {
 	Outer             Operator             // Outer query operator.
 	Subquery          Operator             // Subquery operator.
 	FilterType        opcode.PulloutOpcode // Type of subquery filter.
+	Negated           bool                 // Whether the original filter was NOT IN or NOT EXISTS.
 	Original          sqlparser.Expr       // This is the expression we should use if we can merge the inner to the outer
 	originalSubquery  *sqlparser.Subquery  // Subquery representation, e.g., (SELECT foo from user LIMIT 1).
 	Predicates        []sqlparser.Expr     // Predicates joining outer and inner queries. Empty for uncorrelated subqueries.

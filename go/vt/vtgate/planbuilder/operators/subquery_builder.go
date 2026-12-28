@@ -203,6 +203,7 @@ func createSubquery(
 	opInner = sqc.getRootOperator(opInner, nil)
 	return &SubQuery{
 		FilterType:       filterType,
+		Negated:          filterType == opcode.PulloutNotIn || filterType == opcode.PulloutNotExists,
 		Subquery:         opInner,
 		Predicates:       predicates,
 		Original:         original,
@@ -245,6 +246,7 @@ func createSubqueryFromPath(
 	opInner = sqc.getRootOperator(opInner, nil)
 	return &SubQuery{
 		FilterType:       filterType,
+		Negated:          filterType == opcode.PulloutNotIn || filterType == opcode.PulloutNotExists,
 		Subquery:         opInner,
 		Predicates:       predicates,
 		Original:         original,

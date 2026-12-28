@@ -109,6 +109,10 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		// Merging an empty arm must not erase an earlier reference input.
 		{"none-merge", "select id from ref union all select id from music where id = 1 union all select id from music where 1 = 0", true},
 		{"none-other-sharded-table", "select id from ref union all select id from music where id = 1 union all select id from user where 1 = 0", true},
+		// Positive membership filters empty their sharded arm on a lookup miss, so preserve the reference arm.
+		{"positive-in-outer-subquery", "select id from ref union all select u.id from user u where u.id in (select user_id from music where id = 1)", true},
+		{"positive-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select 1 from music where id = 1 and user_id = u.id)", true},
+		{"not-exists-outer-subquery", "select id from ref union all select u.id from user u where not exists (select 1 from music where id = 1 and user_id = u.id)", false},
 		// Subquery merging must retain fallback handling from the nested UNION.
 		{"subquery", "select id from ref where id in (select id from (select id from ref union all select id from music where id = 1) x)", true},
 		{"subquery-reference-union-to-lookup", "select id from ref where id in (select id from ref union all select id from ref where id in (select id from music where id = 1))", true},
