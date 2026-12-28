@@ -1975,6 +1975,28 @@ func TestGetMoveTablesStatusScopedToKeyspace(t *testing.T) {
 			wantState:    MoveTablesSwitching,
 		},
 		{
+			// t1's own rule names the target, but a shard routing rule sends
+			// the target's -80 back here. The backticked to-table must still
+			// find that shard rule. There is no unqualified rule, so the
+			// classifier reports switching and the hold decides.
+			name: "a backticked to-table's keyspace is sent back here by its shard rule",
+			vs: &vschemapb.SrvVSchema{
+				RoutingRules: &vschemapb.RoutingRules{
+					Rules: []*vschemapb.RoutingRule{
+						{FromTable: "source.t1", ToTables: []string{"`target`.`t1`"}},
+					},
+				},
+				ShardRoutingRules: &vschemapb.ShardRoutingRules{
+					Rules: []*vschemapb.ShardRoutingRule{
+						{FromKeyspace: "target", ToKeyspace: "source", Shard: "-80"},
+					},
+				},
+			},
+			deniedTables: map[string][]string{"-80": {"t1"}},
+			wantType:     MoveTablesRegular,
+			wantState:    MoveTablesSwitching,
+		},
+		{
 			// vtgate rejects the to-table MoveTables writes for a table
 			// with a dot in its name, but only for that table. Before the
 			// switch, t1's writes still come here.
