@@ -63,9 +63,14 @@ func TestMarkUnsafeLookupMissFallbackRequiresMatchingPositiveLookup(t *testing.T
 	route.Routing = &ShardedRouting{Selected: &VindexOption{FoundVindex: lookup}}
 	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
 	assert.False(t, route.SuppressLookupMissFallback)
+
+	inner.SuppressLookupMissFallback = true
+	route.SuppressLookupMissFallback = true
+	markUnsafeLookupMissFallback(nil, route, inner, outer, subq)
+	assert.True(t, route.SuppressLookupMissFallback, "a positive filter cannot clear suppression inherited from its inner route")
 }
 
-func TestPositiveFilterRejectsOnEmptySubqueryExcludesAggregates(t *testing.T) {
+func TestPositiveFilterRejectsOnEmptySubqueryDistinguishesScalarAndGroupedAggregates(t *testing.T) {
 	parser := sqlparser.NewTestParser()
 	stmt, err := parser.Parse("select count(*) from music having count(*) = 0")
 	require.NoError(t, err)
@@ -75,6 +80,17 @@ func TestPositiveFilterRejectsOnEmptySubqueryExcludesAggregates(t *testing.T) {
 		originalSubquery: &sqlparser.Subquery{Select: stmt.(*sqlparser.Select)},
 	}
 	assert.False(t, positiveFilterRejectsOnEmptySubquery(aggregateSubquery))
+	assert.True(t, positiveFilterHasScalarAggregate(aggregateSubquery))
+
+	stmt, err = parser.Parse("select user_id from music group by user_id having count(*) > 0")
+	require.NoError(t, err)
+	groupedSubquery := &SubQuery{
+		FilterType:       opcode.PulloutIn,
+		TopLevel:         true,
+		originalSubquery: &sqlparser.Subquery{Select: stmt.(*sqlparser.Select)},
+	}
+	assert.True(t, positiveFilterRejectsOnEmptySubquery(groupedSubquery))
+	assert.False(t, positiveFilterHasScalarAggregate(groupedSubquery))
 
 	stmt, err = parser.Parse("select 1 from music")
 	require.NoError(t, err)

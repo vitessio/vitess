@@ -113,6 +113,7 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		{"positive-in-outer-subquery", "select id from ref union all select u.id from user u where u.id in (select user_id from music where id = 1)", true},
 		{"positive-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select 1 from music where id = 1 and user_id = u.id)", true},
 		{"aggregate-exists-outer-subquery", "select id from ref union all select u.id from user u where exists (select count(*) from music m where m.id = 1 and m.user_id = u.id having count(*) = 0)", true},
+		{"nested-positive-in-after-not-in", "select id from ref union all select u.id from user u where u.id in (select e.id from user e where e.id not in (select m.id from user m where m.lookup_unique = 'missing'))", false},
 		{"not-exists-outer-subquery", "select id from ref union all select u.id from user u where not exists (select 1 from music where id = 1 and user_id = u.id)", false},
 		{"not-in-then-reference-exists", "select id from ref union all select u.id from user u where u.id not in (select user_id from music where id = 1) and exists (select 1 from ref)", false},
 		{"non-top-level-exists-followed-by-safe-in", "select id from ref union all select u.id from user u where (u.id = 5 or exists (select 1 from ref)) and u.id in (select user_id from music where id = 1)", true},
@@ -146,6 +147,14 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 			if tc.name == "aggregate-exists-outer-subquery" {
 				_, ok := plan.Instructions.(*engine.Concatenate)
 				require.True(t, ok, "expected aggregate EXISTS route to remain separate from the reference arm, got %T", plan.Instructions)
+				return
+			}
+			if tc.name == "nested-positive-in-after-not-in" {
+				routes := collectEngineRoutes(plan.Instructions)
+				require.NotEmpty(t, routes)
+				for _, route := range routes {
+					assert.False(t, route.NoRoutesSpecialHandling, "nested NOT IN suppression must not be cleared by the outer IN")
+				}
 				return
 			}
 			if tc.name == "sharded-outer-subquery-union" {
@@ -242,6 +251,17 @@ func TestDifferentSubqueryAndOuterLookupsRemainSeparate(t *testing.T) {
 		keepsReferenceFallback = keepsReferenceFallback || route.NoRoutesSpecialHandling
 	}
 	assert.True(t, keepsReferenceFallback, "the separated reference UNION still needs its own lookup-miss fallback")
+}
+
+func TestGroupedAggregateCorrelatedInCanMerge(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	query := "select u.id from user u where u.id in (select m.user_id from music m where m.user_id = u.id and m.id = 1 group by m.user_id having count(*) > 0)"
+	_, err = TestBuilder(query, vw, vw.CurrentDb())
+	require.NoError(t, err)
 }
 
 func TestUnionMergePlanCompatibility(t *testing.T) {

@@ -694,7 +694,7 @@ func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, out
 			return nil
 		}
 	}
-	if positiveFilterHasAggregate(s.subq) {
+	if positiveFilterHasScalarAggregate(s.subq) {
 		if finalRouting, ok := r.(*ShardedRouting); ok {
 			if _, isLookup := finalRouting.SelectedVindex().(vindexes.Lookup); isLookup {
 				outerRouting, outerIsSharded := outer.Routing.(*ShardedRouting)
@@ -752,7 +752,7 @@ func markUnsafeLookupMissFallback(ctx *plancontext.PlanningContext, route, inner
 		return
 	}
 	if positiveFilterRejectsOnEmptySubquery(subq) && !inner.ContainsSpecialUnionInput {
-		if route.SuppressLookupMissFallback {
+		if route.SuppressLookupMissFallback && !inner.SuppressLookupMissFallback {
 			innerRouting, innerIsSharded := inner.Routing.(*ShardedRouting)
 			finalRouting, finalIsSharded := route.Routing.(*ShardedRouting)
 			if innerIsSharded && finalIsSharded && sameLookupRouting(ctx, innerRouting, finalRouting) {
@@ -798,11 +798,48 @@ func positiveFilterRejectsOnEmptySubquery(subq *SubQuery) bool {
 	if !isPositiveMembershipFilter(subq) || subq.originalSubquery == nil {
 		return false
 	}
-	return !sqlparser.ContainsAggregation(subq.originalSubquery)
+	return !selectStatementHasRowProducingAggregate(subq.originalSubquery.Select)
 }
 
-func positiveFilterHasAggregate(subq *SubQuery) bool {
-	return isPositiveMembershipFilter(subq) && subq.originalSubquery != nil && sqlparser.ContainsAggregation(subq.originalSubquery)
+func positiveFilterHasScalarAggregate(subq *SubQuery) bool {
+	return isPositiveMembershipFilter(subq) && subq.originalSubquery != nil && selectStatementHasRowProducingAggregate(subq.originalSubquery.Select)
+}
+
+func selectStatementHasRowProducingAggregate(stmt sqlparser.TableStatement) bool {
+	switch stmt := stmt.(type) {
+	case *sqlparser.Select:
+		if stmt.GroupBy != nil && len(stmt.GroupBy.Exprs) > 0 {
+			return false
+		}
+		return hasAggregateAtCurrentQueryLevel(stmt)
+	case *sqlparser.Union:
+		return selectStatementHasRowProducingAggregate(stmt.Left) || selectStatementHasRowProducingAggregate(stmt.Right)
+	default:
+		return false
+	}
+}
+
+func hasAggregateAtCurrentQueryLevel(stmt sqlparser.SQLNode) bool {
+	found := false
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch node := node.(type) {
+		case *sqlparser.Subquery, *sqlparser.DerivedTable, *sqlparser.With:
+			return false, nil
+		case sqlparser.WindowFunc:
+			if node.GetOverClause() != nil {
+				return false, nil
+			}
+			if _, isAggregate := node.(sqlparser.AggrFunc); isAggregate {
+				found = true
+				return false, nil
+			}
+		case sqlparser.AggrFunc:
+			found = true
+			return false, nil
+		}
+		return true, nil
+	}, stmt)
+	return found
 }
 
 func isPositiveMembershipFilter(subq *SubQuery) bool {

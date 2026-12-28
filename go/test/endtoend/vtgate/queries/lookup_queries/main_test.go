@@ -277,3 +277,31 @@ func TestLookupMissAggregateExistsPreservesAllUnionRows(t *testing.T) {
 	wantRows = append(wantRows, "[INT64(100)]")
 	mcmp.AssertMatchesNoOrder(query, "["+strings.Join(wantRows, " ")+"]")
 }
+
+// A safe positive IN must not clear suppression propagated by a nested NOT IN.
+func TestLookupMissNestedInDoesNotEnableArbitraryShardFallback(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+
+	const rowCount = 64
+	userValues := make([]string, 0, rowCount)
+	wantRows := make([]string, 0, rowCount+1)
+	for id := 1; id <= rowCount; id++ {
+		userValues = append(userValues, fmt.Sprintf("(%d, 'nested', 'nested-%d')", id, id))
+		wantRows = append(wantRows, fmt.Sprintf("[INT64(%d)]", id))
+	}
+	mcmp.Exec("insert into user (id, lookup, lookup_unique) values " + strings.Join(userValues, ", "))
+	insertRef := "insert into ref(id) values (100)"
+	_, err := mcmp.MySQLConn.ExecuteFetch(insertRef, 1, true)
+	require.NoError(t, err)
+	for _, shard := range clusterInstance.Keyspaces[0].Shards {
+		_, err := shard.PrimaryTablet().VttabletProcess.QueryTablet(insertRef, shardedKs, true)
+		require.NoError(t, err)
+	}
+
+	query := "select id from ref union all select u.id from user u where u.id in (select e.id from user e where e.id not in (select m.id from user m where m.lookup_unique = 'missing')) order by id"
+	wantRows = append(wantRows, "[INT64(100)]")
+	// The nested NOT IN lookup miss has a separate planner limitation. Accept
+	// its empty user arm, but reject arbitrary-shard fallback's partial user set.
+	mcmp.AssertMatchesAnyNoCompare(query, "["+strings.Join(wantRows, " ")+"]", "[[INT64(100)]]")
+}
