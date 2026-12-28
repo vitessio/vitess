@@ -814,7 +814,7 @@ func testVStreamCellFlag(t *testing.T) {
 			require.NoError(t, err)
 			defer conn.Close()
 
-			flags := &vtgatepb.VStreamFlags{}
+			flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
 			if tc.cells != "" {
 				flags.Cells = tc.cells
 				flags.CellPreference = "onlyspecified"

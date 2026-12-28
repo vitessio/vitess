@@ -387,6 +387,10 @@ message VStreamFlags {
   // A random jitter of +/-10% is added to spread out reconnections.
   // 0 means no maximum age.
   uint32 max_stream_age_seconds = 12;
+  // While replicating, don't send transactions that have no events for the
+  // stream's tables, except about once per heartbeat interval, to keep the
+  // stream's position current. Tablets that don't support it ignore it.
+  bool skip_empty_transactions = 13;
 }
 
 // VStreamRequest is the payload for VStream.

@@ -28,6 +28,7 @@ import (
 
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -352,6 +353,9 @@ func TestPickCellPreferenceLocalCell(t *testing.T) {
 	// create a tablet in the other cell
 	want2 := addTablet(ctx, te, 101, topodatapb.TabletType_REPLICA, "otherCell", true, true)
 	defer deleteTablet(t, te, want2)
+	connMapMu.Lock()
+	want2Conn := connMap[TabletToMapKey(want2)]
+	connMapMu.Unlock()
 
 	ctx2, cancel2 := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel2()
@@ -370,6 +374,8 @@ func TestPickCellPreferenceLocalCell(t *testing.T) {
 	}
 	assert.True(t, picked1)
 	assert.False(t, picked2)
+	// The tablet in the local cell is healthy, so the other one is never checked.
+	assert.Zero(t, want2Conn.healthCalls.Load())
 }
 
 func TestPickCellPreferenceLocalAlias(t *testing.T) {
@@ -756,6 +762,21 @@ func TestPickNonLaggingTablets(t *testing.T) {
 	require.Zero(t, pickedPrimary)
 	require.Zero(t, pickedLaggingReplica)
 	require.Equal(t, numTestIterations, pickedNonLaggingReplica)
+
+	// GetMatchingTablets checks every candidate, and returns all the usable
+	// ones. Only the given cell, so that no tablet is listed twice.
+	options.CellPreference = "OnlySpecified"
+	tp, err = NewTabletPicker(ctx, te.topoServ, cells, defaultCell, te.keyspace, te.shard, "replica,primary", options)
+	require.NoError(t, err)
+	var matching []string
+	for _, tablet := range tp.GetMatchingTablets(ctx) {
+		matching = append(matching, topoproto.TabletAliasString(tablet.Alias))
+	}
+	want := []string{
+		topoproto.TabletAliasString(primaryTablet.Alias),
+		topoproto.TabletAliasString(nonLaggingReplicaTablet.Alias),
+	}
+	assert.ElementsMatch(t, want, matching)
 }
 
 type pickerTestEnv struct {

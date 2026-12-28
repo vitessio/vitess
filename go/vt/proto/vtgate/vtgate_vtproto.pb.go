@@ -438,6 +438,7 @@ func (m *VStreamFlags) CloneVT() *VStreamFlags {
 	r.ExcludeKeyspaceFromTableName = m.ExcludeKeyspaceFromTableName
 	r.TransactionChunkSize = m.TransactionChunkSize
 	r.MaxStreamAgeSeconds = m.MaxStreamAgeSeconds
+	r.SkipEmptyTransactions = m.SkipEmptyTransactions
 	if rhs := m.TablesToCopy; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1895,6 +1896,16 @@ func (m *VStreamFlags) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.SkipEmptyTransactions {
+		i--
+		if m.SkipEmptyTransactions {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x68
+	}
 	if m.MaxStreamAgeSeconds != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.MaxStreamAgeSeconds))
 		i--
@@ -2993,6 +3004,9 @@ func (m *VStreamFlags) SizeVT() (n int) {
 	}
 	if m.MaxStreamAgeSeconds != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.MaxStreamAgeSeconds))
+	}
+	if m.SkipEmptyTransactions {
+		n += 2
 	}
 	n += len(m.unknownFields)
 	return n
@@ -6813,6 +6827,26 @@ func (m *VStreamFlags) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 13:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SkipEmptyTransactions", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.SkipEmptyTransactions = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

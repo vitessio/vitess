@@ -295,11 +295,12 @@ func (tp *TabletPicker) orderByTabletType(candidates []*topo.TabletInfo) []*topo
 	for i, t := range tp.tabletTypes {
 		orderMap[t] = i
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if orderMap[candidates[i].Type] == orderMap[candidates[j].Type] {
-			// identical tablet types: randomize order of tablets for this type
-			return rand.IntN(2) == 0 // 50% chance
-		}
+	// Shuffle, then sort stably, so that tablets of the same type are in a
+	// uniformly random order.
+	rand.Shuffle(len(candidates), func(i, j int) {
+		candidates[i], candidates[j] = candidates[j], candidates[i]
+	})
+	sort.SliceStable(candidates, func(i, j int) bool {
 		return orderMap[candidates[i].Type] < orderMap[candidates[j].Type]
 	})
 
@@ -352,9 +353,16 @@ func (tp *TabletPicker) PickForStreaming(ctx context.Context) (*topodatapb.Table
 			return nil, vterrors.Errorf(vtrpcpb.Code_CANCELED, "context has expired")
 		default:
 		}
-		candidates := tp.GetMatchingTablets(ctx)
-		candidates = tp.sortCandidates(ctx, candidates)
-		if len(candidates) == 0 {
+		// Check the candidates in order of preference, and stop at the first
+		// healthy one, rather than check them all.
+		var picked *topo.TabletInfo
+		for _, candidate := range tp.sortCandidates(ctx, tp.getCandidateTablets(ctx)) {
+			if tp.isUsable(ctx, candidate) {
+				picked = candidate
+				break
+			}
+		}
+		if picked == nil {
 			// If no viable candidates were found, sleep and try again.
 			tp.incNoTabletFoundStat()
 			log.Info("No healthy serving tablet found for streaming, sleeping",
@@ -374,9 +382,9 @@ func (tp *TabletPicker) PickForStreaming(ctx context.Context) (*topodatapb.Table
 			continue
 		}
 		log.Info("Tablet picker found a healthy tablet for streaming",
-			slog.String("tablet", topoproto.TabletAliasString(candidates[0].Alias)),
-			slog.String("tablet_record", candidates[0].Tablet.String()))
-		return candidates[0].Tablet, nil
+			slog.String("tablet", topoproto.TabletAliasString(picked.Alias)),
+			slog.String("tablet_record", picked.Tablet.String()))
+		return picked.Tablet, nil
 	}
 }
 
@@ -384,6 +392,20 @@ func (tp *TabletPicker) PickForStreaming(ctx context.Context) (*topodatapb.Table
 // serving tablets that match the cells, keyspace, shard and
 // tabletTypes for this TabletPicker.
 func (tp *TabletPicker) GetMatchingTablets(ctx context.Context) []*topo.TabletInfo {
+	candidates := tp.getCandidateTablets(ctx)
+	tablets := make([]*topo.TabletInfo, 0, len(candidates))
+	for _, candidate := range candidates {
+		if tp.isUsable(ctx, candidate) {
+			tablets = append(tablets, candidate)
+		}
+	}
+	return tablets
+}
+
+// getCandidateTablets returns the tablets in the topo that match the cells,
+// keyspace, shard and tabletTypes for this TabletPicker, without checking
+// their health.
+func (tp *TabletPicker) getCandidateTablets(ctx context.Context) []*topo.TabletInfo {
 	// Special handling for PRIMARY tablet type: since there is only
 	// one primary per shard, we ignore cell and find the primary.
 	aliases := make([]*topodatapb.TabletAlias, 0)
@@ -475,29 +497,34 @@ func (tp *TabletPicker) GetMatchingTablets(ctx context.Context) []*topo.TabletIn
 			// (GetTabletMap ignores topo.ErrNoNode); just log a warning.
 			log.Warn("Tablet picker failed to load tablet", slog.String("tablet", topoproto.TabletAliasString(tabletAlias)))
 		} else if topoproto.IsTypeInList(tabletInfo.Type, tp.tabletTypes) {
-			// Try to connect to the tablet and confirm that it's usable.
-			if conn, err := tabletconn.GetDialer()(ctx, tabletInfo.Tablet, grpcclient.FailFast(true)); err == nil {
-				// Ensure that the tablet is healthy and serving.
-				shortCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-				defer cancel()
-				if err := conn.StreamHealth(shortCtx, func(shr *querypb.StreamHealthResponse) error {
-					if shr != nil &&
-						(shr.Serving || tp.options.IncludeNonServingTablets) &&
-						(shr.RealtimeStats != nil && shr.RealtimeStats.HealthError == "" &&
-							(tabletInfo.Type == topodatapb.TabletType_PRIMARY /* lag is not relevant */ ||
-								(tp.options.ExcludeTabletsWithMaxReplicationLag == 0 /* not set */ ||
-									shr.RealtimeStats.ReplicationLagSeconds <= uint32(tp.options.ExcludeTabletsWithMaxReplicationLag.Seconds())))) {
-						return io.EOF // End the stream
-					}
-					return vterrors.New(vtrpcpb.Code_INTERNAL, "tablet is not healthy and serving")
-				}); err == nil || err == io.EOF {
-					tablets = append(tablets, tabletInfo)
-				}
-				_ = conn.Close(ctx)
-			}
+			tablets = append(tablets, tabletInfo)
 		}
 	}
 	return tablets
+}
+
+// isUsable connects to the tablet and reports whether it is healthy and
+// serving.
+func (tp *TabletPicker) isUsable(ctx context.Context, tabletInfo *topo.TabletInfo) bool {
+	conn, err := tabletconn.GetDialer()(ctx, tabletInfo.Tablet, grpcclient.FailFast(true))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	shortCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	err = conn.StreamHealth(shortCtx, func(shr *querypb.StreamHealthResponse) error {
+		if shr != nil &&
+			(shr.Serving || tp.options.IncludeNonServingTablets) &&
+			(shr.RealtimeStats != nil && shr.RealtimeStats.HealthError == "" &&
+				(tabletInfo.Type == topodatapb.TabletType_PRIMARY /* lag is not relevant */ ||
+					(tp.options.ExcludeTabletsWithMaxReplicationLag == 0 /* not set */ ||
+						shr.RealtimeStats.ReplicationLagSeconds <= uint32(tp.options.ExcludeTabletsWithMaxReplicationLag.Seconds())))) {
+			return io.EOF // End the stream
+		}
+		return vterrors.New(vtrpcpb.Code_INTERNAL, "tablet is not healthy and serving")
+	})
+	return err == nil || err == io.EOF
 }
 
 func init() {

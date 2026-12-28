@@ -139,6 +139,11 @@ type BinlogEvent interface {
 	// TABLE_MAP_EVENT.  This is only valid if IsTableMapEvent() returns
 	// true.
 	TableMap(BinlogFormat) (*TableMap, error)
+	// TableMapName returns the database and table names from a
+	// TABLE_MAP_EVENT without parsing its column definitions. The returned
+	// slices alias the event's bytes. This is only valid if IsTableMap()
+	// returns true.
+	TableMapName(BinlogFormat) (database, table []byte, err error)
 	// Rows returns a Rows struct representing data from a
 	// {WRITE,UPDATE,DELETE}_ROWS_EVENT.  This is only valid if
 	// IsWriteRows(), IsUpdateRows(), IsPartialUpdateRows(), or

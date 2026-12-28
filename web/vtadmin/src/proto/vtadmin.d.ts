@@ -48943,6 +48943,9 @@ export namespace binlogdata {
         /** VStreamOptions from_vtgate. */
         from_vtgate: boolean;
 
+        /** VStreamOptions skip_empty_transactions. */
+        skip_empty_transactions: boolean;
+
         /**
          * Creates a new VStreamOptions instance using the specified properties.
          * @param [properties] Properties to set
@@ -49044,6 +49047,9 @@ export namespace binlogdata {
 
             /** VStreamOptions from_vtgate */
             from_vtgate?: (boolean|null);
+
+            /** VStreamOptions skip_empty_transactions */
+            skip_empty_transactions?: (boolean|null);
 
             /** Unknown fields preserved while decoding when enabled */
             $unknowns?: Uint8Array[];

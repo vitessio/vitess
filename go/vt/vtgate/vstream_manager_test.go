@@ -286,7 +286,8 @@ func TestVStreamEvents(t *testing.T) {
 	defer vstreamCancel()
 
 	receivedEvents := make([]*binlogdatapb.VStreamResponse, 0)
-	err := vsm.VStream(vstreamCtx, topodatapb.TabletType_PRIMARY, vgtid, nil, &vtgatepb.VStreamFlags{}, func(events []*binlogdatapb.VEvent) error {
+	flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
+	err := vsm.VStream(vstreamCtx, topodatapb.TabletType_PRIMARY, vgtid, nil, flags, func(events []*binlogdatapb.VEvent) error {
 		receivedEvents = append(receivedEvents, &binlogdatapb.VStreamResponse{Events: events})
 
 		if len(receivedEvents) == 2 {
@@ -308,6 +309,7 @@ func TestVStreamEvents(t *testing.T) {
 	for _, req := range sbc0.VStreamRequests {
 		require.NotNil(t, req.Options)
 		require.True(t, req.Options.NoTimeouts, "expected VStream request Options.NoTimeouts to be true")
+		require.True(t, req.Options.SkipEmptyTransactions, "the tablet gets the client's SkipEmptyTransactions")
 		// FromVtgate makes the tablet check its throttler as vstreamer:vtgate-vstream and
 		// rowstreamer:vtgate-vstream for this stream, so that it can be throttled or exempted apart from
 		// VReplication workflows (see issue #21673).
@@ -1229,6 +1231,8 @@ func TestVStreamRetriableErrors(t *testing.T) {
 
 			sbc0 := hc.AddTestTablet(cells[0], "1.1.1.1", 1001, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
 			sbc1 := hc.AddTestTablet(cells[1], "1.1.1.1", 1002, ks, "-20", topodatapb.TabletType_REPLICA, true, 1, nil)
+			sbc0.BlockStreamHealth = true
+			sbc1.BlockStreamHealth = true
 
 			addTabletToSandboxTopo(t, ctx, st, ks, "-20", sbc0.Tablet())
 			addTabletToSandboxTopo(t, ctx, st, ks, "-20", sbc1.Tablet())
@@ -1261,6 +1265,12 @@ func TestVStreamRetriableErrors(t *testing.T) {
 
 				require.Len(t, events, 1)
 				require.Equal(t, commit, events)
+				// The failed attempt's health stream ended, and the retry's runs.
+				assert.Eventually(t, func() bool {
+					started := sbc0.StreamHealthStarted.Load() + sbc1.StreamHealthStarted.Load()
+					ended := sbc0.StreamHealthEnded.Load() + sbc1.StreamHealthEnded.Load()
+					return started == 2 && ended == 1
+				}, 30*time.Second, 10*time.Millisecond)
 
 				return nil
 			})

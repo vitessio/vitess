@@ -19,12 +19,14 @@ package cluster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -33,6 +35,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -47,6 +50,43 @@ import (
 )
 
 const vttabletStateTimeout = 60 * time.Second
+
+// VttabletSharedBinlogReader runs the vttablets of a suite with the opt-in
+// shared binary log reader, if their binary has the flag. A suite turns it off
+// when it compares builds with and without the reader, or when the reader only
+// slows it down.
+var VttabletSharedBinlogReader = true
+
+// sharedBinlogReaderFlags caches, per vttablet binary, whether it has the
+// --vstream-shared-binlog-reader flag.
+var sharedBinlogReaderFlags sync.Map
+
+// sharedBinlogReaderFlagTimeout bounds the wait for a vttablet binary's --help,
+// since a stand-in binary, as in the unit tests, may not exit on --help.
+const sharedBinlogReaderFlagTimeout = 10 * time.Second
+
+// hasSharedBinlogReaderFlag reports whether the vttablet binary has the
+// --vstream-shared-binlog-reader flag. The upgrade and downgrade tests run
+// earlier releases, which refuse it. A binary gets the flag only if its --help
+// output lists it within sharedBinlogReaderFlagTimeout.
+func hasSharedBinlogReaderFlag(binary string) bool {
+	if has, ok := sharedBinlogReaderFlags.Load(binary); ok {
+		return has.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sharedBinlogReaderFlagTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--help")
+	// Don't wait on output pipes that a child of the binary still holds once the
+	// binary has exited or been killed.
+	cmd.WaitDelay = time.Second
+	help, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Error("Failed to read the flags of the vttablet binary", slog.String("binary", binary), slog.Any("error", err))
+	}
+	has := bytes.Contains(help, []byte("--vstream-shared-binlog-reader"))
+	sharedBinlogReaderFlags.Store(binary, has)
+	return has
+}
 
 // VttabletProcess is a generic handle for a running vttablet .
 // It can be spawned manually
@@ -130,6 +170,10 @@ func (vttablet *VttabletProcess) Setup() (err error) {
 	}
 	if vttablet.DbFlavor != "" {
 		vttablet.proc.Args = append(vttablet.proc.Args, "--db-flavor="+vttablet.DbFlavor)
+	}
+	// ExtraArgs come after the flag, so a test can turn it off.
+	if VttabletSharedBinlogReader && hasSharedBinlogReaderFlag(vttablet.Binary) {
+		vttablet.proc.Args = append(vttablet.proc.Args, "--vstream-shared-binlog-reader")
 	}
 
 	vttablet.proc.Args = append(vttablet.proc.Args, vttablet.ExtraArgs...)

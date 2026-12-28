@@ -123,6 +123,12 @@ type SandboxConn struct {
 	// what was sent to the tablet (e.g. Options.NoTimeouts).
 	VStreamRequests []*binlogdatapb.VStreamRequest
 
+	// BlockStreamHealth makes StreamHealth wait for its context to end, as a
+	// tablet's health stream does, and count the calls that started and ended.
+	BlockStreamHealth   bool
+	StreamHealthStarted atomic.Int64
+	StreamHealthEnded   atomic.Int64
+
 	// BinlogDump expectations.
 	BinlogDumpResponses []*binlogdatapb.BinlogDumpResponse
 	BinlogDumpError     error
@@ -678,6 +684,12 @@ func (sbc *SandboxConn) SetStreamHealthResponse(res *querypb.StreamHealthRespons
 // StreamHealth always mocks a "healthy" result by default. If you want to override this behavior you
 // can call SetStreamHealthResponse.
 func (sbc *SandboxConn) StreamHealth(ctx context.Context, callback func(*querypb.StreamHealthResponse) error) error {
+	if sbc.BlockStreamHealth {
+		sbc.StreamHealthStarted.Add(1)
+		defer sbc.StreamHealthEnded.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	sbc.mapMu.Lock()
 	defer sbc.mapMu.Unlock()
 	if sbc.streamHealthResponse != nil {

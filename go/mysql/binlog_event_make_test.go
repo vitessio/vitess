@@ -231,6 +231,23 @@ func TestTableMapEvent(t *testing.T) {
 	gotTm, err := event.TableMap(f)
 	require.NoError(t, err, "NewTableMapEvent().TableMapEvent() returned error: %v", err)
 	require.True(t, reflect.DeepEqual(gotTm, tm), "NewTableMapEvent().TableMapEvent() got TableMap:\n%v\nexpected:\n%v", gotTm, tm)
+
+	database, table, err := event.TableMapName(f)
+	require.NoError(t, err)
+	assert.Equal(t, "my_database", string(database))
+	assert.Equal(t, "my_table", string(table))
+
+	// A truncated event is an error, not a panic, wherever it is cut.
+	header := event.Bytes()[:f.HeaderLength:f.HeaderLength]
+	body := event.Bytes()[f.HeaderLength:]
+	namesEnd := 6 + 2 + 1 + len(tm.Database) + 1 + 1 + len(tm.Name) + 1
+	for cut := range namesEnd {
+		_, _, err := binlogEvent(append(header, body[:cut]...)).TableMapName(f)
+		require.Error(t, err, "cut at %d", cut)
+	}
+	_, table, err = binlogEvent(append(header, body[:namesEnd]...)).TableMapName(f)
+	require.NoError(t, err, "the names end at %d", namesEnd)
+	assert.Equal(t, "my_table", string(table))
 }
 
 func TestLargeTableMapEvent(t *testing.T) {

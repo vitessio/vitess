@@ -1356,8 +1356,12 @@ type VStreamFlags struct {
 	// A random jitter of +/-10% is added to spread out reconnections.
 	// 0 means no maximum age.
 	MaxStreamAgeSeconds uint32 `protobuf:"varint,12,opt,name=max_stream_age_seconds,json=maxStreamAgeSeconds,proto3" json:"max_stream_age_seconds,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// While replicating, don't send transactions that have no events for the
+	// stream's tables, except about once per heartbeat interval, to keep the
+	// stream's position current. Tablets that don't support it ignore it.
+	SkipEmptyTransactions bool `protobuf:"varint,13,opt,name=skip_empty_transactions,json=skipEmptyTransactions,proto3" json:"skip_empty_transactions,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *VStreamFlags) Reset() {
@@ -1472,6 +1476,13 @@ func (x *VStreamFlags) GetMaxStreamAgeSeconds() uint32 {
 		return x.MaxStreamAgeSeconds
 	}
 	return 0
+}
+
+func (x *VStreamFlags) GetSkipEmptyTransactions() bool {
+	if x != nil {
+		return x.SkipEmptyTransactions
+	}
+	return false
 }
 
 // VStreamRequest is the payload for VStream.
@@ -2219,7 +2230,7 @@ const file_vtgate_proto_rawDesc = "" +
 	"\x19ResolveTransactionRequest\x12,\n" +
 	"\tcaller_id\x18\x01 \x01(\v2\x0f.vtrpc.CallerIDR\bcallerId\x12\x12\n" +
 	"\x04dtid\x18\x02 \x01(\tR\x04dtid\"\x1c\n" +
-	"\x1aResolveTransactionResponse\"\xc8\x04\n" +
+	"\x1aResolveTransactionResponse\"\x80\x05\n" +
 	"\fVStreamFlags\x12#\n" +
 	"\rminimize_skew\x18\x01 \x01(\bR\fminimizeSkew\x12-\n" +
 	"\x12heartbeat_interval\x18\x02 \x01(\rR\x11heartbeatInterval\x12&\n" +
@@ -2233,7 +2244,8 @@ const file_vtgate_proto_rawDesc = "" +
 	" exclude_keyspace_from_table_name\x18\n" +
 	" \x01(\bR\x1cexcludeKeyspaceFromTableName\x124\n" +
 	"\x16transaction_chunk_size\x18\v \x01(\x03R\x14transactionChunkSize\x123\n" +
-	"\x16max_stream_age_seconds\x18\f \x01(\rR\x13maxStreamAgeSeconds\"\xf6\x01\n" +
+	"\x16max_stream_age_seconds\x18\f \x01(\rR\x13maxStreamAgeSeconds\x126\n" +
+	"\x17skip_empty_transactions\x18\r \x01(\bR\x15skipEmptyTransactions\"\xf6\x01\n" +
 	"\x0eVStreamRequest\x12,\n" +
 	"\tcaller_id\x18\x01 \x01(\v2\x0f.vtrpc.CallerIDR\bcallerId\x125\n" +
 	"\vtablet_type\x18\x02 \x01(\x0e2\x14.topodata.TabletTypeR\n" +

@@ -67,6 +67,9 @@ const (
 // Use $VREPL_SUITE_TEST_FILTER environment variable to filter tests by name.
 func TestMain(m *testing.M) {
 	flag.Parse()
+	// The shared binary log reader slows this suite down, and Online DDL
+	// adds little coverage of it.
+	cluster.VttabletSharedBinlogReader = false
 
 	testsFilter = os.Getenv(testFilterEnvVar)
 

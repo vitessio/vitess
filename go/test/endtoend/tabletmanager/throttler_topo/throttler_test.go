@@ -42,6 +42,7 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 )
 
 const (
@@ -597,7 +598,8 @@ func TestNoReplicas(t *testing.T) {
 		// An empty position copies the table first (rowstreamer), then streams the binlog (vstreamer).
 		vgtid := &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{{Keyspace: keyspaceName, Shard: "0"}}}
 		filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "t1", Filter: "select * from t1"}}}
-		reader, err := conn.VStream(ctx, topodatapb.TabletType_RDONLY, vgtid, filter, nil)
+		flags := &vtgatepb.VStreamFlags{SkipEmptyTransactions: true}
+		reader, err := conn.VStream(ctx, topodatapb.TabletType_RDONLY, vgtid, filter, flags)
 		require.NoError(t, err)
 
 		var (
