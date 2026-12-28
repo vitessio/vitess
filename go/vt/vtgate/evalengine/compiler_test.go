@@ -1758,6 +1758,19 @@ func TestCompilerShortCircuit(t *testing.T) {
 		{expression: "COALESCE(:v, 9223372036854775807 + :v, -COALESCE(:v, 1e0) + (-:v))", result: "INT64(1)"},
 		{expression: "COALESCE(:v, COALESCE(1.5, 9223372036854775807 + :v)) + 1", result: "INT64(2)"},
 		{expression: "CASE WHEN :v = 0 THEN -:u ELSE COALESCE(:v, 1.5) + 1 END", result: "DECIMAL(2)"},
+		// a branch that fails without being chosen still counts for the type,
+		// as it does when it does not fail
+		{expression: "IF(1 = 1, 10, CONCAT('a', 9223372036854775807 + 1)) < '9'", result: "INT64(1)"},
+		{expression: "IF(1 = 1, 10, CONCAT('a', 5 + 1)) < '9'", result: "INT64(1)"},
+		{expression: "IF(:v = 1, 10, CONCAT('a', 9223372036854775807 + :v)) < '9'", result: "INT64(1)"},
+		{expression: "CASE WHEN :v = 0 THEN CONCAT('a', 9223372036854775807 + :v) ELSE 10 END < '9'", result: "INT64(1)"},
+		{expression: "IF(:v = 1, 1, (9223372036854775807 + :v) + 0.5)", result: "DECIMAL(1)"},
+		// an error in a chosen THEN fails the expression, also when it is folded
+		{expression: "IF(1 = 1, 9223372036854775807 + 1, 0)", err: overflow},
+		{expression: "IF(:v = 1, 9223372036854775807 + 1, 0)", err: overflow},
+		// a WHEN or THEN that fails to fold is kept
+		{expression: "IF(:v = 0, 9223372036854775807 + 1, 0)", result: "INT64(0)"},
+		{expression: "CASE WHEN :v = 1 THEN 2 WHEN 9223372036854775807 + 1 THEN 3 END", result: "INT64(2)"},
 	}
 
 	venv := vtenv.NewTestEnv()
@@ -1894,6 +1907,37 @@ func TestCaseBranchSideEffects(t *testing.T) {
 			assert.Equal(t, tc.set, vc.set, "times set")
 		})
 	}
+}
+
+// TestCaseFallbackAfterInsertID checks that a LAST_INSERT_ID(x) in one
+// expression does not stop the next one, evaluated with the same
+// ExpressionEnv, from falling back to the interpreter.
+func TestCaseFallbackAfterInsertID(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	vc := &insertIDCursor{VCursor: evalengine.NewEmptyVCursor(venv, nil)}
+	bv := map[string]*querypb.BindVariable{"v": sqltypes.Int64BindVariable(1)}
+	env := evalengine.NewExpressionEnv(t.Context(), bv, vc)
+
+	for _, tc := range []struct{ expr, want string }{
+		{"LAST_INSERT_ID(:v + 4)", "UINT64(5)"},
+		{"IF(:v = 1, 0, 9223372036854775807 + :v)", "INT64(0)"},
+	} {
+		expr, err := venv.Parser().ParseExpr(tc.expr)
+		require.NoError(t, err)
+		translated, err := evalengine.Translate(expr, &evalengine.Config{
+			Collation:         collations.CollationUtf8mb4ID,
+			Environment:       venv,
+			NoConstantFolding: true,
+		})
+		require.NoError(t, err)
+		compiled, err := translated.(*evalengine.UntypedExpr).Compile(env)
+		require.NoError(t, err)
+		res, err := env.EvaluateVM(compiled)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, res.String())
+	}
+	assert.Equal(t, uint64(5), vc.id)
+	assert.Equal(t, 1, vc.set)
 }
 
 // TestCaseNestedCompile checks that a deep nest of CASE and COALESCE

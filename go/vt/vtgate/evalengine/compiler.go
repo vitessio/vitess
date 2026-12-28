@@ -36,9 +36,12 @@ type frame func(env *ExpressionEnv) int
 type compiler struct {
 	collation    collations.ID
 	dynamicTypes []ctype
-	asm          assembler
-	sqlmode      SQLMode
-	env          *vtenv.Environment
+	// typeEnv types the untyped columns and bind variables when there are no
+	// dynamicTypes
+	typeEnv *ExpressionEnv
+	asm     assembler
+	sqlmode SQLMode
+	env     *vtenv.Environment
 }
 
 type CompilerLog interface {

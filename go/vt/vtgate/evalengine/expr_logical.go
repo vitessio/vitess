@@ -594,7 +594,7 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 	// evaluated. MySQL evaluates the WHEN conditions only up to the first
 	// true one, and only the branch it returns, so an error fails the whole
 	// expression only if it comes from one of those. A branch that fails
-	// without being chosen does not count for the type.
+	// without being chosen has no value, so its static type is used.
 	for _, whenThen := range c.cases {
 		when, err := whenThen.when.eval(env)
 		if err != nil && !matched {
@@ -605,6 +605,9 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 		then, err := whenThen.then.eval(env)
 		if err != nil {
 			if chosen {
+				return nil, err
+			}
+			if err := addFailedBranch(env, whenThen.then, &ta, &ca); err != nil {
 				return nil, err
 			}
 			continue
@@ -624,7 +627,11 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 		switch {
 		case err != nil && !matched:
 			return nil, err
-		case err == nil:
+		case err != nil:
+			if err := addFailedBranch(env, c.Else, &ta, &ca); err != nil {
+				return nil, err
+			}
+		default:
 			ta.addEval(e)
 			if err := ca.add(evalCollation(e), env.collationEnv); err != nil {
 				return nil, err
@@ -644,6 +651,24 @@ func (c *CaseExpr) eval(env *ExpressionEnv) (eval, error) {
 		return result, nil
 	}
 	return evalCoerce(result, ta.result(), ta.size, ta.scale, ca.result().Collation, env.now, env.sqlmode.AllowZeroDate())
+}
+
+// addFailedBranch adds the static type of a branch that failed to evaluate, and
+// that is not the result, to the type of the CASE. A branch that does not
+// compile has no static type and is left out.
+func addFailedBranch(env *ExpressionEnv, branch IR, ta *typeAggregation, ca *collationAggregation) error {
+	c := compiler{
+		env:       env.vc.Environment(),
+		collation: env.collationEnv.DefaultConnectionCharset(),
+		typeEnv:   env,
+		sqlmode:   env.sqlmode,
+	}
+	ct, err := branch.compile(&c)
+	if err != nil {
+		return nil
+	}
+	ta.add(ct.Type, ct.Flag, ct.Size, ct.Scale)
+	return ca.add(ct.Col, env.collationEnv)
 }
 
 func (c *CaseExpr) constant() bool {
