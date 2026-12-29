@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -300,6 +301,46 @@ func TestVStreamerGroupPacketSize(t *testing.T) {
 	}
 	require.Greater(t, maxPerMsg, 1, "no grouping happened")
 	require.Less(t, maxPerMsg, catchupMaxGroupedTxns, "the packet size did not bound the group")
+}
+
+// TestVStreamerGroupRowsQuerySize checks that the statements of ROWS_QUERY
+// events count toward the packet size while grouping: they are streamed even
+// for transactions whose rows are filtered out.
+func TestVStreamerGroupRowsQuerySize(t *testing.T) {
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns, packetSize = 100, 16000
+	comment := strings.Repeat("x", 4000)
+	stmts := []string{"set session binlog_rows_query_log_events = 1"}
+	for i := range txns {
+		stmts = append(stmts, fmt.Sprintf("insert into group_noise values (%d) /* %s */", i, comment))
+	}
+	// The connection goes back to a pool: leave the setting off for the
+	// tests that use it next.
+	stmts = append(stmts, "set session binlog_rows_query_log_events = 0")
+	execStatements(t, stmts)
+
+	gs := startGroupTestStream(t, pos, map[string]string{
+		"vstream-catchup-batching": "true",
+		"vstream-packet-size":      strconv.Itoa(packetSize),
+	}, nil)
+	statements, maxBytes, maxPerMsg := 0, 0, 0
+	for _, evs := range gs.collectCommits(t, txns) {
+		maxPerMsg = max(maxPerMsg, countType(evs, binlogdatapb.VEventType_COMMIT))
+		n := 0
+		for _, ev := range evs {
+			if ev.Type == binlogdatapb.VEventType_ROWS_QUERY {
+				statements++
+				n += len(ev.Statement)
+			}
+		}
+		maxBytes = max(maxBytes, n)
+	}
+	require.Equal(t, txns, statements, "ROWS_QUERY events not streamed")
+	require.Greater(t, maxPerMsg, 1, "no grouping happened")
+	// A message can go over the packet size by the statement that took it
+	// there.
+	require.Less(t, maxBytes, packetSize+len(comment)+100, "statements not bounded by the packet size")
 }
 
 // TestVStreamerGroupFlushOnThrottle checks that commits held for grouping are

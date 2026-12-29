@@ -323,9 +323,18 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	}
 	// groupedEventSize is what a non-row event adds toward the packet size
 	// while grouping, so that a run of filtered-out transactions (BEGIN, GTID,
-	// COMMIT, no rows) is bounded too.
+	// COMMIT, no rows) is bounded too. A ROWS_QUERY event carries its
+	// statement, streamed even when the filter drops the rows, so that counts
+	// in full; FIELD and JOURNAL events are rare enough to size exactly.
 	groupedEventSize := func(vevent *binlogdatapb.VEvent) int {
-		return groupedEventOverhead + len(vevent.Gtid)
+		switch vevent.Type {
+		case binlogdatapb.VEventType_ROWS_QUERY:
+			return groupedEventOverhead + len(vevent.Statement)
+		case binlogdatapb.VEventType_FIELD, binlogdatapb.VEventType_JOURNAL:
+			return vevent.SizeVT()
+		default:
+			return groupedEventOverhead + len(vevent.Gtid)
+		}
 	}
 	// flushGroup sends the completed transactions held back by grouping, and
 	// keeps any partial transaction that follows them.
