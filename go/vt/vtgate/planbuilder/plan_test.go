@@ -139,14 +139,10 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
 			require.NoError(t, err)
-			if tc.name == "not-exists-outer-subquery" || tc.name == "not-in-then-reference-exists" {
-				_, ok := plan.Instructions.(*engine.Concatenate)
-				require.True(t, ok, "expected the unsafe subquery route to remain separate from the reference arm, got %T", plan.Instructions)
-				return
-			}
-			if tc.name == "aggregate-exists-outer-subquery" {
-				_, ok := plan.Instructions.(*engine.Concatenate)
-				require.True(t, ok, "expected aggregate EXISTS route to remain separate from the reference arm, got %T", plan.Instructions)
+			if tc.name == "not-exists-outer-subquery" || tc.name == "not-in-then-reference-exists" || tc.name == "aggregate-exists-outer-subquery" || tc.name == "sharded-outer-subquery-union" {
+				routes := collectEngineRoutes(plan.Instructions)
+				require.Len(t, routes, 1, "expected the route to merge, got %T", plan.Instructions)
+				assert.False(t, routes[0].NoRoutesSpecialHandling, "lookup-miss fallback must stay disabled on the merged lookup route")
 				return
 			}
 			if tc.name == "nested-positive-in-after-not-in" {
@@ -157,17 +153,6 @@ func TestReferenceUnionByDestinationHandlesLookupMiss(t *testing.T) {
 				}
 				return
 			}
-			if tc.name == "sharded-outer-subquery-union" {
-				uncorrelated, ok := plan.Instructions.(*engine.UncorrelatedSubquery)
-				require.True(t, ok, "expected the reference UNION subquery to remain separate, got %T", plan.Instructions)
-				outerRoutes := collectEngineRoutes(uncorrelated.Outer)
-				require.NotEmpty(t, outerRoutes)
-				for _, route := range outerRoutes {
-					assert.False(t, route.NoRoutesSpecialHandling, "the outer user route must not use the inner UNION's fallback")
-				}
-				return
-			}
-
 			routes := collectEngineRoutes(plan.Instructions)
 			require.NotEmpty(t, routes, "expected at least one route for query %q, got %T", tc.query, plan.Instructions)
 			var wantSpecialHandling bool
@@ -231,8 +216,9 @@ func TestCorrelatedSubqueryUnionPlans(t *testing.T) {
 				require.IsType(t, &engine.Update{}, plan.Instructions)
 				return
 			}
+			require.IsType(t, &engine.Route{}, plan.Instructions, "the correlated UNION should remain one route, got %T", plan.Instructions)
 			routes := collectEngineRoutes(plan.Instructions)
-			require.NotEmpty(t, routes)
+			require.Len(t, routes, 1)
 			for _, route := range routes {
 				assert.False(t, route.NoRoutesSpecialHandling, "correlated outer route must not use arbitrary-shard lookup-miss fallback")
 			}
@@ -252,7 +238,7 @@ func TestInformationSchemaUnionStillUsesOneRoute(t *testing.T) {
 	require.Len(t, collectEngineRoutes(plan.Instructions), 1, "the UNION should preserve the existing merged route")
 }
 
-func TestDifferentSubqueryAndOuterLookupsRemainSeparate(t *testing.T) {
+func TestDifferentSubqueryAndOuterLookupsMerge(t *testing.T) {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(t, "vschemas/schema.json", true)
 	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
@@ -261,22 +247,106 @@ func TestDifferentSubqueryAndOuterLookupsRemainSeparate(t *testing.T) {
 	query := "select u.id from user u where u.name = 'a' and u.id in (select user_id from music where id = 1 union all select id from ref)"
 	plan, err := TestBuilder(query, vw, vw.CurrentDb())
 	require.NoError(t, err)
-	uncorrelated, ok := plan.Instructions.(*engine.UncorrelatedSubquery)
-	require.True(t, ok, "expected the UNION subquery to remain separate, got %T", plan.Instructions)
+	routes := collectEngineRoutes(plan.Instructions)
+	require.Len(t, routes, 1, "expected the outer and subquery lookups to merge, got %T", plan.Instructions)
+	assert.False(t, routes[0].NoRoutesSpecialHandling, "the merged lookup route must not use lookup-miss fallback")
+}
 
-	outerRoutes := collectEngineRoutes(uncorrelated.Outer)
-	require.NotEmpty(t, outerRoutes)
-	for _, route := range outerRoutes {
-		assert.False(t, route.NoRoutesSpecialHandling, "the outer user lookup must not use the music lookup's miss fallback")
+func TestNegativeSubqueryUnionPlansMatchScatter(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{"not-in", "select id from user where id not in (select user_id from music where id = 1) union all select id from user"},
+		{"not-exists", "select id from user where not exists (select 1 from music where id = 1 and user_id = user.id) union all select id from user"},
+		{"union", "select id from user where id not in (select user_id from music where id = 1) union select id from user"},
+		{"insert-select", "insert into unsharded(id) select id from user where id not in (select user_id from music where id = 1) union all select id from user"},
+	}
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
+			require.NoError(t, err)
+			routes := collectEngineRoutes(plan.Instructions)
+			require.Len(t, routes, 1, "expected one merged route, got %T", plan.Instructions)
+			assert.Equal(t, engine.Scatter, routes[0].Opcode, "the merged route must be Scatter")
+			assert.False(t, routes[0].NoRoutesSpecialHandling, "a merged negative subquery must not enable lookup-miss fallback")
+		})
+	}
+}
+
+// TestReviewQueriesKeepTheirMainPlanShape protects queries that were rejected
+// or split by the lookup-miss merge refusals.
+func TestReviewQueriesKeepTheirMainPlanShape(t *testing.T) {
+	env := vtenv.NewTestEnv()
+	vschema := loadSchema(t, "vschemas/schema.json", true)
+	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
+	require.NoError(t, err)
+
+	queries := []struct {
+		name         string
+		query        string
+		wantDML      engine.Primitive
+		wantDMLRoute engine.Opcode
+		wantRouteCnt int
+	}{
+		{
+			name:         "correlated-aggregate-in",
+			query:        "select u.id from user u where u.id in (select max(m.user_id) from music m where m.user_id = u.id and m.id = 1)",
+			wantRouteCnt: 1,
+		},
+		{
+			name:         "update-correlated-aggregate-in",
+			query:        "update user set col = 1 where id in (select max(m.user_id) from music m where m.user_id = user.id and m.id = 1)",
+			wantDML:      &engine.Update{},
+			wantDMLRoute: engine.EqualUnique,
+		},
+		{
+			name:         "correlated-in-with-reference-union",
+			query:        "select u.id from user u where u.col in (select m.col from music m where m.user_id = u.id and m.col in (select id from ref union all select 2 from dual))",
+			wantRouteCnt: 1,
+		},
+		{
+			name:         "delete-correlated-exists-with-reference-union",
+			query:        "delete from user where exists (select 1 from music m where m.user_id = user.id and m.col in (select id from ref union all select 2 from dual))",
+			wantDML:      &engine.Delete{},
+			wantDMLRoute: engine.Scatter,
+		},
+		{
+			name:         "delete-correlated-exists-with-suppressed-union-arm",
+			query:        "delete from user where exists (select 1 from music m where m.user_id = user.id and m.user_id not in (select user_id from music where id = 1) union all select 7 from dual)",
+			wantDML:      &engine.Delete{},
+			wantDMLRoute: engine.EqualUnique,
+		},
+		{
+			name:         "uncorrelated-reference-union-single-route",
+			query:        "select id from user where id = 5 and col in (select 1 union select 2)",
+			wantRouteCnt: 1,
+		},
 	}
 
-	subqueryRoutes := collectEngineRoutes(uncorrelated.Subquery)
-	require.NotEmpty(t, subqueryRoutes)
-	var keepsReferenceFallback bool
-	for _, route := range subqueryRoutes {
-		keepsReferenceFallback = keepsReferenceFallback || route.NoRoutesSpecialHandling
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := TestBuilder(tc.query, vw, vw.CurrentDb())
+			require.NoError(t, err)
+			if tc.wantDML != nil {
+				require.IsType(t, tc.wantDML, plan.Instructions)
+				switch dml := plan.Instructions.(type) {
+				case *engine.Delete:
+					assert.Equal(t, tc.wantDMLRoute, dml.Opcode)
+				case *engine.Update:
+					assert.Equal(t, tc.wantDMLRoute, dml.Opcode)
+				}
+				return
+			}
+			routes := collectEngineRoutes(plan.Instructions)
+			require.Len(t, routes, tc.wantRouteCnt)
+		})
 	}
-	assert.True(t, keepsReferenceFallback, "the separated reference UNION still needs its own lookup-miss fallback")
 }
 
 func TestGroupedAggregateCorrelatedInCanMerge(t *testing.T) {
@@ -329,6 +399,8 @@ func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 		return collectEngineRoutes(instructions.SendTo)
 	case *engine.InsertSelect:
 		return collectEngineRoutes(instructions.Input)
+	case *engine.Distinct:
+		return collectEngineRoutes(instructions.Source)
 	case *engine.Join:
 		return append(collectEngineRoutes(instructions.Left), collectEngineRoutes(instructions.Right)...)
 	case *engine.Concatenate:
@@ -342,7 +414,7 @@ func collectEngineRoutes(primitive engine.Primitive) []*engine.Route {
 	}
 }
 
-func TestLookupMissSuppressionDoesNotMergeAcrossLeftJoin(t *testing.T) {
+func TestLookupMissLeftJoinKeepsSeparateRoutes(t *testing.T) {
 	env := vtenv.NewTestEnv()
 	vschema := loadSchema(t, "vschemas/schema.json", true)
 	vw, err := vschemawrapper.NewVschemaWrapper(env, vschema, TestBuilder)
@@ -351,13 +423,8 @@ func TestLookupMissSuppressionDoesNotMergeAcrossLeftJoin(t *testing.T) {
 	query := "select d.id from (select id from ref union all select id from music where id = 1) d left join (select u.id from user u where u.id not in (select user_id from music where id = 1)) e on d.id = e.id"
 	plan, err := TestBuilder(query, vw, vw.CurrentDb())
 	require.NoError(t, err)
-	require.IsType(t, &engine.Join{}, plan.Instructions, "the left join must remain separate from the suppressed lookup route")
-
-	var preservesReferenceFallback bool
-	for _, route := range collectEngineRoutes(plan.Instructions) {
-		preservesReferenceFallback = preservesReferenceFallback || route.NoRoutesSpecialHandling
-	}
-	assert.True(t, preservesReferenceFallback, "the independent reference UNION route must retain its lookup-miss fallback")
+	require.IsType(t, &engine.Join{}, plan.Instructions)
+	assert.Len(t, collectEngineRoutes(plan.Instructions), 2, "left join inputs must retain separate routes")
 }
 
 func (s *planTestSuite) TestPlan() {

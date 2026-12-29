@@ -118,13 +118,6 @@ func mergeUnionInputs(
 		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
 		return nil, nil
 	}
-	if lhsRoute.SuppressLookupMissFallback || rhsRoute.SuppressLookupMissFallback {
-		// Suppression belongs to the route containing the unsafe subquery merge.
-		// Keep it separate from another UNION arm so it cannot disable lookup-miss
-		// fallback for an independent reference or dual input.
-		checkCrossKeyspaceOp(ctx, lhs, rhs, "UNION")
-		return nil, nil
-	}
 	if op, exprs := mergeUnionRoutings(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct); op != nil {
 		markSpecialUnionInput(op, containsSpecialInput)
 		if route, ok := op.(*Route); ok {

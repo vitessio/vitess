@@ -684,29 +684,6 @@ func (s *subqueryRouteMerger) mergeShardedRouting(
 }
 
 func (s *subqueryRouteMerger) merge(ctx *plancontext.PlanningContext, inner, outer *Route, r Routing, conditions ...engine.Condition) *Route {
-	if (inner.ContainsSpecialUnionInput || outer.ContainsSpecialUnionInput) && !s.subq.correlated {
-		outerRouting, isSharded := outer.Routing.(*ShardedRouting)
-		finalRouting, finalIsSharded := r.(*ShardedRouting)
-		if isSharded && (!finalIsSharded || !sameLookupRouting(ctx, outerRouting, finalRouting)) {
-			// Keep a reference UNION separate unless the final lookup still routes
-			// the outer sharded rows. A miss in another lookup says nothing about
-			// matching rows in the outer route.
-			return nil
-		}
-	}
-	if positiveFilterHasScalarAggregate(s.subq) {
-		if finalRouting, ok := r.(*ShardedRouting); ok {
-			if _, isLookup := finalRouting.SelectedVindex().(vindexes.Lookup); isLookup {
-				outerRouting, outerIsSharded := outer.Routing.(*ShardedRouting)
-				if !outerIsSharded || !sameLookupRouting(ctx, outerRouting, finalRouting) {
-					// A row-producing aggregate can make a positive filter true on
-					// lookup miss. Keep it out of a different lookup route so the
-					// outer rows are still read using their own routing.
-					return nil
-				}
-			}
-		}
-	}
 	allCond := append(outer.Conditions, inner.Conditions...)
 	allCond = append(allCond, conditions...)
 	if !s.subq.TopLevel {

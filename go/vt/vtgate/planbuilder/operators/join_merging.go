@@ -34,10 +34,6 @@ func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs
 		debugNoRewrite("apply join merge blocked: LHS or RHS is not a Route")
 		return nil
 	}
-	if (lhsRoute.SuppressLookupMissFallback && rhsRoute.ContainsSpecialUnionInput) || (rhsRoute.SuppressLookupMissFallback && lhsRoute.ContainsSpecialUnionInput) {
-		debugNoRewrite("apply join merge blocked: unsafe lookup fallback suppression crosses a reference UNION route")
-		return nil
-	}
 
 	switch {
 	// We clone the right hand side and try and push all the join predicates that are solved entirely by that side.

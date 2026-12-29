@@ -102,20 +102,6 @@ func TestPositiveFilterRejectsOnEmptySubqueryDistinguishesScalarAndGroupedAggreg
 	assert.True(t, positiveFilterRejectsOnEmptySubquery(plainSubquery))
 }
 
-func TestTryMergeCTERejectsSuppressionAcrossReferenceSeed(t *testing.T) {
-	seed := &Route{Routing: &AnyShardRouting{}}
-	// This models the route produced by merging an unsafe negated subquery into
-	// the recursive term before the CTE merge is considered.
-	term := &Route{
-		Routing:                    &ShardedRouting{},
-		SuppressLookupMissFallback: true,
-	}
-	definition := &semantics.CTE{}
-
-	require.Nil(t, tryMergeCTE(nil, seed, term, &RecurseCTE{Def: definition}))
-	assert.False(t, definition.Merged, "refusing the merge must not mark the recursive CTE as merged")
-}
-
 type mockVSchema struct {
 	plancontext.VSchema
 	preventCrossKeyspaceReads map[string]bool

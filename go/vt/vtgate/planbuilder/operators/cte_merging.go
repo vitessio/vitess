@@ -35,13 +35,6 @@ func tryMergeCTE(ctx *plancontext.PlanningContext, seed, term Operator, in *Recu
 	if seedRoute == nil {
 		return nil
 	}
-	if (seedRoute.SuppressLookupMissFallback && routeContainsSpecialUnionInput(termRoute)) ||
-		(termRoute.SuppressLookupMissFallback && routeContainsSpecialUnionInput(seedRoute)) {
-		// A lookup miss in the suppressed route says nothing about independent
-		// rows from the reference or dual input. Keep the recursive CTE outside
-		// the route merge so its seed and term retain their own fallback behavior.
-		return nil
-	}
 	switch {
 	case a == dual:
 		return mergeCTE(ctx, seedRoute, termRoute, routingB, in, nil)
