@@ -401,6 +401,47 @@ func TestDeniedTablesRetryLostTransaction(t *testing.T) {
 	})
 }
 
+// ordersLookup is a lookup vindex on a column of the orders table.
+type ordersLookup struct {
+	column     string
+	vindexType string
+	// commitParam is the parameter that makes its writes commit on their own.
+	// They are a part of the transaction if it is empty.
+	commitParam string
+	// unowned makes VTGate only read the lookup table on an insert.
+	unowned bool
+}
+
+// saveOrdersVSchema adds an orders table, sharded by id, with the lookup
+// vindexes. The table of a lookup vindex is orders_<column>.
+func saveOrdersVSchema(t *testing.T, executor *Executor, lookups ...ordersLookup) {
+	srvVSchema := executor.vm.GetCurrentSrvVschema().CloneVT()
+	ks := srvVSchema.Keyspaces[KsTestSharded]
+	orders := &vschemapb.Table{ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "id", Name: "hash_index"}}}
+	for _, lookup := range lookups {
+		table := "orders_" + lookup.column
+		params := map[string]string{
+			"table": KsTestSharded + "." + table,
+			"from":  lookup.column,
+			"to":    "keyspace_id",
+		}
+		if lookup.commitParam != "" {
+			params[lookup.commitParam] = "true"
+		}
+		owner := "orders"
+		if lookup.unowned {
+			owner = ""
+		}
+		ks.Vindexes[table+"_idx"] = &vschemapb.Vindex{Type: lookup.vindexType, Owner: owner, Params: params}
+		ks.Tables[table] = &vschemapb.Table{ColumnVindexes: []*vschemapb.ColumnVindex{{Column: lookup.column, Name: "hash_index"}}}
+		orders.ColumnVindexes = append(orders.ColumnVindexes, &vschemapb.ColumnVindex{Column: lookup.column, Name: table + "_idx"})
+	}
+	ks.Tables["orders"] = orders
+	vschema := vindexes.BuildVSchema(srvVSchema, executor.env.Parser())
+	require.NoError(t, vschema.Keyspaces[KsTestSharded].Error)
+	executor.SaveVSchema(vschema, NewVSchemaStats(vschema, ""))
+}
+
 // TestDeniedTablesRetryLookupWrite checks what VTGate does when some shards
 // commit a write to a lookup vindex table and another one denies it: it runs
 // only that write again if that is harmless, and otherwise its error doesn't
@@ -439,26 +480,7 @@ func TestDeniedTablesRetryLookupWrite(t *testing.T) {
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
-				srvVSchema := executor.vm.GetCurrentSrvVschema().CloneVT()
-				ks := srvVSchema.Keyspaces[KsTestSharded]
-				ks.Vindexes["orders_a_idx"] = &vschemapb.Vindex{
-					Type:  tc.vindexType,
-					Owner: "orders",
-					Params: map[string]string{
-						"table":                  KsTestSharded + ".orders_a",
-						"from":                   "a",
-						"to":                     "keyspace_id",
-						"multi_shard_autocommit": "true",
-					},
-				}
-				ks.Tables["orders_a"] = &vschemapb.Table{ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "a", Name: "hash_index"}}}
-				ks.Tables["orders"] = &vschemapb.Table{ColumnVindexes: []*vschemapb.ColumnVindex{
-					{Column: "id", Name: "hash_index"},
-					{Column: "a", Name: "orders_a_idx"},
-				}}
-				vschema := vindexes.BuildVSchema(srvVSchema, executor.env.Parser())
-				require.NoError(t, vschema.Keyspaces[KsTestSharded].Error)
-				executor.SaveVSchema(vschema, NewVSchemaStats(vschema, ""))
+				saveOrdersVSchema(t, executor, ordersLookup{column: "a", vindexType: tc.vindexType, commitParam: "multi_shard_autocommit"})
 
 				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
 				_, err := executorExecSession(ctx, executor, session, "begin", nil)
@@ -476,6 +498,93 @@ func TestDeniedTablesRetryLookupWrite(t *testing.T) {
 				assert.Equal(t, tc.wantLookupRuns, countRuns(conns[otherShard]), "queries on the lookup table")
 				assert.Equal(t, tc.wantOrderRuns, countRuns(conns[orderShard]), "runs of the insert")
 				assert.True(t, session.InTransaction())
+			})
+		})
+	}
+}
+
+// TestDeniedTablesRetryAfterLookupWrite checks that VTGate doesn't run a whole
+// statement again if a shard denied one of its lookup vindex writes after
+// another shard may have committed lookup rows. The new attempt can use other
+// values, which don't match those rows.
+func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
+	// Each write goes to its own shards: a=1 to deniedShard, a=3 to otherShard,
+	// b=5 to secondLookupShard, and the rows to orderShard.
+	const insert = "insert into orders(id, a, b) values (4, 1, 5), (4, 3, 5)"
+	const secondLookupShard = "60-80"
+	const orderShard = "c0-e0"
+
+	for _, tc := range []struct {
+		name string
+		// commitParam makes the writes of the first lookup vindex commit on their own.
+		commitParam   string
+		unowned       bool // the first lookup vindex, which VTGate then only reads
+		deny          string
+		wantRuns      int // of the query on the first lookup table
+		wantOrderRuns int
+		wantErr       bool
+	}{{
+		name:        "second lookup denied after a multi-shard autocommit",
+		commitParam: "multi_shard_autocommit",
+		deny:        secondLookupShard,
+		wantRuns:    1,
+		wantErr:     true,
+	}, {
+		name:        "second lookup denied after a separate transaction",
+		commitParam: "autocommit",
+		deny:        secondLookupShard,
+		wantRuns:    1,
+		wantErr:     true,
+	}, {
+		name:        "first lookup denied by one shard",
+		commitParam: "multi_shard_autocommit",
+		deny:        deniedShard,
+		wantRuns:    1,
+		wantErr:     true,
+	}, {
+		name:          "second lookup denied and nothing committed",
+		deny:          secondLookupShard,
+		wantRuns:      2,
+		wantOrderRuns: 1,
+	}, {
+		name:          "second lookup denied after a read of the first",
+		commitParam:   "autocommit",
+		unowned:       true,
+		deny:          secondLookupShard,
+		wantRuns:      2,
+		wantOrderRuns: 1,
+	}, {
+		// The rows for the new attempt are the same here.
+		name:          "client's own table denied",
+		commitParam:   "multi_shard_autocommit",
+		deny:          orderShard,
+		wantRuns:      2,
+		wantOrderRuns: 1, // the shard doesn't record the one that it denies
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+				saveOrdersVSchema(t, executor,
+					ordersLookup{column: "a", vindexType: "lookup_unique", commitParam: tc.commitParam, unowned: tc.unowned},
+					ordersLookup{column: "b", vindexType: "lookup"})
+
+				// What an earlier statement of the session committed doesn't count.
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+				_, err := executorExecSession(ctx, executor, session, multiShardAutocommitUpdate, nil)
+				require.NoError(t, err)
+				for _, conn := range conns {
+					conn.ClearQueries()
+				}
+				conns[tc.deny].EphemeralShardErr = newDeniedTablesError()
+
+				_, err = executorExecSession(ctx, executor, session, insert, nil)
+				if tc.wantErr {
+					require.ErrorContains(t, err, "enforce denied tables")
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, tc.wantRuns, countRuns(conns[otherShard]), "runs of the first lookup query")
+				assert.Equal(t, tc.wantOrderRuns, countRuns(conns[orderShard]), "runs of the insert")
+				assert.False(t, session.InTransaction())
 			})
 		})
 	}

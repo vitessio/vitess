@@ -225,6 +225,11 @@ type (
 		// committedTx is set if the statement itself committed the session's
 		// transaction, as a DDL does.
 		committedTx atomic.Bool
+		// lookupMayHaveCommitted is set if a shard may have committed a write to
+		// a lookup vindex table on its own.
+		lookupMayHaveCommitted atomic.Bool
+		// lookupDenied is set if a shard denied a query on a lookup vindex table.
+		lookupDenied atomic.Bool
 	}
 )
 
@@ -921,6 +926,12 @@ func (vc *VCursorImpl) Execute(ctx context.Context, method string, query string,
 	}
 
 	qr, err := vc.executor.Execute(ctx, nil, method, session, vc.marginComments.Leading+query+vc.marginComments.Trailing, bindVars, false)
+	if session != vc.SafeSession && session.mayHaveCommitted.Load() {
+		vc.lookupMayHaveCommitted.Store(true)
+	}
+	if IsDeniedTablesError(err) {
+		vc.lookupDenied.Store(true)
+	}
 	// If there is no error, it indicates at least one successful execution,
 	// meaning a rollback should be triggered if a failure occurs later.
 	vc.setRollbackOnPartialExecIfRequired(err == nil, rollbackOnError)
@@ -1095,6 +1106,7 @@ func (vc *VCursorImpl) recordLastingEffects(noOfShards int, errs []error, autoco
 	}
 	if autocommit {
 		vc.mayHaveAutocommitted.Store(true)
+		vc.SafeSession.SetMayHaveCommitted()
 	}
 	if !inTx {
 		vc.mayHaveRunOutsideTx.Store(true)
@@ -1121,6 +1133,13 @@ func (vc *VCursorImpl) SetResultSent() {
 // ResultSent returns true if a part of the result went to the client.
 func (vc *VCursorImpl) ResultSent() bool {
 	return vc.resultSent.Load()
+}
+
+// MayHavePartialLookupWrites returns true if a shard denied a query on a lookup
+// vindex table of this execution attempt, and a shard may have committed lookup
+// rows on its own.
+func (vc *VCursorImpl) MayHavePartialLookupWrites() bool {
+	return vc.lookupDenied.Load() && vc.lookupMayHaveCommitted.Load()
 }
 
 // CommittedTx returns true if the statement itself committed the session's

@@ -264,6 +264,11 @@ func canRunAgain(ctx context.Context, plan *engine.Plan, vcursor *econtext.VCurs
 	if _, repeatable := vindexes.LookupWriteFromContext(ctx); vcursor.MayHaveAutocommitted() && !repeatable {
 		return false
 	}
+	if vcursor.MayHavePartialLookupWrites() {
+		// Another attempt can use other values, such as new sequence values,
+		// that don't match the lookup rows that are already committed.
+		return false
+	}
 	if wasInTx && !vcursor.CommittedTx() {
 		// The session's transaction was rolled back, and its earlier statements
 		// with it. The client must know that, and this statement must not be
@@ -447,6 +452,7 @@ func (e *Executor) insideTransaction(ctx context.Context, safeSession *econtext.
 
 	if mustCommit {
 		commitStart := time.Now()
+		safeSession.SetMayHaveCommitted()
 		if err := e.txConn.Commit(ctx, safeSession); err != nil {
 			return err
 		}
