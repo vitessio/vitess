@@ -75,22 +75,27 @@ var (
 )
 
 type (
-	// lookupWriteKey is the context key of lookupWrite.
+	// lookupWriteKey is the context key of LookupWrite.
 	lookupWriteKey struct{}
 
-	// lookupWrite describes a statement that adds rows to a lookup table and
+	// LookupWrite describes a statement that adds rows to a lookup table and
 	// commits them on its own.
-	lookupWrite struct {
-		repeatable bool
+	LookupWrite struct {
+		// Repeatable is set if the statement can run again, with the same rows,
+		// on a shard that already committed it.
+		Repeatable bool
+		// Upsert is set if the statement upserts the rows. Only the lookup
+		// vindexes that aren't unique do that. For them a row that is left over
+		// from other values is harmless, as they never delete rows in this mode.
+		Upsert bool
 	}
 )
 
-// LookupWriteFromContext returns whether the statement that ctx belongs to adds
-// rows to a lookup table and commits them on its own, and whether it can run
-// again on a shard that already committed it.
-func LookupWriteFromContext(ctx context.Context) (isLookupWrite, repeatable bool) {
-	write, ok := ctx.Value(lookupWriteKey{}).(lookupWrite)
-	return ok, write.repeatable
+// LookupWriteFromContext returns the lookup table write that ctx belongs to, and
+// whether there is one.
+func LookupWriteFromContext(ctx context.Context) (LookupWrite, bool) {
+	write, ok := ctx.Value(lookupWriteKey{}).(LookupWrite)
+	return write, ok
 }
 
 // lookupInternal implements the functions for the Lookup vindexes.
@@ -369,7 +374,7 @@ nextRow:
 	if lkp.Autocommit {
 		// An upsert writes the same rows again if it is repeated, and an INSERT
 		// IGNORE keeps those that are already there.
-		ctx = context.WithValue(ctx, lookupWriteKey{}, lookupWrite{repeatable: lkp.Upsert || ignoreMode})
+		ctx = context.WithValue(ctx, lookupWriteKey{}, LookupWrite{Repeatable: lkp.Upsert || ignoreMode, Upsert: lkp.Upsert})
 	}
 	if _, err := vcursor.Execute(ctx, "VindexCreate", buf.String(), bindVars, true /* rollbackOnError */, co); err != nil {
 		return vterrors.Wrap(err, "lookup.Create")

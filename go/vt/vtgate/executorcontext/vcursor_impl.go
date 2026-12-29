@@ -226,10 +226,8 @@ type (
 		// transaction, as a DDL does.
 		committedTx atomic.Bool
 		// lookupMayHaveCommitted is set if a shard may have committed a write to
-		// a lookup vindex table on its own.
+		// a lookup vindex table on its own, unless that write is an upsert.
 		lookupMayHaveCommitted atomic.Bool
-		// lookupDenied is set if a shard denied a query on a lookup vindex table.
-		lookupDenied atomic.Bool
 	}
 )
 
@@ -927,10 +925,9 @@ func (vc *VCursorImpl) Execute(ctx context.Context, method string, query string,
 
 	qr, err := vc.executor.Execute(ctx, nil, method, session, vc.marginComments.Leading+query+vc.marginComments.Trailing, bindVars, false)
 	if session != vc.SafeSession && session.mayHaveCommitted.Load() {
-		vc.lookupMayHaveCommitted.Store(true)
-	}
-	if IsDeniedTablesError(err) {
-		vc.lookupDenied.Store(true)
+		if write, _ := vindexes.LookupWriteFromContext(ctx); !write.Upsert {
+			vc.lookupMayHaveCommitted.Store(true)
+		}
 	}
 	// If there is no error, it indicates at least one successful execution,
 	// meaning a rollback should be triggered if a failure occurs later.
@@ -1135,11 +1132,11 @@ func (vc *VCursorImpl) ResultSent() bool {
 	return vc.resultSent.Load()
 }
 
-// MayHavePartialLookupWrites returns true if a shard denied a query on a lookup
-// vindex table of this execution attempt, and a shard may have committed lookup
-// rows on its own.
+// MayHavePartialLookupWrites returns true if a shard may have committed lookup
+// vindex rows of this execution attempt on its own, and those rows can conflict
+// with the ones of another attempt. Upserted rows can't.
 func (vc *VCursorImpl) MayHavePartialLookupWrites() bool {
-	return vc.lookupDenied.Load() && vc.lookupMayHaveCommitted.Load()
+	return vc.lookupMayHaveCommitted.Load()
 }
 
 // CommittedTx returns true if the statement itself committed the session's

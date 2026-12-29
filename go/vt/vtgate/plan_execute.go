@@ -261,12 +261,14 @@ func canRunAgain(ctx context.Context, plan *engine.Plan, vcursor *econtext.VCurs
 	if vcursor.ResultSent() {
 		return false
 	}
-	if _, repeatable := vindexes.LookupWriteFromContext(ctx); vcursor.MayHaveAutocommitted() && !repeatable {
+	if write, _ := vindexes.LookupWriteFromContext(ctx); vcursor.MayHaveAutocommitted() && !write.Repeatable {
 		return false
 	}
 	if vcursor.MayHavePartialLookupWrites() {
-		// Another attempt can use other values, such as new sequence values,
-		// that don't match the lookup rows that are already committed.
+		// Another attempt can conflict with the lookup rows that are already
+		// committed, whichever table was denied. With the same values, an INSERT
+		// fails with a duplicate entry. With others, such as new sequence values,
+		// an INSERT IGNORE adds no row and still succeeds.
 		return false
 	}
 	if wasInTx && !vcursor.CommittedTx() {
@@ -487,7 +489,7 @@ func (e *Executor) executePlan(
 func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, vcursor *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
 	if vcursor.MayHaveAutocommitted() && safeSession.IsRollbackSet() {
 		// Each shard ran the DML in autocommit mode, so there is nothing to roll back.
-		if isLookupWrite, _ := vindexes.LookupWriteFromContext(ctx); isLookupWrite {
+		if _, isLookupWrite := vindexes.LookupWriteFromContext(ctx); isLookupWrite {
 			return vterrors.Wrap(err, vterrors.PartialLookupExecCommitted)
 		}
 		return vterrors.Wrap(err, vterrors.PartialExecCommitted)

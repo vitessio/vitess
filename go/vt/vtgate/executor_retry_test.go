@@ -424,11 +424,15 @@ type ordersLookup struct {
 }
 
 // saveOrdersVSchema adds an orders table, sharded by id, with the lookup
-// vindexes. The table of a lookup vindex is orders_<column>.
+// vindexes. The table of a lookup vindex is orders_<column>. An insert without
+// ids takes them from a sequence.
 func saveOrdersVSchema(t *testing.T, executor *Executor, lookups ...ordersLookup) {
 	srvVSchema := executor.vm.GetCurrentSrvVschema().CloneVT()
 	ks := srvVSchema.Keyspaces[KsTestSharded]
-	orders := &vschemapb.Table{ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "id", Name: "hash_index"}}}
+	orders := &vschemapb.Table{
+		ColumnVindexes: []*vschemapb.ColumnVindex{{Column: "id", Name: "hash_index"}},
+		AutoIncrement:  &vschemapb.AutoIncrement{Column: "id", Sequence: KsTestUnsharded + ".user_seq"},
+	}
 	for _, lookup := range lookups {
 		table := "orders_" + lookup.column
 		params := map[string]string{
@@ -515,9 +519,9 @@ func TestDeniedTablesRetryLookupWrite(t *testing.T) {
 }
 
 // TestDeniedTablesRetryAfterLookupWrite checks that VTGate doesn't run a whole
-// statement again if a shard denied one of its lookup vindex writes after
-// another shard may have committed lookup rows. The new attempt can use other
-// values, which don't match those rows.
+// statement again if a shard may have committed lookup vindex rows that the new
+// attempt can conflict with, whichever table was denied. Upserted rows can't
+// conflict, so they don't prevent another attempt.
 func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 	// Each write goes to its own shards: a=1 to deniedShard, a=3 to otherShard,
 	// b=5 to secondLookupShard, and the rows to orderShard.
@@ -530,7 +534,8 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 		vindexType string // of the first lookup vindex, lookup_unique if empty
 		// commitParam makes the writes of the first lookup vindex commit on their own.
 		commitParam   string
-		unowned       bool // the first lookup vindex, which VTGate then only reads
+		unowned       bool   // the first lookup vindex, which VTGate then only reads
+		sql           string // insert if empty
 		deny          string
 		wantRuns      int // of the query on the first lookup table
 		wantOrderRuns int
@@ -566,13 +571,43 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 		wantRuns:      2,
 		wantOrderRuns: 1,
 	}, {
-		// The new attempt upserts the same lookup rows.
-		name:          "client's own table denied",
+		name:          "second lookup denied after a multi-shard autocommit upsert",
+		vindexType:    "lookup",
+		commitParam:   "multi_shard_autocommit",
+		deny:          secondLookupShard,
+		wantRuns:      2,
+		wantOrderRuns: 1,
+	}, {
+		name:          "second lookup denied after an upsert in a separate transaction",
+		vindexType:    "lookup",
+		commitParam:   "autocommit",
+		deny:          secondLookupShard,
+		wantRuns:      2,
+		wantOrderRuns: 1,
+	}, {
+		name:          "client's own table denied after an upsert",
 		vindexType:    "lookup",
 		commitParam:   "multi_shard_autocommit",
 		deny:          orderShard,
 		wantRuns:      2,
 		wantOrderRuns: 1, // the shard doesn't record the one that it denies
+	}, {
+		// On MySQL, the new attempt would fail with a duplicate entry.
+		name:        "client's own table denied",
+		commitParam: "multi_shard_autocommit",
+		deny:        orderShard,
+		wantRuns:    1,
+		wantErr:     true,
+	}, {
+		// On MySQL, the new attempt would get another id, which the committed
+		// lookup row doesn't match, and add no row without an error. The
+		// sequence returns 1 here, which goes to deniedShard.
+		name:        "client's own table denied for an insert ignore with a sequence",
+		commitParam: "autocommit",
+		sql:         "insert ignore into orders(a, b) values (3, 5)",
+		deny:        deniedShard,
+		wantRuns:    2, // the second one checks which rows the lookup table has
+		wantErr:     true,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
@@ -589,7 +624,7 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 				}
 				conns[tc.deny].EphemeralShardErr = newDeniedTablesError()
 
-				_, err = executorExecSession(ctx, executor, session, insert, nil)
+				_, err = executorExecSession(ctx, executor, session, cmp.Or(tc.sql, insert), nil)
 				if tc.wantErr {
 					require.ErrorContains(t, err, "enforce denied tables")
 				} else {
@@ -601,6 +636,30 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 			})
 		})
 	}
+
+	// VTGate inserts the rows of the other shards while it still reads.
+	t.Run("source table of a streamed insert denied", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			saveOrdersVSchema(t, executor,
+				ordersLookup{column: "a", vindexType: "lookup_unique", commitParam: "autocommit"},
+				ordersLookup{column: "b", vindexType: "lookup"})
+
+			// The read goes only to deniedShard (id=1) and orderShard (id=4), which
+			// has the row to insert.
+			const sql = "insert into orders(id, a, b) select id, a, b from `user` where id in (1, 4)"
+			fields := sqltypes.MakeTestFields("id|a|b", "int64|int64|int64")
+			conns[deniedShard].SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(fields)})
+			conns[orderShard].SetResults([]*sqltypes.Result{sqltypes.MakeTestResult(fields, "4|3|5")})
+			conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			err := executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false, func(*sqltypes.Result) error { return nil })
+			require.ErrorContains(t, err, "enforce denied tables")
+			assert.Equal(t, 1, countRuns(conns[otherShard]), "runs of the first lookup write")
+			assert.Zero(t, conns[orderShard].CommitCount.Load(), "commits of the insert")
+			assert.False(t, session.InTransaction())
+		})
+	})
 }
 
 // TestDeniedTablesClearsPlans checks that VTGate clears the plan cache when the
