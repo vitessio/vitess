@@ -187,11 +187,12 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			// Another tablet may have been promoted during the backup.
 			restoreType := originalType
 			var primaryTerm *vttime.Time
+			var newPrimary *topodatapb.TabletAlias
 			replaced := false
 			if originalType == topodatapb.TabletType_PRIMARY {
 				primaryTerm = resumedPrimaryTerm(tablet.PrimaryTermStartTime, time.Now())
 				if err := withBudget(func(ctx context.Context) (err error) {
-					replaced, err = tm.primaryReplaced(ctx, tablet.Tablet)
+					newPrimary, replaced, err = tm.primaryReplaced(ctx, tablet.Tablet)
 					return err
 				}); err != nil {
 					// Shard sync ends the resumed term if a new primary has a later
@@ -200,7 +201,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				}
 			}
 			if replaced {
-				l.Warn("Another primary was promoted during the backup, so this tablet does not become PRIMARY again")
+				l.Warn("Another primary was promoted during the backup, so this tablet does not become PRIMARY again", slog.String("primary_tablet", topoproto.TabletAliasString(newPrimary)))
 				// As in endPrimaryTerm, leave MySQL alone if active reparents are disabled.
 				restoreType = tm.baseTabletType
 				if !mysqlctl.DisableActiveReparents {
@@ -324,15 +325,17 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 	return returnErr
 }
 
-// primaryReplaced reports whether the shard record names another primary whose
-// term started after that of tablet, a primary.
-func (tm *TabletManager) primaryReplaced(ctx context.Context, tablet *topodatapb.Tablet) (bool, error) {
+// primaryReplaced reports whether the shard record has a term of another primary
+// that started after that of tablet, a primary. It also returns the primary that
+// the record names, which is nil if the other primary was deleted since.
+func (tm *TabletManager) primaryReplaced(ctx context.Context, tablet *topodatapb.Tablet) (*topodatapb.TabletAlias, bool, error) {
 	si, err := tm.TopoServer.GetShard(ctx, tablet.Keyspace, tablet.Shard)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	return si.HasPrimary() && !topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) &&
-		si.GetPrimaryTermStartTime().After(protoutil.TimeFromProto(tablet.PrimaryTermStartTime)), nil
+	replaced := !topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) &&
+		si.GetPrimaryTermStartTime().After(protoutil.TimeFromProto(tablet.PrimaryTermStartTime))
+	return si.PrimaryAlias, replaced, nil
 }
 
 // resumedPrimaryTerm returns the term start time at now for a primary that

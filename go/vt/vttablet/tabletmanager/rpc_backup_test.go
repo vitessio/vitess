@@ -38,6 +38,7 @@ import (
 	"vitess.io/vitess/go/vt/proto/vttime"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/policy"
 	"vitess.io/vitess/go/vt/vtctl/reparentutil/reparenttestutil"
@@ -1020,8 +1021,8 @@ func TestBackupKeepsReplacedPrimaryDrainedWhenReadOnlyFails(t *testing.T) {
 	assert.False(t, qsc.IsServing())
 }
 
-// TestPrimaryReplaced checks that only a shard record that names another tablet
-// with a later term replaces a primary.
+// TestPrimaryReplaced checks that only a later term of another tablet in the
+// shard record replaces a primary, also if that tablet was deleted since.
 func TestPrimaryReplaced(t *testing.T) {
 	ctx, tm, _, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
 	start := time.Now()
@@ -1038,12 +1039,14 @@ func TestPrimaryReplaced(t *testing.T) {
 		{name: "another tablet, same term", alias: other, term: start},
 		{name: "another tablet, earlier term", alias: other, term: start.Add(-time.Minute)},
 		{name: "same tablet, later term", alias: tablet.Alias, term: start.Add(time.Minute)},
-		{name: "no primary, later term", term: start.Add(time.Minute)},
+		{name: "no primary, later term", term: start.Add(time.Minute), want: true},
+		{name: "no primary, same term", term: start},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			updatePrimaryInfoInShardRecord(ctx, t, tm, tc.alias, tc.term)
-			replaced, err := tm.primaryReplaced(ctx, tablet)
+			newPrimary, replaced, err := tm.primaryReplaced(ctx, tablet)
 			require.NoError(t, err)
+			assert.Equal(t, topoproto.TabletAliasString(tc.alias), topoproto.TabletAliasString(newPrimary))
 			assert.Equal(t, tc.want, replaced)
 		})
 	}
@@ -1102,8 +1105,9 @@ func TestBackupOfReplacedPrimaryWithoutActiveReparents(t *testing.T) {
 }
 
 // TestBackupOfReplacedPrimaryReportsWhatItCannotDo checks that the backup log
-// says so when a replaced primary stays writable because the server has no
-// super_read_only, and when it can't find the new primary to replicate from.
+// names the new primary, and says so when a replaced primary stays writable
+// because the server has no super_read_only, and when it can't find the new
+// primary to replicate from.
 func TestBackupOfReplacedPrimaryReportsWhatItCannotDo(t *testing.T) {
 	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 	fake.SetSuperReadOnlyError = sqlerror.NewSQLError(sqlerror.ERUnknownSystemVariable, sqlerror.SSUnknownSQLState, "unknown variable")
@@ -1111,6 +1115,7 @@ func TestBackupOfReplacedPrimaryReportsWhatItCannotDo(t *testing.T) {
 	// The new primary has no tablet record.
 	log := backupReplacedPrimary(t, ctx, tm)
 	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.Regexp(t, `does not become PRIMARY again.*primary_tablet.*cell1-0000000002`, log)
 	assert.Contains(t, log, "stays writable")
 	assert.Contains(t, log, "Not setting the replication source")
 }
