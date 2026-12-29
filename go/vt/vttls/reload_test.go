@@ -510,6 +510,70 @@ func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
 	require.ErrorContains(t, res.clientErr, "Certificate revoked")
 }
 
+// TestClientConfigDelayedSinceItLoadedTheCAKeepsTheCRLOfACAAddedSince checks
+// that a ClientConfig call that loaded the CA file before a second CA was added
+// to it, and reads the CRL file only after other calls have read that CA's CRL,
+// does not drop that CRL.
+func TestClientConfigDelayedSinceItLoadedTheCAKeepsTheCRLOfACAAddedSince(t *testing.T) {
+	newCA := func() (dir string) {
+		dir = t.TempDir()
+		tlstest.CreateCA(dir)
+		tlstest.CreateSignedCert(dir, "ca", "02", "server", "server.example.com")
+		tlstest.CreateCRL(dir, "ca")
+		return dir
+	}
+	first, second := newCA(), newCA()
+	tlstest.RevokeCertAndRegenerateCRL(second, "ca", "server")
+
+	root := t.TempDir()
+	ca, crl := path.Join(root, "ca.pem"), path.Join(root, "crl.pem")
+	copyFile(t, ca, path.Join(first, "ca-cert.pem"))
+	copyFile(t, crl, path.Join(first, "ca-crl.pem"))
+
+	// The reload below would report the files of earlier tests, which are gone.
+	ResetCachedFilesForTest()
+	k := clientFilesKey{ca: ca}
+	stale, err := loadClientFiles(k)
+	require.NoError(t, err)
+
+	// The second CA is added to the CA file, with its CRL, and a client is
+	// built from both.
+	writeConcatenated(t, ca, path.Join(first, "ca-cert.pem"), path.Join(second, "ca-cert.pem"))
+	writeConcatenated(t, crl, path.Join(first, "ca-crl.pem"), path.Join(second, "ca-crl.pem"))
+	_, err = ReloadCachedFiles()
+	require.NoError(t, err)
+	clientConfig := func() (*tls.Config, error) {
+		return ClientConfig(VerifyIdentity, "", "", ca, crl, "server.example.com")
+	}
+	_, err = clientConfig()
+	require.NoError(t, err)
+
+	// The CRL file loses the second CA's CRL, and only then does the delayed
+	// call, which loaded the CA file before that CA was in it, read it.
+	copyFile(t, crl, path.Join(first, "ca-crl.pem"))
+	_, _, err = loadClientCRL(crlWatch{crl: crl, files: k}, stale)
+	require.NoError(t, err)
+
+	server, err := ServerConfig(path.Join(second, "server-cert.pem"), path.Join(second, "server-key.pem"), "", "", "")
+	require.NoError(t, err)
+	config, err := clientConfig()
+	require.NoError(t, err)
+	res := handshake(t, server, config)
+	require.ErrorContains(t, res.clientErr, "Certificate revoked")
+}
+
+// writeConcatenated writes to dst the contents of the files srcs, in order.
+func writeConcatenated(t *testing.T, dst string, srcs ...string) {
+	t.Helper()
+	var contents []byte
+	for _, src := range srcs {
+		b, err := os.ReadFile(src)
+		require.NoError(t, err)
+		contents = append(contents, b...)
+	}
+	require.NoError(t, os.WriteFile(dst, contents, 0o600))
+}
+
 // TestReloadCachedFilesKeepsAConfigWhoseFilesKeepChanging checks that a
 // config whose files change on every read keeps what it loaded before,
 // and that ReloadCachedFiles reports it.

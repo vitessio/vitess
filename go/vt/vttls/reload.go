@@ -220,9 +220,12 @@ func (c clientFileContents) parse(k clientFilesKey) (*clientFiles, error) {
 }
 
 // loadClientCRL returns the checker of the CRLs that the CRL file of w
-// holds, validated under issuers, the CA certificates of w's
-// configuration, and has ReloadCachedFiles watch the file.
-func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error) {
+// holds, and has ReloadCachedFiles watch the file. files is what the caller
+// loaded from the other files of w. The CRLs are validated under the CA
+// certificates that are cached for them by the time the CRL file is read,
+// which a reload may have replaced since, so the files returned, rather than
+// files, are what the config is to be built from.
+func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
 	if _, watched := watchedCRLs.Load(w); !watched {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
@@ -231,13 +234,21 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 	mu := lock.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
+	// Taken under the lock, so that no call stores what is in force for
+	// older CA certificates than the ones an earlier call stored it for: a
+	// call that was delayed since it loaded its files would drop the CRL of a
+	// CA that has been added to the CA file meanwhile.
+	if cached, ok := cachedClientFiles.Load(w.files); ok {
+		files = cached.(*clientFiles)
+	}
+	issuers := files.caCertificates
 	body, err := readFile(w.crl)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	crls, err := parseCRLSet(w.crl, body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var previous []*x509.RevocationList
 	if p, ok := clientCRLsInForce.Load(w); ok {
@@ -251,7 +262,7 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 	inForce, missing := keepCRLsOfTrustedCAs(previous, crls, issuers)
 	checker, err := newCRLCheckerFrom(inForce, issuers)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if missing != nil && !sameCRLs(previous, inForce) {
 		log.Warn("A client's CRL file holds no CRL of a CA it still trusts; that CA's last CRL stays in force",
@@ -259,7 +270,7 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 	}
 	clientCRLsInForce.Store(w, inForce)
 	watchCRL(w, body)
-	return checker, nil
+	return files, checker, nil
 }
 
 // sameCRLs reports whether a and b hold the same CRLs, in any order.

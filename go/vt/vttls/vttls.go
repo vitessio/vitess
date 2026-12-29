@@ -149,10 +149,6 @@ func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, e
 		}
 	}
 
-	// The client-side cert & key, and the server CA, if any.
-	config.Certificates = files.certificates
-	config.RootCAs = files.roots
-
 	// Set the server name if any.
 	if name != "" {
 		config.ServerName = name
@@ -161,10 +157,14 @@ func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, e
 	var checker *crlChecker
 	if crl != "" {
 		var err error
-		if checker, err = loadClientCRL(crlWatch{crl: crl, files: k}, files.caCertificates); err != nil {
+		if files, checker, err = loadClientCRL(crlWatch{crl: crl, files: k}, files); err != nil {
 			return nil, err
 		}
 	}
+
+	// The client-side cert & key, and the server CA, if any.
+	config.Certificates = files.certificates
+	config.RootCAs = files.roots
 
 	// The modes that build the peer's chain themselves verify it
 	// against the configured CA, or the system roots without one,
