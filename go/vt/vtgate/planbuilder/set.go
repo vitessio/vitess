@@ -170,6 +170,14 @@ func buildSetOpCheckAndIgnore(s setting) planFunc {
 }
 
 func planSysVarCheckIgnore(expr *sqlparser.SetExpr, schema plancontext.VSchema, boolean bool) (engine.SetOp, error) {
+	value, err := extractValue(expr, boolean)
+	if err != nil {
+		return nil, err
+	}
+	return planSysVarCheckIgnoreValue(expr, schema, value)
+}
+
+func planSysVarCheckIgnoreValue(expr *sqlparser.SetExpr, schema plancontext.VSchema, value string) (engine.SetOp, error) {
 	// The check query prints the name as is. Global variables are not planned from the
 	// sysvars table, so for them nothing else has checked it.
 	name := expr.Var.Name.Lowered()
@@ -177,10 +185,6 @@ func planSysVarCheckIgnore(expr *sqlparser.SetExpr, schema plancontext.VSchema, 
 		return nil, vterrors.VT05006(sqlparser.String(expr))
 	}
 	keyspace, dest, err := resolveDestination(schema)
-	if err != nil {
-		return nil, err
-	}
-	value, err := extractValue(expr, boolean)
 	if err != nil {
 		return nil, err
 	}
@@ -228,14 +232,15 @@ func validateSQLModePlan(inner planFunc) planFunc {
 	}
 }
 
-// validateConnectionCharsetPlan wraps the planFunc of a connection character set
-// variable with a plan-time check of a constant value: a character set or collation
-// that Vitess cannot parse and escape safely is refused (see
-// collations.IsConnectionCharsetName), as VTTablet refuses it, rather than answered
-// with OK. NULL, which only turns result conversion off, and non-constant values,
-// whose character set cannot be judged here, are left to the wrapped planFunc.
+// validateConnectionCharsetPlan checks constant values at plan time and defers
+// non-constant values to execution, when their resolved value can be judged.
 func validateConnectionCharsetPlan(inner planFunc) planFunc {
 	return func(expr *sqlparser.SetExpr, vschema plancontext.VSchema, ec *expressionConverter) (engine.SetOp, error) {
+		// A qualified name is never a value for a system variable: MySQL rejects it
+		// with error 1232, whatever its last part names.
+		if err := rejectQualifiedIdentifier(expr); err != nil {
+			return nil, err
+		}
 		var safe bool
 		switch value := expr.Expr.(type) {
 		case *sqlparser.Literal:
@@ -249,22 +254,59 @@ func validateConnectionCharsetPlan(inner planFunc) planFunc {
 				if err == nil && id != 0 {
 					_, safe = vschema.Environment().CollationEnv().ConnectionCharset(collations.ID(id))
 				}
-			default:
-				return inner(expr, vschema, ec)
 			}
 		case *sqlparser.ColName:
-			if !value.Qualifier.IsEmpty() {
-				return inner(expr, vschema, ec)
-			}
 			safe = collations.IsConnectionCharsetName(value.Name.String())
-		default:
+		case *sqlparser.NullVal:
+			safe = expr.Var.Name.Lowered() == "character_set_results"
+		case *sqlparser.Argument:
+			// User variables and other arguments are resolved at execution.
+		}
+		if safe {
 			return inner(expr, vschema, ec)
 		}
-		if !safe {
+
+		switch expr.Expr.(type) {
+		case *sqlparser.Literal, *sqlparser.ColName, *sqlparser.NullVal:
 			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported connection character set %s for %s: use utf8mb4", sqlparser.String(expr.Expr), expr.Var.Name.Lowered())
 		}
-		return inner(expr, vschema, ec)
+
+		// What is left is judged at execution, once its value is known, before any
+		// assignment of the SET takes effect. DEFAULT is the global value.
+		var op engine.SetOp
+		var err error
+		display := charsetExprDisplay(expr.Expr)
+		if _, ok := expr.Expr.(*sqlparser.Default); ok {
+			op, err = planSysVarCheckIgnoreValue(expr, vschema, "@@global."+expr.Var.Name.Lowered())
+		} else {
+			op, err = inner(expr, vschema, ec)
+		}
+		if err != nil {
+			return nil, err
+		}
+		check, ok := op.(*engine.SysVarCheckAndIgnore)
+		if !ok {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "cannot validate connection character set assignment for %s", expr.Var.Name.Lowered())
+		}
+		check.CheckConnectionCharset = true
+		check.CharsetExpr = display
+		return check, nil
 	}
+}
+
+// charsetExprDisplay is how an expression that is judged at execution is named in the
+// error: a user variable by its name, as the client wrote it, rather than by the
+// bind variable that carries it.
+func charsetExprDisplay(expr sqlparser.Expr) string {
+	switch expr := expr.(type) {
+	case *sqlparser.Default:
+		return "DEFAULT"
+	case *sqlparser.Argument:
+		if name, ok := strings.CutPrefix(expr.Name, sqlparser.UserDefinedVariableName); ok {
+			return "@" + name
+		}
+	}
+	return sqlparser.String(expr)
 }
 
 func buildSetOpReservedConn(s setting) planFunc {
