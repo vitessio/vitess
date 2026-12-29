@@ -176,8 +176,9 @@ type RestoreParams struct {
 	// AllowedBackupEngines if present will filter out any backups taken with engines not included in the list
 	AllowedBackupEngines []string
 	// CatchesUpAfterRestore tells that the caller connects the restored data to a source that catches it
-	// up, as replication does for a tablet in a normal keyspace. A restore only falls back to an older
-	// backup when it is set, since nothing would catch up the data of an older backup otherwise.
+	// up, as replication does for a tablet that has a primary to replicate from. A restore only falls
+	// back to an older backup when it is set, since nothing would catch up the data of an older backup
+	// otherwise.
 	CatchesUpAfterRestore bool
 
 	// excludeBackupNames lists the backups that must be skipped when selecting a full backup to restore.

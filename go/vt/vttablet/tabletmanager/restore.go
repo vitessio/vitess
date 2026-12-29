@@ -38,6 +38,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -139,6 +140,25 @@ func (tm *TabletManager) RestoreBackup(
 	return nil
 }
 
+// replicationCatchesUpAfterRestore reports whether replication will catch the restored data up with
+// the shard's primary once the restore finishes. That holds for a "NORMAL" keyspace whose shard
+// record names another tablet as the primary, while active reparents are enabled. Without those,
+// initializeReplication starts no replication, so the data of an older backup would stay as old as
+// that backup. A shard record that cannot be read counts as not catching up.
+func (tm *TabletManager) replicationCatchesUpAfterRestore(ctx context.Context, logger logutil.Logger, keyspaceInfo *topo.KeyspaceInfo) bool {
+	if keyspaceInfo.KeyspaceType != topodatapb.KeyspaceType_NORMAL || mysqlctl.DisableActiveReparents {
+		return false
+	}
+	tablet := tm.Tablet()
+	si, err := tm.TopoServer.GetShard(ctx, tablet.Keyspace, tablet.Shard)
+	if err != nil {
+		logger.Warn("Restore: cannot read the shard record, so replication is not expected to catch the restored data up",
+			slog.String("keyspace", tablet.Keyspace), slog.String("shard", tablet.Shard), slog.Any("error", err))
+		return false
+	}
+	return si.PrimaryAlias != nil && !topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias)
+}
+
 func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil.Logger, waitForBackupInterval time.Duration, deleteBeforeRestore bool, request *tabletmanagerdatapb.RestoreFromBackupRequest, mysqlShutdownTimeout time.Duration) (string, error) {
 	tablet := tm.Tablet()
 	// Try to restore. Depending on the reason for failure, we may be ok.
@@ -170,22 +190,21 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 	}
 
 	params := mysqlctl.RestoreParams{
-		Cnf:                  tm.Cnf,
-		Mysqld:               tm.MysqlDaemon,
-		Logger:               logger,
-		Concurrency:          restoreConcurrency,
-		HookExtraEnv:         tm.hookExtraEnv(),
-		DeleteBeforeRestore:  deleteBeforeRestore,
-		DbName:               topoproto.TabletDbName(tablet),
-		Keyspace:             keyspace,
-		Shard:                tablet.Shard,
-		StartTime:            startTime,
-		DryRun:               request.DryRun,
-		Stats:                backupstats.RestoreStats(),
-		MysqlShutdownTimeout: mysqlShutdownTimeout,
-		AllowedBackupEngines: request.AllowedBackupEngines,
-		// Replication catches the restored data up for "NORMAL" keyspaces only.
-		CatchesUpAfterRestore: keyspaceInfo.KeyspaceType == topodatapb.KeyspaceType_NORMAL,
+		Cnf:                   tm.Cnf,
+		Mysqld:                tm.MysqlDaemon,
+		Logger:                logger,
+		Concurrency:           restoreConcurrency,
+		HookExtraEnv:          tm.hookExtraEnv(),
+		DeleteBeforeRestore:   deleteBeforeRestore,
+		DbName:                topoproto.TabletDbName(tablet),
+		Keyspace:              keyspace,
+		Shard:                 tablet.Shard,
+		StartTime:             startTime,
+		DryRun:                request.DryRun,
+		Stats:                 backupstats.RestoreStats(),
+		MysqlShutdownTimeout:  mysqlShutdownTimeout,
+		AllowedBackupEngines:  request.AllowedBackupEngines,
+		CatchesUpAfterRestore: tm.replicationCatchesUpAfterRestore(ctx, logger, keyspaceInfo),
 	}
 	restoreToTimestamp := protoutil.TimeFromProto(request.RestoreToTimestamp).UTC()
 	if request.RestoreToPos != "" && !restoreToTimestamp.IsZero() {
@@ -256,7 +275,7 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 			// and to NOT proceed from that position. We want to disable replication and NOT let the replica catch
 			// up with the primary.
 			replCmd.action = replicationActionDisable
-		} else if params.CatchesUpAfterRestore {
+		} else if keyspaceInfo.KeyspaceType == topodatapb.KeyspaceType_NORMAL {
 			// Reconnect to primary only for "NORMAL" keyspaces
 			replCmd.action = replicationActionStart
 			replCmd.position = &pos

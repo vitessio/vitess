@@ -39,6 +39,7 @@ import (
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vttablet/tabletservermock"
 
@@ -202,21 +203,54 @@ func TestRestoreManifestAttrs(t *testing.T) {
 }
 
 // TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp verifies that, with
-// --restore-fallback-to-older-backup, a restore in a normal keyspace falls back to the next-older
-// backup when the newest fails to restore, since replication then catches the data up, and that a
-// restore in a snapshot keyspace does not, since nothing would catch the data of an older backup up.
+// --restore-fallback-to-older-backup, a restore falls back to the next-older backup when the newest
+// fails to restore only where replication catches the restored data up: in a normal keyspace whose
+// shard record names another tablet as the primary, with active reparents enabled. A restore in a
+// snapshot keyspace, in a shard without a primary, with active reparents disabled, or in a shard whose
+// record still names this tablet as the primary starts no replication, so it returns the restore error.
+// Where a normal keyspace has nothing to catch up to, a restore of the newest backup still stops and
+// resets the replication configuration that came back with the data.
 func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 	flags := servenv.GetFlagSetFor("vttablet")
 	require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true"))
 	t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false")) })
 
+	type prepareFunc func(t *testing.T, tm *TabletManager, ts *topo.Server)
+	setShardPrimary := func(t *testing.T, ts *topo.Server, primary *topodatapb.TabletAlias) {
+		t.Helper()
+		_, err := ts.UpdateShardFields(t.Context(), "ks", "0", func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = primary
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	shardWithoutPrimary := prepareFunc(func(t *testing.T, _ *TabletManager, ts *topo.Server) {
+		setShardPrimary(t, ts, nil)
+	})
+	activeReparentsDisabled := prepareFunc(func(t *testing.T, _ *TabletManager, _ *topo.Server) {
+		previous := mysqlctl.DisableActiveReparents
+		mysqlctl.DisableActiveReparents = true
+		t.Cleanup(func() { mysqlctl.DisableActiveReparents = previous })
+	})
+	shardRecordNamesThisTablet := prepareFunc(func(t *testing.T, tm *TabletManager, ts *topo.Server) {
+		setShardPrimary(t, ts, tm.Tablet().Alias)
+	})
+
 	for _, tc := range []struct {
-		name         string
-		snapshot     bool
-		wantAttempts int
+		name           string
+		snapshot       bool
+		prepare        prepareFunc
+		restoresNewest bool
+		fallsBack      bool
 	}{
-		{name: "normal keyspace", wantAttempts: 2},
-		{name: "snapshot keyspace", snapshot: true, wantAttempts: 1},
+		{name: "normal keyspace", fallsBack: true},
+		{name: "snapshot keyspace", snapshot: true},
+		{name: "shard without a primary", prepare: shardWithoutPrimary},
+		{name: "active reparents disabled", prepare: activeReparentsDisabled},
+		{name: "shard record names this tablet as the primary", prepare: shardRecordNamesThisTablet},
+		{name: "shard without a primary, newest backup restores", prepare: shardWithoutPrimary, restoresNewest: true},
+		{name: "active reparents disabled, newest backup restores", prepare: activeReparentsDisabled, restoresNewest: true},
+		{name: "shard record names this tablet as the primary, newest backup restores", prepare: shardRecordNamesThisTablet, restoresNewest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -227,6 +261,9 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			tm.QueryServiceControl = qsc
 			tm.tmState.Open()
 			setupHookDir(t)
+			if tc.prepare != nil {
+				tc.prepare(t, tm, ts)
+			}
 
 			snapshotTime := time.Now().UTC().Truncate(time.Second)
 			if tc.snapshot {
@@ -280,10 +317,10 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 
 			engine := &mysqlctl.FakeBackupEngine{
 				ExecuteRestoreReturnF: func(bh backupstorage.BackupHandle) mysqlctl.FakeBackupEngineExecuteRestoreReturn {
-					if bh.Name() == newestName {
+					if bh.Name() == newestName && !tc.restoresNewest {
 						return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Err: errors.New("read tcp: connection reset by peer")}
 					}
-					return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Manifest: manifests[olderName]}
+					return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Manifest: manifests[bh.Name()]}
 				},
 			}
 			mysqlctl.BackupRestoreEngineMap["fake"] = engine
@@ -292,18 +329,32 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			// The engines stop mysqld themselves; the fake engine does not.
 			require.NoError(t, md.Shutdown(ctx, tm.Cnf, false, 10*time.Second))
 			md.Replicating, md.IOThreadRunning = false, false
-			md.SetReplicationPositionPos = manifests[olderName].Position
+			restoredName := olderName
+			if tc.restoresNewest {
+				restoredName = newestName
+			}
+			md.SetReplicationPositionPos = manifests[restoredName].Position
 			md.ExpectedExecuteSuperQueryList = []string{"FAKE RESET BINARY LOGS AND GTIDS", "FAKE SET GLOBAL gtid_purged"}
-			if !tc.snapshot {
+			if tc.fallsBack {
 				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL", "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
+			}
+			if tc.restoresNewest {
+				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL")
 			}
 
 			err := tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.RestoreFromBackupRequest{})
-			assert.Len(t, engine.ExecuteRestoreCalls, tc.wantAttempts)
-			if tc.snapshot {
+			if tc.restoresNewest {
+				require.NoError(t, err)
+				assert.Len(t, engine.ExecuteRestoreCalls, 1)
+				require.NoError(t, md.CheckSuperQueryList())
+				return
+			}
+			if !tc.fallsBack {
+				assert.Len(t, engine.ExecuteRestoreCalls, 1)
 				require.ErrorContains(t, err, "connection reset by peer")
 				return
 			}
+			assert.Len(t, engine.ExecuteRestoreCalls, 2)
 			require.NoError(t, err)
 			require.NoError(t, md.CheckSuperQueryList())
 		})
