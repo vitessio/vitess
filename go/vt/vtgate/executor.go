@@ -1320,6 +1320,11 @@ func (e *Executor) fetchOrCreatePlan(
 		e.countDoubleSlashComment()
 	}
 	query, comments := e.env.Parser().SplitMarginComments(queryString)
+
+	// Read the epoch before newVCursor reads the vschema. SaveVSchema changes
+	// them in the opposite order, so a plan that is built here from an old
+	// vschema isn't cached for the new epoch.
+	epoch := e.epoch.Load()
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
 	var setVarComment string
@@ -1330,7 +1335,7 @@ func (e *Executor) fetchOrCreatePlan(
 	var planKey engine.PlanKey
 	if preparedPlan {
 		planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
-		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), e.epoch.Load())
+		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), epoch)
 	}
 
 	// The request's own hints and normalized SQL. A cached plan holds those
@@ -1338,10 +1343,10 @@ func (e *Executor) fetchOrCreatePlan(
 	var qh sqlparser.QueryHints
 	var normalized string
 	if plan == nil {
-		plan, logStats.CachedPlan, stmt, qh, normalized, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false)
+		plan, logStats.CachedPlan, stmt, qh, normalized, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false, epoch)
 		if err != nil && preparedPlan && isExecutePath {
 			// The baseline plan failed to build, try to build an optimized plan
-			plan, err = e.tryOptimizedPlan(ctx, vcursor, bindVars, query, setVarComment, parameterize, planKey, plan, err)
+			plan, err = e.tryOptimizedPlan(ctx, vcursor, bindVars, query, setVarComment, parameterize, planKey, plan, err, epoch)
 		}
 	}
 	if err != nil {
@@ -1350,12 +1355,12 @@ func (e *Executor) fetchOrCreatePlan(
 
 	if shouldOptimizePlan(preparedPlan, isExecutePath, plan) {
 		vcursor.SetBindVars(bindVars)
-		optimizedPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true)
+		optimizedPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true, epoch)
 		if err == nil {
 			if sp, ok := optimizedPlan.Instructions.(*engine.PlanSwitcher); ok {
 				sp.Baseline = plan.Instructions
 				optimizedPlan.Optimized.Store(true)
-				e.plans.Set(planKey.Hash(), optimizedPlan, 0, e.epoch.Load())
+				e.plans.Set(planKey.Hash(), optimizedPlan, 0, epoch)
 				plan = optimizedPlan
 			}
 		}
@@ -1393,14 +1398,15 @@ func (e *Executor) tryOptimizedPlan(
 	planKey engine.PlanKey,
 	fallbackPlan *engine.Plan,
 	prevErr error,
+	epoch uint32,
 ) (*engine.Plan, error) {
 	vcursor.SetBindVars(bindVars)
-	sPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true)
+	sPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true, epoch)
 	if err == nil {
 		if sp, ok := sPlan.Instructions.(*engine.PlanSwitcher); ok {
 			sp.BaselineErr = prevErr
 			sPlan.Optimized.Store(true)
-			e.plans.Set(planKey.Hash(), sPlan, 0, e.epoch.Load())
+			e.plans.Set(planKey.Hash(), sPlan, 0, epoch)
 			return sPlan, nil
 		}
 	}
@@ -1438,6 +1444,7 @@ func (e *Executor) getCachedOrBuildPlan(
 	parameterize bool,
 	planKey engine.PlanKey,
 	ignoreCache bool,
+	epoch uint32,
 ) (plan *engine.Plan, cached bool, stmt sqlparser.Statement, qh sqlparser.QueryHints, normalized string, err error) {
 	stmt, reservedVars, err := parseAndValidateQuery(query, e.env.Parser())
 	if err != nil {
@@ -1514,7 +1521,7 @@ func (e *Executor) getCachedOrBuildPlan(
 			// build Plan key
 			planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
 		}
-		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), e.epoch.Load(), func() (*engine.Plan, error) {
+		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), epoch, func() (*engine.Plan, error) {
 			return e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
 		})
 		return plan, cached, stmt, qh, query, err

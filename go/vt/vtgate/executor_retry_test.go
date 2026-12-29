@@ -29,11 +29,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/srvtopo"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
@@ -632,6 +635,92 @@ func TestDeniedTablesClearsPlans(t *testing.T) {
 			assert.Equal(t, epoch+2, executor.epoch.Load())
 		})
 	})
+}
+
+// hookedTopoServer runs a hook when VTGate asks for the topo server. A new
+// vcursor does that after it got its vschema and before the plan is cached.
+type hookedTopoServer struct {
+	srvtopo.Server
+	hook func()
+}
+
+func (s *hookedTopoServer) GetTopoServer() (*topo.Server, error) {
+	if hook := s.hook; hook != nil {
+		s.hook = nil
+		hook()
+	}
+	return s.Server.GetTopoServer()
+}
+
+// TestVSchemaChangeWhilePlanning checks that a plan isn't used again if the
+// vschema it was built from was replaced while VTGate planned the statement.
+func TestVSchemaChangeWhilePlanning(t *testing.T) {
+	testCases := []struct {
+		name     string
+		sql      string
+		bindVars map[string]*querypb.BindVariable
+		prepared bool
+	}{{
+		name: "text",
+		sql:  "select id from `user` where id = 1",
+	}, {
+		name:     "prepared",
+		sql:      "select id from `user` where id = :v1",
+		bindVars: map[string]*querypb.BindVariable{"v1": sqltypes.Int64BindVariable(1)},
+		prepared: true,
+	}, {
+		name: "prepared with an optimized plan",
+		sql:  "select u1.id from `user` u1 join `user` u2 where u1.id = :v1 and u2.id = :v2",
+		bindVars: map[string]*querypb.BindVariable{
+			"v1": sqltypes.Int64BindVariable(1),
+			"v2": sqltypes.Int64BindVariable(1),
+		},
+		prepared: true,
+	}, {
+		name: "prepared with only an optimized plan",
+		sql:  "select col, trim((select user_name from `user` where id = :v1)) val from `user` where id = :v2 group by col order by val",
+		bindVars: map[string]*querypb.BindVariable{
+			"v1": sqltypes.Int64BindVariable(1),
+			"v2": sqltypes.Int64BindVariable(1),
+		},
+		prepared: true,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
+
+			// Move the table to the unsharded keyspace.
+			srvVSchema := executor.vm.GetCurrentSrvVschema().CloneVT()
+			srvVSchema.Keyspaces[KsTestUnsharded].Tables["user"] = &vschemapb.Table{}
+			srvVSchema.RoutingRules = &vschemapb.RoutingRules{Rules: []*vschemapb.RoutingRule{{
+				FromTable: "user",
+				ToTables:  []string{KsTestUnsharded + ".user"},
+			}}}
+			moved := vindexes.BuildVSchema(srvVSchema, executor.env.Parser())
+			server := &hookedTopoServer{Server: executor.serv, hook: func() {
+				executor.SaveVSchema(moved, NewVSchemaStats(moved, ""))
+			}}
+			executor.serv = server
+
+			run := func() {
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+				_, err := executor.Execute(ctx, nil, "TestExecute", session, tc.sql, tc.bindVars, tc.prepared)
+				require.NoError(t, err)
+			}
+
+			run()
+			require.Nil(t, server.hook)
+			require.Empty(t, sbclookup.GetQueries())
+			require.NotEmpty(t, sbc1.GetQueries())
+			sbc1.ClearQueries()
+			sbc2.ClearQueries()
+
+			run()
+			assert.NotEmpty(t, sbclookup.GetQueries())
+			assert.Empty(t, sbc1.GetQueries())
+			assert.Empty(t, sbc2.GetQueries())
+		})
+	}
 }
 
 // TestPartialAutocommitError checks that the error of a DML that fails on one
