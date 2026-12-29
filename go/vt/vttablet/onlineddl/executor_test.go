@@ -26,6 +26,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/mysql/fakesqldb"
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/dbconfigs"
+	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/connpool"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 )
 
 func TestShouldCutOverAccordingToBackoff(t *testing.T) {
@@ -228,4 +235,75 @@ func TestSafeMigrationCutOverThreshold(t *testing.T) {
 			assert.Equal(t, tcase.expect, threshold)
 		})
 	}
+}
+
+// TestInitConnectionSessionTimeoutRestore verifies that the restore function
+// returned by initConnectionSessionTimeout restores the session variable on an
+// open connection, and skips the restore on a closed one. The latter matters
+// for the rename connection of a failed cut-over: it has been killed, and a
+// restore would otherwise reconnect and run on a fresh session. The same goes
+// for a connection that the server dropped, which the client still holds open.
+func TestInitConnectionSessionTimeoutRestore(t *testing.T) {
+	db := fakesqldb.New(t)
+	defer db.Close()
+	params := db.ConnParams()
+	connector := dbconfigs.NewTestDBConfigs(*params, *params, params.DbName).DbaWithDB()
+	env := tabletenv.NewEnv(vtenv.NewTestEnv(), nil, "TestInitConnectionSessionTimeoutRestore")
+
+	const restoreQuery = "set @@session.wait_timeout=@wait_timeout"
+	db.AddQuery("set @wait_timeout=@@session.wait_timeout", &sqltypes.Result{})
+	db.AddQuery("set @@session.wait_timeout=5", &sqltypes.Result{})
+	db.AddQuery(restoreQuery, &sqltypes.Result{})
+
+	executor := &Executor{}
+
+	t.Run("open connection is restored", func(t *testing.T) {
+		db.ResetQueryLog()
+		conn, err := connpool.NewConn(t.Context(), connector, nil, nil, env)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		restore, err := executor.initConnectionSessionTimeout(t.Context(), conn, "wait_timeout", 5*time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, db.QueryLog(), "set @@session.wait_timeout=5")
+		assert.NotContains(t, db.QueryLog(), restoreQuery)
+
+		restore()
+		assert.Contains(t, db.QueryLog(), restoreQuery)
+	})
+
+	t.Run("closed connection is not restored", func(t *testing.T) {
+		db.ResetQueryLog()
+		conn, err := connpool.NewConn(t.Context(), connector, nil, nil, env)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		restore, err := executor.initConnectionSessionTimeout(t.Context(), conn, "wait_timeout", 5*time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, db.QueryLog(), "set @@session.wait_timeout=5")
+
+		conn.Close()
+		require.True(t, conn.IsClosed())
+		restore()
+		assert.NotContains(t, db.QueryLog(), restoreQuery)
+	})
+
+	t.Run("lost connection is not reconnected to restore", func(t *testing.T) {
+		db.ResetQueryLog()
+		conn, err := connpool.NewConn(t.Context(), connector, nil, nil, env)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		restore, err := executor.initConnectionSessionTimeout(t.Context(), conn, "wait_timeout", 5*time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, db.QueryLog(), "set @@session.wait_timeout=5")
+
+		// The server drops the connection, and the client hasn't noticed yet. The session is gone, so there is
+		// nothing to restore: the restore must not reconnect and run on a new session.
+		db.CloseAllConnections()
+		require.NoError(t, db.WaitForClose(30*time.Second))
+		require.False(t, conn.IsClosed())
+		restore()
+		assert.NotContains(t, db.QueryLog(), restoreQuery)
+	})
 }
