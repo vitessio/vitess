@@ -107,11 +107,15 @@ type BackupParams struct {
 	// VerifyPosition, if set, is called with the position that the backup's MANIFEST will record,
 	// just before each attempt to write the MANIFEST. An error makes the backup unusable, so it is aborted.
 	VerifyPosition func(ctx context.Context, pos replication.Position) error
-	// ManifestOut, when non-nil, is set by the backup engine to the raw JSON of the
+	// ManifestOut, when non-nil, is set by the backup engine to the JSON of the
 	// MANIFEST it wrote, so callers can surface it without reading it back from
-	// backup storage. Callers set it only when they need the MANIFEST, since the
-	// engine then keeps a copy of it. It is optional for engines: for one that
-	// leaves it unset, the backup outcome simply has no manifest.
+	// backup storage. Flag values that can hold credentials, such as Params and
+	// ExternalDecompressor, are left out of it; the stored MANIFEST keeps them.
+	// An engine that reports it should leave such values out too. Callers set it
+	// only when they need the
+	// MANIFEST, since the engine then keeps a copy of it. It is optional for
+	// engines: for one that leaves it unset, the backup outcome simply has no
+	// manifest.
 	ManifestOut *string
 }
 
@@ -121,8 +125,9 @@ type BackupOutcome struct {
 	// e.g. "2026-09-10.161343.zone1-0000000102". It identifies the backup for a
 	// later restore. Empty when no backup was stored.
 	Name string
-	// Manifest is the raw JSON of the backup's MANIFEST, exactly as written to
-	// storage. Empty when no backup was stored, when the caller did not set
+	// Manifest is the JSON of the backup's MANIFEST as written to storage, without
+	// the flag values that can hold credentials (see BackupParams.ManifestOut).
+	// Empty when no backup was stored, when the caller did not set
 	// BackupParams.ManifestOut, or if the engine did not report it there.
 	Manifest string
 	// Result classifies the outcome of the backup.

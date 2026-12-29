@@ -40,11 +40,16 @@ import (
 // Backup and BackupShard long descriptions, which behave identically here.
 const backupOutputHelp = `With --json, log events are written to stderr and, once the backup completes, a JSON
 object with its outcome status ("USABLE", "EMPTY", or "UNKNOWN"), its name, and its
-MANIFEST is printed to stdout. An incremental backup that finds no new data to back up
-reports "EMPTY"; it is still a success. If a later step fails, such as restoring the
-tablet, the command exits non-zero, and the object is printed only if the backup was stored.
-The status is "UNKNOWN" if the vtctld or tablet predates this output. Without --json, log
-events are written to stdout.`
+MANIFEST is printed to stdout. The MANIFEST leaves out the flag values that can hold
+credentials (--xtrabackup-backup-flags, --mysql-shell-load-flags and
+--manifest-external-decompressor). An incremental backup that finds no new data to back
+up reports "EMPTY"; it is still a success. If a later step fails, such as restarting
+mysqld or restoring the tablet's type, the command exits non-zero, and the object is
+printed only if the backup was stored. A failure to re-point replication afterwards does
+not change the exit code. If vtctld or this client has a lower --grpc-max-message-size
+than vttablet, a large MANIFEST can fail the command before the object is printed, even
+for a stored backup. The status is "UNKNOWN" if the vtctld or tablet predates this
+output. Without --json, log events are written to stdout.`
 
 // backupJSONFlagHelp is the --json flag usage, shared by Backup and BackupShard.
 const backupJSONFlagHelp = "Output, on completion, the backup's outcome status, name and MANIFEST as JSON on stdout (log events go to stderr)."
@@ -248,8 +253,8 @@ type backupJSONOutput struct {
 // written to errOut in JSON mode (keeping out clean for the final JSON object)
 // and to out otherwise. On completion, in JSON mode, it prints the outcome
 // carried by the terminal message. A stored backup's outcome is printed even when
-// the stream then fails, for example because the tablet could not be restored,
-// and the error is still returned.
+// the stream then fails, for example because the tablet's type could not be
+// restored, and the error is still returned.
 func consumeBackupStream(stream backupResponseStream, outputJSON bool, out, errOut io.Writer) error {
 	var (
 		manifest   string

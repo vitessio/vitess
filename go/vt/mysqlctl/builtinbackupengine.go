@@ -1402,7 +1402,13 @@ func (be *BuiltinBackupEngine) backupManifest(
 			return vterrors.Wrapf(err, "cannot write %v %s", backupManifestFileName, retryStr)
 		}
 		if params.ManifestOut != nil {
-			*params.ManifestOut = string(data)
+			// Report the MANIFEST without --manifest-external-decompressor, an
+			// operator-supplied command line. The stored MANIFEST keeps it.
+			reported := *bm
+			reported.ExternalDecompressor = ""
+			if out, err := json.MarshalIndent(&reported, "", "  "); err == nil {
+				*params.ManifestOut = string(out)
+			}
 		}
 		return nil
 	}

@@ -1660,8 +1660,9 @@ func readManifestFile(t *testing.T, backupLocation string) (manifest *mysqlctl.B
 }
 
 // backupJSONOutput mirrors the JSON object that "vtctldclient Backup --json" prints to
-// stdout when the backup stream completes. Manifest is the backup's MANIFEST inlined
-// verbatim, and is nil for an empty (no-op) incremental backup.
+// stdout when the backup stream completes. Manifest is the reported MANIFEST, without
+// the flag values that can hold credentials, and is nil for an empty (no-op)
+// incremental backup.
 type backupJSONOutput struct {
 	Status     string          `json:"status"`
 	BackupName string          `json:"backup_name"`

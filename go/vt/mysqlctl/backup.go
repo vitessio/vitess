@@ -131,9 +131,9 @@ func registerBackupFlags(fs *pflag.FlagSet) {
 // - shuts down Mysqld during the backup
 // - remember if we were replicating, restore the exact same state
 //
-// On success it returns a BackupOutcome describing the backup: its name, the raw
-// JSON contents of its MANIFEST if params.ManifestOut is set, and its
-// classification (BackupUsable or BackupEmpty). This lets callers identify and
+// On success it returns a BackupOutcome describing the backup: its name, the
+// MANIFEST JSON that the engine reported through params.ManifestOut, if set, and
+// its classification (BackupUsable or BackupEmpty). This lets callers identify and
 // log the backup without scraping log lines. For an empty backup the name and
 // manifest are "". A backup that was stored is reported as BackupUsable even if
 // a later step fails, such as restarting mysqld, alongside that error.

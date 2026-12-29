@@ -694,7 +694,8 @@ func (s *server) Backup(request *tabletmanagerdatapb.BackupRequest, stream table
 
 	outcome, err := s.tm.Backup(ctx, logger, request)
 	// A backup that was stored is reported even if a later step failed, such as
-	// restoring the tablet, so the caller knows it exists and does not retry it.
+	// restoring the tablet's type, so the caller knows it exists and does not
+	// retry it.
 	// The error still fails the RPC once the terminal message is sent.
 	if !request.IncludeOutcome || (err != nil && outcome.Result != mysqlctl.BackupUsable) {
 		return err

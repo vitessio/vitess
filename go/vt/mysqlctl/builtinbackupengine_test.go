@@ -946,6 +946,13 @@ func backupWithManyChunks(t *testing.T, backupRoot string) (string, uint32) {
 
 	mysqld := newBackupTestMysqld(t)
 
+	// The MANIFEST stores the operator's decompressor command, but ManifestOut must
+	// leave it out. Restores ignore it without --external-decompressor-use-manifest.
+	const decompressorSecret = "builtin_secret_8d2f"
+	oldDecompressor := ManifestExternalDecompressorCmd
+	ManifestExternalDecompressorCmd = "decompress --token " + decompressorSecret
+	t.Cleanup(func() { ManifestExternalDecompressorCmd = oldDecompressor })
+
 	var reportedManifest string
 	backupResult, err := be.ExecuteBackup(ctx, BackupParams{
 		Logger: logutil.NewMemoryLogger(),
@@ -969,7 +976,15 @@ func backupWithManyChunks(t *testing.T, backupRoot string) (string, uint32) {
 	require.Equal(t, BackupUsable, backupResult)
 	storedManifest, err := os.ReadFile(path.Join(backupRoot, backupManifestFileName))
 	require.NoError(t, err)
-	require.Equal(t, string(storedManifest), reportedManifest, "ManifestOut must be the MANIFEST bytes written to storage")
+	// ManifestOut is the stored MANIFEST without the operator's decompressor command.
+	require.Contains(t, string(storedManifest), decompressorSecret)
+	require.NotContains(t, reportedManifest, decompressorSecret)
+	var stored builtinBackupManifest
+	require.NoError(t, json.Unmarshal(storedManifest, &stored))
+	stored.ExternalDecompressor = ""
+	want, err := json.MarshalIndent(&stored, "", "  ")
+	require.NoError(t, err)
+	require.Equal(t, string(want), reportedManifest)
 	return filePath, originalChecksum
 }
 

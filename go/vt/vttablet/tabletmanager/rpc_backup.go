@@ -52,11 +52,12 @@ const (
 //
 // It returns a mysqlctl.BackupOutcome carrying the backup's Result
 // (mysqlctl.BackupUsable or mysqlctl.BackupEmpty) and, for a usable backup, its
-// Name and, if req.IncludeOutcome is set, the raw JSON contents of its MANIFEST
-// file, so callers can identify and log the backup without scraping log lines.
+// Name and, if req.IncludeOutcome is set, the JSON of its MANIFEST file without
+// the flag values that can hold credentials, so callers can identify and log the
+// backup without scraping log lines.
 // Name and Manifest are empty for an empty (no-op incremental) backup. A backup
 // that was stored is reported even if a later step fails, such as restoring the
-// tablet, alongside that error.
+// tablet's type, alongside that error.
 func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req *tabletmanagerdatapb.BackupRequest) (outcome mysqlctl.BackupOutcome, retErr error) {
 	if tm.Cnf == nil {
 		return mysqlctl.BackupOutcome{Result: mysqlctl.BackupUnusable}, errors.New("cannot perform backup without my.cnf, please restart vttablet with a my.cnf file specified")

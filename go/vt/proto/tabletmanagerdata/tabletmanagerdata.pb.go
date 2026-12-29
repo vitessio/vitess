@@ -213,7 +213,7 @@ const (
 	BackupResponse_STATUS_UNSPECIFIED BackupResponse_Status = 0
 	// USABLE indicates the backup was created and stored successfully and
 	// can be used for a subsequent restore. A later step, such as restoring
-	// the tablet, can still fail the RPC after it is sent.
+	// the tablet's type, can still fail the RPC after it is sent.
 	BackupResponse_USABLE BackupResponse_Status = 1
 	// EMPTY indicates an incremental backup completed without any new data
 	// to back up. No manifest was persisted and no follow-up work needs to
@@ -5417,8 +5417,8 @@ type BackupRequest struct {
 	// IncludeOutcome asks the tablet to end the stream with a terminal message
 	// carrying the backup's status, name and MANIFEST. Tablets that predate it
 	// ignore it. If the backup was stored but a later step fails, such as
-	// restarting mysqld or restoring the tablet, the USABLE terminal message is
-	// still sent and the RPC then fails with that error. Otherwise a failed
+	// restarting mysqld or restoring the tablet's type, the USABLE terminal
+	// message is still sent and the RPC then fails with that error. Otherwise a failed
 	// backup, including an empty one followed by such an error, gets no terminal
 	// message.
 	IncludeOutcome bool `protobuf:"varint,9,opt,name=include_outcome,json=includeOutcome,proto3" json:"include_outcome,omitempty"`
@@ -5522,10 +5522,11 @@ func (x *BackupRequest) GetIncludeOutcome() bool {
 type BackupResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Event *logutil.Event         `protobuf:"bytes,1,opt,name=event,proto3" json:"event,omitempty"`
-	// Manifest is the raw JSON of the backup's MANIFEST file, as reported by the
-	// backup engine. It is only populated on the terminal message when Status
-	// is USABLE, and is empty if the engine did not report it or it would push
-	// the message over the gRPC message size limit.
+	// Manifest is the JSON of the backup's MANIFEST file, as reported by the
+	// backup engine, without the flag values that can hold credentials, such as
+	// Params and ExternalDecompressor. It is only populated on the terminal message
+	// when Status is USABLE, and is empty if the engine did not report it or it
+	// would push the message over the gRPC message size limit.
 	Manifest string `protobuf:"bytes,2,opt,name=manifest,proto3" json:"manifest,omitempty"`
 	// Status classifies the terminal outcome of the backup. See the Status
 	// enum for details.

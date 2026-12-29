@@ -397,7 +397,15 @@ func (be *XtrabackupEngine) executeFullBackup(ctx context.Context, params Backup
 		return BackupUnusable, vterrors.Wrapf(err, "cannot write %v", backupManifestFileName)
 	}
 	if params.ManifestOut != nil {
-		*params.ManifestOut = string(data)
+		// Report the MANIFEST without --xtrabackup-backup-flags and
+		// --manifest-external-decompressor, which can hold credentials. The stored
+		// MANIFEST keeps them.
+		reported := *bm
+		reported.Params = ""
+		reported.ExternalDecompressor = ""
+		if out, err := json.MarshalIndent(&reported, "", "  "); err == nil {
+			*params.ManifestOut = string(out)
+		}
 	}
 
 	params.Logger.Info("Backup completed")
