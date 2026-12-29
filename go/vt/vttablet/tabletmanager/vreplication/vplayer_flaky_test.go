@@ -4730,8 +4730,8 @@ func TestPlayerPartialJSONPercent(t *testing.T) {
 	cancel, _ := startVReplication(t, bls, "")
 	defer cancel()
 
-	// MySQL logs a diff only when the update fits in the document's space, so
-	// each replacement is no longer than the value it replaces.
+	// MySQL logs a diff only when it is smaller than the whole document, so
+	// each update changes one small value in a document that is larger.
 	for _, tc := range []struct {
 		input string
 		query string

@@ -1342,9 +1342,11 @@ type RowChange struct {
 	// is set if the value in the AFTER image is a partial JSON value
 	// that is represented as an expression of
 	// JSON_[INSERT|REPLACE|REMOVE](%s, '$.path', value) which then is
-	// used to add/update/remove a path in the JSON document. When the
-	// value is used the fmt directive must be replaced by the actual
-	// column name of the JSON field.
+	// used to add/update/remove a path in the JSON document. To use the
+	// value, replace the first %s, which always comes before any path or
+	// value, with the JSON column's name or its current value, and copy
+	// the rest as it is. Paths and values can contain '%', so the
+	// expression must not be used as a printf format string.
 	JsonPartialValues *RowChange_Bitmap `protobuf:"bytes,4,opt,name=json_partial_values,json=jsonPartialValues,proto3" json:"json_partial_values,omitempty"`
 	// BeforeDataColumns is a bitmap of all columns: bit is set if column is
 	// present in the before image. It is only set when the before image is
