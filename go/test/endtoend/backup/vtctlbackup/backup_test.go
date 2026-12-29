@@ -186,11 +186,13 @@ func TestBuiltinBackupPrimaryReplacedDuringBackup(t *testing.T) {
 	require.NoError(t, err)
 	requireShardPrimary := func() {
 		t.Helper()
+		// Longer than vttablet's --shard-sync-retry-delay (30s), in case an update of the shard
+		// record has to be retried.
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			shard, err := localCluster.VtctldClientProcess.GetShard(keyspaceName, shardName)
 			require.NoError(c, err)
 			assert.Equal(c, replica1.Alias, topoproto.TabletAliasString(shard.Shard.PrimaryAlias))
-		}, topoConsistencyTimeout, 100*time.Millisecond)
+		}, time.Minute, 100*time.Millisecond)
 	}
 	requireShardPrimary()
 	insertOnNewPrimary := func(msg string) {
