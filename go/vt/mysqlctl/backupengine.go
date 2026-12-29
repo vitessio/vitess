@@ -112,10 +112,9 @@ type BackupParams struct {
 	// backup storage. Flag values that can hold credentials, such as Params and
 	// ExternalDecompressor, are left out of it; the stored MANIFEST keeps them.
 	// An engine that reports it should leave such values out too. Callers set it
-	// only when they need the
-	// MANIFEST, since the engine then keeps a copy of it. It is optional for
-	// engines: for one that leaves it unset, the backup outcome simply has no
-	// manifest.
+	// only when they need the MANIFEST, since the engine then keeps a copy of it.
+	// It is optional for engines: for one that leaves it unset, the backup outcome
+	// simply has no manifest.
 	ManifestOut *string
 }
 

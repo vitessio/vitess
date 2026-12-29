@@ -736,32 +736,32 @@ func (s *server) Backup(request *tabletmanagerdatapb.BackupRequest, stream table
 	return err
 }
 
-// backupSender sends the messages of one Backup stream. The engine's progress
-// goroutines can still log after tm.Backup returns, and gRPC does not allow
-// concurrent Sends on a stream, so log events and the terminal message share a
-// lock, and events that come after the terminal message are dropped.
+// backupSender serializes engine progress callbacks because gRPC does not
+// support concurrent sends on one stream.
 type backupSender struct {
 	stream tabletmanagerservicepb.TabletManager_BackupServer
 	mu     sync.Mutex
-	done   bool
+	// done is set once the terminal message is sent. The engine's progress
+	// goroutines can still log after tm.Backup returns; those events are dropped.
+	done bool
 }
 
-// event sends a log event. If the client disconnects, we will just fail to send
-// the log events, but won't interrupt the backup.
-func (b *backupSender) event(e *logutilpb.Event) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.done {
-		b.stream.Send(&tabletmanagerdatapb.BackupResponse{Event: e})
+// event ignores Send errors so a disconnected client does not interrupt the backup.
+func (sender *backupSender) event(event *logutilpb.Event) {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if !sender.done {
+		sender.stream.Send(&tabletmanagerdatapb.BackupResponse{Event: event})
 	}
 }
 
-// last sends the terminal message. No event is sent after it.
-func (b *backupSender) last(resp *tabletmanagerdatapb.BackupResponse) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.done = true
-	return b.stream.Send(resp)
+// last sends the terminal message under the same lock as the log events. No
+// event is sent after it.
+func (sender *backupSender) last(resp *tabletmanagerdatapb.BackupResponse) error {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	sender.done = true
+	return sender.stream.Send(resp)
 }
 
 // backupResultToStatus maps the mysqlctl backup classification to the proto

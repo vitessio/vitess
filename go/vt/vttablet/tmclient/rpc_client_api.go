@@ -67,10 +67,11 @@ func init() {
 // Each message is a log event emitted during the backup, except that a request
 // with IncludeOutcome set ends with a terminal message carrying the backup's
 // name, its Status and its MANIFEST JSON without the flag values that can hold
-// credentials, and no Event. A backup that was stored before a later step failed, such as
-// restoring the tablet's type, gets the terminal message, and Recv then returns
-// that error instead of io.EOF. Any other failed backup, including an empty one
-// followed by an error, ends with its error and no terminal message.
+// credentials, and no Event. A backup that was stored before a later step
+// failed, such as restoring the tablet's type, gets the terminal message, and
+// Recv then returns that error instead of io.EOF. Any other failed backup,
+// including an empty one followed by an error, ends with its error and no
+// terminal message.
 type BackupStream interface {
 	Recv() (*tabletmanagerdatapb.BackupResponse, error)
 }
