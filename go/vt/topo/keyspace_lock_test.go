@@ -68,6 +68,13 @@ func TestTopoKeyspaceLock(t *testing.T) {
 	err = topo.CheckKeyspaceLocked(ctx, ks2)
 	require.ErrorContains(t, err, "keyspace ks2 is not locked")
 
+	// A lock checker is returned only for the keyspace whose lock is held.
+	check, err := topo.KeyspaceLockChecker(ctx, ks1)
+	require.NoError(t, err)
+	require.NoError(t, check(origCtx))
+	_, err = topo.KeyspaceLockChecker(ctx, ks2)
+	require.ErrorContains(t, err, "keyspace ks2 is not locked")
+
 	// Check we can acquire a keyspace lock for the other keyspace
 	ctx2, unlock2, err := ts.LockKeyspace(ctx, ks2, "ks2")
 	require.NoError(t, err)

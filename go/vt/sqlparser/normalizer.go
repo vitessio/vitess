@@ -18,6 +18,7 @@ package sqlparser
 
 import (
 	"bytes"
+	"encoding/hex"
 	"strconv"
 	"strings"
 
@@ -90,6 +91,10 @@ const (
 	RowCountName = "__vtrcount"
 	// UserDefinedVariableName is the prefix for user-defined variable bind names.
 	UserDefinedVariableName = "__vtudv"
+
+	// encodedUserDefinedVariableName is the prefix for the bind names of user-defined
+	// variables whose own name is not valid in a bind name.
+	encodedUserDefinedVariableName = "__vtqudv"
 )
 
 // funcRewrites lists all functions that must be rewritten. we don't want these to make it down to mysql,
@@ -182,6 +187,14 @@ func (nz *normalizer) walkDown(node, _ SQLNode) bool {
 	case *AssignmentExpr:
 		nz.err = vterrors.VT12001("Assignment expression")
 		return false
+	case *SelectInto:
+		// INTO assigns the variables, so they must not be rewritten to bind variables.
+		// VarList also holds the bare names of local variables, which only exist in
+		// the body of a stored routine, such as INTO val.
+		if len(node.VarList) > 0 {
+			nz.err = vterrors.VT12001("INTO variables")
+			return false
+		}
 	case *DerivedTable:
 		nz.inDerived++
 	case *Union:
@@ -759,9 +772,22 @@ func (nz *normalizer) sysVarRewrite(cursor *Cursor, node *Variable) {
 
 // udvRewrite replaces user-defined variables with corresponding bind variables.
 func (nz *normalizer) udvRewrite(cursor *Cursor, node *Variable) {
-	udv := strings.ToLower(node.Name.CompliantName())
-	cursor.Replace(NewArgument(UserDefinedVariableName + udv))
+	udv := node.Name.Lowered()
+	cursor.Replace(NewArgument(UserDefinedVariableBindName(udv)))
 	nz.bindVarNeeds.AddUserDefVar(udv)
+}
+
+// UserDefinedVariableBindName returns the name of the bind variable that holds the value of
+// the user-defined variable with the given lowercase name. Two variables never share a bind
+// variable: a name with characters that a bind variable cannot have is encoded, under a
+// prefix of its own.
+func UserDefinedVariableBindName(lowered string) string {
+	for i := range len(lowered) {
+		if ch := uint16(lowered[i]); !isLetter(ch) && !isDigit(ch) {
+			return encodedUserDefinedVariableName + hex.EncodeToString([]byte(lowered))
+		}
+	}
+	return UserDefinedVariableName + lowered
 }
 
 // funcRewrite replaces certain function expressions with bind variables.

@@ -126,6 +126,9 @@ export const ClusterTopology = () => {
                     onConnect={onConnect}
                     fitView
                     attributionPosition="top-right"
+                    // The cell data in the nodes has a fixed light background, so don't let React Flow follow the
+                    // browser's color scheme.
+                    forceColorMode="light"
                 >
                     <MiniMap
                         nodeStrokeColor={(n) => {

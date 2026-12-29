@@ -4727,7 +4727,9 @@ func (cmp *Comparator) RefOfShowEngine(a, b *ShowEngine) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.EngineName == b.EngineName &&
+	return a.All == b.All &&
+		a.EngineName == b.EngineName &&
+		a.NameIsString == b.NameIsString &&
 		a.Action == b.Action
 }
 

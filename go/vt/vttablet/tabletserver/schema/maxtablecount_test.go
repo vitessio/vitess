@@ -739,6 +739,23 @@ func TestCheckCreateTableLimit(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("ordered create with a MariaDB comment counts against table limit", func(t *testing.T) {
+		// MySQL reads /*M! as a plain comment and creates the table.
+		for _, query := range []string{
+			"create /*M!*/ table c (id int)",
+			"/*M! x */ create table c (id int)",
+		} {
+			se := openEngine(t)
+			se.ResetTablesForTests()
+			se.SetTableForTests(NewTable("a", NoType))
+			se.SetTableForTests(NewTable("b", NoType))
+			withLimit(t, 2)
+
+			err := CheckCreateTableLimitForQueries(se, parser, []string{query})
+			assert.ErrorContains(t, err, "schema engine table limit of 2 reached", query)
+		}
+	})
+
 	// ParsedStatements variant: callers that have already parsed each SQL
 	// piece can pass them through with nil entries marking parse failures.
 	// The behavior must match CheckCreateTableLimitForQueries exactly.

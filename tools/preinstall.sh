@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 if ! /usr/bin/getent group vitess >/dev/null ; then
    groupadd -r vitess

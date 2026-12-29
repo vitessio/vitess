@@ -4180,9 +4180,10 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			// A primary that restarted on an empty data directory is RESTORE while the shard record still names it.
 			// Without a PRIMARY tablet, PRS takes the no-clear-primary path, which compares the positions of the
-			// tablets that are left. The restoring primary is the one tablet that may hold transactions that no
-			// other tablet has, so PRS must leave the failover to EmergencyReparentShard.
-			name: "refuses: the shard primary is restoring from a backup and there is no clear primary",
+			// tablets that are left. The other tablets may hold transactions of the restoring primary in their
+			// relay logs without having applied them, and that comparison cannot see them, so PRS must leave the
+			// failover to EmergencyReparentShard.
+			name: "refuses: the shard primary is restoring and there is no clear primary",
 			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
 				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
 				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
@@ -4204,7 +4205,36 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			shard:            "-",
 			opts:             PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
 			shouldErr:        true,
-			errShouldContain: "zone1-0000000100 is restoring from a backup",
+			errShouldContain: "zone1-0000000100 is restoring (tablet type RESTORE)",
+			assertTMC:        assertNoPrimaryChangingCalls,
+		},
+		{
+			// Drains with --avoid-primary and VTOrc call PRS without a primary-elect, so the election picks one. The
+			// shard primary is refused in that case too, before any tablet is demoted. The only REPLICA is the single
+			// election candidate, which spares the fake the election's position lookups.
+			name: "refuses: the shard primary is restoring and no primary-elect is requested",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000200", "zone1-0000000300"),
+				DemotePrimaryResults:       restoreTestDemoteResults("zone1-0000000200", "zone1-0000000300"),
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{"zone1-0000000200": {Result: "reparent journal position"}},
+				PopulateReparentJournalResults: map[string]error{"zone1-0000000200": nil},
+				SetReplicationSourceResults:    map[string]error{"zone1-0000000300": nil},
+			}),
+			shards: restoreTestShard(100),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_RESTORE),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+				restoreTestTablet(300, topodatapb.TabletType_RDONLY),
+			},
+			ev:               &events.Reparent{},
+			keyspace:         "testkeyspace",
+			shard:            "-",
+			opts:             PlannedReparentOptions{AvoidPrimaryAlias: restoreTestAlias(100)},
+			shouldErr:        true,
+			errShouldContain: "zone1-0000000100 is restoring (tablet type RESTORE)",
 			assertTMC:        assertNoPrimaryChangingCalls,
 		},
 		{
@@ -4285,7 +4315,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			shard:            "-",
 			opts:             PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(300)},
 			shouldErr:        true,
-			errShouldContain: "zone1-0000000300 is restoring from a backup",
+			errShouldContain: "zone1-0000000300 is restoring (tablet type RESTORE)",
 			assertTMC:        assertNoPrimaryChangingCalls,
 		},
 		{
@@ -4329,7 +4359,7 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			shard:            "-",
 			opts:             PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(300)},
 			shouldErr:        true,
-			errShouldContain: "zone1-0000000300 is restoring from a backup",
+			errShouldContain: "zone1-0000000300 is restoring (tablet type RESTORE)",
 			assertTMC:        assertNoPrimaryChangingCalls,
 		},
 	}

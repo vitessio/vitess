@@ -200,9 +200,10 @@ func (s *Server) CheckReshardingJournalExistsOnTablet(ctx context.Context, table
 // tablet type and one with the cells where shard reads have not been switched
 // for the given tablet type.
 //
-// This function is for use in Reshard, and "switched reads" is defined as if
-// any one of the source shards has the query service disabled in its tablet
-// control record.
+// This function is for use in Reshard, and reads count as switched in a cell
+// once the SrvKeyspace partition for the tablet type no longer references the
+// given shard, or once the shard's own tablet control record has the query
+// service disabled.
 func (s *Server) GetCellsWithShardReadsSwitched(
 	ctx context.Context,
 	keyspace string,
@@ -222,9 +223,8 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 		// Checking one shard is enough.
 		var (
-			shardServedTypes []string
-			found            bool
-			noControls       bool
+			found                bool
+			queryServiceDisabled bool
 		)
 
 		for _, partition := range srvks.GetPartitions() {
@@ -243,24 +243,19 @@ func (s *Server) GetCellsWithShardReadsSwitched(
 
 			// It is possible that there are no tablet controls if the target
 			// shards are not yet serving, or once reads and writes are both
-			// switched.
-			if len(partition.GetShardTabletControls()) == 0 {
-				noControls = true
-				break
-			}
-
+			// switched. It is also possible that there are tablet controls
+			// for other shards only, if another workflow in the keyspace has
+			// switched its reads. In both cases the query service is not
+			// disabled for this shard.
 			for _, tabletControl := range partition.GetShardTabletControls() {
 				if key.KeyRangeEqual(tabletControl.GetKeyRange(), si.GetKeyRange()) {
-					if !tabletControl.GetQueryServiceDisabled() {
-						shardServedTypes = append(shardServedTypes, si.ShardName())
-					}
-
+					queryServiceDisabled = tabletControl.GetQueryServiceDisabled()
 					break
 				}
 			}
 		}
 
-		if found && (len(shardServedTypes) > 0 || noControls) {
+		if found && !queryServiceDisabled {
 			cellsNotSwitched = append(cellsNotSwitched, cell)
 		} else {
 			cellsSwitched = append(cellsSwitched, cell)
@@ -624,6 +619,12 @@ func (s *Server) LookupVindexCreate(ctx context.Context, req *vtctldatapb.Lookup
 	span.Annotate("continue_after_copy_with_owner", req.ContinueAfterCopyWithOwner)
 	span.Annotate("cells", req.Cells)
 	span.Annotate("tablet_types", req.TabletTypes)
+
+	// Check the name before prepareCreate, so that the vschema is not saved
+	// and then restored for a workflow that can never be created.
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
+	}
 
 	lv := newLookupVindex(s)
 
@@ -1088,6 +1089,9 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 	if workflowType == binlogdatapb.VReplicationWorkflowType_MoveTables && sourceKeyspace == targetKeyspace {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "source and target keyspace must be different for MoveTables workflows")
 	}
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
+	}
 
 	// Enforce the table-selection invariants at the RPC boundary, mirroring
 	// the vtctldclient validation in common.ValidateTableSelection: VTAdmin
@@ -1488,6 +1492,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	if err != nil {
 		return nil, err
 	}
+	if err := validateMigrationWorkflowType(ts, "Complete"); err != nil {
+		return nil, err
+	}
 
 	// Lock the workflow while we complete it.
 	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
@@ -1507,7 +1514,7 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	var dryRunResults *[]string
 
 	if state.WorkflowType == TypeMigrate {
-		dryRunResults, err = s.finalizeMigrateWorkflow(ctx, ts, strings.Join(ts.tables, ","), false, keepData, req.KeepRoutingRules, req.DryRun)
+		dryRunResults, err = s.finalizeMigrateWorkflow(ctx, ts, strings.Join(ts.tables, ","), false, keepData, req.KeepRoutingRules, req.DryRun, &warnings)
 		if err != nil {
 			return nil, vterrors.Wrapf(err, "failed to finalize the %s workflow in the %s keyspace",
 				req.Workflow, req.TargetKeyspace)
@@ -1523,7 +1530,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	}
 
 	if !state.WritesSwitched || len(state.ReplicaCellsNotSwitched) > 0 || len(state.RdonlyCellsNotSwitched) > 0 {
-		return nil, ErrWorkflowCompleteNotFullySwitched
+		// The deferred unlock reads err.
+		err = ErrWorkflowCompleteNotFullySwitched
+		return nil, err
 	}
 
 	var renameTable TableRemovalType
@@ -1532,7 +1541,7 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	} else {
 		renameTable = DropTable
 	}
-	if dryRunResults, err = s.dropSources(ctx, ts, renameTable, keepData, req.KeepRoutingRules, false, req.DryRun, opts...); err != nil {
+	if dryRunResults, err = s.dropSources(ctx, ts, renameTable, keepData, req.KeepRoutingRules, false, req.DryRun, &warnings, opts...); err != nil {
 		return nil, err
 	}
 
@@ -1562,6 +1571,9 @@ func (s *Server) ReshardCreate(ctx context.Context, req *vtctldatapb.ReshardCrea
 
 	keyspace := req.Keyspace
 	cells := req.Cells
+	if err := validateWorkflowName(req.Workflow); err != nil {
+		return nil, err
+	}
 	// TODO: validate workflow does not exist.
 
 	if err := s.ts.ValidateSrvKeyspace(ctx, keyspace, strings.Join(cells, ",")); err != nil {
@@ -1640,14 +1652,18 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
 		// Return an error if the write workflow traffic is switched.
 		if state.WritesSwitched {
-			return nil, ErrWorkflowDeleteWritesSwitched
+			err = ErrWorkflowDeleteWritesSwitched
+			return nil, err
+		}
+		if err := s.ensurePartialWorkflowDeleteAllowed(ctx, ts, keepData, req.GetKeepRoutingRules(), req.GetIgnoreSourceKeyspace()); err != nil {
+			return nil, err
 		}
 		// If only reads have been switched, then we can delete the
 		// workflow and its related artifacts.
 	}
 
 	if state.WorkflowType == TypeMigrate {
-		_, err := s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false)
+		_, err = s.finalizeMigrateWorkflow(ctx, ts, "", true, keepData, req.GetKeepRoutingRules(), false, &warnings)
 		if err != nil {
 			return nil, err
 		}
@@ -1680,12 +1696,13 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	// all of the tenant's data that we had copied.
 	if ts.IsMultiTenantMigration() {
 		if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables { // Should never happen
-			return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "unsupported workflow type %q for multi-tenant migration",
+			err = vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "unsupported workflow type %q for multi-tenant migration",
 				ts.workflowType)
+			return nil, err
 		}
 		// We need to delete the rows that the target tables would have for the tenant.
 		if !keepData {
-			if err := s.deleteTenantData(ctx, ts, req.DeleteBatchSize); err != nil {
+			if err = s.deleteTenantData(ctx, ts, req.DeleteBatchSize); err != nil {
 				return nil, vterrors.Wrapf(err, "failed to fully delete all migrated data for tenant %s, please retry the operation",
 					ts.options.TenantId)
 			}
@@ -1694,7 +1711,7 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 
 	// Cleanup related data and artifacts. There are none for a LookupVindex workflow.
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
-		if _, err := s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, opts...); err != nil {
+		if _, err = s.dropTargets(ctx, ts, keepData, req.GetKeepRoutingRules(), false, &warnings, opts...); err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
 				return nil, vterrors.Wrapf(err, "%s keyspace does not exist", req.GetKeyspace())
 			}
@@ -1727,6 +1744,127 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	})
 	response.Details = details
 	return response, nil
+}
+
+// ensurePartialWorkflowDeleteAllowed refuses deleting a switched partial workflow
+// unless one of these cleanups is requested:
+//   - --ignore-source-keyspace, --keep-data and --keep-routing-rules, which
+//     only removes the workflow from the target and leaves the tables and all
+//     routing rules as they are, so it is allowed even when the source keyspace
+//     still exists (e.g. when only the moved shard's source tablets are gone).
+//   - --ignore-source-keyspace and --keep-data once the source keyspace is gone,
+//     which also removes the workflow's routing rules.
+func (s *Server) ensurePartialWorkflowDeleteAllowed(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, ignoreSourceKeyspace bool) error {
+	if ts.workflowType == binlogdatapb.VReplicationWorkflowType_CreateLookupIndex || !ts.isPartialMigration {
+		return nil
+	}
+	partialWritesSwitched, err := PartialWorkflowWritesSwitched(ctx, ts)
+	if err != nil {
+		return err
+	}
+	if !partialWritesSwitched {
+		return nil
+	}
+	// Complete refuses partial workflows and the _reverse workflow cannot be
+	// canceled once the source is unavailable, so these are the only ways left
+	// to remove a switched partial workflow. keepData keeps the live target
+	// tables intact in both cases.
+	if ignoreSourceKeyspace && keepData && keepRoutingRules {
+		return nil
+	}
+	if ignoreSourceKeyspace {
+		sourceTopo := s.ts
+		if ts.ExternalTopo() != nil {
+			sourceTopo = ts.ExternalTopo()
+		}
+		// Note: GetKeyspace confirms the source keyspace is absent right now, but
+		// does not reserve the name against concurrent recreation (a recreated
+		// source keyspace is a known residual race). Requiring --keep-data
+		// ensures nothing destructive happens to the live target tables.
+		_, err = sourceTopo.GetKeyspace(ctx, ts.SourceKeyspaceName())
+		if topo.IsErrType(err, topo.NoNode) {
+			if keepData {
+				return nil
+			}
+			return fmt.Errorf(
+				"source keyspace %s no longer exists; re-run with --keep-data to remove the workflow and its routing rules while keeping the live target tables: %w",
+				ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+		}
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to check source keyspace %s", ts.SourceKeyspaceName())
+		}
+		// The source keyspace still exists, so the shared routing rules must stay.
+		return fmt.Errorf(
+			"source keyspace %s still exists; re-run with --keep-data and --keep-routing-rules to remove the workflow while keeping the live target tables and the routing rules: %w",
+			ts.SourceKeyspaceName(), ErrWorkflowDeleteWritesSwitched)
+	}
+	return ErrWorkflowDeleteWritesSwitched
+}
+
+// PartialWorkflowWritesSwitched reports whether write traffic for any shard or
+// table of a partial MoveTables workflow is currently routed to its target
+// keyspace, so deleting the workflow would drop live serving tables.
+func PartialWorkflowWritesSwitched(ctx context.Context, ts ITrafficSwitcher) (bool, error) {
+	srr, err := topotools.GetShardRoutingRules(ctx, ts.TopoServer())
+	if err != nil {
+		return false, err
+	}
+	// Check only this workflow's target shards (not all ShardsAlreadySwitched,
+	// which spans the whole keyspace) and match TargetShards so this still works
+	// when --ignore-source-keyspace leaves ts.Sources() empty.
+	for _, si := range ts.TargetShards() {
+		if srr[topotools.GetShardRoutingRuleKey(ts.SourceKeyspaceName(), si.ShardName())] == ts.TargetKeyspaceName() {
+			return true, nil
+		}
+	}
+	// A workflow created with --source-shards covering every shard (or inspected
+	// with --ignore-source-keyspace) can be marked partial even when
+	// SwitchTraffic updated table routing rules instead of shard routing rules.
+	if ts.MigrationType() == binlogdatapb.MigrationType_TABLES {
+		// The legacy MoveTables Create never writes the source self-routing rule
+		// for primary traffic, so from the _reverse workflow's side its leftover
+		// table rules look the same as switched ones. When the shard routing
+		// rules already send all of this _reverse workflow's target shards to its
+		// source keyspace, which is what a partial SwitchTraffic leaves after the
+		// cutover, the shard rules are what route the writes and they are not on
+		// this workflow's target.
+		if reverseTargetShardsRoutedToSource(srr, ts) {
+			return false, nil
+		}
+		rules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
+		if err != nil {
+			return false, err
+		}
+		for _, table := range ts.Tables() {
+			sourceRuleKey := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
+			targetRoute := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+			if rr := rules[sourceRuleKey]; len(rr) > 0 && rr[0] == targetRoute {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// reverseTargetShardsRoutedToSource reports whether ts is a _reverse workflow
+// and the shard routing rules send every one of its target shards to its
+// source keyspace. Only checking that the workflow doesn't cover the whole
+// keyspace is not enough, as the legacy --shards flag can make a full workflow
+// look partial.
+func reverseTargetShardsRoutedToSource(srr map[string]string, ts ITrafficSwitcher) bool {
+	if !strings.HasSuffix(ts.WorkflowName(), reverseSuffix) {
+		return false
+	}
+	targetShards := ts.TargetShards()
+	if len(targetShards) == 0 {
+		return false
+	}
+	for _, si := range targetShards {
+		if srr[topotools.GetShardRoutingRuleKey(ts.TargetKeyspaceName(), si.ShardName())] != ts.SourceKeyspaceName() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) WorkflowStatus(ctx context.Context, req *vtctldatapb.WorkflowStatusRequest) (*vtctldatapb.WorkflowStatusResponse, error) {
@@ -2195,11 +2333,17 @@ func (s *Server) optimizeCopyStateTable(tablet *topodatapb.Tablet) {
 
 // dropTargets cleans up target tables, shards and denied tables if a MoveTables/Reshard
 // is canceled.
-func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, dryRun bool, opts ...WorkflowActionOption) (*[]string, error) {
+//
+// It adds a warning to warnings if it succeeds but can't release a keyspace
+// lock. The results are named so that the deferred unlocks see its error.
+func (s *Server) dropTargets(
+	ctx context.Context, ts *trafficSwitcher, keepData, keepRoutingRules, dryRun bool,
+	warnings *[]string, opts ...WorkflowActionOption,
+) (logs *[]string, err error) {
 	wopts := processWorkflowActionOptions(opts)
 	var (
 		sw                         iswitcher
-		err, lockErr               error
+		lockErr                    error
 		sourceUnlock, targetUnlock func(*error)
 	)
 	ts.keepRoutingRules = keepRoutingRules
@@ -2216,7 +2360,7 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()),
 				lockErr)
 		}
-		defer targetUnlock(&err)
+		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 	} else {
 		// Lock the source and target keyspaces.
 		ctx, sourceUnlock, lockErr = sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "DropTargets")
@@ -2224,15 +2368,25 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()),
 				lockErr)
 		}
-		defer sourceUnlock(&err)
+		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropTargets")
+			ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "DropTargets", dryRun)
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()),
 					lockErr)
 			}
-			defer targetUnlock(&err)
+			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 		}
+	}
+
+	if !dryRun {
+		// Dropping the tables can take longer than the locks' lease.
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		if err != nil {
+			return nil, err
+		}
+		defer stopKeepAlive()
 	}
 
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
@@ -2259,28 +2413,32 @@ func (s *Server) dropTargets(ctx context.Context, ts *trafficSwitcher, keepData,
 		switch ts.MigrationType() {
 		case binlogdatapb.MigrationType_TABLES:
 			if !ts.IsMultiTenantMigration() {
-				if err := sw.removeTargetTables(ctx); err != nil {
+				if err = sw.removeTargetTables(ctx); err != nil {
 					return nil, err
 				}
 			}
 			if !wopts.ignoreSourceKeyspace {
-				if err := sw.dropSourceDeniedTables(ctx); err != nil {
-					return nil, err
+				if err = sw.dropSourceDeniedTables(ctx); err != nil {
+					// The wrap hides the topo.NoNode of a lost lock, which
+					// WorkflowDelete would report as a missing keyspace.
+					return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+						ts.SourceKeyspaceName())
 				}
 			}
-			if err := sw.dropTargetDeniedTables(ctx); err != nil {
-				return nil, err
+			if err = sw.dropTargetDeniedTables(ctx); err != nil {
+				return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+					ts.TargetKeyspaceName())
 			}
 		case binlogdatapb.MigrationType_SHARDS:
-			if err := sw.removeTargetTables(ctx); err != nil {
+			if err = sw.removeTargetTables(ctx); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
+	if err = s.dropRelatedArtifacts(ctx, keepRoutingRules, sw, opts...); err != nil {
 		return nil, err
 	}
-	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+	if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
 	}
 	return sw.logs(), nil
@@ -2492,11 +2650,18 @@ func (s *Server) dropRelatedArtifacts(ctx context.Context, keepRoutingRules bool
 
 // dropSources cleans up source tables, shards and denied tables after a
 // MoveTables/Reshard is completed.
-func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalType TableRemovalType, keepData, keepRoutingRules, force, dryRun bool, opts ...WorkflowActionOption) (*[]string, error) {
+//
+// It adds a warning to warnings if it succeeds but can't release a keyspace
+// lock. The results are named so that the deferred unlocks see its error.
+func (s *Server) dropSources(
+	ctx context.Context, ts *trafficSwitcher, removalType TableRemovalType,
+	keepData, keepRoutingRules, force, dryRun bool, warnings *[]string,
+	opts ...WorkflowActionOption,
+) (logs *[]string, err error) {
 	wopts := processWorkflowActionOptions(opts)
 	var (
 		sw                         iswitcher
-		err, lockErr               error
+		lockErr                    error
 		sourceUnlock, targetUnlock func(*error)
 	)
 	if dryRun {
@@ -2511,25 +2676,35 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
-		defer targetUnlock(&err)
+		defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 	} else {
 		// Lock the source and target keyspaces.
 		ctx, sourceUnlock, lockErr = sw.lockKeyspace(ctx, ts.SourceKeyspaceName(), "DropSources")
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.SourceKeyspaceName()), lockErr)
 		}
-		defer sourceUnlock(&err)
+		defer unlockKeyspace(sourceUnlock, ts.SourceKeyspaceName(), &err, warnings)
 		if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-			ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "DropSources")
+			ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "DropSources", dryRun)
 			if lockErr != nil {
 				return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 			}
-			defer targetUnlock(&err)
+			defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 		}
 	}
 
+	if !dryRun {
+		// Dropping the tables can take longer than the locks' lease.
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepWorkflowLocksAlive(ctx, ts, wopts.ignoreSourceKeyspace)
+		if err != nil {
+			return nil, err
+		}
+		defer stopKeepAlive()
+	}
+
 	if !force {
-		if err := sw.validateWorkflowHasCompleted(ctx); err != nil {
+		if err = sw.validateWorkflowHasCompleted(ctx); err != nil {
 			ts.Logger().Errorf("Workflow has not completed, cannot DropSources: %v", err)
 			return nil, err
 		}
@@ -2539,27 +2714,29 @@ func (s *Server) dropSources(ctx context.Context, ts *trafficSwitcher, removalTy
 		case binlogdatapb.MigrationType_TABLES:
 			if !wopts.ignoreSourceKeyspace {
 				s.Logger().Infof("Deleting tables")
-				if err := sw.removeSourceTables(ctx, removalType); err != nil {
+				if err = sw.removeSourceTables(ctx, removalType); err != nil {
 					return nil, err
 				}
-				if err := sw.dropSourceDeniedTables(ctx); err != nil {
-					return nil, err
+				if err = sw.dropSourceDeniedTables(ctx); err != nil {
+					return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+						ts.SourceKeyspaceName())
 				}
 			}
-			if err := sw.dropTargetDeniedTables(ctx); err != nil {
-				return nil, err
+			if err = sw.dropTargetDeniedTables(ctx); err != nil {
+				return nil, vterrors.Wrapf(err, "failed to update the denied tables in the %s keyspace",
+					ts.TargetKeyspaceName())
 			}
 		case binlogdatapb.MigrationType_SHARDS:
 			s.Logger().Infof("Removing shards")
-			if err := sw.dropSourceShards(ctx); err != nil {
+			if err = sw.dropSourceShards(ctx); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
+	if err = s.dropArtifacts(ctx, keepRoutingRules, sw); err != nil {
 		return nil, err
 	}
-	if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+	if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
 	}
 
@@ -2742,11 +2919,16 @@ func (s *Server) refreshPrimaryTablets(ctx context.Context, shards []*topo.Shard
 
 // finalizeMigrateWorkflow deletes the streams for the Migrate workflow.
 // We only cleanup the target for external sources.
-func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitcher, tableSpecs string, cancel, keepData, keepRoutingRules, dryRun bool) (*[]string, error) {
-	var (
-		sw  iswitcher
-		err error
-	)
+//
+// It adds a warning to warnings if it succeeds but can't release the keyspace
+// lock. That is the only sign of a lost lock here, as no topo update after the
+// drops checks the lock. The results are named so that the deferred unlock
+// sees its error.
+func (s *Server) finalizeMigrateWorkflow(
+	ctx context.Context, ts *trafficSwitcher, tableSpecs string,
+	cancel, keepData, keepRoutingRules, dryRun bool, warnings *[]string,
+) (logs *[]string, err error) {
+	var sw iswitcher
 	if dryRun {
 		sw = &switcherDryRun{ts: ts, drLog: NewLogRecorder()}
 	} else {
@@ -2758,26 +2940,53 @@ func (s *Server) finalizeMigrateWorkflow(ctx context.Context, ts *trafficSwitche
 	if lockErr != nil {
 		return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 	}
-	defer targetUnlock(&err)
+	defer unlockKeyspace(targetUnlock, ts.TargetKeyspaceName(), &err, warnings)
 
-	if err := sw.dropTargetVReplicationStreams(ctx); err != nil {
+	if !dryRun {
+		// Dropping the tables can take longer than the lock's lease.
+		var stopKeepAlive func()
+		stopKeepAlive, err = keepKeyspaceLocksAlive(ctx, ts.TargetKeyspaceName())
+		if err != nil {
+			return nil, err
+		}
+		defer stopKeepAlive()
+	}
+
+	if err = sw.dropTargetVReplicationStreams(ctx); err != nil {
 		return nil, err
 	}
 	if !cancel {
-		if err := sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs); err != nil {
+		err = sw.addParticipatingTablesToKeyspace(ctx, ts.targetKeyspace, tableSpecs)
+		if err != nil {
 			return nil, err
 		}
-		if err := ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
+		if err = ts.TopoServer().RebuildSrvVSchema(ctx, nil); err != nil {
 			return nil, err
 		}
 	}
 	s.Logger().Infof("cancel is %t, keepData %t", cancel, keepData)
 	if cancel && !keepData {
-		if err := sw.removeTargetTables(ctx); err != nil {
+		if err = sw.removeTargetTables(ctx); err != nil {
 			return nil, err
 		}
 	}
 	return sw.logs(), nil
+}
+
+// validateMigrationWorkflowType allows only the workflow types that have
+// traffic to switch: MoveTables, Reshard and Migrate (whose SwitchTraffic and
+// Complete are handled separately by the callers). Other types, such as
+// Materialize, CreateLookupIndex and OnlineDDL, replicate into tables that are
+// not a migration target: switching or completing them would route the
+// table's traffic onto the copy and freeze the streams, and the denied tables
+// that the switch sets would outlive a later Materialize cancel. An
+// allow-list also refuses any workflow type added later by default.
+func validateMigrationWorkflowType(ts *trafficSwitcher, action string) error {
+	switch ts.workflowType {
+	case binlogdatapb.VReplicationWorkflowType_MoveTables, binlogdatapb.VReplicationWorkflowType_Reshard, binlogdatapb.VReplicationWorkflowType_Migrate:
+		return nil
+	}
+	return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: %s", ts.workflowType.String(), action)
 }
 
 // WorkflowSwitchTraffic switches traffic in the direction passed for specified tablet types.
@@ -2831,6 +3040,18 @@ func (s *Server) WorkflowSwitchTraffic(ctx context.Context, req *vtctldatapb.Wor
 	}
 	if err := validateMoveTablesSourceKeyspace(ts); err != nil {
 		return nil, err
+	}
+	// Allow only an explicit backward request: a workflow whose traffic an
+	// older release already switched must still be able to reverse it. Any
+	// other direction value, including one that is neither forward nor
+	// backward, would reach the forward switch, so it is checked. A backward
+	// request for a _reverse workflow is checked too, since the redirect below
+	// would load the original workflow and switch it forward. The name is used
+	// because getWorkflowState does not set IsReverse for CreateLookupIndex.
+	if direction != DirectionBackward || strings.HasSuffix(req.Workflow, reverseSuffix) {
+		if err := validateMigrationWorkflowType(ts, "SwitchTraffic"); err != nil {
+			return nil, err
+		}
 	}
 
 	if startState.WorkflowType == TypeMigrate {
@@ -3087,7 +3308,7 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 	// For reshard operations, source and target keyspaces are the same.
 	var targetUnlock func(*error)
 	if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-		ctx, targetUnlock, lockErr = sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchReads", topo.WithTTL(ksLockTTL))
+		ctx, targetUnlock, lockErr = lockTargetKeyspace(ctx, sw, ts, "SwitchReads", req.DryRun, topo.WithTTL(ksLockTTL))
 		if lockErr != nil {
 			return defaultErrorHandler(ts.Logger(), fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
@@ -3108,6 +3329,27 @@ func (s *Server) switchReads(ctx context.Context, req *vtctldatapb.WorkflowSwitc
 			}
 		}
 		return nil
+	}
+
+	// Check the workflow's streams again now that we hold the locks. The workflow
+	// was read before then, and Complete, which can hold a different workflow
+	// lock, may have dropped the source tables and deleted some or all of the
+	// streams while we waited. Do this before we check the locks, so that the
+	// check also covers this read.
+	if !req.DryRun {
+		if err := ts.confirmStreamShardsUnchanged(ctx); err != nil {
+			return defaultErrorHandler(ts.Logger(),
+				"failed to check the workflow's streams after locking the keyspaces", err)
+		}
+	}
+
+	// With the etcd topo, the source keyspace lock can still be lost during the
+	// wait for the target keyspace lock, if etcd doesn't answer the checks that
+	// keep it alive for about the lock's TTL. Another action, such as Complete,
+	// may then have taken that lock and dropped the tables that we would route
+	// traffic to.
+	if err := confirmKeyspaceLocksHeld(); err != nil {
+		return defaultErrorHandler(ts.Logger(), "locks were lost", err)
 	}
 
 	// Remove mirror rules for the specified tablet types.
@@ -3217,7 +3459,7 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 	defer sourceUnlock(&err)
 
 	if ts.TargetKeyspaceName() != ts.SourceKeyspaceName() {
-		lockCtx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "SwitchWrites", topo.WithTTL(ksLockTTL))
+		lockCtx, targetUnlock, lockErr := lockTargetKeyspace(ctx, sw, ts, "SwitchWrites", req.DryRun, topo.WithTTL(ksLockTTL))
 		if lockErr != nil {
 			return handleError(fmt.Sprintf("failed to lock the %s keyspace", ts.TargetKeyspaceName()), lockErr)
 		}
@@ -3235,6 +3477,21 @@ func (s *Server) switchWrites(ctx context.Context, req *vtctldatapb.WorkflowSwit
 			return vterrors.Wrapf(err, "%s keyspace lock was lost", ts.TargetKeyspaceName())
 		}
 		return nil
+	}
+
+	// As in switchReads, the workflow may have been completed, at least in part,
+	// while we waited for the locks.
+	if !req.DryRun {
+		if err := ts.confirmStreamShardsUnchanged(ctx); err != nil {
+			return handleError("failed to check the workflow's streams after locking the keyspaces", err)
+		}
+	}
+
+	// As in switchReads, the source keyspace lock can still be lost during the
+	// wait for the target keyspace lock. Stop before we change anything, as there
+	// is then nothing to cancel.
+	if err := confirmKeyspaceLocksHeld(); err != nil {
+		return handleError("locks were lost", err)
 	}
 
 	// Remove mirror rules for the primary tablet type.
@@ -3718,6 +3975,13 @@ func (s *Server) WorkflowMirrorTraffic(ctx context.Context, req *vtctldatapb.Wor
 	// arises, reject everything but basic MoveTables.
 	if startState.WorkflowType != TypeMoveTables {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", string(startState.WorkflowType))
+	}
+	// getWorkflowState reports every MigrationType_TABLES workflow as
+	// MoveTables, Materialize included, so check the stored type as well. A
+	// zero percent stays allowed, as it removes mirror rules that an older
+	// release let such a workflow write.
+	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_MoveTables && req.Percent != 0 {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for %s workflow: MirrorTraffic", ts.workflowType.String())
 	}
 	if startState.IsReverse {
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid action for reverse workflow: MirrorTraffic")

@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
@@ -402,6 +403,9 @@ type shardGetCounter struct {
 
 	// counts maps "<keyspace>/<shard>" to the number of global GetShard calls.
 	counts map[string]int
+
+	// callStats counts every call to the topo by operation, in all cells.
+	callStats *stats.CountersWithMultiLabels
 }
 
 // newShardGetCounter constructs an empty shardGetCounter.
@@ -453,6 +457,12 @@ type workflowsFakeTMC struct {
 
 	// copyStatesByTablet maps tablet alias strings to _vt.copy_state query results.
 	copyStatesByTablet map[string]*querypb.QueryResult
+
+	// mu protects logQueries.
+	mu sync.Mutex
+
+	// logQueries maps tablet alias strings to the number of _vt.vreplication_log queries.
+	logQueries map[string]int
 }
 
 // ReadVReplicationWorkflows returns a cloned workflow response for a tablet.
@@ -478,7 +488,16 @@ func (f *workflowsFakeTMC) VReplicationExec(ctx context.Context, tablet *topodat
 		return nil, err
 	}
 	alias := topoproto.TabletAliasString(tablet.Alias)
-	if qr, ok := f.copyStatesByTablet[alias]; ok {
+	if strings.Contains(query, "_vt.vreplication_log") {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.logQueries == nil {
+			f.logQueries = make(map[string]int)
+		}
+		f.logQueries[alias]++
+		return sqltypes.ResultToProto3(&sqltypes.Result{}), nil
+	}
+	if qr, ok := f.copyStatesByTablet[alias]; ok && strings.Contains(query, "_vt.copy_state") {
 		return qr.CloneVT(), nil
 	}
 	return sqltypes.ResultToProto3(&sqltypes.Result{}), nil
@@ -513,6 +532,7 @@ func setupMultiShardWorkflowTestEnv(
 	ts, hf := newShardGetHookTopoServer(t, ctx, cell)
 	counter := newShardGetCounter()
 	hf.setOnShardGet(counter.hook)
+	counter.callStats = hf.GetCallStats()
 
 	require.NoError(t, ts.CreateKeyspace(ctx, keyspace, &topodatapb.Keyspace{}))
 
@@ -737,4 +757,70 @@ func TestGetWorkflowsReadsEachShardOnce(t *testing.T) {
 			assert.Len(t, wf.ShardStreams, len(subset))
 		}
 	})
+}
+
+// TestGetWorkflowsLogsReuseShardPrimaries verifies that fetching logs reads
+// nothing more from the topo, however many workflows there are, and queries the
+// primary of each requested shard once per workflow.
+func TestGetWorkflowsLogsReuseShardPrimaries(t *testing.T) {
+	const keyspace = "target_ks"
+	shardSpecs := []testShardSpec{{shard: "-40", uid: 100}, {shard: "40-80", uid: 101}, {shard: "80-", uid: 102}}
+	workflowNames := []string{"wf1", "wf2", "wf3"}
+
+	testCases := []struct {
+		name   string
+		shards []string
+		want   map[string]int
+	}{
+		{
+			name: "all shards",
+			want: map[string]int{"zone1-0000000100": 3, "zone1-0000000101": 3, "zone1-0000000102": 3},
+		},
+		{
+			name:   "shard subset",
+			shards: []string{"-40", "80-"},
+			want:   map[string]int{"zone1-0000000100": 3, "zone1-0000000102": 3},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, counter, _ := setupMultiShardWorkflowTestEnv(t, t.Context(), keyspace, shardSpecs, workflowNames)
+			tmc := ws.tmc.(*workflowsFakeTMC)
+
+			topoCalls := func(includeLogs bool) map[string]int64 {
+				counter.callStats.ResetAll()
+				res, err := ws.GetWorkflows(t.Context(), &vtctldatapb.GetWorkflowsRequest{
+					Keyspace:    keyspace,
+					Shards:      tc.shards,
+					IncludeLogs: includeLogs,
+				})
+				require.NoError(t, err)
+				require.Len(t, res.Workflows, len(workflowNames))
+				return counter.callStats.Counts()
+			}
+			withoutLogs := topoCalls(false)
+			assert.Empty(t, tmc.logQueries)
+			assert.Equal(t, withoutLogs, topoCalls(true))
+			assert.Equal(t, tc.want, tmc.logQueries)
+		})
+	}
+}
+
+// TestGetWorkflowsLogsSkipShardsWithoutWorkflow verifies that a workflow's logs
+// are read only from the primaries of the shards that have the workflow.
+func TestGetWorkflowsLogsSkipShardsWithoutWorkflow(t *testing.T) {
+	const keyspace = "target_ks"
+	shardSpecs := []testShardSpec{{shard: "-40", uid: 100}, {shard: "40-80", uid: 101}, {shard: "80-", uid: 102}}
+	ws, _, _ := setupMultiShardWorkflowTestEnv(t, t.Context(), keyspace, shardSpecs, []string{"wf1", "wf2"})
+	tmc := ws.tmc.(*workflowsFakeTMC)
+	first := tmc.workflowsByTablet["zone1-0000000100"]
+	first.Workflows = first.Workflows[:1]
+
+	res, err := ws.GetWorkflows(t.Context(), &vtctldatapb.GetWorkflowsRequest{
+		Keyspace:    keyspace,
+		IncludeLogs: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Workflows, 2)
+	assert.Equal(t, map[string]int{"zone1-0000000100": 1, "zone1-0000000101": 2, "zone1-0000000102": 2}, tmc.logQueries)
 }
