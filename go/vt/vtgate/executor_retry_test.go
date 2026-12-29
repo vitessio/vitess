@@ -397,6 +397,20 @@ func TestDeniedTablesRetryLostTransaction(t *testing.T) {
 		}
 	}
 
+	// The statement itself started the transaction, so nothing else is lost.
+	t.Run("first statement of the transaction", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+			conns["60-80"].MustFailCodes[vtrpcpb.Code_ABORTED] = 1
+			_, err := executorExecSession(ctx, executor, session, multiShardUpdate, nil)
+			require.NoError(t, err)
+			assert.Equal(t, 2, countRuns(conns[otherShard]), "runs on the other shard")
+			assert.EqualValues(t, 1, conns[otherShard].RollbackCount.Load(), "rollbacks on the other shard")
+			assert.True(t, session.InTransaction())
+		})
+	})
+
 	// A DDL commits the transaction itself, so nothing is lost.
 	t.Run("committed by a DDL", func(t *testing.T) {
 		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
