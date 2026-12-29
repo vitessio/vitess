@@ -30,6 +30,7 @@ import (
 
 	"vitess.io/vitess/go/sqltypes"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -105,7 +106,7 @@ func TestDeniedTablesRetry(t *testing.T) {
 		name:     "autocommitted on the other shards",
 		sql:      multiShardAutocommitUpdate,
 		wantRuns: 1,
-		wantErrs: []string{"enforce denied tables"},
+		wantErrs: []string{vterrors.PartialExecCommitted, "enforce denied tables"},
 	}, {
 		name:     "autocommit with an unknown outcome on the other shards",
 		sql:      multiShardAutocommitUpdate,
@@ -165,7 +166,7 @@ func TestDeniedTablesRetry(t *testing.T) {
 		prepare:  "prepare s1 from '" + multiShardAutocommitUpdate + "'",
 		sql:      "execute s1",
 		wantRuns: 1,
-		wantErrs: []string{"enforce denied tables"},
+		wantErrs: []string{vterrors.PartialExecCommitted, "enforce denied tables"},
 	}, {
 		name:     "prepared DDL applied on the other shards",
 		prepare:  "prepare s1 from '" + ddl + "'",
@@ -441,5 +442,74 @@ func TestDeniedTablesClearsPlans(t *testing.T) {
 			// The new vschema cleared the plans too.
 			assert.Equal(t, epoch+2, executor.epoch.Load())
 		})
+	})
+}
+
+// TestPartialAutocommitError checks that the error of a DML that fails on one
+// shard, after the others committed it in autocommit mode, doesn't claim that
+// it was rolled back.
+func TestPartialAutocommitError(t *testing.T) {
+	for _, code := range []vtrpcpb.Code{
+		vtrpcpb.Code_ALREADY_EXISTS,
+		vtrpcpb.Code_ABORTED, // makes VTGate roll back before it builds the error
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			executor, sbc1, _, _, ctx := createExecutorEnv(t)
+			sbc1.MustFailCodes[code] = 1
+
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			_, err := executorExecSession(ctx, executor, session, multiShardAutocommitUpdate, nil)
+			require.ErrorContains(t, err, vterrors.PartialExecCommitted)
+			assert.NotContains(t, err.Error(), vterrors.TxRollbackOnPartialExec)
+			assert.Equal(t, code, vterrors.Code(err))
+			assert.False(t, session.InTransaction())
+		})
+	}
+
+	t.Run("failed on every shard", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			for _, conn := range conns {
+				conn.MustFailCodes[vtrpcpb.Code_ALREADY_EXISTS] = 1
+			}
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			_, err := executorExecSession(ctx, executor, session, multiShardAutocommitUpdate, nil)
+			require.ErrorContains(t, err, "ALREADY_EXISTS")
+			assert.NotContains(t, err.Error(), vterrors.PartialExecCommitted)
+		})
+	})
+}
+
+// TestDeniedTablesRetryError checks that the error of a retry says nothing about
+// a rollback or a partial commit when only the first attempt was partial.
+func TestDeniedTablesRetryError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		executor, sharded, _, unsharded, ctx := createExecutorEnv(t)
+		sharded.EphemeralShardErr = newDeniedTablesError()
+		unsharded.MustFailCodes[vtrpcpb.Code_ALREADY_EXISTS] = 1
+
+		// The table moves to the unsharded keyspace while VTGate waits to retry.
+		target := []string{KsTestUnsharded + ".user"}
+		srvVSchema := executor.vm.GetCurrentSrvVschema().CloneVT()
+		srvVSchema.RoutingRules = &vschemapb.RoutingRules{Rules: []*vschemapb.RoutingRule{
+			{FromTable: "user", ToTables: target},
+			{FromTable: KsTestSharded + ".user", ToTables: target},
+		}}
+		unshardedKs := srvVSchema.Keyspaces[KsTestUnsharded]
+		if unshardedKs.Tables == nil {
+			unshardedKs.Tables = make(map[string]*vschemapb.Table)
+		}
+		unshardedKs.Tables["user"] = &vschemapb.Table{}
+		go func() {
+			time.Sleep(time.Millisecond)
+			vschema := vindexes.BuildVSchema(srvVSchema, executor.env.Parser())
+			executor.SaveVSchema(vschema, NewVSchemaStats(vschema, ""))
+		}()
+
+		session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: "@primary"})
+		_, err := executorExecSession(ctx, executor, session, multiShardUpdate, nil)
+		require.ErrorContains(t, err, "ALREADY_EXISTS")
+		assert.Equal(t, 1, countRuns(unsharded), "runs after the move")
+		assert.NotContains(t, err.Error(), vterrors.PartialExecCommitted)
+		assert.NotContains(t, err.Error(), vterrors.TxRollbackOnPartialExec)
 	})
 }

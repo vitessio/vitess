@@ -241,6 +241,7 @@ func (e *Executor) newExecute(
 					}
 				}()
 			}
+			safeSession.ResetSavepointState()
 			continue
 		}
 
@@ -466,13 +467,17 @@ func (e *Executor) executePlan(
 
 	// Check if there was partial DML execution. If so, rollback the effect of the partially executed query.
 	if err != nil {
-		return nil, e.rollbackExecIfNeeded(ctx, safeSession, bindVars, logStats, err)
+		return nil, e.rollbackExecIfNeeded(ctx, safeSession, vcursor, bindVars, logStats, err)
 	}
 	return qr, nil
 }
 
 // rollbackExecIfNeeded rollbacks the partial execution if earlier it was detected that it needs partial query execution to be rolled back.
-func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
+func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, vcursor *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
+	if vcursor.MayHaveAutocommitted() && safeSession.IsRollbackSet() {
+		// Each shard ran the DML in autocommit mode, so there is nothing to roll back.
+		return vterrors.Wrap(err, vterrors.PartialExecCommitted)
+	}
 	if !safeSession.InTransaction() {
 		return err
 	}

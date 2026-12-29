@@ -345,6 +345,15 @@ func (session *SafeSession) SetSavepointState(spNeed bool) {
 	}
 }
 
+// ResetSavepointState forgets the savepoint and the pending rollback of an
+// execution attempt whose transaction is gone, before the query runs again.
+func (session *SafeSession) ResetSavepointState() {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	session.savepointState = savepointStateNotSet
+}
+
 // CanAddSavepoint returns true if we should insert savepoint and there is no existing savepoint.
 func (session *SafeSession) CanAddSavepoint() bool {
 	session.mu.Lock()

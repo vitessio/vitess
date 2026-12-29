@@ -469,7 +469,7 @@ func (e *Executor) StreamExecute(
 				return err
 			}
 			if !canReturnRows(plan.QueryType) {
-				return e.rollbackExecIfNeeded(ctx, safeSession, bindVars, logStats, err)
+				return e.rollbackExecIfNeeded(ctx, safeSession, vc, bindVars, logStats, err)
 			}
 			return err
 		}
