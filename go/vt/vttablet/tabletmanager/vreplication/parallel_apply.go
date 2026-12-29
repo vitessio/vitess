@@ -1814,9 +1814,10 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 		// keeps state in its session, such as a counter in a user variable, then
 		// sees the same session every time. That includes the transactions that
 		// run alone for another reason, because the triggers of a table that has
-		// no plan yet are not known here, nor are those that a DDL earlier in
-		// this fetch creates (forceSerialize). Only a COMMIT ends a transaction
-		// that has rows, so the check for one is just a safeguard.
+		// no plan yet are not known here, nor is what a DDL earlier in this fetch
+		// did to any table's triggers (forceSerialize): a DDL can add, move or
+		// drop triggers. Only a COMMIT ends a transaction that has rows, so the
+		// check for one is just a safeguard.
 		if txn.forceGlobal && (targetHasTriggers || forceSerialize) && commit != nil {
 			releaseApplyTxn(txn)
 			if err := vp.applyEventsOnMainConn(ctx, scheduler, state); err != nil {
@@ -3094,12 +3095,12 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 			terminalErr = err
 		}
 		// After EXEC DDLs and all EXEC_IGNORE DDLs, refresh FK and trigger
-		// metadata so that ADD/DROP FOREIGN KEY and CREATE/DROP TRIGGER
-		// changes are reflected in subsequent conflict detection. EXEC_IGNORE
-		// still advances the stream position after a statement error, and that
-		// error can mean the target is already in the post-DDL state (for
-		// example, dropping a foreign key that's already gone). Continuing
-		// with the old metadata would silently miss conflicts.
+		// metadata so that ADD/DROP FOREIGN KEY and changes to triggers, which
+		// a DDL can add, move or drop, are reflected in subsequent conflict
+		// detection. EXEC_IGNORE still advances the stream position after a
+		// statement error, and that error can mean the target is already in the
+		// post-DDL state (for example, dropping a foreign key that's already
+		// gone). Continuing with the old metadata would silently miss conflicts.
 		//
 		// We hold serialMu for the DB round-trip here. DDL is rare, and
 		// the main connection must not be used concurrently by scheduleLoop.
