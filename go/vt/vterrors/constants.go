@@ -58,6 +58,10 @@ const (
 	// PartialExecCommitted is the error message to be used when a DML fails on some shards after each shard ran it in
 	// autocommit mode, so that there is nothing to roll back on the shards where it succeeded.
 	PartialExecCommitted = "partial DML execution: the statement may have been committed on some shards"
+
+	// PartialLookupExecCommitted is the variant of PartialExecCommitted for a write to a lookup vindex table, which
+	// VTGate runs on behalf of the client's DML.
+	PartialLookupExecCommitted = "partial DML execution: the write to the lookup vindex table may have been committed on some shards"
 )
 
 // ConnectionRefused is for gRPC client not being able to connect to a server

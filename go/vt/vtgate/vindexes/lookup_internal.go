@@ -74,6 +74,25 @@ var (
 	}
 )
 
+type (
+	// lookupWriteKey is the context key of lookupWrite.
+	lookupWriteKey struct{}
+
+	// lookupWrite describes a statement that adds rows to a lookup table and
+	// commits them on its own.
+	lookupWrite struct {
+		repeatable bool
+	}
+)
+
+// LookupWriteFromContext returns whether the statement that ctx belongs to adds
+// rows to a lookup table and commits them on its own, and whether it can run
+// again on a shard that already committed it.
+func LookupWriteFromContext(ctx context.Context) (isLookupWrite, repeatable bool) {
+	write, ok := ctx.Value(lookupWriteKey{}).(lookupWrite)
+	return ok, write.repeatable
+}
+
 // lookupInternal implements the functions for the Lookup vindexes.
 type lookupInternal struct {
 	Table                   string   `json:"table"`
@@ -347,6 +366,11 @@ nextRow:
 		fmt.Fprintf(&buf, "%s=values(%s)", lkp.To, lkp.To)
 	}
 
+	if lkp.Autocommit {
+		// An upsert writes the same rows again if it is repeated, and an INSERT
+		// IGNORE keeps those that are already there.
+		ctx = context.WithValue(ctx, lookupWriteKey{}, lookupWrite{repeatable: lkp.Upsert || ignoreMode})
+	}
 	if _, err := vcursor.Execute(ctx, "VindexCreate", buf.String(), bindVars, true /* rollbackOnError */, co); err != nil {
 		return vterrors.Wrap(err, "lookup.Create")
 	}

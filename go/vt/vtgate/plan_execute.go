@@ -33,6 +33,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vtgate/vtgateservice"
 )
 
@@ -205,7 +206,7 @@ func (e *Executor) newExecute(
 
 		// Retry if needed.
 		if econtext.IsDeniedTablesError(err) {
-			if !canRunAgain(plan, vcursor, wasInTx) {
+			if !canRunAgain(ctx, plan, vcursor, wasInTx) {
 				return err
 			}
 			log.Debug("Retry: will retry query due to error",
@@ -251,12 +252,16 @@ func (e *Executor) newExecute(
 }
 
 // canRunAgain returns true if a statement that some shard rejected can safely
-// run again on all shards: no shard may have kept its effects, and no part of
-// its result went to the client. The column names don't count as a part of the
-// result, because each shard sends them anyway. wasInTx is whether the session
-// was in a transaction before the statement.
-func canRunAgain(plan *engine.Plan, vcursor *econtext.VCursorImpl, wasInTx bool) bool {
-	if vcursor.ResultSent() || vcursor.MayHaveAutocommitted() {
+// run again on all shards: no shard may have kept its effects, unless repeating
+// them is harmless, and no part of its result went to the client. The column
+// names don't count as a part of the result, because each shard sends them
+// anyway. wasInTx is whether the session was in a transaction before the
+// statement.
+func canRunAgain(ctx context.Context, plan *engine.Plan, vcursor *econtext.VCursorImpl, wasInTx bool) bool {
+	if vcursor.ResultSent() {
+		return false
+	}
+	if _, repeatable := vindexes.LookupWriteFromContext(ctx); vcursor.MayHaveAutocommitted() && !repeatable {
 		return false
 	}
 	if wasInTx && !vcursor.CommittedTx() {
@@ -476,6 +481,9 @@ func (e *Executor) executePlan(
 func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, vcursor *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
 	if vcursor.MayHaveAutocommitted() && safeSession.IsRollbackSet() {
 		// Each shard ran the DML in autocommit mode, so there is nothing to roll back.
+		if isLookupWrite, _ := vindexes.LookupWriteFromContext(ctx); isLookupWrite {
+			return vterrors.Wrap(err, vterrors.PartialLookupExecCommitted)
+		}
 		return vterrors.Wrap(err, vterrors.PartialExecCommitted)
 	}
 	if !safeSession.InTransaction() {
