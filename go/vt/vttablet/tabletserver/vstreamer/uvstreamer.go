@@ -147,11 +147,18 @@ func newUVStreamer(ctx context.Context, vse *Engine, cp dbconfigs.Connector, se 
 //
 //	the first time, with just the filter and an empty pos
 //	during a restart, with both the filter and list of TableLastPK from the vgtid
+//
+// The list doesn't say which of the other tables are already copied, so a restart copies all of them again.
 func (uvs *uvstreamer) buildTablePlan() error {
 	uvs.plans = make(map[string]*tablePlan)
 	tableLastPKs := make(map[string]*binlogdatapb.TableLastPK)
 	for _, tablePK := range uvs.inTablePKs {
 		if tablePK != nil && tablePK.Lastpk != nil && len(tablePK.Lastpk.Fields) == 0 {
+			if len(tablePK.Lastpk.Rows) == 0 {
+				// A client that rebuilds the vgtid can turn an unset Lastpk into an empty one.
+				tableLastPKs[tablePK.TableName] = &binlogdatapb.TableLastPK{TableName: tablePK.TableName}
+				continue
+			}
 			return fmt.Errorf("lastpk for table %s has no fields defined", tablePK.TableName)
 		}
 		tableLastPKs[tablePK.TableName] = tablePK
@@ -265,7 +272,8 @@ func (uvs *uvstreamer) isRowCopied(tableName string, ev *binlogdatapb.VEvent) bo
 	return true
 }
 
-// Only send catchup/fastforward events for tables whose copy phase is complete or in progress.
+// Only send catchup/fastforward events for tables whose copy phase is complete or in progress, or may
+// have been so before the stream was resumed.
 // This ensures we fulfill the at-least-once delivery semantics for events.
 // TODO: filter out events for rows not yet copied. Note that we can only do this as a best-effort
 // for comparable PKs.
@@ -273,6 +281,12 @@ func (uvs *uvstreamer) shouldSendEventForTable(tableName string, ev *binlogdatap
 	table, ok := uvs.plans[tableName]
 	// Event is for a table which is not in its copy phase.
 	if !ok {
+		return true
+	}
+
+	// The client may have rows of this table from before it resumed the copy. We copy the table again, but
+	// that doesn't tell the client about the rows that were deleted in the meantime.
+	if uvs.startPos != "" {
 		return true
 	}
 
@@ -292,7 +306,7 @@ func (uvs *uvstreamer) shouldSendEventForTable(tableName string, ev *binlogdatap
 	return uvs.isRowCopied(tableName, ev)
 }
 
-// Do not send internal heartbeat events. Filter out events for tables whose copy has not been started.
+// Do not send internal heartbeat events. Filter out the events that shouldSendEventForTable rejects.
 func (uvs *uvstreamer) filterEvents(evs []*binlogdatapb.VEvent) []*binlogdatapb.VEvent {
 	if len(uvs.plans) == 0 {
 		return evs
@@ -425,7 +439,8 @@ func (uvs *uvstreamer) currentPosition() (replication.Position, error) {
 // 1. TablePKs nil, startPos set to gtid or "current" => start replicating from pos
 // 2. TablePKs nil, startPos empty => full table copy of tables matching filter
 // 3. TablePKs not nil, startPos empty => table copy (for pks > lastPK)
-// 4. TablePKs not nil, startPos set => run catchup from startPos, then table copy  (for pks > lastPK)
+// 4. TablePKs not nil, startPos set => run catchup from startPos, then table copy  (for pks > lastPK),
+// which includes the tables that are not in TablePKs
 //
 // If table copy phase should run based on one of the previous states, then only copy the tables in
 // TablesToCopy list.
@@ -550,21 +565,32 @@ func (uvs *uvstreamer) sendTestEvent(msg string) {
 	}
 }
 
+// copyComplete tells VTGate to remove the table from the TablePKs of the vgtid. If the copy of the next table
+// has not started, it first adds that table, without a Lastpk. Otherwise the vgtid would have no TablePKs until
+// the first rows of the next table are sent, and a stream that resumes from it would skip the rest of the copy.
 func (uvs *uvstreamer) copyComplete(tableName string) error {
-	evs := []*binlogdatapb.VEvent{
-		{Type: binlogdatapb.VEventType_BEGIN},
-		{
-			Type: binlogdatapb.VEventType_LASTPK,
-			LastPKEvent: &binlogdatapb.LastPKEvent{
-				TableLastPK: &binlogdatapb.TableLastPK{
-					TableName: tableName,
-					Lastpk:    nil,
+	evs := []*binlogdatapb.VEvent{{Type: binlogdatapb.VEventType_BEGIN}}
+	if len(uvs.tablesToCopy) > 1 {
+		nextTable := uvs.tablesToCopy[1]
+		if uvs.plans[nextTable].tablePK.Lastpk == nil {
+			evs = append(evs, &binlogdatapb.VEvent{
+				Type: binlogdatapb.VEventType_LASTPK,
+				LastPKEvent: &binlogdatapb.LastPKEvent{
+					TableLastPK: &binlogdatapb.TableLastPK{TableName: nextTable},
 				},
-				Completed: true,
-			},
-		},
-		{Type: binlogdatapb.VEventType_COMMIT},
+			})
+		}
 	}
+	evs = append(evs, &binlogdatapb.VEvent{
+		Type: binlogdatapb.VEventType_LASTPK,
+		LastPKEvent: &binlogdatapb.LastPKEvent{
+			TableLastPK: &binlogdatapb.TableLastPK{
+				TableName: tableName,
+				Lastpk:    nil,
+			},
+			Completed: true,
+		},
+	}, &binlogdatapb.VEvent{Type: binlogdatapb.VEventType_COMMIT})
 	if err := uvs.send(evs); err != nil {
 		return err
 	}

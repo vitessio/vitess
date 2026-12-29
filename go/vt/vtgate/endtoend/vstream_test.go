@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -586,6 +587,162 @@ func TestVStreamCopyResume(t *testing.T) {
 			log.Error(fmt.Sprintf("Returned err %v", err))
 			require.NoError(t, err)
 		}
+	}
+}
+
+// TestVStreamCopyResumeSeveralTables interrupts the copy of two tables, after the first one is complete,
+// and checks that the client ends up with the same rows as MySQL in both.
+func TestVStreamCopyResumeSeveralTables(t *testing.T) {
+	// Tables are copied in name order.
+	const (
+		firstTable  = "t1_copy_basic"
+		secondTable = "t1_copy_resume"
+	)
+	testCases := []struct {
+		name string
+		// Whether we interrupt the copy after the rows of the second table were sent, or before that.
+		secondTableStarted bool
+		// Whether the client reconnects with its last VGTID, or VTGate retries after an error from the tablet.
+		vtgateRetries bool
+	}{
+		{name: "client resumes before the second table is complete", secondTableStarted: true},
+		{name: "client resumes between the tables"},
+		{name: "vtgate retries between the tables", vtgateRetries: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			gconn, conn, mconn, closeConnections := initialize(ctx, t)
+			defer closeConnections()
+
+			truncate := func() {
+				for _, db := range []string{"vt_ks_-80", "vt_ks_80-"} {
+					for _, table := range []string{firstTable, secondTable} {
+						_, err := mconn.ExecuteFetch(fmt.Sprintf("truncate table `%s`.%s", db, table), 1, false)
+						require.NoError(t, err)
+					}
+				}
+			}
+			truncate()
+			defer truncate()
+			for _, table := range []string{firstTable, secondTable} {
+				// All of these ids are in shard -80.
+				_, err := conn.ExecuteFetch("insert into "+table+"(id1,id2) values (1,1), (2,2), (3,3), (5,5), (9,9)", 1, false)
+				require.NoError(t, err)
+			}
+
+			var lastVGtid, txVGtid *binlogdatapb.VGtid
+			copyCompleted, sawLastUpdate := false, false
+			firstTableCopies := 0 // how often we got the row with id1 = 9, which never changes
+			// The rows that a client has if it applies every event.
+			clientRows := map[string]map[string]string{firstTable: {}, secondTable: {}}
+			startStream := func(ctx context.Context, vgtid *binlogdatapb.VGtid) (recv func()) {
+				filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
+					{Match: firstTable, Filter: "select * from " + firstTable},
+					{Match: secondTable, Filter: "select * from " + secondTable},
+				}}
+				reader, err := gconn.VStream(ctx, topodatapb.TabletType_PRIMARY, vgtid, filter, &vtgatepb.VStreamFlags{ExcludeKeyspaceFromTableName: true})
+				require.NoError(t, err)
+				return func() {
+					evs, err := reader.Recv()
+					require.NoError(t, err)
+					for _, ev := range evs {
+						switch ev.Type {
+						case binlogdatapb.VEventType_VGTID:
+							txVGtid = ev.Vgtid
+						case binlogdatapb.VEventType_COMMIT:
+							lastVGtid = txVGtid
+						case binlogdatapb.VEventType_COPY_COMPLETED:
+							copyCompleted = true
+						case binlogdatapb.VEventType_ROW:
+							rows := clientRows[ev.RowEvent.TableName]
+							for _, rc := range ev.RowEvent.RowChanges {
+								if rc.Before != nil {
+									delete(rows, string(rc.Before.Values[:rc.Before.Lengths[0]]))
+								}
+								if rc.After != nil {
+									id2 := string(rc.After.Values[rc.After.Lengths[0]:])
+									rows[string(rc.After.Values[:rc.After.Lengths[0]])] = id2
+									sawLastUpdate = sawLastUpdate || id2 == "777"
+									if ev.RowEvent.TableName == firstTable && id2 == "9" {
+										firstTableCopies++
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if tc.vtgateRetries {
+				// The copy locks each table for a moment. An open transaction that writes to the second table keeps
+				// the copy between the two tables until we have interrupted it.
+				_, err := mconn.ExecuteFetch("begin", 1, false)
+				require.NoError(t, err)
+				_, err = mconn.ExecuteFetch("delete from `vt_ks_-80`."+secondTable+" where 1 != 1", 1, false)
+				require.NoError(t, err)
+			}
+
+			firstCtx, cancelFirst := context.WithCancel(ctx)
+			defer cancelFirst()
+			recv := startStream(firstCtx, &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{{Keyspace: "ks", Shard: "-80"}}})
+			reachedInterruption := func() bool {
+				if lastVGtid == nil || len(clientRows[firstTable]) == 0 {
+					return false
+				}
+				tablePKs := lastVGtid.ShardGtids[0].TablePKs
+				if tc.secondTableStarted {
+					return len(tablePKs) == 1 && tablePKs[0].TableName == secondTable && tablePKs[0].Lastpk != nil
+				}
+				return len(tablePKs) == 0 || tablePKs[0].TableName == secondTable
+			}
+			for !reachedInterruption() {
+				recv()
+			}
+			if !tc.secondTableStarted {
+				require.Empty(t, clientRows[secondTable])
+			}
+
+			if tc.vtgateRetries {
+				// The tablet waits for the lock on the second table. Break that connection.
+				var waiting [][]sqltypes.Value
+				require.Eventually(t, func() bool {
+					qr, err := mconn.ExecuteFetch("select id from information_schema.processlist where state like 'Waiting for table%' and info like 'lock tables%"+secondTable+"%'", 100, false)
+					if err != nil {
+						return false
+					}
+					waiting = qr.Rows
+					return len(waiting) > 0
+				}, 30*time.Second, 10*time.Millisecond)
+				require.Len(t, waiting, 1)
+				_, err := mconn.ExecuteFetch("kill "+waiting[0][0].ToString(), 1, false)
+				require.NoError(t, err)
+			} else {
+				cancelFirst()
+			}
+			_, err := conn.ExecuteFetch("delete from "+firstTable+" where id1 = 1", 1, false)
+			require.NoError(t, err)
+			if tc.vtgateRetries {
+				_, err := mconn.ExecuteFetch("rollback", 1, false)
+				require.NoError(t, err)
+			} else {
+				recv = startStream(ctx, lastVGtid)
+			}
+
+			for !copyCompleted {
+				recv()
+			}
+			// A resumed copy starts again with the first table. This also proves that vtgate retried.
+			assert.GreaterOrEqual(t, firstTableCopies, 2)
+			_, err = conn.ExecuteFetch("update "+firstTable+" set id2 = 777 where id1 = 2", 1, false)
+			require.NoError(t, err)
+			for !sawLastUpdate {
+				recv()
+			}
+			assert.Equal(t, map[string]string{"2": "777", "3": "3", "5": "5", "9": "9"}, clientRows[firstTable])
+			assert.Equal(t, map[string]string{"1": "1", "2": "2", "3": "3", "5": "5", "9": "9"}, clientRows[secondTable])
+		})
 	}
 }
 
