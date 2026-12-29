@@ -4355,10 +4355,12 @@ func targetCharsetField(t *testing.T, vp *vplayer, tableName, colName string, fi
 }
 
 // keyReadHookMysqld calls afterFirstRead, if set, once the target's schema or
-// its deferred keys have been read, whichever comes first.
+// its deferred keys have been read, whichever comes first. deferredKeysErr, if
+// set, fails the read of the deferred keys.
 type keyReadHookMysqld struct {
 	mysqlctl.MysqlDaemon
-	afterFirstRead func()
+	afterFirstRead  func()
+	deferredKeysErr error
 }
 
 func (m *keyReadHookMysqld) callHook() {
@@ -4378,6 +4380,9 @@ func (m *keyReadHookMysqld) GetSchema(
 func (m *keyReadHookMysqld) FetchSuperQuery(ctx context.Context, query string) (*sqltypes.Result, error) {
 	if strings.Contains(query, "post_copy_action") {
 		defer m.callHook()
+		if m.deferredKeysErr != nil {
+			return nil, m.deferredKeysErr
+		}
 	}
 	return m.MysqlDaemon.FetchSuperQuery(ctx, query)
 }
@@ -4388,11 +4393,14 @@ func (m *keyReadHookMysqld) FetchSuperQuery(ctx context.Context, query string) (
 // values serialize against each other while non-colliding rows run in
 // parallel), rather than being marked forceGlobal.
 // The same holds for a key that another stream dropped for its copy phase.
+// If the keys dropped that way can't be read, the FIELD event fails instead.
 func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 	tests := []struct {
 		name string
 		// prepare is called before the FIELD event, which reads the target's keys.
 		prepare func(t *testing.T, copying *vreplicator, mysqld *keyReadHookMysqld, tableName string)
+		// wantErr is the error that the FIELD event ends the run with.
+		wantErr string
 	}{
 		{name: "on the target"},
 		{
@@ -4408,6 +4416,17 @@ func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 					require.NoError(t, copying.stashSecondaryKeys(t.Context(), tableName))
 				}
 			},
+		},
+		{
+			// Going on without the key could fail the ALTER TABLE that adds it
+			// again.
+			name: "deferred and unreadable",
+			prepare: func(t *testing.T, copying *vreplicator, mysqld *keyReadHookMysqld, tableName string) {
+				require.NoError(t, copying.stashSecondaryKeys(t.Context(), tableName))
+				mysqld.deferredKeysErr = errors.New("injected read error")
+			},
+			wantErr: "failed to read the deferred secondary keys of table " +
+				"parallel_apply_unique_secondary_idx: injected read error",
 		},
 	}
 	for _, tc := range tests {
@@ -4482,7 +4501,7 @@ func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare(t, copying, mysqld, tableName)
 			}
-			require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
+			err = vp.applyEvent(ctx, &binlogdatapb.VEvent{
 				Type: binlogdatapb.VEventType_FIELD,
 				FieldEvent: &binlogdatapb.FieldEvent{
 					TableName: tableName,
@@ -4491,8 +4510,14 @@ func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 						targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
 					},
 				},
-			}, false))
+			}, false)
 			require.NoError(t, vp.dbClient.Rollback())
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.NotContains(t, vp.tablePlans, tableName)
+				return
+			}
+			require.NoError(t, err)
 
 			// Confirm the FIELD handler classified the plain unique secondary as
 			// hashable (emits a writeset key) rather than force-serializing.
