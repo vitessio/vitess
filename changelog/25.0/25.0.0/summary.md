@@ -44,6 +44,7 @@
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
+        - [Optional catch-up batching for vstreams](#vreplication-vstream-catchup-batching)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -600,6 +601,14 @@ The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTa
 This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
+
+#### <a id="vreplication-vstream-catchup-batching"/>Optional catch-up batching for vstreams</a>
+
+The new `vttablet` flag `--vstream-catchup-batching`, off by default, lets a vstream that is behind the binlog send several transactions per message instead of one. The source reads up to 256 KiB of binlog events ahead of processing them, and at a commit, if the next event is already waiting, it adds the following transactions to the same message, up to 32 transactions or `--vstream-packet-size`. A caught-up stream still sends each transaction as soon as it commits. Targets and VTGate `VStream` clients receive the same transactions in the same order. In local benchmarks, a `MoveTables` workflow catching up on a backlog used about 20% less `vttablet` CPU per transaction on both the source and the target.
+
+The flag can also be set per workflow with `Workflow update --config-overrides vstream-catchup-batching=true`. A tablet on an earlier release rejects the unknown key, so set the override only once every source and target tablet in the workflow runs v25.0 or later. The new `VStreamerGroupedCommits` counter reports how many commits a vstream held back to send with the next transaction.
+
+See [#22737](https://github.com/vitessio/vitess/issues/22737) for details.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 
