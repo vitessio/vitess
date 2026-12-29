@@ -17,6 +17,7 @@ limitations under the License.
 package vstreamer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -62,7 +63,13 @@ func testVStreamerBinlogReadAhead(t *testing.T, on bool) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	type row struct{ id, size int }
+	// Each row's value is its own letter, repeated, so a payload that is cut,
+	// padded or swapped with another row's shows.
+	fill := func(id int) byte { return byte('a' + id%26) }
+	type row struct {
+		id, size int
+		intact   bool
+	}
 	got := make(chan row, rows)
 	send := func(evs []*binlogdatapb.VEvent) error {
 		for _, ev := range evs {
@@ -76,7 +83,15 @@ func testVStreamerBinlogReadAhead(t *testing.T, on bool) {
 				if err != nil {
 					return err
 				}
-				got <- row{id: id, size: int(after.Lengths[1])}
+				val := after.Values[idLen : idLen+after.Lengths[1]]
+				r := row{id: id, size: len(val), intact: bytes.Count(val, []byte{fill(id)}) == len(val)}
+				// Give up once the test has: after a failed check nothing
+				// reads got, and the stream must still end.
+				select {
+				case got <- r:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 		return nil
@@ -92,7 +107,7 @@ func testVStreamerBinlogReadAhead(t *testing.T, on bool) {
 	// the reader runs ahead of the stream as far as the budget lets it.
 	var stmts []string
 	for id := range rows {
-		stmts = append(stmts, fmt.Sprintf("insert into read_ahead_t1 values (%d, repeat('x', %d))", id, sizes[id%len(sizes)]))
+		stmts = append(stmts, fmt.Sprintf("insert into read_ahead_t1 values (%d, repeat('%c', %d))", id, fill(id), sizes[id%len(sizes)]))
 	}
 	execStatements(t, stmts)
 
@@ -110,7 +125,7 @@ func testVStreamerBinlogReadAhead(t *testing.T, on bool) {
 	for id := range rows {
 		select {
 		case r := <-got:
-			require.Equal(t, row{id: id, size: sizes[id%len(sizes)]}, r)
+			require.Equal(t, row{id: id, size: sizes[id%len(sizes)], intact: true}, r)
 		case err := <-done:
 			require.FailNow(t, "stream ended early", "after %d rows: %v", id, err)
 		case <-ctx.Done():
