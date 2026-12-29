@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -1770,6 +1771,7 @@ func TestNewS3Transport(t *testing.T) {
 	assert.Equal(t, http.DefaultTransport.(*http.Transport).MaxIdleConns, s3.transport.MaxIdleConns)
 	assert.NotNil(t, s3.transport.DialContext)
 	assert.NotNil(t, s3.transport.Proxy)
+	assert.Equal(t, uint16(tls.VersionTLS13), s3.transport.TLSClientConfig.MinVersion)
 }
 
 func TestWithParams(t *testing.T) {

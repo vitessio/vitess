@@ -105,6 +105,131 @@ var (
 	}
 )
 
+// TestRefreshTabletsDeletesSeriesOfDeletedTablet covers the reconcile path end
+// to end through CheckAndRecover: a tablet whose cell name contains a dot (the
+// multi-label gauge's key holds the escaped alias, while vitess_tablet stores
+// the raw alias) keeps its gauge series while its vitess_tablet row exists,
+// and both gauges drop its series on the tick after the row is removed, while
+// a sibling tablet keeps its series.
+func TestRefreshTabletsDeletesSeriesOfDeletedTablet(t *testing.T) {
+	oldTs := ts
+	detectedProblems.ResetAll()
+	defer func() {
+		ts = oldTs
+		detectedProblems.ResetAll()
+	}()
+	defer func() {
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+
+	// The forgotten tablet's cell contains a dot, so its escaped alias in the
+	// gauge key ("zone_1-0000009001") differs from the raw alias stored in
+	// vitess_tablet ("zone.1-0000009001").
+	forgottenTablet := &topodatapb.Tablet{
+		Alias:         &topodatapb.TabletAlias{Cell: "zone.1", Uid: 9001},
+		Hostname:      hostname,
+		Keyspace:      keyspace,
+		Shard:         shard,
+		Type:          topodatapb.TabletType_REPLICA,
+		MysqlHostname: hostname,
+		MysqlPort:     9001,
+	}
+	stayingTablet := &topodatapb.Tablet{
+		Alias:         &topodatapb.TabletAlias{Cell: cell1, Uid: 9002},
+		Hostname:      hostname,
+		Keyspace:      keyspace,
+		Shard:         shard,
+		Type:          topodatapb.TabletType_REPLICA,
+		MysqlHostname: hostname,
+		MysqlPort:     9002,
+	}
+	forgottenAlias := topoproto.TabletAliasString(forgottenTablet.Alias)
+	stayingAlias := topoproto.TabletAliasString(stayingTablet.Alias)
+
+	// Create a memory topo-server and create the keyspace and shard records
+	ctx := t.Context()
+	ts = memorytopo.NewServer(ctx, cell1, "zone.1")
+	_, err := ts.GetOrCreateShard(ctx, keyspace, shard)
+	require.NoError(t, err)
+	for _, tablet := range []*topodatapb.Tablet{forgottenTablet, stayingTablet} {
+		require.NoError(t, ts.CreateTablet(ctx, tablet))
+	}
+
+	// Discover both tablets so they get vitess_tablet rows.
+	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
+
+	// Seed both gauges. The detected-problems key holds the escaped alias;
+	// the errant-GTID gauge's key holds the raw alias.
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), forgottenAlias, keyspace, shard}, 1)
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), stayingAlias, keyspace, shard}, 1)
+	inst.SetErrantGTIDCountForTest(forgottenAlias, 1)
+	inst.SetErrantGTIDCountForTest(stayingAlias, 1)
+
+	// First tick through CheckAndRecover: both tablets still have
+	// vitess_tablet rows, so every series must survive the reconcile. (A bug
+	// comparing the escaped alias in the gauge key against the raw backend
+	// alias deleted the dotted-cell tablet's series on every tick.) The
+	// detected-problems series are reset to 0 by the gauge update, because no
+	// analysis is active in this test; only the series' existence matters.
+	CheckAndRecover()
+
+	forgottenKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), forgottenAlias, keyspace, shard)
+	stayingKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), stayingAlias, keyspace, shard)
+	_, ok := detectedProblems.Counts()[forgottenKey]
+	assert.True(t, ok, "the dotted-cell tablet's detected-problems series must survive the tick while its vitess_tablet row exists")
+	_, ok = detectedProblems.Counts()[stayingKey]
+	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the tick")
+	_, ok = inst.ErrantGTIDGaugeCounts()[forgottenAlias]
+	assert.True(t, ok, "the dotted-cell tablet's errant-GTID series must survive the tick while its vitess_tablet row exists")
+	assert.EqualValues(t, 1, inst.ErrantGTIDGaugeCounts()[stayingAlias],
+		"the sibling tablet's errant-GTID series must survive the tick")
+
+	// Delete the dotted-cell tablet from the topo and refresh again: the
+	// refresh forgets it and removes its vitess_tablet row.
+	require.NoError(t, ts.DeleteTablet(ctx, forgottenTablet.Alias))
+	refreshTabletsInKeyspaceShard(ctx, keyspace, shard, func(*topodatapb.TabletAlias) {}, false, nil)
+
+	// Second tick: the reconcile step inside CheckAndRecover must delete the
+	// removed tablet's series from both gauges.
+	CheckAndRecover()
+
+	_, ok = detectedProblems.Counts()[forgottenKey]
+	assert.False(t, ok, "the deleted tablet's detected-problems series must be deleted by the reconcile step")
+	_, ok = detectedProblems.Counts()[stayingKey]
+	assert.True(t, ok, "the sibling tablet's detected-problems series must survive the reconcile step")
+	_, ok = inst.ErrantGTIDGaugeCounts()[forgottenAlias]
+	assert.False(t, ok, "the deleted tablet's errant-GTID series must be deleted by the reconcile step")
+	assert.EqualValues(t, 1, inst.ErrantGTIDGaugeCounts()[stayingAlias],
+		"the sibling tablet's errant-GTID series must survive the reconcile step")
+}
+
+func TestReconcileGaugeSeriesKeepsSeriesOnReadError(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+	defer func() {
+		db.ClearVTOrcDatabase()
+	}()
+	db.ClearVTOrcDatabase()
+
+	alias := "zone1-0000009101"
+	detectedProblems.Set([]string{string(inst.ReplicationStopped), alias, keyspace, shard}, 1)
+	inst.SetErrantGTIDCountForTest(alias, 1)
+
+	// A failed read of vitess_tablet must not be mistaken for "no tablet
+	// exists": reconcileGaugeSeries returns before deleting anything.
+	_, err := db.ExecVTOrc("DROP TABLE vitess_tablet")
+	require.NoError(t, err)
+
+	reconcileGaugeSeries()
+
+	key := detectedProblems.GetLabelName(string(inst.ReplicationStopped), alias, keyspace, shard)
+	_, ok := detectedProblems.Counts()[key]
+	assert.True(t, ok, "a failed backend read must keep the detected-problems series")
+	_, ok = inst.ErrantGTIDGaugeCounts()[alias]
+	assert.True(t, ok, "a failed backend read must keep the errant-GTID series")
+}
+
 func TestShouldWatchTablet(t *testing.T) {
 	oldClustersToWatch := clustersToWatch
 	defer func() {
@@ -221,6 +346,66 @@ func TestShouldWatchTablet(t *testing.T) {
 			err := initializeShardsToWatch()
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedShouldWatch, shouldWatchTablet(tt.tablet))
+		})
+	}
+}
+
+// setRingConfig sets the consistent hash ring flags for the duration of a test.
+func setRingConfig(t *testing.T, size, index, watchersPerShard int) {
+	t.Helper()
+	origSize, origIndex, origWatchers := ringSize, ringIndex, ringWatchersPerShard
+	t.Cleanup(func() {
+		ringSize, ringIndex, ringWatchersPerShard = origSize, origIndex, origWatchers
+	})
+	ringSize, ringIndex, ringWatchersPerShard = size, index, watchersPerShard
+}
+
+// TestShouldWatchTablet_Ring tests that the consistent hash ring gates which
+// tablets are watched, and that it composes with `--clusters-to-watch` as an
+// intersection: a tablet is watched only if this instance is one of its shard's
+// ring watchers and the tablet is within the clusters to watch.
+//
+// With a ring of 4 and one watcher per shard, ring index 0 is the only watcher
+// of every `ks` shard and ring index 2 is the only watcher of `other/0`. These
+// owners were computed with an independent xxhash64 implementation.
+func TestShouldWatchTablet_Ring(t *testing.T) {
+	oldClustersToWatch := clustersToWatch
+	t.Cleanup(func() {
+		clustersToWatch = oldClustersToWatch
+		shardsToWatch = nil
+	})
+
+	ksMinus80 := &topodatapb.Tablet{Keyspace: "ks", Shard: "-80", KeyRange: key.NewKeyRange(nil, []byte{0x80})}
+	ks80Plus := &topodatapb.Tablet{Keyspace: "ks", Shard: "80-", KeyRange: key.NewKeyRange([]byte{0x80}, nil)}
+	otherZero := &topodatapb.Tablet{Keyspace: "other", Shard: "0"}
+
+	testCases := []struct {
+		name             string
+		ringSize         int
+		ringIndex        int
+		watchersPerShard int
+		clusters         []string
+		tablet           *topodatapb.Tablet
+		want             bool
+	}{
+		{name: "ring watcher watches the tablet", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: ksMinus80, want: true},
+		{name: "ring non-watcher skips the tablet", ringSize: 4, ringIndex: 1, watchersPerShard: 1, tablet: ksMinus80, want: false},
+		{name: "second-ranked ring watcher watches the tablet", ringSize: 4, ringIndex: 3, watchersPerShard: 2, tablet: ksMinus80, want: true},
+		{name: "third-ranked ring instance skips the tablet", ringSize: 4, ringIndex: 1, watchersPerShard: 2, tablet: ksMinus80, want: false},
+		{name: "ring watcher of another keyspace", ringSize: 4, ringIndex: 2, watchersPerShard: 1, tablet: otherZero, want: true},
+		{name: "ring non-watcher of another keyspace", ringSize: 4, ringIndex: 0, watchersPerShard: 1, tablet: otherZero, want: false},
+		{name: "ring size at watchers per shard watches everything", ringSize: 3, ringIndex: 1, watchersPerShard: 3, tablet: otherZero, want: true},
+		{name: "ring watcher and in clusters", ringSize: 4, ringIndex: 0, watchersPerShard: 1, clusters: []string{"ks"}, tablet: ksMinus80, want: true},
+		{name: "ring watcher but outside clusters", ringSize: 4, ringIndex: 0, watchersPerShard: 1, clusters: []string{"ks/-80"}, tablet: ks80Plus, want: false},
+		{name: "in clusters but not a ring watcher", ringSize: 4, ringIndex: 1, watchersPerShard: 1, clusters: []string{"ks/-80"}, tablet: ksMinus80, want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRingConfig(t, tc.ringSize, tc.ringIndex, tc.watchersPerShard)
+			clustersToWatch = tc.clusters
+			require.NoError(t, initializeShardsToWatch())
+			assert.Equal(t, tc.want, shouldWatchTablet(tc.tablet))
 		})
 	}
 }

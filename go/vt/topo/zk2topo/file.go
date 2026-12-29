@@ -31,7 +31,7 @@ import (
 func (zs *Server) Create(ctx context.Context, filePath string, contents []byte) (topo.Version, error) {
 	zkPath := path.Join(zs.root, filePath)
 
-	pathCreated, err := CreateRecursive(ctx, zs.conn, zkPath, contents, 0, zk.WorldACL(PermFile), -1)
+	pathCreated, err := CreateRecursive(ctx, zs.conn, zkPath, contents, 0, ACL(PermFile), -1)
 	if err != nil {
 		return nil, convertError(err, zkPath)
 	}

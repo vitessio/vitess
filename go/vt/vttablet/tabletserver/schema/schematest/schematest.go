@@ -62,6 +62,14 @@ func AddDefaultQueries(db *fakesqldb.DB) {
 			{sqltypes.NewVarBinary("0")},
 		},
 	})
+	db.AddQuery("select @@global.lower_case_table_names", &sqltypes.Result{
+		Fields: []*querypb.Field{{
+			Type: sqltypes.Int64,
+		}},
+		Rows: [][]sqltypes.Value{
+			{sqltypes.NewInt64(0)},
+		},
+	})
 	db.AddQuery("select @@global.wait_timeout", &sqltypes.Result{
 		Fields: []*querypb.Field{{
 			Type: sqltypes.Uint64,

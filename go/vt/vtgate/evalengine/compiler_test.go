@@ -33,6 +33,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/collations/colldata"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -307,6 +308,83 @@ func TestCompilerSingle(t *testing.T) {
 			result:     "DECIMAL(-3)",
 		},
 		{
+			expression: "ROUND(column0)",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte("12.5"))},
+			result:     "FLOAT64(12)",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Float64, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			// The double does not keep the precision of the TIME.
+			expression: "ROUND(TIME'10:11:12.5')",
+			result:     "FLOAT64(101112)",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Float64, collations.CollationBinaryID, false, 0, 0, nil),
+		},
+		{
+			expression: "ROUND(TIME'10:11:12.5', 1)",
+			result:     "FLOAT64(101112.5)",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Float64, collations.CollationBinaryID, false, 0, 0, nil),
+		},
+		{
+			expression: "TRUNCATE(TIME'10:11:12.5', 1)",
+			result:     "FLOAT64(101112.5)",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Float64, collations.CollationBinaryID, false, 0, 0, nil),
+		},
+		{
+			// Only the second argument can be NULL.
+			expression: "TRUNCATE(1, column0)",
+			values:     []sqltypes.Value{sqltypes.NULL},
+			result:     "NULL",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Int64, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: "CRC32(column0)",
+			values:     []sqltypes.Value{sqltypes.NewVarChar("a")},
+			result:     "UINT64(3904355907)",
+			typeWanted: evalengine.NewTypeEx(sqltypes.Uint64, collations.CollationBinaryID, true, 0, 0, nil),
+		},
+		{
+			expression: "UPPER(column0)",
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `VARCHAR("1")`,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4ID, true, 0, 0, nil),
+		},
+		{
+			expression: "LOWER(column0)",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`["A"]`))},
+			result:     `VARCHAR("[\"a\"]")`,
+			collation:  collations.CollationUtf8mb4BinID,
+			typeWanted: evalengine.NewTypeEx(sqltypes.VarChar, collations.CollationUtf8mb4BinID, true, 0, 0, nil),
+		},
+		{
+			expression: "LOWER(UPPER(column0))",
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`["a"]`))},
+			result:     `VARCHAR("[\"a\"]")`,
+			collation:  collations.CollationUtf8mb4BinID,
+		},
+		{
+			expression: "LOWER(column0 COLLATE utf8mb4_bin)",
+			values:     []sqltypes.Value{sqltypes.NewVarChar("ABC")},
+			result:     `VARCHAR("abc")`,
+			collation:  collations.CollationUtf8mb4BinID,
+		},
+		{
+			expression: "UPPER(column0)",
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`["ÿⱥ𐐨"]`)),
+			},
+			result:    `VARCHAR("[\"Ÿⱥ𐐨\"]")`,
+			collation: collations.CollationUtf8mb4BinID,
+		},
+		{
+			// KELVIN SIGN lowers to k, but capital ẞ and DESERET 𐐀 keep their case.
+			expression: "LOWER(column0)",
+			values: []sqltypes.Value{
+				sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte("[\"Ÿ\u212aẞ\U00010400\"]")),
+			},
+			result:    `VARCHAR("[\"ÿkẞ𐐀\"]")`,
+			collation: collations.CollationUtf8mb4BinID,
+		},
+		{
 			expression: "1.0e0 < column0",
 			values:     []sqltypes.Value{sqltypes.NewFloat64(2)},
 			result:     "INT64(1)",
@@ -358,6 +436,36 @@ func TestCompilerSingle(t *testing.T) {
 		},
 		{
 			expression: `NULL AND 1`,
+			result:     `NULL`,
+		},
+		{
+			expression: `json_extract(column0, '$.a') AND 1`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `1 AND json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `json_extract(column0, '$.a') OR 0`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `0 OR json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `json_extract(column0, '$.a') XOR 1`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
+			result:     `NULL`,
+		},
+		{
+			expression: `1 XOR json_extract(column0, '$.a')`,
+			values:     []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`{}`))},
 			result:     `NULL`,
 		},
 		{
@@ -596,6 +704,31 @@ func TestCompilerSingle(t *testing.T) {
 			expression: `column0 between 10 and 20`,
 			values:     []sqltypes.Value{sqltypes.NULL},
 			result:     `NULL`,
+		},
+		{
+			// The VM changes its left operand in place, so the result of an
+			// IN that is not a table lookup cannot be a value shared with
+			// other evaluations.
+			expression: `(column0 in (1, column0)) + 1`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(2)`,
+		},
+		{
+			expression: `((column0 not in (1, column0)) or column0) + (column0 not in (1, column0))`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			// A JSON comparison still takes that result for a boolean, until
+			// arithmetic makes another number of it.
+			expression: `cast('true' as json) in ((column0 in (1, column0)), 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			expression: `cast('2' as json) in ((column0 in (1, column0)) + 1, 5)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
 		},
 		{
 			expression: `1 + 0b1001`,
@@ -930,6 +1063,18 @@ func TestCompilerSingle(t *testing.T) {
 			expression: `TRIM(TRAILING '0' FROM '1.500')`,
 			result:     `VARCHAR("1.5")`,
 		},
+		{
+			// The list of the IN leaves values on the VM stack above the arguments of INTERVAL.
+			expression: `INTERVAL(1 IN (1, column0), 1)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			// The leftover values are rows here, which INTERVAL cannot compare.
+			expression: `CASE WHEN (column0, 1) IN ((5, 5), (6, 6), (7, 7), (8, 8), (9, 9)) THEN 0 ELSE INTERVAL(column0, 1) END`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
 	}
 
 	tz, _ := time.LoadLocation("Europe/Madrid")
@@ -1143,6 +1288,317 @@ func TestBindVarLiteralMalformed(t *testing.T) {
 	}
 }
 
+// TestInvalidIntroducedLiteral checks that a hex or bit literal whose bytes are
+// not well-formed in the character set of its introducer fails with MySQL's
+// ER_INVALID_CHARACTER_STRING, both when the literal is folded during
+// translation and when it arrives as a bind variable and is evaluated by the
+// interpreter and by the compiler.
+func TestInvalidIntroducedLiteral(t *testing.T) {
+	testCases := []struct {
+		expression string
+		err        string
+	}{
+		{
+			expression: `CAST(_utf16 X'D800' AS DECIMAL(20,6))`,
+			err:        "Invalid utf16 character string: 'D800'",
+		},
+		{
+			expression: `CAST(_utf8mb4 X'C2' AS DECIMAL(20,6))`,
+			err:        "Invalid utf8mb4 character string: 'C2'",
+		},
+		{
+			// The error shows at most three bytes.
+			expression: `CAST(_utf32 X'00110000' AS DECIMAL(20,6))`,
+			err:        "Invalid utf32 character string: '001100'",
+		},
+		{
+			expression: `CONVERT(_utf16 X'D800' USING latin1)`,
+			err:        "Invalid utf16 character string: 'D800'",
+		},
+		{
+			// The error starts at the first character that is not well-formed.
+			expression: `_utf8mb4 X'41424344454647C2'`,
+			err:        "Invalid utf8mb4 character string: 'C2'",
+		},
+		{
+			expression: `_utf8mb4 0xC2`,
+			err:        "Invalid utf8mb4 character string: 'C2'",
+		},
+		{
+			expression: `_utf8mb4 b'11000010'`,
+			err:        "Invalid utf8mb4 character string: 'C2'",
+		},
+		{
+			expression: `_utf8mb3 X'F09F9880'`,
+			err:        "Invalid utf8mb3 character string: 'F09F98'",
+		},
+		{
+			expression: `_sjis X'81'`,
+			err:        "Invalid sjis character string: '81'",
+		},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			_, err = evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			requireInvalidCharacterString(t, err, tc.err)
+		})
+	}
+
+	bindVarCases := []struct {
+		expression string
+		bindVar    *querypb.BindVariable
+		err        string
+	}{
+		{
+			expression: `_utf16 :vtg1`,
+			bindVar:    sqltypes.HexValBindVariable([]byte("X'D800'")),
+			err:        "Invalid utf16 character string: 'D800'",
+		},
+		{
+			expression: `_utf8mb4 :vtg1`,
+			bindVar:    sqltypes.HexNumBindVariable([]byte("0xC2")),
+			err:        "Invalid utf8mb4 character string: 'C2'",
+		},
+	}
+
+	for _, tc := range bindVarCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			expr.(*sqlparser.IntroducerExpr).Expr.(*sqlparser.Argument).Type = tc.bindVar.Type
+
+			converted, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			env.BindVars = map[string]*querypb.BindVariable{"vtg1": tc.bindVar}
+
+			_, err = env.EvaluateAST(converted)
+			requireInvalidCharacterString(t, err, tc.err)
+
+			_, err = env.EvaluateVM(converted.(*evalengine.CompiledExpr))
+			requireInvalidCharacterString(t, err, tc.err)
+		})
+	}
+}
+
+// TestValidIntroducedLiteral checks literals that MySQL accepts, although a
+// decoder could reject their bytes.
+func TestValidIntroducedLiteral(t *testing.T) {
+	testCases := []struct {
+		expression string
+		result     string
+	}{
+		{
+			// MySQL does not check the bytes of a quoted string.
+			expression: `HEX(_utf32 'abcd')`,
+			result:     `VARCHAR("61626364")`,
+		},
+		{
+			// MySQL accepts a lone surrogate in ucs2.
+			expression: `HEX(_ucs2 X'D800')`,
+			result:     `VARCHAR("D800")`,
+		},
+		{
+			// MySQL accepts every byte in a single-byte character set.
+			expression: `HEX(_ascii X'80')`,
+			result:     `VARCHAR("80")`,
+		},
+		{
+			// MySQL checks only the byte ranges in sjis, so an unmapped
+			// double-byte character is accepted.
+			expression: `HEX(_sjis X'8540')`,
+			result:     `VARCHAR("8540")`,
+		},
+		{
+			// MySQL checks only the byte ranges in ujis, so an unmapped
+			// double-byte character is accepted.
+			expression: `HEX(_ujis X'A9A1')`,
+			result:     `VARCHAR("A9A1")`,
+		},
+		{
+			// MySQL checks only the byte ranges in gb2312, so an unmapped
+			// double-byte character is accepted.
+			expression: `HEX(_gb2312 X'AAA1')`,
+			result:     `VARCHAR("AAA1")`,
+		},
+		{
+			// MySQL accepts a string that ends in the middle of a character in
+			// eucjpms.
+			expression: `HEX(_eucjpms X'8E')`,
+			result:     `VARCHAR("8E")`,
+		},
+		{
+			// The literal is padded to a whole character first.
+			expression: `HEX(_utf16 X'D8')`,
+			result:     `VARCHAR("00D8")`,
+		},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			converted, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			res, err := env.EvaluateAST(converted)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+
+			res, err = env.EvaluateVM(converted.(*evalengine.CompiledExpr))
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
+// TestIntroducedLiteralByteRanges pins the byte ranges that introducer.go
+// ports from MySQL for the multi-byte East Asian character sets. Each range is
+// checked on both sides of its edges, so a range that is widened or narrowed by
+// one byte fails this test without a MySQL server.
+func TestIntroducedLiteralByteRanges(t *testing.T) {
+	testCases := []struct {
+		charset string
+		hex     string
+		valid   bool
+	}{
+		// sjis and cp932: a single byte is [00-7F] or [A1-DF]; a double-byte
+		// character is [81-9F E0-FC][40-7E 80-FC].
+		{"sjis", "7F", true},
+		{"sjis", "80", false},
+		{"sjis", "A0", false},
+		{"sjis", "A1", true},
+		{"sjis", "DF", true},
+		{"sjis", "E0", false},
+		{"sjis", "8040", false},
+		{"sjis", "8140", true},
+		{"sjis", "9F40", true},
+		{"sjis", "A040", false},
+		{"sjis", "E040", true},
+		{"sjis", "FC40", true},
+		{"sjis", "FD40", false},
+		{"sjis", "813F", false},
+		{"sjis", "817E", true},
+		{"sjis", "817F", false},
+		{"sjis", "8180", true},
+		{"sjis", "81FC", true},
+		{"sjis", "81FD", false},
+		{"cp932", "80", false},
+		{"cp932", "8140", true},
+		{"cp932", "817F", false},
+		{"cp932", "FCFC", true},
+
+		// euckr: a single byte is [00-7F]; a double-byte character is
+		// [81-FE][41-5A 61-7A 81-FE].
+		{"euckr", "7F", true},
+		{"euckr", "80", false},
+		{"euckr", "8041", false},
+		{"euckr", "8141", true},
+		{"euckr", "FE41", true},
+		{"euckr", "FF41", false},
+		{"euckr", "8140", false},
+		{"euckr", "815A", true},
+		{"euckr", "815B", false},
+		{"euckr", "8160", false},
+		{"euckr", "8161", true},
+		{"euckr", "817A", true},
+		{"euckr", "817B", false},
+		{"euckr", "8180", false},
+		{"euckr", "8181", true},
+		{"euckr", "81FE", true},
+		{"euckr", "81FF", false},
+
+		// gb2312: a single byte is [00-7F]; a double-byte character is
+		// [A1-F7][A1-FE].
+		{"gb2312", "7F", true},
+		{"gb2312", "80", false},
+		{"gb2312", "A0A1", false},
+		{"gb2312", "A1A1", true},
+		{"gb2312", "F7A1", true},
+		{"gb2312", "F8A1", false},
+		{"gb2312", "A1A0", false},
+		{"gb2312", "A1FE", true},
+		{"gb2312", "A1FF", false},
+		{"gb2312", "AAA1", true},
+
+		// ujis and eucjpms: a single byte is [00-7F]; a multi-byte character
+		// is [8E][A0-DF], [8F][A1-FE][A1-FE] or [A1-FE][A1-FE].
+		{"ujis", "7F", true},
+		{"ujis", "80", false},
+		{"ujis", "8D", false},
+		{"ujis", "8E9F", false},
+		{"ujis", "8EA0", true},
+		{"ujis", "8EDF", true},
+		{"ujis", "8EE0", false},
+		{"ujis", "8FA0A1", false},
+		{"ujis", "8FA1A0", false},
+		{"ujis", "8FA1A1", true},
+		{"ujis", "8FFEFE", true},
+		{"ujis", "8FA1FF", false},
+		{"ujis", "A0A1", false},
+		{"ujis", "A1A0", false},
+		{"ujis", "A1A1", true},
+		{"ujis", "A9A1", true},
+		{"ujis", "FEFE", true},
+		{"ujis", "A1FF", false},
+		{"eucjpms", "8EE0", false},
+		{"eucjpms", "8FA1A0", false},
+		{"eucjpms", "A1A1", true},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		expression := fmt.Sprintf("HEX(_%s X'%s')", tc.charset, tc.hex)
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+
+			converted, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			if !tc.valid {
+				requireInvalidCharacterString(t, err, fmt.Sprintf("Invalid %s character string: '%s'", tc.charset, tc.hex))
+				return
+			}
+			require.NoError(t, err)
+
+			env := evalengine.EmptyExpressionEnv(venv)
+			res, err := env.Evaluate(converted)
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("VARCHAR(%q)", tc.hex), res.String())
+		})
+	}
+}
+
+func requireInvalidCharacterString(t *testing.T, err error, message string) {
+	t.Helper()
+	require.EqualError(t, err, message)
+	var sqlErr *sqlerror.SQLError
+	require.ErrorAs(t, sqlerror.NewSQLErrorFromError(err), &sqlErr)
+	assert.Equal(t, sqlerror.ERInvalidCharacterString, sqlErr.Number())
+	assert.Equal(t, sqlerror.SSUnknownSQLState, sqlErr.SQLState())
+}
+
 type testVcursor struct {
 	lastInsertID *uint64
 	env          *vtenv.Environment
@@ -1234,6 +1690,43 @@ func runTest(t *testing.T, expr sqlparser.Expr, cfg *evalengine.Config, tc struc
 	} else {
 		require.NotNil(t, vc.lastInsertID)
 		require.Equal(t, tc.result, *vc.lastInsertID)
+	}
+}
+
+// TestCompilerArenaBoolean checks that the boolean a compiled IN leaves in
+// the arena does not make a boolean of the integer that takes its place in
+// the next evaluation.
+func TestCompilerArenaBoolean(t *testing.T) {
+	values := []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`))}
+
+	venv := vtenv.NewTestEnv()
+	fields := evalengine.FieldResolver(makeFields(values))
+	cfg := &evalengine.Config{
+		ResolveColumn: fields.Column,
+		ResolveType:   fields.Type,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}
+
+	env := evalengine.EmptyExpressionEnv(venv)
+	env.Row = values
+
+	for _, tc := range []struct {
+		expression string
+		result     string
+	}{
+		{`column0 in (1, column0)`, `INT64(1)`},
+		{`(column1, column1, column1, column1) = (column0, column0, column0, column0)`, `INT64(1)`},
+	} {
+		expr, err := venv.Parser().ParseExpr(tc.expression)
+		require.NoError(t, err)
+
+		converted, err := evalengine.Translate(expr, cfg)
+		require.NoError(t, err)
+
+		res, err := env.Evaluate(converted)
+		require.NoError(t, err)
+		require.Equal(t, tc.result, res.String())
 	}
 }
 

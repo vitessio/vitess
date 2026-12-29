@@ -33,7 +33,6 @@ var Init = &cobra.Command{
 	Long: "Bootstraps a new `mysqld` instance, initializes its data directory, and starts the instance.\n" +
 		"The MySQL version and flavor will be auto-detected, with a minimal configuration file applied.",
 	Example: `mysqlctl \
-	--alsologtostderr \
 	--tablet-uid 101 \
 	--mysql-port 12345 \
 	init`,
@@ -52,7 +51,7 @@ func commandInit(cmd *cobra.Command, args []string) error {
 	// Generate my.cnf from scratch and use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.CreateMysqldAndMycnf(tabletUID, mysqlSocket, mysqlPort, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to initialize mysql config: %v", err)
+		return fmt.Errorf("failed to initialize mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 

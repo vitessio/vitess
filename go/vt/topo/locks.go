@@ -172,7 +172,14 @@ func (l *Lock) lock(ctx context.Context, ts *Server, lt iTopoLock, opts ...LockO
 		slog.Duration("lock_ttl", l.Options.ttl),
 	)
 
-	ctx, cancel := context.WithTimeout(ctx, LockTimeout)
+	timeout := LockTimeout
+	if l.Options.acquireTimeout != 0 {
+		if l.Options.acquireTimeout < 0 {
+			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "lock acquisition timeout must not be negative")
+		}
+		timeout = l.Options.acquireTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	span, ctx := trace.NewSpan(ctx, "TopoServer.Lock")
 	span.Annotate("action", l.Action)
@@ -298,10 +305,21 @@ func (ts *Server) internalLock(ctx context.Context, lt iTopoLock, action string,
 
 // checkLocked checks that the given resource is locked.
 func checkLocked(ctx context.Context, lt iTopoLock) error {
+	lockDescriptor, err := heldLock(ctx, lt)
+	if err != nil {
+		return err
+	}
+	// Check the lock server implementation still holds the lock.
+	return lockDescriptor.Check(ctx)
+}
+
+// heldLock returns the descriptor of the lock that ctx holds on the given
+// resource. It waits while a lock is acquired or released through ctx.
+func heldLock(ctx context.Context, lt iTopoLock) (LockDescriptor, error) {
 	// extract the locksInfo pointer
 	i, ok := ctx.Value(locksKey).(*locksInfo)
 	if !ok {
-		return vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no locksInfo)", lt.Type(), lt.ResourceName())
+		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no locksInfo)", lt.Type(), lt.ResourceName())
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -309,18 +327,17 @@ func checkLocked(ctx context.Context, lt iTopoLock) error {
 	// find the individual entry
 	li, ok := i.info[lt.ResourceName()]
 	if !ok {
-		return vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no lockInfo in map)", lt.Type(), lt.ResourceName())
+		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no lockInfo in map)", lt.Type(), lt.ResourceName())
 	}
-
-	// Check the lock server implementation still holds the lock.
-	return li.lockDescriptor.Check(ctx)
+	return li.lockDescriptor, nil
 }
 
 // lockOptions configure a Lock call. lockOptions are set by the LockOption
 // values passed to the lock functions.
 type lockOptions struct {
-	lockType LockType
-	ttl      time.Duration
+	lockType       LockType
+	ttl            time.Duration
+	acquireTimeout time.Duration
 }
 
 // LockOption configures how we perform the locking operation.
@@ -362,5 +379,14 @@ func WithTTL(ttl time.Duration) LockOption {
 func WithType(lt LockType) LockOption {
 	return newFuncLockOption(func(o *lockOptions) {
 		o.lockType = lt
+	})
+}
+
+// WithAcquireTimeout bounds the time spent acquiring a lock. It does not limit
+// the lifetime of the acquired lock or of the context returned by LockShard or
+// LockKeyspace. Zero uses LockTimeout; negative values are invalid.
+func WithAcquireTimeout(timeout time.Duration) LockOption {
+	return newFuncLockOption(func(o *lockOptions) {
+		o.acquireTimeout = timeout
 	})
 }

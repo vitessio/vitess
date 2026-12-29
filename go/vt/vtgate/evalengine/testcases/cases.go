@@ -38,6 +38,7 @@ var Cases = []TestCase{
 	{Run: JSONArray},
 	{Run: JSONObject},
 	{Run: CharsetConversionOperators},
+	{Run: IntroducerLiterals},
 	{Run: CaseExprWithPredicate},
 	{Run: CaseExprWithValue},
 	{Run: If},
@@ -307,6 +308,28 @@ func CharsetConversionOperators(yield Query) {
 			for _, rhs := range charsets {
 				yield(fmt.Sprintf("HEX(CONVERT(%s %s USING %s))", pfx, lhs, rhs), nil, false)
 			}
+		}
+	}
+}
+
+func IntroducerLiterals(yield Query) {
+	introducers := []string{
+		"_utf8mb4", "_utf8mb3", "_utf16", "_utf16le", "_utf32", "_ucs2", "_latin1", "_ascii",
+		"_sjis", "_cp932", "_ujis", "_eucjpms", "_euckr", "_gb2312",
+	}
+	contents := []string{
+		`X'4D7953514C'`, `X'C2'`, `X'41C2'`, `X'C2414243'`, `X'D800'`, `X'00D8'`, `X'00110000'`,
+		`X'F09F9880'`, `X'8540'`, `X'8E'`, `X'8FA1'`, `0xC2`, `b'11000010'`,
+		// These bytes sit on the edges of the byte ranges that introducer.go
+		// ports from MySQL for the multi-byte East Asian character sets, so
+		// widening or narrowing a range by one byte changes a result.
+		`X'80'`, `X'E0'`, `X'A040'`, `X'FD40'`, `X'817F'`, `X'81FD'`, `X'8041'`, `X'815B'`,
+		`X'817B'`, `X'F8A1'`, `X'8EE0'`, `X'A1FF'`, `X'8FA1A0'`, `X'A9A1'`, `X'AAA1'`,
+	}
+
+	for _, pfx := range introducers {
+		for _, lit := range contents {
+			yield(fmt.Sprintf("HEX(%s %s)", pfx, lit), nil, false)
 		}
 	}
 }
@@ -663,6 +686,8 @@ func FnRound(yield Query) {
 	for _, num := range inputBitwise {
 		yield(fmt.Sprintf("ROUND(%s)", num), nil, false)
 	}
+	yield("ROUND(CAST('12.5' AS JSON)) = CAST('12' AS JSON)", nil, false)
+	yield("JSON_ARRAY(ROUND(1 = 1))", nil, false)
 
 	for _, num1 := range radianInputs {
 		for _, num2 := range radianInputs {
@@ -681,6 +706,9 @@ func FnRound(yield Query) {
 			yield(fmt.Sprintf("ROUND(%s, %s)", num1, num2), nil, false)
 		}
 	}
+	yield("ROUND(CAST('12.5' AS JSON), 1) = CAST('12.5' AS JSON)", nil, false)
+	yield("JSON_ARRAY(ROUND(1 = 1, 0))", nil, false)
+	yield("ROUND(1.5, NULL) = 1", nil, false)
 }
 
 func FnTruncate(yield Query) {
@@ -701,6 +729,9 @@ func FnTruncate(yield Query) {
 			yield(fmt.Sprintf("TRUNCATE(%s, %s)", num1, num2), nil, false)
 		}
 	}
+	yield("TRUNCATE(CAST('12.5' AS JSON), 1) = CAST('12.5' AS JSON)", nil, false)
+	yield("JSON_ARRAY(TRUNCATE(1 = 1, 0))", nil, false)
+	yield("TRUNCATE(1.5, NULL) = 1", nil, false)
 }
 
 func FnCrc32(yield Query) {
@@ -715,6 +746,7 @@ func FnCrc32(yield Query) {
 	for _, num := range inputConversions {
 		yield(fmt.Sprintf("CRC32(%s)", num), nil, false)
 	}
+	yield("CRC32(JSON_ARRAY()) = JSON_ARRAY()", nil, false)
 }
 
 func FnConv(yield Query) {
@@ -967,6 +999,8 @@ func JSONStoredNumbers(yield Query) {
 			}
 			yield("column0 = column1", row, false)
 			yield("column0 < column1", row, false)
+			yield(fmt.Sprintf("column0 = JSON_ARRAY(%s)", rhs), row, false)
+			yield(fmt.Sprintf("column0 < JSON_ARRAY(%s)", rhs), row, false)
 			yield(fmt.Sprintf("column0 IN (JSON_ARRAY(%s))", rhs), row, false)
 			if rhs == lhs {
 				yield("column0->'$[0]' + 0", row, false)
@@ -1685,6 +1719,11 @@ func FnLower(yield Query) {
 		yield(fmt.Sprintf("LOWER(%s)", str), nil, false)
 		yield(fmt.Sprintf("LCASE(%s)", str), nil, false)
 	}
+	yield(`LOWER(JSON_OBJECT('A', 'B')) = '{"a": "b"}'`, nil, false)
+	yield(`LOWER(UPPER(JSON_ARRAY('a'))) = '["a"]'`, nil, false)
+	// MySQL sets the binary flag on _bin results, so HEX compares the bytes. MySQL's
+	// utf8mb4_bin lowercases KELVIN SIGN, but not capital ẞ or DESERET 𐐀.
+	yield("HEX(LOWER(_utf8mb4 'A\u0178\u212a\u1e9e\U00010400' COLLATE utf8mb4_bin))", nil, false)
 }
 
 func FnUpper(yield Query) {
@@ -1692,6 +1731,17 @@ func FnUpper(yield Query) {
 		yield(fmt.Sprintf("UPPER(%s)", str), nil, false)
 		yield(fmt.Sprintf("UCASE(%s)", str), nil, false)
 	}
+	yield(`UPPER(JSON_OBJECT('a', 'b')) = '{"A": "B"}'`, nil, false)
+	yield(`UPPER(JSON_OBJECT('a', 'b')) = '{"a": "b"}'`, nil, false)
+	yield("UPPER(1) = '1.0'", nil, false)
+	yield(`UPPER(LOWER(JSON_OBJECT('A', 'B'))) = '{"A": "B"}'`, nil, false)
+	// MySQL sets the binary flag on _bin results, so HEX compares the bytes. MySQL's
+	// utf8mb4_bin uppercases ÿ, dotless ı and final ς, but not ⱥ, ɐ, Georgian ა
+	// or DESERET 𐐨.
+	const binSample = "a\u00ff\u0131\u03c2\u2c65\u0250\u10d0\U00010428"
+	const binSampleUpper = "A\u0178I\u03a3\u2c65\u0250\u10d0\U00010428"
+	yield("HEX(UPPER(_utf8mb4 '"+binSample+"' COLLATE utf8mb4_bin))", nil, false)
+	yield("UPPER(JSON_ARRAY('"+binSample+"')) = '[\""+binSampleUpper+"\"]'", nil, false)
 }
 
 func FnCharLength(yield Query) {

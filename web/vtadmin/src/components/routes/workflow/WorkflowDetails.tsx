@@ -159,9 +159,10 @@ export const WorkflowDetails = ({ clusterID, keyspace, name, refetchInterval }: 
         return rows.map((row) => {
             const source = getStreamSource(row);
             const target = getStreamTarget(row, keyspace);
+            // vtadmin-api leaves a uid of 0 out of its JSON, so a missing uid is 0.
             const href =
                 row.tablet && row.id
-                    ? `/workflow/${clusterID}/${keyspace}/${name}/stream/${row.tablet.cell}/${row.tablet.uid}/${row.id}`
+                    ? `/workflow/${clusterID}/${keyspace}/${name}/stream/${row.tablet.cell}/${row.tablet.uid ?? 0}/${row.id}`
                     : null;
 
             const isThrottled =

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 
@@ -280,6 +281,10 @@ type testVDiffTMClient struct {
 	waitpos   map[int]string
 	vrpos     map[int]string
 	pos       map[int]string
+
+	// execMu protects execQueries, the queries sent to VReplicationExec.
+	execMu      sync.Mutex
+	execQueries []string
 }
 
 func newTestVDiffTMClient() *testVDiffTMClient {
@@ -305,11 +310,21 @@ func (tmc *testVDiffTMClient) setVRResults(tablet *topodatapb.Tablet, query stri
 }
 
 func (tmc *testVDiffTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	tmc.execMu.Lock()
+	tmc.execQueries = append(tmc.execQueries, query)
+	tmc.execMu.Unlock()
 	result, ok := tmc.vrQueries[int(tablet.Alias.Uid)][query]
 	if !ok {
 		return nil, fmt.Errorf("query %q not found for tablet %d", query, tablet.Alias.Uid)
 	}
 	return result, nil
+}
+
+// vreplicationExecQueries returns the queries sent to VReplicationExec so far.
+func (tmc *testVDiffTMClient) vreplicationExecQueries() []string {
+	tmc.execMu.Lock()
+	defer tmc.execMu.Unlock()
+	return slices.Clone(tmc.execQueries)
 }
 
 func (tmc *testVDiffTMClient) WaitForPosition(ctx context.Context, tablet *topodatapb.Tablet, pos string) error {

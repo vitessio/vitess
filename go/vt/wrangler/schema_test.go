@@ -17,15 +17,21 @@ limitations under the License.
 package wrangler
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
+	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 )
 
 func TestValidateSchemaShard(t *testing.T) {
@@ -191,4 +197,58 @@ func TestValidateSchemaKeyspace(t *testing.T) {
 	require.NoError(t, err)
 	shouldErr := tmeDiffs.wr.ValidateSchemaKeyspace(ctx, "ks", nil /*excludeTables*/, true /*includeViews*/, true /*skipNoPrimary*/, true /*includeVSchema*/)
 	require.Error(t, shouldErr)
+}
+
+type applySchemaRecorderTMClient struct {
+	tmclient.TabletManagerClient
+	applied []string
+}
+
+func (tmc *applySchemaRecorderTMClient) ApplySchema(ctx context.Context, tablet *topodatapb.Tablet, change *tmutils.SchemaChange) (*tabletmanagerdatapb.SchemaChangeResult, error) {
+	tmc.applied = append(tmc.applied, change.SQL)
+	return &tabletmanagerdatapb.SchemaChangeResult{}, nil
+}
+
+// TestApplySQLShardTemplateSyntax confirms that template syntax in a copied
+// schema statement, which anyone able to run DDL can put there (e.g. in a
+// comment), is copied literally and is never evaluated, and that it cannot
+// crash the process.
+func TestApplySQLShardTemplateSyntax(t *testing.T) {
+	testCases := []struct {
+		name    string
+		sql     string
+		want    string
+		wantErr string
+	}{
+		{
+			name: "template actions",
+			sql:  "CREATE TABLE `{{.DatabaseName}}`.`t1` (\n  `{{.}}` int NOT NULL COMMENT '{{printf \"%c\" 39}}'\n) ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+			want: "CREATE TABLE `vt_ks`.`t1` (\n  `{{.}}` int NOT NULL COMMENT '{{printf \"%c\" 39}}'\n) ENGINE=InnoDB COMMENT='{{printf \"%c\" 39}}; SELECT 1; -- '",
+		},
+		{
+			name: "malformed actions",
+			sql:  "CREATE TABLE `{{.DatabaseName}}`.`t1` (\n  `id` int DEFAULT '}}{{ end }}'\n) ENGINE=InnoDB COMMENT='{{'",
+			want: "CREATE TABLE `vt_ks`.`t1` (\n  `id` int DEFAULT '}}{{ end }}'\n) ENGINE=InnoDB COMMENT='{{'",
+		},
+		{
+			name:    "multiple statements",
+			sql:     "CREATE TABLE `{{.DatabaseName}}`.`t1` (\n  `id` int\n) ENGINE=InnoDB COMMENT=''; SELECT 1; -- '",
+			wantErr: "must be a single statement",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmc := &applySchemaRecorderTMClient{}
+			wr := New(vtenv.NewTestEnv(), logutil.NewConsoleLogger(), memorytopo.NewServer(t.Context(), "cell1"), tmc)
+			tablet := &topo.TabletInfo{Tablet: &topodatapb.Tablet{Keyspace: "ks", Shard: "0"}}
+			err := wr.applySQLShard(t.Context(), tablet, tc.sql)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, tmc.applied)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.want}, tmc.applied)
+		})
+	}
 }

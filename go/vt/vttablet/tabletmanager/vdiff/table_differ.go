@@ -357,8 +357,8 @@ func (td *tableDiffer) syncTargetStreams(ctx context.Context) error {
 	defer cancel()
 
 	if err := td.forEachSource(func(source *migrationSource) error {
-		query := fmt.Sprintf("update _vt.vreplication set state='Running', stop_pos='%s', message='synchronizing for vdiff' where id=%d",
-			source.snapshotPosition, source.vrID)
+		query := fmt.Sprintf("update _vt.vreplication set state='Running', stop_pos=%s, message='synchronizing for vdiff' where id=%d",
+			encodeString(source.snapshotPosition), source.vrID)
 		if _, err := ct.tmc.VReplicationExec(waitCtx, ct.vde.thisTablet, query); err != nil {
 			return err
 		}
@@ -408,12 +408,28 @@ func (td *tableDiffer) startSourceDataStreams(ctx context.Context) error {
 			)...)
 			return source.err
 		}
-		source.snapshotPosition = gtid
+		pos, err := decodeSnapshotPosition(gtid, source.tablet)
+		if err != nil {
+			return err
+		}
+		source.snapshotPosition = pos
 		return nil
 	}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// decodeSnapshotPosition parses the snapshot position that a source tablet
+// reported for a VStreamRows query and returns it re-encoded. Only the source
+// positions are decoded, because they are the ones written into the target
+// streams' stop_pos; nothing reads the target's snapshot position.
+func decodeSnapshotPosition(gtid string, tablet *topodatapb.Tablet) (string, error) {
+	pos, err := replication.DecodePosition(gtid)
+	if err != nil {
+		return "", vterrors.Wrapf(err, "invalid snapshot position from tablet %s", topoproto.TabletAliasString(tablet.Alias))
+	}
+	return replication.EncodePosition(pos), nil
 }
 
 func (td *tableDiffer) restartTargetVReplicationStreams(ctx context.Context) error {

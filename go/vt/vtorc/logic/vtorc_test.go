@@ -31,6 +31,7 @@ import (
 	replicationdatapb "vitess.io/vitess/go/vt/proto/replicationdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vttimepb "vitess.io/vitess/go/vt/proto/vttime"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtctl/grpcvtctldserver/testutil"
@@ -187,6 +188,7 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 			LastSqlError: "Duplicate entry 'row-value-sentinel' for key 'PRIMARY'",
 		},
 	}
+	require.NoError(t, inst.SaveShard(topo.NewShardInfo("ks", "0", &topodatapb.Shard{}, nil)))
 
 	t.Run("discovered", func(t *testing.T) {
 		tablet := saveTablet(100, false)
@@ -217,4 +219,108 @@ func TestDiscoverInstanceLogs(t *testing.T) {
 		assert.NotContains(t, record, "error")
 		assert.NotContains(t, record, "error_code")
 	})
+
+	t.Run("routine poll demotes Discovered to DEBUG", func(t *testing.T) {
+		infoTablet := saveTablet(401, false)
+		infoLogs := logtest.Capture(t, slog.LevelInfo)
+		DiscoverInstance(infoTablet.Alias, false)
+		for _, record := range infoLogs.Records(t) {
+			assert.NotEqual(t, "Discovered", record["msg"])
+		}
+		instance, found, err := inst.ReadInstance(infoTablet.Alias)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, instance.IsLastCheckValid)
+
+		debugTablet := saveTablet(402, false)
+		debugLogs := logtest.Capture(t, slog.LevelDebug)
+		DiscoverInstance(debugTablet.Alias, false)
+		record := debugLogs.Record(t, "Discovered")
+		assert.Equal(t, "DEBUG", record["level"])
+		assert.Equal(t, false, record["force_discovery"])
+		assert.Contains(t, record["last_sql_error"], "row-value-sentinel")
+	})
+}
+
+// TestRefreshAllInformationMissingWatchedKeyspace checks that a keyspace in
+// --clusters-to-watch that does not exist in the topology does not fail the
+// refresh of the healthy watched keyspaces, so the first discovery cycle
+// completes and the health check passes.
+func TestRefreshAllInformationMissingWatchedKeyspace(t *testing.T) {
+	oldTs := ts
+	oldClustersToWatch := clustersToWatch
+	oldShardsToWatch := shardsToWatch
+	t.Cleanup(func() {
+		ts = oldTs
+		clustersToWatch = oldClustersToWatch
+		shardsToWatch = oldShardsToWatch
+		process.FirstDiscoveryCycleComplete.Store(false)
+		db.ClearVTOrcDatabase()
+	})
+	db.ClearVTOrcDatabase()
+	process.FirstDiscoveryCycleComplete.Store(false)
+
+	// ks1 exists with shard "-"; ks2 is watched but was never created.
+	ts = memorytopo.NewServer(t.Context(), cell1)
+	require.NoError(t, ts.CreateKeyspace(t.Context(), "ks1", &topodatapb.Keyspace{}))
+	require.NoError(t, ts.CreateShard(t.Context(), "ks1", "-"))
+	clustersToWatch = []string{"ks1", "ks2"}
+	require.NoError(t, initializeShardsToWatch())
+
+	err := refreshAllInformation(t.Context())
+	require.NoError(t, err, "a missing watched keyspace failed the whole refresh")
+	assert.True(t, process.FirstDiscoveryCycleComplete.Load())
+	health, discoveredOnce := process.HealthTest()
+	assert.True(t, discoveredOnce)
+	assert.True(t, health.Healthy)
+
+	// The healthy watched keyspace and its shard are still refreshed.
+	_, err = inst.ReadKeyspace("ks1")
+	require.NoError(t, err)
+	shards, err := inst.ReadShardNames("ks1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-"}, shards)
+}
+
+// TestRefreshAllInformationTopoError checks that a topo error other than a
+// missing keyspace still fails the refresh, so the first discovery cycle does
+// not complete.
+func TestRefreshAllInformationTopoError(t *testing.T) {
+	tests := []struct {
+		name string
+		op   memorytopo.Operation
+		path string
+	}{
+		{name: "reading the keyspace", op: memorytopo.Get, path: "keyspaces/ks2/Keyspace"},
+		{name: "listing the shards", op: memorytopo.List, path: "keyspaces/ks2/shards"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldTs := ts
+			oldClustersToWatch := clustersToWatch
+			oldShardsToWatch := shardsToWatch
+			t.Cleanup(func() {
+				ts = oldTs
+				clustersToWatch = oldClustersToWatch
+				shardsToWatch = oldShardsToWatch
+				process.FirstDiscoveryCycleComplete.Store(false)
+				db.ClearVTOrcDatabase()
+			})
+			db.ClearVTOrcDatabase()
+			process.FirstDiscoveryCycleComplete.Store(false)
+
+			var factory *memorytopo.Factory
+			ts, factory = memorytopo.NewServerAndFactory(t.Context(), cell1)
+			for _, ks := range []string{"ks1", "ks2"} {
+				require.NoError(t, ts.CreateKeyspace(t.Context(), ks, &topodatapb.Keyspace{}))
+				require.NoError(t, ts.CreateShard(t.Context(), ks, "-"))
+			}
+			clustersToWatch = []string{"ks1", "ks2"}
+			require.NoError(t, initializeShardsToWatch())
+			factory.AddOperationError(tt.op, tt.path, topo.NewError(topo.Timeout, "ks2"))
+
+			require.Error(t, refreshAllInformation(t.Context()))
+			assert.False(t, process.FirstDiscoveryCycleComplete.Load())
+		})
+	}
 }

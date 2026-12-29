@@ -169,18 +169,17 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		tkn.currStart = tkn.Pos
 		switch ch := tkn.cur(); {
 		case ch == '@':
-			tokenID := AT_ID
 			tkn.skip(1)
 			if tkn.cur() == '@' {
-				tokenID = AT_AT_ID
 				tkn.skip(1)
+				return tkn.scanSystemVariable()
 			}
 			var tID int
 			var tBytes string
 			if tkn.cur() == '`' {
 				tkn.skip(1)
 				tID, tBytes = tkn.scanLiteralIdentifier()
-			} else if tokenID == AT_ID && (tkn.cur() == '\'' || tkn.cur() == '"') && !tkn.quotedNameIsIdentifier() {
+			} else if (tkn.cur() == '\'' || tkn.cur() == '"') && !tkn.quotedNameIsIdentifier() {
 				// MySQL reads a quoted name after a single '@' to its closing
 				// quote, so nothing inside the quotes is a comment. Vitess
 				// reads the name as an identifier that includes the quotes,
@@ -195,7 +194,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 			if tID == LEX_ERROR {
 				return tID, ""
 			}
-			return tokenID, tBytes
+			return AT_ID, tBytes
 		case isLetter(ch):
 			if ch == 'X' || ch == 'x' {
 				if tkn.peek(1) == '\'' {
@@ -273,10 +272,28 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				if tkn.inVersionedComment {
 					if tkn.cur() == '*' {
 						// Nested /* ... */ comment inside a versioned comment:
-						// consume and discard it (spec allows one level of nesting).
+						// consume it (spec allows one level of nesting). MySQL
+						// discards it, unless it is a versioned comment that
+						// applies. MySQL expands that one, and its */ ends the
+						// outer comment too, so MySQL reads the text after it
+						// as plain SQL, including the outer comment's own */.
+						// The tokenizer doesn't follow that, so refuse the
+						// statement rather than discard a body that MySQL runs.
+						applies := tkn.nestedVersionedCommentApplies()
 						tkn.skip(1)
-						if tok, val := tkn.scanCommentType2(); tok == LEX_ERROR {
-							return tok, val
+						if tkn.cur() == '!' && !applies {
+							// MySQL skips a versioned comment that does not
+							// apply the same way at any depth, allowing one
+							// level of /* ... */ nesting inside it.
+							tkn.skip(1)
+							if tok, val := tkn.scanMySQLSpecificComment(); tok == LEX_ERROR {
+								return tok, val
+							}
+							continue
+						}
+						tok, val := tkn.scanCommentType2()
+						if tok == LEX_ERROR || applies {
+							return LEX_ERROR, val
 						}
 						continue
 					}
@@ -289,6 +306,12 @@ func (tkn *Tokenizer) Scan() (int, string) {
 					return tkn.scanCommentType1(2)
 				case '*':
 					tkn.skip(1)
+					if tkn.isMariaDBComment() {
+						if tok, val := tkn.scanCommentType2(); tok == LEX_ERROR {
+							return tok, val
+						}
+						continue
+					}
 					if tkn.cur() == '!' && !tkn.SkipSpecialComments {
 						tkn.skip(1)
 						if tok, val := tkn.scanMySQLSpecificComment(); tok == LEX_ERROR {
@@ -426,6 +449,54 @@ func (tkn *Tokenizer) scanIdentifier(isVariable bool) (int, string) {
 		return keywordID, keywordName
 	}
 	return ID, keywordName
+}
+
+// scanSystemVariable scans the scope and the name of a system variable; assumes that the
+// "@@" has been scanned. The token tells the scope, and its value is the name without
+// quotes.
+//
+// Only an unquoted word before a dot is a scope. As in MySQL, "@@`global.x`" is a variable
+// without a scope whose name contains a dot.
+func (tkn *Tokenizer) scanSystemVariable() (int, string) {
+	tokenID := AT_AT_ID
+	start := tkn.Pos
+	for isLetter(tkn.cur()) {
+		tkn.skip(1)
+	}
+	scope := tkn.buf[start:tkn.Pos]
+	switch {
+	case tkn.cur() != '.':
+	case strings.EqualFold(scope, "session"), strings.EqualFold(scope, "local"):
+		tokenID = AT_AT_SESSION_ID
+	case strings.EqualFold(scope, "global"):
+		tokenID = AT_AT_GLOBAL_ID
+	case strings.EqualFold(scope, "vitess_metadata"):
+		tokenID = AT_AT_VITESS_METADATA_ID
+	}
+	if tokenID == AT_AT_ID {
+		// There is no scope, so what was scanned is the start of the name.
+		tkn.Pos = start
+	} else {
+		tkn.skip(1)
+	}
+
+	if tkn.cur() == '`' {
+		tkn.skip(1)
+		id, name := tkn.scanLiteralIdentifier()
+		if id == LEX_ERROR {
+			return LEX_ERROR, ""
+		}
+		return tokenID, name
+	}
+
+	start = tkn.Pos
+	for ch := tkn.cur(); isLetter(ch) || isDigit(ch) || isCarat(ch); ch = tkn.cur() {
+		tkn.skip(1)
+	}
+	if tkn.Pos == start {
+		return LEX_ERROR, ""
+	}
+	return tokenID, tkn.buf[start:tkn.Pos]
 }
 
 // scanHex scans a hex numeral; assumes x' or X' has already been scanned
@@ -736,6 +807,21 @@ func (tkn *Tokenizer) scanCommentType1(prefixLen int) (int, string) {
 	return COMMENT, tkn.buf[start:tkn.Pos]
 }
 
+// isMariaDBComment reports whether the comment whose '/*' was just scanned is
+// MariaDB's executable comment, /*M!...*/ or /*M!NNNNNN...*/. MariaDB runs its
+// body as SQL, much like MySQL's /*!...*/, while MySQL reads it as a plain
+// comment that ends at its first */. Kept as a comment, it would stay in SQL
+// that Vitess generates, and a MariaDB server would run its body although
+// Vitess never parsed it. So Scan skips it without
+// returning a token, as it skips a /*!...*/ comment that does not apply, and
+// it never reaches the AST. Text that VTTablet sends to MySQL as written is
+// refused by checkForwardedText instead.
+//
+// A MariaDB server then ignores the comment's SQL, as MySQL does.
+func (tkn *Tokenizer) isMariaDBComment() bool {
+	return tkn.cur() == 'M' && tkn.peek(1) == '!'
+}
+
 // scanCommentType2 scans a '/*' delimited comment; assumes the opening
 // prefix has already been scanned
 func (tkn *Tokenizer) scanCommentType2() (int, string) {
@@ -802,6 +888,21 @@ func (tkn *Tokenizer) scanMySQLSpecificComment() (int, string) {
 		tkn.skip(1)
 	}
 	return 0, ""
+}
+
+// nestedVersionedCommentApplies reports whether the comment whose '*' is at the
+// current position is a versioned comment that applies: one without a version,
+// or whose version is at most the parser's, as in scanMySQLSpecificComment.
+func (tkn *Tokenizer) nestedVersionedCommentApplies() bool {
+	if tkn.peek(1) != '!' {
+		return false
+	}
+	for i := 2; i < 7; i++ {
+		if !isDigit(tkn.peek(i)) {
+			return true
+		}
+	}
+	return tkn.parser.version >= tkn.buf[tkn.Pos+2:tkn.Pos+7]
 }
 
 func (tkn *Tokenizer) cur() uint16 {

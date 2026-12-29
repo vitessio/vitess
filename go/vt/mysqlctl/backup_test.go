@@ -379,6 +379,84 @@ func TestRestoreExecutesRestoreWithScopedParams(t *testing.T) {
 	require.Equal(t, "Fake", executeRestoreStats.ScopeV[backupstats.ScopeImplementation])
 }
 
+// TestRestoreIncrementalRejectsZeroConcurrency tests that a point-in-time
+// restore with no concurrency fails before the full backup is restored. The
+// builtin engine, which restores every incremental backup, rejects a zero
+// concurrency, but other engines ignore it and would otherwise replace the
+// tablet's data first. It also pins what the check lets through: a negative
+// concurrency, which means no limit, and a restore of a full backup alone,
+// which the builtin engine checks itself and other engines do not need.
+func TestRestoreIncrementalRejectsZeroConcurrency(t *testing.T) {
+	position := func(gtids string) replication.Position {
+		return replication.MustParsePosition(replication.Mysql56FlavorID, "16b1039f-22b6-11ed-b765-0a43f95f28a3:"+gtids)
+	}
+	handle := func(t *testing.T, manifest BackupManifest) backupstorage.BackupHandle {
+		manifestBytes, err := json.Marshal(manifest)
+		require.NoError(t, err)
+		return &FakeBackupHandle{
+			ReadFileReturnF: func(context.Context, string) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewBuffer(manifestBytes)), nil
+			},
+		}
+	}
+	// usePointInTimePath makes the restore go to a position through a full
+	// backup taken with the fake engine and an incremental backup.
+	usePointInTimePath := func(t *testing.T, env *fakeBackupRestoreEnv) {
+		env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+			BackupHandles: []backupstorage.BackupHandle{
+				handle(t, BackupManifest{
+					BackupMethod: fakeBackupEngineName,
+					Position:     position("1-50"),
+					Keyspace:     "test",
+					Shard:        "-",
+				}),
+				handle(t, BackupManifest{
+					BackupMethod: builtinBackupEngineName,
+					Position:     position("1-60"),
+					FromPosition: position("1-50"),
+					Incremental:  true,
+					Keyspace:     "test",
+					Shard:        "-",
+				}),
+			},
+		}
+		env.restoreParams.RestoreToPos = position("1-60")
+	}
+
+	t.Run("point in time, zero concurrency", func(t *testing.T) {
+		env := createFakeBackupRestoreEnv(t)
+		usePointInTimePath(t, env)
+		env.restoreParams.Concurrency = 0
+
+		_, err := Restore(env.ctx, env.restoreParams)
+		require.ErrorContains(t, err, "restore concurrency must not be 0")
+		require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+		require.Empty(t, env.backupEngine.ExecuteRestoreCalls, "the full backup must not be restored")
+	})
+
+	t.Run("point in time, negative concurrency", func(t *testing.T) {
+		env := createFakeBackupRestoreEnv(t)
+		usePointInTimePath(t, env)
+		env.restoreParams.Concurrency = -1
+
+		// The full backup is restored, and the builtin engine then gets as
+		// far as applying the incremental backup, which needs a real mysqld
+		// rather than the fake daemon.
+		_, err := Restore(env.ctx, env.restoreParams)
+		require.ErrorContains(t, err, "expected: Mysqld")
+		require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	})
+
+	t.Run("full backup only, zero concurrency", func(t *testing.T) {
+		env := createFakeBackupRestoreEnv(t)
+		env.restoreParams.Concurrency = 0
+
+		_, err := Restore(env.ctx, env.restoreParams)
+		require.NoError(t, err, env.logger.Events)
+		require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	})
+}
+
 // TestRestoreNoStats tests that if RestoreParams.Stats is nil, then Restore will
 // pass non-nil Stats to sub-components.
 func TestRestoreNoStats(t *testing.T) {
@@ -1231,6 +1309,55 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 					assert.True(t, found, "Expected log message containing %q, got events: %+v", tc.wantLogMsg, memLogger.Events)
 				}
 			}
+		})
+	}
+}
+
+func TestEnsureRestoredGTIDsMatchManifest(t *testing.T) {
+	manifestPos, err := replication.DecodePosition("MySQL56/00000000-0000-0000-0000-000000000001:1-10")
+	require.NoError(t, err)
+	localPos, err := replication.DecodePosition("MySQL56/00000000-0000-0000-0000-000000000001:1-10,00000000-0000-0000-0000-000000000002:1")
+	require.NoError(t, err)
+	emptyPos, err := replication.DecodePosition("MySQL56/")
+	require.NoError(t, err)
+	require.NotNil(t, emptyPos.GTIDSet)
+	localOnlyPos, err := replication.DecodePosition("MySQL56/00000000-0000-0000-0000-000000000002:1")
+	require.NoError(t, err)
+	olderPos, err := replication.DecodePosition("MySQL56/00000000-0000-0000-0000-000000000001:1-5")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		manifest replication.Position
+		executed replication.Position
+		// purged defaults to the manifest position.
+		purged  *replication.Position
+		wantSet bool
+	}{
+		{name: "matching", manifest: manifestPos, executed: manifestPos},
+		{name: "local GTID after restore", manifest: manifestPos, executed: localPos, wantSet: true},
+		{name: "empty manifest GTID set", manifest: emptyPos, executed: localOnlyPos, wantSet: true},
+		// Xtrabackup 2.4 restores gtid_purged as of the backup.
+		{name: "gtid_purged as of the backup", manifest: manifestPos, executed: manifestPos, purged: &olderPos, wantSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqldb := fakesqldb.New(t)
+			t.Cleanup(sqldb.Close)
+			mysqld := NewFakeMysqlDaemon(sqldb)
+			t.Cleanup(mysqld.Close)
+			mysqld.GTIDPurged = tc.manifest
+			if tc.purged != nil {
+				mysqld.GTIDPurged = *tc.purged
+			}
+			mysqld.SetPrimaryPositionLocked(tc.executed)
+			mysqld.SetReplicationPositionPos = tc.manifest
+			if tc.wantSet {
+				mysqld.ExpectedExecuteSuperQueryList = []string{"FAKE RESET BINARY LOGS AND GTIDS", "FAKE SET GLOBAL gtid_purged"}
+			}
+
+			params := &RestoreParams{Mysqld: mysqld, Logger: logutil.NewMemoryLogger()}
+			require.NoError(t, ensureRestoredGTIDsMatchManifest(t.Context(), &BackupManifest{Position: tc.manifest}, params))
+			require.NoError(t, mysqld.CheckSuperQueryList())
 		})
 	}
 }

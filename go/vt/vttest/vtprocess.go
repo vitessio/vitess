@@ -35,6 +35,7 @@ import (
 
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/topo/zk2topo"
 )
 
 // HealthChecker is a callback that impements a service-specific health check
@@ -352,6 +353,24 @@ func VtcomboProcess(environment Environment, args *Config, mysql MySQLManager) (
 			"--topo-global-server-address", args.ExternalTopoGlobalServerAddress,
 			"--topo-global-root", args.ExternalTopoGlobalRoot,
 		}...)
+		// vttestserver opens the topology in-process with these flags, so
+		// vtcombo must use them too. With the auth file, it authenticates as
+		// the same identity: otherwise it can't use a topology restricted to
+		// that identity, and under open roots it creates world:anyone znodes.
+		// With the TLS flags, it dials ZooKeeper the same way, so it never
+		// sends that credential over a connection that vttestserver would
+		// have encrypted.
+		zkFlags := []struct{ name, value string }{
+			{"--topo-zk-auth-file", zk2topo.AuthFile()},
+			{"--topo-zk-tls-cert", zk2topo.TLSCert()},
+			{"--topo-zk-tls-key", zk2topo.TLSKey()},
+			{"--topo-zk-tls-ca", zk2topo.TLSCA()},
+		}
+		for _, zkFlag := range zkFlags {
+			if zkFlag.value != "" {
+				vt.ExtraArgs = append(vt.ExtraArgs, zkFlag.name, zkFlag.value)
+			}
+		}
 	}
 
 	return vt, nil
