@@ -469,9 +469,9 @@ func TestBuildTargetsStopsAtFirstFailure(t *testing.T) {
 		err:          errors.New("read failed"),
 		full:         make(chan struct{}),
 	}
-	logs := logtest.Capture(t, slog.LevelError)
+	logs := captureLogs(t)
 	_, err = BuildTargets(ctx, env.ts, tmc, targetKeyspace.KeyspaceName, "wf1")
 	require.ErrorIs(t, err, tmc.err)
 	assert.EqualValues(t, shardWorkflowReadConcurrency, tmc.reads.Load())
-	assert.Empty(t, logs.Records(t))
+	assert.NotContains(t, logs.String(), `"level":"ERROR"`)
 }
