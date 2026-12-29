@@ -728,6 +728,7 @@ func (s *server) Backup(request *tabletmanagerdatapb.BackupRequest, stream table
 		// returning it would change nothing. The likely cause is a client that
 		// disconnected during a long backup.
 		log.Warn("backup completed but sending the terminal Backup message failed",
+			slog.String("backup_name", resp.BackupName),
 			slog.String("status", status.String()),
 			slog.Any("error", sendErr),
 		)
