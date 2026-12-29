@@ -264,6 +264,14 @@ func TestDeniedTablesRetryStream(t *testing.T) {
 		otherErr:   vtrpcpb.Code_DEADLINE_EXCEEDED,
 		wantRuns:   1,
 		wantErr:    true,
+	}, {
+		// The other shards fail when the transaction starts, so only the retry counts.
+		name:       "transaction aborted on the other shards",
+		sql:        multiShardUpdate,
+		target:     KsTestSharded + "[-]",
+		streamSize: 32 * 1024,
+		otherErr:   vtrpcpb.Code_ABORTED,
+		wantRuns:   1,
 	}}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
