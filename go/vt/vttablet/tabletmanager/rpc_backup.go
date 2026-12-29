@@ -453,7 +453,7 @@ func (tm *TabletManager) tryRestoreSuperReadOnly(ctx context.Context) error {
 		readOnly, err := tm.MysqlDaemon.IsReadOnly(ctx)
 		if err != nil {
 			log.Warn("Not resetting super_read_only on a primary: failed to read read_only", slog.Any("error", err))
-			return nil
+			return vterrors.Wrap(err, "failed to read read_only before resetting super_read_only")
 		}
 		if !readOnly {
 			return nil
