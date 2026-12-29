@@ -5246,9 +5246,10 @@ func TestUntargetedSetOfEqualSpelling(t *testing.T) {
 }
 
 // TestUntargetedSetRefusedByProbe: a reserved session with no connection
-// runs the probe on the tablet's settings pool. MySQL refuses the probe with
-// an error of its own, and select 1 runs with the session's settings, so the
-// SET fails with the probe's error and keeps the stored value.
+// runs the probe on the tablet's settings pool. MySQL refuses to compare
+// @@time_zone, a utf8mb3 value, with a 4-byte character, and select 1 runs
+// with the session's settings, so the SET fails with the probe's error and
+// keeps the stored value.
 func TestUntargetedSetRefusedByProbe(t *testing.T) {
 	env := newSettingsEnv(t)
 	first := env.primaries["-20"]
@@ -5259,9 +5260,9 @@ func TestUntargetedSetRefusedByProbe(t *testing.T) {
 	require.True(t, session.InReservedConn())
 	sent(first)
 
-	probe := "select 'x' from dual where @@time_zone != 'x'"
-	failSQL(first, probe, refusal(sqlerror.ERCantAggregate2Collations, "Illegal mix of collations for operation '<>'"))
-	require.ErrorContains(t, env.execErr(session, "set time_zone = 'x'"), "Illegal mix of collations")
+	probe := "select '🕐' from dual where @@time_zone != '🕐'"
+	failSQL(first, probe, refusal(sqlerror.ERCantAggregate2Collations, "Illegal mix of collations (utf8mb3_general_ci,SYSCONST) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation '<>'"))
+	require.ErrorContains(t, env.execErr(session, "set time_zone = '🕐'"), "Illegal mix of collations")
 	assertSent(t, first,
 		sentQuery{sql: "set time_zone = '+01:00'"},
 		sentQuery{sql: probe},
