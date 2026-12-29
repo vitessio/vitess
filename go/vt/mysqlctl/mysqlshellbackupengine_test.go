@@ -531,7 +531,9 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 	}
 
 	t.Run("lock released when the position can't be read", func(t *testing.T) {
-		// Only the deferred release covers this return, which comes before mysqlsh runs.
+		// This doesn't test the early release. It guards the deferred one: the release
+		// after cmdWg.Wait() covers every later return, so this return, before mysqlsh
+		// runs, is the only one left that needs it, and this test fails without it.
 		be := &MySQLShellBackupEngine{binaryName: path.Join(t.TempDir(), "mysqlsh.sh")}
 		mysql.GlobalReadLock = false // clear lock status.
 		mysql.PrimaryPositionError = errors.New("position unavailable")
