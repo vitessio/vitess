@@ -4742,6 +4742,11 @@
     "plan": "VT13001: [BUG] offset [3] out of range [3]"
   },
   {
+    "comment": "apply join over a hash join that drops an expression, found when transforming the projection",
+    "query": "select count(distinct ue.id) as x, u.foo + m.foo as a from user u left join (select col, foo from music limit 10) m on m.col = u.col join user_extra ue on ue.col = u.col group by u.foo + m.foo",
+    "plan": "VT13001: [BUG] offset [3] out of range [3]"
+  },
+  {
     "comment": "union with a repeated column over a hash join",
     "query": "select u.foo, u.foo from user u left join (select col from music limit 10) m on m.col = u.col union select foo, bar from user_extra",
     "plan": {
