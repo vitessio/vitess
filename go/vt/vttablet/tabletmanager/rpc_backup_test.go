@@ -718,6 +718,10 @@ func TestBackupBeginsBeforeInitSQL(t *testing.T) {
 // action lock; the builtin engine's errgroup would otherwise never start a copy.
 func TestBackupRejectsZeroConcurrency(t *testing.T) {
 	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	// Another backup is running, so a concurrency check that ran after the
+	// backup begins would report that backup instead of the concurrency.
+	require.NoError(t, tm.beginBackup(backupModeOnline))
+	t.Cleanup(func() { tm.endBackup(backupModeOnline) })
 	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{BackupEngine: new("builtin")})
 	require.ErrorContains(t, err, "backup concurrency must not be 0")
 	assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
@@ -730,6 +734,10 @@ func TestBackupRejectsZeroConcurrency(t *testing.T) {
 // requested, since incremental backups always run through the builtin engine.
 func TestBackupRejectsZeroConcurrencyIncremental(t *testing.T) {
 	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	// Another backup is running, so a concurrency check that ran after the
+	// backup begins would report that backup instead of the concurrency.
+	require.NoError(t, tm.beginBackup(backupModeOnline))
+	t.Cleanup(func() { tm.endBackup(backupModeOnline) })
 	err := tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
 		BackupEngine:       new("xtrabackup"),
 		IncrementalFromPos: "auto",
