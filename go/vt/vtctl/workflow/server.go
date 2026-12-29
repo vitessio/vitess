@@ -1755,6 +1755,9 @@ func (s *Server) validateCleanupShards(ctx context.Context, ts *trafficSwitcher,
 		if _, ok := ts.targets[shard]; ok {
 			continue
 		}
+		if _, _, err := topo.ValidateShardName(shard); err != nil {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid shard name %q: %v", shard, err)
+		}
 		if _, err := s.ts.GetShard(ctx, ts.TargetKeyspaceName(), shard); err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
 				return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "shard %s not found in keyspace %s", shard, ts.TargetKeyspaceName())

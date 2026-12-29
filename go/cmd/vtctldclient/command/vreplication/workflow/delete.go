@@ -49,6 +49,9 @@ var (
 )
 
 func commandDelete(cmd *cobra.Command, args []string) error {
+	if err := common.ValidateCleanupShards(cmd, baseOptions.Shards); err != nil {
+		return err
+	}
 	cli.FinishedParsing(cmd)
 
 	req := &vtctldatapb.WorkflowDeleteRequest{

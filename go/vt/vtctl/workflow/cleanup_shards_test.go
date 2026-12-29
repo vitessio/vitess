@@ -39,7 +39,8 @@ import (
 
 // changeRecordingTMClient records the shards whose tablets are asked to change
 // tables or workflows. Each target shard in streamShards has one stream, from
-// the source shard with the same name, and the others have none.
+// the source shard with the same name or the unsharded source, and the others
+// have none.
 type changeRecordingTMClient struct {
 	*testTMClient
 	streamShards []string
@@ -60,7 +61,7 @@ func (c *changeRecordingTMClient) ReadVReplicationWorkflow(ctx context.Context, 
 		return nil, err
 	}
 	res.Streams = slices.DeleteFunc(res.Streams, func(stream *tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream) bool {
-		return stream.Bls.Shard != tablet.Shard || !slices.Contains(c.streamShards, tablet.Shard)
+		return (stream.Bls.Shard != tablet.Shard && stream.Bls.Shard != "0") || !slices.Contains(c.streamShards, tablet.Shard)
 	})
 	return res, nil
 }
@@ -103,6 +104,7 @@ func TestCleanupShards(t *testing.T) {
 		complete     bool
 		dryRun       bool
 		keep         bool
+		unsharded    bool // The source keyspace, which otherwise has the same shards as the target.
 		workflowType *binlogdatapb.VReplicationWorkflowType
 		streamShards []string
 		shards       []string
@@ -116,6 +118,9 @@ func TestCleanupShards(t *testing.T) {
 		{name: "delete, subset, keeping data and rules", keep: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, subset of a Migrate", workflowType: &migrate, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, unknown shard", streamShards: all, shards: []string{"-80", "80-", "nope"}, wantCode: vtrpcpb.Code_NOT_FOUND, wantErr: unknownErr},
+		{name: "delete, malformed shard", streamShards: all, shards: []string{"-80", "80-", "-8"}, wantCode: vtrpcpb.Code_INVALID_ARGUMENT, wantErr: `invalid shard name "-8"`},
+		{name: "delete, all shards, unsharded source", unsharded: true, streamShards: all, shards: all, wantChanged: []string{"sourceks/0", "targetks/-80", "targetks/80-"}},
+		{name: "delete, subset, unsharded source", unsharded: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, only shard with streams", streamShards: []string{"80-"}, shards: []string{"80-"}, wantChanged: []string{"sourceks/80-", "targetks/80-"}},
 		{name: "delete, retry with a shard that has no streams left", streamShards: []string{"80-"}, shards: all, wantChanged: []string{"sourceks/80-", "targetks/-80", "targetks/80-"}},
 		{name: "delete, subset of a LookupVindex", workflowType: &lookup, streamShards: all, shards: []string{"-80"}, wantChanged: []string{"targetks/-80"}},
@@ -128,8 +133,12 @@ func TestCleanupShards(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
+			sourceShards := all
+			if tc.unsharded {
+				sourceShards = []string{"0"}
+			}
 			env := newTestEnv(t, ctx, defaultCellName,
-				&testKeyspace{KeyspaceName: "sourceks", ShardNames: all},
+				&testKeyspace{KeyspaceName: "sourceks", ShardNames: sourceShards},
 				&testKeyspace{KeyspaceName: "targetks", ShardNames: all})
 			t.Cleanup(env.close)
 			env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{

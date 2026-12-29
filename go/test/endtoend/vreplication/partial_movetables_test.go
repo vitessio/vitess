@@ -377,7 +377,11 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 		require.True(t, isEmptyWorkflowShowOutput(output))
 
 		// Be sure we've deleted the original workflow.
-		_, _ = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", targetKeyspace, "delete", "--workflow", wf, "--shards", opts.shardSubset)
+		deleteArgs := []string{"Workflow", "--keyspace", targetKeyspace, "delete", "--workflow", wf}
+		if opts.shardSubset != "" {
+			deleteArgs = append(deleteArgs, "--shards", opts.shardSubset)
+		}
+		_, _ = vc.VtctldClient.ExecuteCommandWithOutput(deleteArgs...)
 		output, err = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", targetKeyspace, "show", "--workflow", wf, "--shards", opts.shardSubset)
 		require.NoError(t, err, output)
 		require.True(t, isEmptyWorkflowShowOutput(output))

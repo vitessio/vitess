@@ -53,6 +53,9 @@ func GetCancelCommand(opts *SubCommandsOpts) *cobra.Command {
 }
 
 func commandCancel(cmd *cobra.Command, args []string) error {
+	if err := ValidateCleanupShards(cmd, CancelOptions.Shards); err != nil {
+		return err
+	}
 	format, err := GetOutputFormat(cmd)
 	if err != nil {
 		return err

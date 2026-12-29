@@ -604,11 +604,11 @@ See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
 
 #### <a id="vreplication-cleanup-shards"/>Cancel, delete and complete refuse a `--shards` list that leaves out some of the workflow's shards</a>
 
-`MoveTables cancel`, `MoveTables complete` and `Workflow delete` now fail, before they change anything, when `--shards` leaves out a target shard that has streams for the workflow, or names a shard that doesn't exist. This also applies to the `shards` field of the `WorkflowDelete` and `MoveTablesComplete` RPCs.
+`MoveTables cancel`, `MoveTables complete` and `Workflow delete` now fail, before they change anything, when `--shards` leaves out a target shard that has streams for the workflow, or names a shard that doesn't exist. This also applies to the `shards` field of the `WorkflowDelete` and `MoveTablesComplete` RPCs. `vtctldclient` also refuses `--shards` with an empty value for these commands, which previously meant all shards. In the RPCs, an empty list still does.
 
 Previously `cancel` and `delete` dropped the target tables on every shard and removed the routing rules, but deleted the workflow's streams only on the listed shards. `complete` ignored `--shards` and cleaned up every shard.
 
-`--shards` still works when it lists all of the workflow's shards, for example for a partial MoveTables or for a multi-tenant migration that was created with `--shards`. `Workflow delete` also still accepts any subset of the shards for a LookupVindex workflow, where it only deletes the streams. **Migration**: remove `--shards` from commands that should clean up the whole workflow.
+`--shards` still works when it lists all of the workflow's shards, for example to cancel a partial MoveTables, or to cancel or complete a multi-tenant migration that was created with `--shards`. `Workflow delete` also still accepts any subset of the shards for a LookupVindex workflow, where it only deletes the streams. **Migration**: remove `--shards` from commands that should clean up the whole workflow.
 
 Both `vtctldclient` and `vtctld` must be upgraded for `complete` to check `--shards`; for `cancel` and `delete`, upgrading `vtctld` is enough.
 

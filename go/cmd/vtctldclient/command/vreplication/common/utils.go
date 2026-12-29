@@ -430,3 +430,12 @@ func AddShardSubsetFlag(cmd *cobra.Command, shardsOption *[]string) {
 func AddCleanupShardsFlag(cmd *cobra.Command, shardsOption *[]string) {
 	cmd.Flags().StringSliceVar(shardsOption, "shards", nil, "(Optional) Specifies a comma-separated list of shards. The whole workflow is cleaned up, so the list must include every shard that has streams for it.")
 }
+
+// ValidateCleanupShards returns an error if --shards was specified without any
+// shards. The request can't express that: an empty list means all of the shards.
+func ValidateCleanupShards(cmd *cobra.Command, shards []string) error {
+	if cmd.Flags().Changed("shards") && len(shards) == 0 {
+		return errors.New("--shards was specified without any shards; to clean up the workflow on all of its shards, do not specify it")
+	}
+	return nil
+}

@@ -51,6 +51,9 @@ func GetCompleteCommand(opts *SubCommandsOpts) *cobra.Command {
 }
 
 func commandComplete(cmd *cobra.Command, args []string) error {
+	if err := ValidateCleanupShards(cmd, CompleteOptions.Shards); err != nil {
+		return err
+	}
 	format, err := GetOutputFormat(cmd)
 	if err != nil {
 		return err
