@@ -207,6 +207,11 @@ func (e *Executor) newExecute(
 		// Retry if needed.
 		if econtext.IsDeniedTablesError(err) {
 			if !canRunAgain(ctx, plan, vcursor, wasInTx) {
+				// The client must know about the lookup rows before it retries. The
+				// error of a lookup write that was itself partial says it already.
+				if vcursor.MayHavePartialLookupWrites() && !strings.Contains(err.Error(), vterrors.PartialLookupExecCommitted) {
+					return vterrors.Wrap(err, vterrors.PartialLookupExecCommitted)
+				}
 				return err
 			}
 			log.Debug("Retry: will retry query due to error",

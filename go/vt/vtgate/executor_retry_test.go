@@ -202,6 +202,7 @@ func TestDeniedTablesRetry(t *testing.T) {
 				}
 				for _, wantErr := range tc.wantErrs {
 					require.ErrorContains(t, err, wantErr)
+					assert.NotContains(t, err.Error(), vterrors.PartialLookupExecCommitted)
 				}
 
 				assert.Equal(t, tc.wantRuns, countRuns(conns[otherShard]), "runs on the other shard")
@@ -521,7 +522,8 @@ func TestDeniedTablesRetryLookupWrite(t *testing.T) {
 // TestDeniedTablesRetryAfterLookupWrite checks that VTGate doesn't run a whole
 // statement again if a shard may have committed lookup vindex rows that the new
 // attempt can conflict with, whichever table was denied. Upserted rows can't
-// conflict, so they don't prevent another attempt.
+// conflict, so they don't prevent another attempt. The error says that lookup
+// rows may be committed.
 func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 	// Each write goes to its own shards: a=1 to deniedShard, a=3 to otherShard,
 	// b=5 to secondLookupShard, and the rows to orderShard.
@@ -627,6 +629,7 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 				_, err = executorExecSession(ctx, executor, session, cmp.Or(tc.sql, insert), nil)
 				if tc.wantErr {
 					require.ErrorContains(t, err, "enforce denied tables")
+					assert.Equal(t, 1, strings.Count(err.Error(), vterrors.PartialLookupExecCommitted), "in error: %v", err)
 				} else {
 					require.NoError(t, err)
 				}
@@ -655,6 +658,7 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
 			err := executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false, func(*sqltypes.Result) error { return nil })
 			require.ErrorContains(t, err, "enforce denied tables")
+			require.ErrorContains(t, err, vterrors.PartialLookupExecCommitted)
 			assert.Equal(t, 1, countRuns(conns[otherShard]), "runs of the first lookup write")
 			assert.Zero(t, conns[orderShard].CommitCount.Load(), "commits of the insert")
 			assert.False(t, session.InTransaction())

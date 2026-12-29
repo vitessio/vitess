@@ -60,7 +60,8 @@ const (
 	PartialExecCommitted = "partial DML execution: the statement may have been committed on some shards"
 
 	// PartialLookupExecCommitted is the variant of PartialExecCommitted for a write to a lookup vindex table, which
-	// VTGate runs on behalf of the client's DML.
+	// VTGate runs on behalf of the client's DML. That write may also have succeeded before another part of the DML
+	// failed.
 	PartialLookupExecCommitted = "partial DML execution: the write to the lookup vindex table may have been committed on some shards"
 )
 
