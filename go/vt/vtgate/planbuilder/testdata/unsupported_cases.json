@@ -573,5 +573,10 @@
     "comment": "hash join that gets a column after planning a constant",
     "query": "select distinct u.foo, 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col where m.foo in (select col from user)",
     "plan": "VT12001: unsupported: hash join: late column m.foo"
+  },
+  {
+    "comment": "hash join that gets an expression after planning its offsets",
+    "query": "select distinct m.foo, m.foo + 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col union all select foo, bar from user_extra",
+    "plan": "VT12001: unsupported: hash join: late column m.foo + 1"
   }
 ]

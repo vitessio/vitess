@@ -6715,14 +6715,14 @@
               {
                 "OperatorType": "Sort",
                 "Variant": "Memory",
-                "OrderBy": "(4|6) ASC, (5|7) ASC",
+                "OrderBy": "(4|8) ASC, (5|9) ASC",
                 "Inputs": [
                   {
                     "OperatorType": "Join",
                     "Variant": "HashLeftJoin",
                     "Collation": "binary",
                     "ComparisonType": "INT16",
-                    "JoinColumnIndexes": "-1,1,-2,2,-3,3,-3,4",
+                    "JoinColumnIndexes": "-1,1,-2,2,-3,3,-3,4,-4,4",
                     "Predicate": "`user`.col = ue.col",
                     "Inputs": [
                       {
@@ -6732,8 +6732,8 @@
                           "Name": "user",
                           "Sharded": true
                         },
-                        "FieldQuery": "select count(*), `user`.col, `user`.foo from `user` where 1 != 1 group by `user`.col, `user`.foo",
-                        "Query": "select count(*), `user`.col, `user`.foo from `user` group by `user`.col, `user`.foo"
+                        "FieldQuery": "select count(*), `user`.col, `user`.foo, weight_string(`user`.foo) from `user` where 1 != 1 group by `user`.col, `user`.foo, weight_string(`user`.foo)",
+                        "Query": "select count(*), `user`.col, `user`.foo, weight_string(`user`.foo) from `user` group by `user`.col, `user`.foo, weight_string(`user`.foo)"
                       },
                       {
                         "OperatorType": "Aggregate",
