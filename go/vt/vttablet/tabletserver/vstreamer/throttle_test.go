@@ -347,10 +347,15 @@ func TestVStreamerThrottledEOF(t *testing.T) {
 	execStatements(t, []string{"insert into throttle_t1 values (1)"})
 	ts.waitFor(t, binlogdatapb.VEventType_ROW, throttleTestWait)
 
-	// Throttled with an event waiting.
+	// Throttled with an event waiting. A heartbeat reports the throttler's
+	// state but doesn't show that the stream checked before taking an
+	// event; the throttled count does.
+	throttledCounts := engine.throttledCounts.Get()
 	ts.throttled.Store(true)
 	execStatements(t, []string{"insert into throttle_t1 values (2)"})
-	ts.waitThrottledHeartbeat(t)
+	require.Eventually(t, func() bool {
+		return engine.throttledCounts.Get() > throttledCounts
+	}, throttleTestWait, 10*time.Millisecond, "stream not throttled")
 
 	// The next heartbeat's send returns io.EOF and ends the stream; its
 	// context stays open.
