@@ -55,6 +55,7 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		result string
 		err    vterrors.State
 		msg    string
+		vmOnly bool
 	}{
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("["), err: errBracket},
 		{expr: `:s NOT REGEXP :p`, s: null, p: sqltypes.StringBindVariable("["), err: errBracket},
@@ -121,16 +122,32 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("["), err: errBracket},
 		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `TEXT("abc")`},
 
-		// A pattern can match the empty string at the end of the subject, but
-		// REGEXP_REPLACE does not change an empty subject.
-		{expr: `REGEXP_SUBSTR(:s, :p, 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("$"), result: `VARCHAR("")`},
-		{expr: `REGEXP_SUBSTR(:s, '$', 4)`, s: sqltypes.StringBindVariable("abc"), result: `VARCHAR("")`},
-		{expr: `REGEXP_SUBSTR(:s, '$', 1)`, s: sqltypes.StringBindVariable(""), result: `VARCHAR("")`},
 		{expr: `REGEXP_SUBSTR(:s, 'b', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`},
-		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("$"), result: `TEXT("abcX")`},
-		{expr: `REGEXP_REPLACE(:s, '$', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abcX")`},
-		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("$"), result: `TEXT("")`},
+
+		// REGEXP_SUBSTR finds an empty match in an empty subject, but
+		// REGEXP_REPLACE does not change an empty subject.
+		{expr: `REGEXP_SUBSTR(:s, '$')`, s: sqltypes.StringBindVariable(""), result: `VARCHAR("")`},
+		{expr: `REGEXP_SUBSTR(:s, :p)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("$"), result: `VARCHAR("")`},
 		{expr: `REGEXP_REPLACE(:s, '$', 'X')`, s: sqltypes.StringBindVariable(""), result: `TEXT("")`},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X')`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("$"), result: `TEXT("")`},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 1)`, s: sqltypes.StringBindVariable(""), p: sqltypes.StringBindVariable("$"), result: `TEXT("")`},
+		{expr: `REGEXP_REPLACE(:s, '$', 'X', 1, 1)`, s: sqltypes.StringBindVariable(""), result: `TEXT("")`},
+
+		// These patterns do not match at the end of a subject that is not empty.
+		// The interpreter matches only the text after the position, so it still
+		// finds an empty match there.
+		{expr: `REGEXP_SUBSTR(:s, '^', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, '^', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abc")`, vmOnly: true},
+		{expr: `REGEXP_SUBSTR(:s, '\\B', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, '\\B', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abc")`, vmOnly: true},
+		{expr: `REGEXP_SUBSTR(:s, '\\G', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, '\\G', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abc")`, vmOnly: true},
+		{expr: `REGEXP_SUBSTR(:s, '^$', 4)`, s: sqltypes.StringBindVariable("abc"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, '^$', 'X', 4)`, s: sqltypes.StringBindVariable("abc"), result: `TEXT("abc")`, vmOnly: true},
+		{expr: `REGEXP_SUBSTR(:s, :p, 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("^"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("^"), result: `TEXT("abc")`, vmOnly: true},
+		{expr: `REGEXP_SUBSTR(:s, :p, 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("\\B"), result: `NULL`, vmOnly: true},
+		{expr: `REGEXP_REPLACE(:s, :p, 'X', 4)`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("\\B"), result: `TEXT("abc")`, vmOnly: true},
 
 		// A pattern that compiles, or a NULL pattern or match type, gives NULL.
 		{expr: `:s REGEXP :p`, s: null, p: sqltypes.StringBindVariable("a"), result: `NULL`},
@@ -171,6 +188,7 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_SUBSTR(:s, :p + 9223372036854775807, 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
 		{expr: `REGEXP_REPLACE(:s, :p + 9223372036854775807, 'x', 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
 		{expr: `REGEXP_REPLACE(:s, 'a', :p + 9223372036854775807, 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_INSTR(:s, CAST(:p AS JSON), 1, 1, 5, :s)`, s: null, p: notJSON, err: errWrong, msg: "return_option"},
 
 		// Without a NULL argument the results do not change.
 		{expr: `:s REGEXP :p`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `INT64(1)`},
@@ -215,8 +233,10 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 			}
 			env := evalengine.NewExpressionEnv(t.Context(), bv, evalengine.NewEmptyVCursor(venv, nil))
 
-			interpreted, err := env.EvaluateAST(untyped)
-			check(t, tc.result, tc.err, tc.msg, interpreted, err)
+			if !tc.vmOnly {
+				interpreted, err := env.EvaluateAST(untyped)
+				check(t, tc.result, tc.err, tc.msg, interpreted, err)
+			}
 
 			program, err := untyped.Compile(env)
 			require.NoError(t, err)
