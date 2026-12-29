@@ -19,6 +19,7 @@ package reservedconn
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1733,15 +1734,9 @@ func TestSetOfEqualSpellingInTransaction(t *testing.T) {
 // which holds keyspace ID 0 and so runs the probe of an untargeted SET. The
 // probe opens the transaction there with the session's settings. A SET of
 // another spelling of the stored value changes nothing and stores nothing
-// new. A SET of another value fails with MySQL's 1766.
+// new.
 func TestSetInUnjoinedTransaction(t *testing.T) {
-	for name, prep := range map[string][]string{
-		"no transaction":          {},
-		"transaction":             {"begin"},
-		"transaction on 80-":      {"begin", "select id from test where id = 707"},
-		"reserved connection 80-": {"use `" + keyspaceName + ":80-`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
-		"reserved connection -80": {"use `" + keyspaceName + ":-80`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
-	} {
+	for name, prep := range unjoinedPreps() {
 		t.Run(name, func(t *testing.T) {
 			session := grpcSession(t, keyspaceName)
 			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
@@ -1751,13 +1746,44 @@ func TestSetInUnjoinedTransaction(t *testing.T) {
 			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0.0")
 			assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
 			grpcExec(t, session, "select id from test where id = 703")
-			if session.SessionPb().InTransaction {
-				_, err := session.Execute(t.Context(), "set explicit_defaults_for_timestamp = 1", nil, false)
-				require.ErrorContains(t, err, "(errno 1766)")
-				assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
-				grpcExec(t, session, "rollback")
-			}
+			grpcExec(t, session, "rollback")
 		})
+	}
+}
+
+// TestSetChangeInUnjoinedTransaction: the session stores
+// explicit_defaults_for_timestamp, and its transaction hasn't reached -80,
+// which runs the probe of an untargeted SET. A SET of another value fails
+// with MySQL's 1766 and keeps the stored value, also when the session has no
+// reserved connection and the probe runs on the tablet's settings pool.
+func TestSetChangeInUnjoinedTransaction(t *testing.T) {
+	for name, prep := range unjoinedPreps() {
+		if !slices.Contains(prep, "begin") {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			session := grpcSession(t, keyspaceName)
+			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
+			for _, query := range prep {
+				grpcExec(t, session, query)
+			}
+			_, err := session.Execute(t.Context(), "set explicit_defaults_for_timestamp = 1", nil, false)
+			require.ErrorContains(t, err, "(errno 1766)")
+			assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
+			grpcExec(t, session, "rollback")
+		})
+	}
+}
+
+// unjoinedPreps returns queries, by name, that leave a session without a
+// transaction on -80.
+func unjoinedPreps() map[string][]string {
+	return map[string][]string{
+		"no transaction":          {},
+		"transaction":             {"begin"},
+		"transaction on 80-":      {"begin", "select id from test where id = 707"},
+		"reserved connection 80-": {"use `" + keyspaceName + ":80-`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
+		"reserved connection -80": {"use `" + keyspaceName + ":-80`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
 	}
 }
 
