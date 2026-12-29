@@ -101,6 +101,13 @@ type vstreamer struct {
 	journalTableID uint64
 	versionTableID uint64
 
+	// skippedTables holds, by table id, the tables in another database and
+	// the internal operation tables that the stream has skipped. A TABLE_MAP
+	// event for one of them returns without checking it again, while one for
+	// a different table with the same id gets checked: table ids are reused
+	// after a mysqld restart.
+	skippedTables map[uint64]skippedTable
+
 	// format and pos are updated by parseEvent.
 	format         mysql.BinlogFormat
 	pos            replication.Position
@@ -140,6 +147,11 @@ type streamerPlan struct {
 	TableMap *mysql.TableMap
 }
 
+// skippedTable is a table that the stream skips.
+type skippedTable struct {
+	database, name string
+}
+
 // newVStreamer creates a new vstreamer.
 // cp: the mysql conn params.
 // sh: the schema engine. The vstreamer uses it to convert the TableMap into field info.
@@ -172,22 +184,23 @@ func newVStreamer(ctx context.Context, cp dbconfigs.Connector, se *schema.Engine
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &vstreamer{
-		ctx:          ctx,
-		cancel:       cancel,
-		cp:           cp,
-		se:           se,
-		startPos:     startPos,
-		stopPos:      stopPos,
-		throttlerApp: throttlerApp,
-		filter:       filter,
-		send:         send,
-		vevents:      make(chan *localVSchema, 1),
-		vschema:      vschema,
-		plans:        make(map[uint64]*streamerPlan),
-		phase:        phase,
-		vse:          vse,
-		options:      options,
-		config:       config,
+		ctx:           ctx,
+		cancel:        cancel,
+		cp:            cp,
+		se:            se,
+		startPos:      startPos,
+		stopPos:       stopPos,
+		throttlerApp:  throttlerApp,
+		filter:        filter,
+		send:          send,
+		vevents:       make(chan *localVSchema, 1),
+		vschema:       vschema,
+		plans:         make(map[uint64]*streamerPlan),
+		skippedTables: make(map[uint64]skippedTable),
+		phase:         phase,
+		vse:           vse,
+		options:       options,
+		config:        config,
 	}, nil
 }
 
@@ -807,15 +820,19 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// But if the vstreamer is not aware of the restart, we could get an id that matches one in the cache, but
 			// is for a different table. We then invalidate and recompute the plan for this id.
 			isInternal := tm.Database == sidecar.GetName()
-			if plan == nil ||
-				(plan.Table.Name == tm.Name && isInternal == plan.IsInternal) {
+			if plan.Table.Name == tm.Name && isInternal == plan.IsInternal {
 				return nil, nil
 			}
-			vs.plans[id] = nil
+			delete(vs.plans, id)
 			log.Info("table map changed",
 				slog.Uint64("id", id),
 				slog.String("from", plan.Table.Name),
 				slog.String("to", tm.Name))
+		} else if skipped, ok := vs.skippedTables[id]; ok {
+			if skipped.database == tm.Database && skipped.name == tm.Name {
+				return nil, nil
+			}
+			delete(vs.skippedTables, id)
 		}
 
 		// The database connector `vs.cp` points to the keyspace's database.
@@ -826,19 +843,13 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			return vs.buildSidecarTablePlan(id, tm)
 		}
 
-		if tm.Database != "" && tm.Database != vs.cp.DBName() {
-			vs.plans[id] = nil
+		if (tm.Database != "" && tm.Database != vs.cp.DBName()) ||
+			vtschema.IsInternalOperationTableName(tm.Name) { // ignore tables created by onlineddl/GC
+			vs.skippedTables[id] = skippedTable{database: tm.Database, name: tm.Name}
 			return nil, nil
 		}
-		if vtschema.IsInternalOperationTableName(tm.Name) { // ignore tables created by onlineddl/GC
-			vs.plans[id] = nil
-			return nil, nil
-		}
-		// Unlike the two cases above, an unmatched table gets no cached nil
-		// plan: a cached nil plan is reused for any later table with the same
-		// id, without checking its name. Table ids are reused after a mysqld
-		// restart, so a matching table could then get that id, and its rows
-		// would be skipped.
+		// A table that the filter does not match is not added to skippedTables:
+		// each of its TABLE_MAP events is checked against the filter again.
 		if !vs.filterMatcher().matches(tm.Name) {
 			return nil, nil
 		}
@@ -1038,7 +1049,6 @@ func (vs *vstreamer) buildTablePlan(id uint64, tm *mysql.TableMap) (*binlogdatap
 		return nil, err
 	}
 	if plan == nil {
-		vs.plans[id] = nil
 		return nil, nil
 	}
 	if err := addEnumAndSetMappingstoPlan(vs.se.Environment(), plan, cols, tm.Metadata); err != nil {
@@ -1376,11 +1386,6 @@ func (vs *vstreamer) processRowEvent(vevents []*binlogdatapb.VEvent, plan *strea
 
 func (vs *vstreamer) rebuildPlans() error {
 	for id, plan := range vs.plans {
-		if plan == nil {
-			// If a table has no plan, a vschema change will not
-			// cause that to change.
-			continue
-		}
 		newPlan, err := buildPlan(vs.se.Environment(), plan.Table, vs.vschema, vs.filter)
 		if err != nil {
 			return err
