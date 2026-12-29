@@ -39,6 +39,9 @@ type FunctionCall struct {
 //   - A function that sqlparser has its own node for, such as count or st_endpoint,
 //     except for the GTID ones. sqlparser prints the name that MySQL has built in, so
 //     the caller must send MySQL the printed statement and not the client's text.
+//     MySQL has all of them built in since 8.0.21. MySQL 5.7, which Vitess supports only
+//     for imports, lacks some, such as regexp_replace, so a stored function can have such
+//     a name there, and isn't found.
 //   - A function qualified with the sys database, which MySQL ships. Database names
 //     are case-sensitive, so SYS is another database.
 //   - A function in a column's options or an index expression, which the walk doesn't
