@@ -1746,7 +1746,7 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 // that is not in the target keyspace or leaves out a target shard that has
 // streams for the workflow. Cancel and Complete clean up the whole workflow:
 // the table routing rules, for example, are not per shard. A workflow that was
-// only removed from some of its shards would also look like a partial MoveTables.
+// only removed from some of its shards can also look like a partial MoveTables.
 func (s *Server) validateCleanupShards(ctx context.Context, ts *trafficSwitcher, shards []string) error {
 	if len(shards) == 0 {
 		return nil

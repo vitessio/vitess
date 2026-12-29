@@ -128,6 +128,7 @@ func TestCleanupShards(t *testing.T) {
 		{name: "complete, all shards", complete: true, streamShards: all, shards: all, wantChanged: everything},
 		{name: "complete, subset", complete: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "complete, subset, dry run", complete: true, dryRun: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
+		{name: "complete, subset of a Migrate", complete: true, workflowType: &migrate, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "complete, unknown shard", complete: true, streamShards: all, shards: []string{"-80", "80-", "nope"}, wantCode: vtrpcpb.Code_NOT_FOUND, wantErr: unknownErr},
 	}
 	for _, tc := range tests {

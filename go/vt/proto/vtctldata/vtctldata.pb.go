@@ -10256,7 +10256,10 @@ type MoveTablesCompleteRequest struct {
 	KeepRoutingRules bool                   `protobuf:"varint,5,opt,name=keep_routing_rules,json=keepRoutingRules,proto3" json:"keep_routing_rules,omitempty"`
 	RenameTables     bool                   `protobuf:"varint,6,opt,name=rename_tables,json=renameTables,proto3" json:"rename_tables,omitempty"`
 	DryRun           bool                   `protobuf:"varint,7,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
-	Shards           []string               `protobuf:"bytes,8,rep,name=shards,proto3" json:"shards,omitempty"`
+	// If specified, it must include every target shard that has streams
+	// for the workflow, as the whole workflow is cleaned up. An empty
+	// list means all of the shards.
+	Shards []string `protobuf:"bytes,8,rep,name=shards,proto3" json:"shards,omitempty"`
 	// Set to true if the you know that the source keyspace is no
 	// longer available but still want to complete the workflow.
 	IgnoreSourceKeyspace bool `protobuf:"varint,9,opt,name=ignore_source_keyspace,json=ignoreSourceKeyspace,proto3" json:"ignore_source_keyspace,omitempty"`
@@ -15828,7 +15831,11 @@ type WorkflowDeleteRequest struct {
 	Workflow         string                 `protobuf:"bytes,2,opt,name=workflow,proto3" json:"workflow,omitempty"`
 	KeepData         *bool                  `protobuf:"varint,3,opt,name=keep_data,json=keepData,proto3,oneof" json:"keep_data,omitempty"`
 	KeepRoutingRules bool                   `protobuf:"varint,4,opt,name=keep_routing_rules,json=keepRoutingRules,proto3" json:"keep_routing_rules,omitempty"`
-	Shards           []string               `protobuf:"bytes,5,rep,name=shards,proto3" json:"shards,omitempty"`
+	// If specified, it must include every target shard that has streams
+	// for the workflow, as the whole workflow is cleaned up. An empty
+	// list means all of the shards. For a LookupVindex workflow it can
+	// be any of the shards, and only their streams are deleted.
+	Shards []string `protobuf:"bytes,5,rep,name=shards,proto3" json:"shards,omitempty"`
 	// The max records to delete from the moved tables when cleaning
 	// up the migrated data. This is only used with multi-tenant
 	// MoveTables migrations.

@@ -610,7 +610,7 @@ Previously `cancel` and `delete` dropped the target tables on every shard and re
 
 `--shards` still works when it lists all of the workflow's shards, for example to cancel a partial MoveTables, or to cancel or complete a multi-tenant migration that was created with `--shards`. `Workflow delete` also still accepts any subset of the shards for a LookupVindex workflow, where it only deletes the streams. **Migration**: remove `--shards` from commands that should clean up the whole workflow.
 
-Both `vtctldclient` and `vtctld` must be upgraded for `complete` to check `--shards`; for `cancel` and `delete`, upgrading `vtctld` is enough.
+Both `vtctldclient` and `vtctld` must be upgraded for `complete` to check `--shards`; for `cancel` and `delete`, upgrading `vtctld` is enough. Only an upgraded `vtctldclient` refuses an empty value.
 
 See [#22669](https://github.com/vitessio/vitess/issues/22669) for details.
 
