@@ -361,11 +361,21 @@ func TestMySQLShellRestoreMarksExistingDataRemovalOnlyOnceItStarts(t *testing.T)
 
 	errSemiSync := errors.New("semi-sync cannot be disabled")
 	errDropDatabase := errors.New("drop database failed")
+	errDropUser := errors.New("drop user failed")
+	errResetReplication := errors.New("reset replication failed")
 
 	tests := []struct {
-		name            string
-		semiSyncErr     error
-		dropDatabaseErr error
+		name string
+		// databases are the ones that SHOW DATABASES returns, vt_test if empty.
+		databases []string
+		// users are the user and host columns of the mysql.user rows besides the current user.
+		users               [][2]string
+		semiSyncErr         error
+		dropDatabaseErr     error
+		dropUserErr         error
+		resetReplicationErr error
+		// userLookupFails leaves the user queries unanswered.
+		userLookupFails bool
 		expectedErr     error
 		expectedMarked  bool
 	}{
@@ -381,6 +391,28 @@ func TestMySQLShellRestoreMarksExistingDataRemovalOnlyOnceItStarts(t *testing.T)
 			expectedErr:     errDropDatabase,
 			expectedMarked:  true,
 		},
+		{
+			name:            "the user lookup fails when only internal databases exist, so nothing was dropped",
+			databases:       []string{"information_schema", "mysql", "performance_schema", "sys"},
+			userLookupFails: true,
+			expectedErr:     errors.New("unexpected query: SELECT user()"),
+			expectedMarked:  false,
+		},
+		{
+			name:           "dropping a user fails",
+			databases:      []string{"mysql"},
+			users:          [][2]string{{"app", "%"}},
+			dropUserErr:    errDropUser,
+			expectedErr:    errDropUser,
+			expectedMarked: true,
+		},
+		{
+			name:                "resetting replication fails when nothing needed dropping",
+			databases:           []string{"mysql"},
+			resetReplicationErr: errResetReplication,
+			expectedErr:         errResetReplication,
+			expectedMarked:      true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -391,13 +423,32 @@ func TestMySQLShellRestoreMarksExistingDataRemovalOnlyOnceItStarts(t *testing.T)
 			defer mysql.Close()
 
 			mysql.SetSemiSyncEnabledFunc = func(primary, replica bool) error { return tt.semiSyncErr }
-			mysql.FetchSuperQueryMap = map[string]*sqltypes.Result{
-				"SHOW DATABASES": {Rows: [][]sqltypes.Value{{sqltypes.NewVarChar("vt_test")}}},
+			databases := tt.databases
+			if len(databases) == 0 {
+				databases = []string{"vt_test"}
 			}
-			if tt.dropDatabaseErr != nil {
-				mysql.ExecuteSuperQueryErrorMap = map[string]error{
-					"DROP DATABASE IF EXISTS `vt_test`": tt.dropDatabaseErr,
+			showDatabases := &sqltypes.Result{}
+			for _, database := range databases {
+				showDatabases.Rows = append(showDatabases.Rows, []sqltypes.Value{sqltypes.NewVarChar(database)})
+			}
+			mysql.FetchSuperQueryMap = map[string]*sqltypes.Result{"SHOW DATABASES": showDatabases}
+			if !tt.userLookupFails {
+				users := &sqltypes.Result{}
+				for _, user := range tt.users {
+					users.Rows = append(users.Rows, []sqltypes.Value{sqltypes.NewVarChar(user[0]), sqltypes.NewVarChar(user[1])})
 				}
+				mysql.FetchSuperQueryMap["SELECT user()"] = &sqltypes.Result{Rows: [][]sqltypes.Value{{sqltypes.NewVarChar("root@localhost")}}}
+				mysql.FetchSuperQueryMap["SELECT user, host FROM mysql.user"] = users
+			}
+			mysql.ExecuteSuperQueryErrorMap = map[string]error{}
+			if tt.dropDatabaseErr != nil {
+				mysql.ExecuteSuperQueryErrorMap["DROP DATABASE IF EXISTS `vt_test`"] = tt.dropDatabaseErr
+			}
+			if tt.dropUserErr != nil {
+				mysql.ExecuteSuperQueryErrorMap["DROP USER 'app'@'%'"] = tt.dropUserErr
+			}
+			if tt.resetReplicationErr != nil {
+				mysql.ExecuteSuperQueryErrorMap["FAKE RESET ALL REPLICATION"] = tt.resetReplicationErr
 			}
 
 			manifest, err := json.Marshal(MySQLShellBackupManifest{
