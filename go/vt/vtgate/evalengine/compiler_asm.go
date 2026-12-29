@@ -1838,7 +1838,7 @@ func (asm *assembler) Fn_ROUND2_i() {
 		i := env.vm.stack[env.vm.sp-2].(*evalInt64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		i.i = roundSigned(i.i, r.i)
+		i.i, env.vm.err = roundSigned(i.i, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")
@@ -1850,7 +1850,7 @@ func (asm *assembler) Fn_ROUND2_u() {
 		u := env.vm.stack[env.vm.sp-2].(*evalUint64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		u.u = roundUnsigned(u.u, r.i)
+		u.u, env.vm.err = roundUnsigned(u.u, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")
@@ -3252,7 +3252,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3264,7 +3264,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")
@@ -4536,7 +4536,7 @@ func (asm *assembler) Interval(l int) {
 			return 1
 		}
 
-		args := env.vm.stack[env.vm.sp-l-1:]
+		args := env.vm.stack[env.vm.sp-l-1 : env.vm.sp]
 		idx, err := findInterval(args)
 		if err != nil {
 			env.vm.err = err
@@ -5322,6 +5322,9 @@ func (asm *assembler) Introduce(offset int, t sqltypes.Type, col collations.Type
 	asm.emit(func(env *ExpressionEnv) int {
 		var arg *evalBytes
 		arg, env.vm.err = introducerCast(env.vm.stack[env.vm.sp-offset], col.Collation)
+		if env.vm.err != nil {
+			return 0
+		}
 		arg.tt = int16(t)
 		arg.col = col
 		env.vm.stack[env.vm.sp-offset] = arg
