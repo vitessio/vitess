@@ -1872,7 +1872,7 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
 		denied := func(c *assert.CollectT) {
 			err := newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions()
-			assert.ErrorContains(c, err, "it calls function 'udf'")
+			require.ErrorContains(c, err, "it calls function 'udf'")
 			_, err = tsv.qe.GetConnSetting(ctx, settings)
 			assert.ErrorContains(c, err, "must not call function 'udf'")
 		}
