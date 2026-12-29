@@ -1386,20 +1386,26 @@ func TestSettingsPoolTransactionPartlyRefusedSet(t *testing.T) {
 // addTestZone adds the time zone Test/Zone to -80's MySQL only, so 80-
 // refuses it.
 func addTestZone(t *testing.T) {
-	direct, err := utils.GetMySQLConn(clusterInstance.Keyspaces[0].Shards[0].PrimaryTablet(), "")
+	addZone(t, 0, "Test/Zone", 9999)
+}
+
+// addZone adds the time zone name to the MySQL of the keyspace's shard at
+// index shard only, so the other shard refuses it.
+func addZone(t *testing.T, shard int, name string, id int) {
+	direct, err := utils.GetMySQLConn(clusterInstance.Keyspaces[0].Shards[shard].PrimaryTablet(), "")
 	require.NoError(t, err)
 	t.Cleanup(direct.Close)
 	for _, sql := range []string{
 		"set sql_log_bin = 0",
-		"insert into mysql.time_zone (Time_zone_id, Use_leap_seconds) values (9999, 'N')",
-		"insert into mysql.time_zone_name (Name, Time_zone_id) values ('Test/Zone', 9999)",
-		"insert into mysql.time_zone_transition_type (Time_zone_id, Transition_type_id, Offset, Is_DST, Abbreviation) values (9999, 0, 3600, 0, 'TST')",
+		fmt.Sprintf("insert into mysql.time_zone (Time_zone_id, Use_leap_seconds) values (%d, 'N')", id),
+		fmt.Sprintf("insert into mysql.time_zone_name (Name, Time_zone_id) values ('%s', %d)", name, id),
+		fmt.Sprintf("insert into mysql.time_zone_transition_type (Time_zone_id, Transition_type_id, Offset, Is_DST, Abbreviation) values (%d, 0, 3600, 0, 'TST')", id),
 	} {
 		utils.Exec(t, direct, sql)
 	}
 	t.Cleanup(func() {
 		for _, table := range []string{"time_zone_transition_type", "time_zone_name", "time_zone"} {
-			utils.Exec(t, direct, "delete from mysql."+table+" where Time_zone_id = 9999")
+			utils.Exec(t, direct, fmt.Sprintf("delete from mysql.%s where Time_zone_id = %d", table, id))
 		}
 	})
 }
@@ -1656,14 +1662,16 @@ func TestCorrectiveSetOfExpression(t *testing.T) {
 
 // TestSetOfEqualValueInSingleTransaction: a SINGLE transaction that wrote to
 // one shard and read another sets sql_mode to the stored modes in another
-// order, and time_zone to an expression of the stored value. The probe
-// counts each as no change, as on main, so nothing is sent, and the SET
-// doesn't make the transaction write to the second shard.
+// order, and time_zone to an expression of the stored value or another
+// spelling of it. The probe counts each as no change, as on main, so nothing
+// is sent, and the SET doesn't make the transaction write to the second
+// shard.
 func TestSetOfEqualValueInSingleTransaction(t *testing.T) {
 	// 701 and 705 are on different shards, as are 703 and 707
 	for name, sets := range map[string][4]string{
-		"sql_mode":  {"set sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'", "set sql_mode = 'NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES'", "701", "705"},
-		"time_zone": {"set time_zone = '+1:00'", "set time_zone = concat('+01', ':00')", "703", "707"},
+		"sql_mode":           {"set sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'", "set sql_mode = 'NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES'", "701", "705"},
+		"time_zone":          {"set time_zone = '+1:00'", "set time_zone = concat('+01', ':00')", "703", "707"},
+		"time_zone spelling": {"set time_zone = '+1:00'", "set time_zone = '+01:00'", "703", "707"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := grpcSession(t, keyspaceName)
@@ -1695,4 +1703,150 @@ func TestSetOfEqualValueBehindOnAnotherVariable(t *testing.T) {
 	grpcExec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
 	assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
 	grpcExec(t, session, "rollback")
+}
+
+// TestSetOfEqualSpellingInTransaction: in a transaction, a reserved
+// connection holds the session's explicit_defaults_for_timestamp. A SET of
+// another spelling of the same value is decided by the probe, which MySQL
+// answers with no row, so vtgate doesn't send the set, which MySQL would
+// refuse in a transaction whatever the value.
+func TestSetOfEqualSpellingInTransaction(t *testing.T) {
+	for _, values := range [][2]string{{"0", "'off'"}, {"0", "0.0"}, {"'OFF'", "0"}} {
+		t.Run(values[0]+" then "+values[1], func(t *testing.T) {
+			conn, err := mysql.Connect(t.Context(), &vtParams)
+			require.NoError(t, err)
+			t.Cleanup(conn.Close)
+			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+			utils.Exec(t, conn, "create temporary table equal_spelling(id bigint)")
+			utils.Exec(t, conn, "use "+keyspaceName)
+			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = "+values[0])
+			utils.Exec(t, conn, "begin")
+			utils.Exec(t, conn, "select id from test where id = 1")
+			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = "+values[1])
+			utils.Exec(t, conn, "rollback")
+		})
+	}
+}
+
+// TestSetInUnjoinedTransaction: the session stores
+// explicit_defaults_for_timestamp, and its transaction hasn't reached -80,
+// which holds keyspace ID 0 and so runs the probe of an untargeted SET. The
+// probe opens the transaction there with the session's settings. A SET of
+// another spelling of the stored value changes nothing and stores nothing
+// new. A SET of another value fails with MySQL's 1766.
+func TestSetInUnjoinedTransaction(t *testing.T) {
+	for name, prep := range map[string][]string{
+		"no transaction":          {},
+		"transaction":             {"begin"},
+		"transaction on 80-":      {"begin", "select id from test where id = 707"},
+		"reserved connection 80-": {"use `" + keyspaceName + ":80-`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
+		"reserved connection -80": {"use `" + keyspaceName + ":-80`", "create temporary table unjoined(id bigint)", "use " + keyspaceName, "begin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := grpcSession(t, keyspaceName)
+			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
+			for _, query := range prep {
+				grpcExec(t, session, query)
+			}
+			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0.0")
+			assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
+			grpcExec(t, session, "select id from test where id = 703")
+			if session.SessionPb().InTransaction {
+				_, err := session.Execute(t.Context(), "set explicit_defaults_for_timestamp = 1", nil, false)
+				require.ErrorContains(t, err, "(errno 1766)")
+				assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
+				grpcExec(t, session, "rollback")
+			}
+		})
+	}
+}
+
+// TestSetWithProbeShardBehind: both shards hold reserved connections, and a
+// targeted SET of explicit_defaults_for_timestamp leaves one behind on it.
+// In a transaction, an untargeted SET of another spelling of the stored
+// value reaches neither as a set, and the connection that was behind gets
+// the value in its catch-up before its next query.
+func TestSetWithProbeShardBehind(t *testing.T) {
+	for _, shards := range [][2]string{{"-80", "80-"}, {"80-", "-80"}} {
+		holder, behind := shards[0], shards[1]
+		t.Run("behind "+behind, func(t *testing.T) {
+			session := grpcSession(t, keyspaceName)
+			for _, shard := range []string{behind, holder} {
+				grpcExec(t, session, "use `"+keyspaceName+":"+shard+"`")
+				grpcExec(t, session, "create temporary table probe_behind(id bigint)")
+			}
+			grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
+			grpcExec(t, session, "use "+keyspaceName)
+			grpcExec(t, session, "begin")
+			grpcExec(t, session, "set explicit_defaults_for_timestamp = 'off'")
+			grpcExec(t, session, "use `"+keyspaceName+":"+behind+"`")
+			value, _ := grpcConnValue(t, session, "explicit_defaults_for_timestamp")
+			assert.Equal(t, "OFF", value)
+			grpcExec(t, session, "rollback")
+		})
+	}
+}
+
+// TestSetVarAfterHintedValue: on a vtgate that advertises MySQL 8.0, a
+// session with no reserved connection carries sql_safe_updates in a SET_VAR
+// hint. The probe would run without the hint and read the connection's own
+// value, so a SET back to that value is decided in vtgate, and reaches the
+// next query.
+func TestSetVarAfterHintedValue(t *testing.T) {
+	for _, inTransaction := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in transaction=%v", inTransaction), func(t *testing.T) {
+			conn, err := mysql.Connect(t.Context(), &vtParams80)
+			require.NoError(t, err)
+			t.Cleanup(conn.Close)
+			utils.Exec(t, conn, "set sql_safe_updates = 1")
+			if inTransaction {
+				utils.Exec(t, conn, "begin")
+				utils.Exec(t, conn, "select id from test where id = 703")
+			}
+			value, _ := connValue(t, conn, "sql_safe_updates")
+			require.Equal(t, "ON", value)
+			utils.Exec(t, conn, "set sql_safe_updates = 0")
+			value, _ = connValue(t, conn, "sql_safe_updates")
+			assert.Equal(t, "OFF", value)
+			utils.Exec(t, conn, "rollback")
+		})
+	}
+}
+
+// TestSetRefusedByProbe: MySQL refuses the probe of an emoji time zone with
+// 1267, as it can't compare it with @@time_zone. The settings it replays
+// work, so the SET fails with that error and keeps the stored value, and
+// the next query runs.
+func TestSetRefusedByProbe(t *testing.T) {
+	session := grpcSession(t, keyspaceName)
+	grpcExec(t, session, "set time_zone = '+01:00'")
+	_, err := session.Execute(t.Context(), "set time_zone = '🕐'", nil, false)
+	require.ErrorContains(t, err, "(errno 1267)")
+	assert.Equal(t, "'+01:00'", session.SessionPb().SystemVariables["time_zone"])
+	grpcExec(t, session, "select id from test where id = 703")
+}
+
+// TestSettingsPoolTransactionProbeShardRefuses: in a transaction with no
+// reserved connection, a SET that 80- accepts and -80 refuses fails, and the
+// session keeps the value. -80 holds keyspace ID 0 and so runs the probe of
+// the corrective SET, which fails there as each of its statements does with
+// the stored value, so the corrective SET's value is decided in vtgate and
+// the transaction carries on.
+func TestSettingsPoolTransactionProbeShardRefuses(t *testing.T) {
+	addZone(t, 1, "Other/Zone", 9998)
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+	utils.Exec(t, conn, "delete from test where id in (703, 707)")
+	utils.Exec(t, conn, "set sql_safe_updates = 0")
+	utils.Exec(t, conn, "begin")
+	// the hash vindex maps 703 to -80 and 707 to 80-
+	utils.Exec(t, conn, "insert into test(id) values (703), (707)")
+	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'Other/Zone'")
+	require.ErrorContains(t, err, "Unknown or incorrect time zone")
+	utils.AssertMatches(t, conn, "select @@time_zone", `[[VARCHAR("Other/Zone")]]`)
+
+	utils.Exec(t, conn, "set time_zone = '+05:00'")
+	utils.AssertMatches(t, conn, "select count(*) from test where id in (703, 707)", "[[INT64(2)]]")
+	utils.Exec(t, conn, "rollback")
 }
