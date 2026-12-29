@@ -1088,20 +1088,32 @@ func backupReplacedPrimary(t *testing.T, ctx context.Context, tm *TabletManager)
 	return logger.String()
 }
 
-// TestBackupOfReplacedPrimaryWithoutActiveReparents checks that a replaced
-// primary goes back to its base type, and that MySQL is left alone, if active
-// reparents are disabled.
-func TestBackupOfReplacedPrimaryWithoutActiveReparents(t *testing.T) {
-	ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
-	tm.baseTabletType = topodatapb.TabletType_RDONLY
-	previous := mysqlctl.DisableActiveReparents
-	mysqlctl.DisableActiveReparents = true
-	t.Cleanup(func() { mysqlctl.DisableActiveReparents = previous })
+// TestBackupOfReplacedPrimaryWithRdonlyBaseType checks that a replaced primary
+// becomes a read-only REPLICA, whatever its base type is. If active reparents
+// are disabled, it goes back to its base type, and MySQL is left alone.
+func TestBackupOfReplacedPrimaryWithRdonlyBaseType(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		disableActiveReparents bool
+		wantType               topodatapb.TabletType
+		wantSuperReadOnly      bool
+	}{
+		{name: "active reparents enabled", wantType: topodatapb.TabletType_REPLICA, wantSuperReadOnly: true},
+		{name: "active reparents disabled", disableActiveReparents: true, wantType: topodatapb.TabletType_RDONLY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
+			tm.baseTabletType = topodatapb.TabletType_RDONLY
+			previous := mysqlctl.DisableActiveReparents
+			mysqlctl.DisableActiveReparents = tc.disableActiveReparents
+			t.Cleanup(func() { mysqlctl.DisableActiveReparents = previous })
 
-	backupReplacedPrimary(t, ctx, tm)
-	assert.Equal(t, topodatapb.TabletType_RDONLY, tm.Tablet().Type)
-	assert.False(t, fake.SuperReadOnly.Load())
-	assert.False(t, fake.Replicating)
+			backupReplacedPrimary(t, ctx, tm)
+			assert.Equal(t, tc.wantType, tm.Tablet().Type)
+			assert.Equal(t, tc.wantSuperReadOnly, fake.SuperReadOnly.Load())
+			assert.False(t, fake.Replicating)
+		})
+	}
 }
 
 // TestBackupOfReplacedPrimaryReportsWhatItCannotDo checks that the backup log
