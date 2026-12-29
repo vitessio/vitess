@@ -3682,6 +3682,38 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			assertTMC: assertNoPrimaryChangingCalls,
 		},
 		{
+			// --new-primary names a replica that is taking a backup while the
+			// shard has a primary. The election must run and refuse the named
+			// replica; skipping election is only valid when the named tablet is
+			// the current primary, which PRS only repairs replicas for.
+			name: "refuses: named replica is taking a backup while the shard has a primary",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:      "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
+							BackupRunning: true,
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000100", "zone1-0000000200"),
+			}),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:               &events.Reparent{},
+			keyspace:         "testkeyspace",
+			shard:            "-",
+			opts:             PlannedReparentOptions{NewPrimaryAlias: restoreTestAlias(200)},
+			shouldErr:        true,
+			errShouldContain: "zone1-0000000200 is taking a backup",
+			assertTMC:        assertNoPrimaryChangingCalls,
+		},
+		{
 			name: "success: graceful promotion", // "Case (3)"
 			tmc: &testutil.TabletManagerClient{
 				ReplicationStatusResults: map[string]struct {

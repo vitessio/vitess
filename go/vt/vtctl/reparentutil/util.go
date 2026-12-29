@@ -120,7 +120,10 @@ func ElectNewPrimary(
 	// with --new-primary) at zero tolerable replication lag. This matches the
 	// old early return for a single candidate; with multiple candidates or a
 	// non-zero tolerable lag, unknown lag is still refused. A candidate taking a
-	// backup is refused on every path, including this one.
+	// backup is refused on every path whose ReplicationStatus reports it,
+	// including this one. A tablet with no replication configured returns
+	// ERNotReplica without backup state, so a backup on it is not seen here
+	// (tracked in #22729).
 	soleCandidateAtZeroTolerance := len(candidates) == 1 && opts.TolerableReplLag == 0
 
 	validTablets := make([]*topodatapb.Tablet, 0, len(candidates))
