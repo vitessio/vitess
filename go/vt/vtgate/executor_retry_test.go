@@ -1,0 +1,445 @@
+/*
+Copyright 2026 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package vtgate
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/sqltypes"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
+	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
+	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
+)
+
+const (
+	multiShardAutocommitUpdate = "update /*vt+ MULTI_SHARD_AUTOCOMMIT=1 */ `user` set a = a + 1"
+	multiShardUpdate           = "update `user` set a = a + 1"
+
+	// The shard that rejects the statement, and one of the seven others.
+	deniedShard = "-20"
+	otherShard  = "40-60"
+)
+
+func newDeniedTablesError() error {
+	return vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "disallowed due to rule: enforce denied tables")
+}
+
+// runWithShards calls f with an executor and the connections of the sharded
+// test keyspace, by shard. Time is faked, as a retry waits for a new vschema.
+func runWithShards(t *testing.T, config ExecutorConfig, f func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn)) {
+	synctest.Test(t, func(t *testing.T) {
+		oldTimeout := vschemaWaitTimeout
+		vschemaWaitTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { vschemaWaitTimeout = oldTimeout })
+
+		conns := make(map[string]*sandboxconn.SandboxConn)
+		executor, ctx := createExecutorEnvCallback(t, config, func(shard, ks string, _ topodatapb.TabletType, conn *sandboxconn.SandboxConn) {
+			if ks == KsTestSharded {
+				conns[shard] = conn
+			}
+		})
+		f(t, ctx, executor, conns)
+	})
+}
+
+// countRuns returns how often a shard got the statement of the test, not
+// counting the queries that VTGate adds.
+func countRuns(conn *sandboxconn.SandboxConn) int {
+	count := 0
+	for _, query := range conn.GetQueries() {
+		switch verb, _, _ := strings.Cut(query.Sql, " "); verb {
+		case "savepoint", "rollback", "explain":
+		default:
+			count++
+		}
+	}
+	return count
+}
+
+// TestDeniedTablesRetry checks that VTGate runs a statement again after a
+// denied-tables error only if no shard may have kept its effects.
+func TestDeniedTablesRetry(t *testing.T) {
+	const ddl = "alter table `user` add column extra int"
+	const vexplain = "vexplain all select id from `user`"
+
+	testCases := []struct {
+		name    string
+		target  string // the sharded keyspace if empty
+		prepare string // runs before the statement if set
+		sql     string
+		denyAll bool
+		// otherErr is the error of the shards that don't deny the table.
+		otherErr      vtrpcpb.Code
+		wantRuns      int
+		wantRollbacks int
+		wantErrs      []string
+	}{{
+		name:     "autocommitted on the other shards",
+		sql:      multiShardAutocommitUpdate,
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables"},
+	}, {
+		name:     "autocommit with an unknown outcome on the other shards",
+		sql:      multiShardAutocommitUpdate,
+		otherErr: vtrpcpb.Code_DEADLINE_EXCEEDED,
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables", "DEADLINE_EXCEEDED"},
+	}, {
+		// This error makes VTGate roll back, which resets the session's autocommit state.
+		name:     "autocommit aborted on the other shards",
+		sql:      multiShardAutocommitUpdate,
+		otherErr: vtrpcpb.Code_ABORTED,
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables", "ABORTED"},
+	}, {
+		name:     "autocommit denied by every shard",
+		sql:      multiShardAutocommitUpdate,
+		denyAll:  true,
+		wantRuns: 2,
+	}, {
+		name:          "rolled back on the other shards",
+		sql:           multiShardUpdate,
+		wantRuns:      2,
+		wantRollbacks: 1,
+	}, {
+		// VTGate rolls back while it runs the statement, not after it. The other
+		// shards fail when the transaction starts, so only the retry counts.
+		name:     "transaction aborted on the other shards",
+		sql:      multiShardUpdate,
+		otherErr: vtrpcpb.Code_ABORTED,
+		wantRuns: 1,
+	}, {
+		name:     "DDL applied on the other shards",
+		sql:      ddl,
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables"},
+	}, {
+		name:     "DDL denied by every shard",
+		sql:      ddl,
+		denyAll:  true,
+		wantRuns: 2,
+	}, {
+		name:     "read that isn't a SELECT statement",
+		sql:      vexplain,
+		wantRuns: 2,
+	}, {
+		name:     "SHOW on every shard",
+		target:   KsTestSharded + "[-]",
+		sql:      "show tables",
+		wantRuns: 2,
+	}, {
+		name:     "prepared read",
+		prepare:  "prepare s1 from 'select id from `user`'",
+		sql:      "execute s1",
+		wantRuns: 2,
+	}, {
+		name:     "prepared DML autocommitted on the other shards",
+		prepare:  "prepare s1 from '" + multiShardAutocommitUpdate + "'",
+		sql:      "execute s1",
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables"},
+	}, {
+		name:     "prepared DDL applied on the other shards",
+		prepare:  "prepare s1 from '" + ddl + "'",
+		sql:      "execute s1",
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables"},
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: cmp.Or(tc.target, KsTestSharded)})
+				if tc.prepare != "" {
+					_, err := executorExecSession(ctx, executor, session, tc.prepare, nil)
+					require.NoError(t, err)
+				}
+
+				for shard, conn := range conns {
+					conn.ClearQueries()
+					switch {
+					case shard == deniedShard || tc.denyAll:
+						conn.EphemeralShardErr = newDeniedTablesError()
+					case tc.otherErr != vtrpcpb.Code_OK:
+						conn.MustFailCodes[tc.otherErr] = 1
+					}
+				}
+
+				_, err := executorExecSession(ctx, executor, session, tc.sql, nil)
+				if len(tc.wantErrs) == 0 {
+					require.NoError(t, err)
+				}
+				for _, wantErr := range tc.wantErrs {
+					require.ErrorContains(t, err, wantErr)
+				}
+
+				assert.Equal(t, tc.wantRuns, countRuns(conns[otherShard]), "runs on the other shard")
+				assert.EqualValues(t, tc.wantRollbacks, conns[otherShard].RollbackCount.Load(), "rollbacks on the other shard")
+				assert.False(t, session.InTransaction())
+			})
+		})
+	}
+}
+
+// TestDeniedTablesRetryStream checks that VTGate runs a streamed statement again
+// after a denied-tables error only if the client got no part of the result.
+func TestDeniedTablesRetryStream(t *testing.T) {
+	testCases := []struct {
+		name       string
+		sql        string
+		target     string
+		streamSize int
+		// otherErr is the error of the shards that don't deny the table.
+		otherErr vtrpcpb.Code
+		wantRuns int
+		wantRows int
+		wantErr  bool
+	}{{
+		name:       "rows sent",
+		sql:        "select id from `user`",
+		target:     KsTestSharded,
+		streamSize: 1,
+		wantRuns:   1,
+		wantRows:   7, // one from each shard that didn't fail
+		wantErr:    true,
+	}, {
+		name:       "only column names sent",
+		sql:        "select id from `user`",
+		target:     KsTestSharded,
+		streamSize: 32 * 1024,
+		wantRuns:   2,
+		wantRows:   8,
+	}, {
+		// Each shard's result goes to the client before VTGate commits.
+		name:       "affected rows sent",
+		sql:        multiShardUpdate,
+		target:     KsTestSharded + "[-]",
+		streamSize: 32 * 1024,
+		wantRuns:   1,
+		wantErr:    true,
+	}, {
+		// The rows are still in VTGate, but the procedure may have written.
+		name:       "procedure called on the other shards",
+		sql:        "call proc()",
+		target:     KsTestSharded + "[-]",
+		streamSize: 32 * 1024,
+		wantRuns:   1,
+		wantErr:    true,
+	}, {
+		name:       "autocommit with an unknown outcome on the other shards",
+		sql:        multiShardAutocommitUpdate,
+		target:     KsTestSharded + "[-]",
+		streamSize: 32 * 1024,
+		otherErr:   vtrpcpb.Code_DEADLINE_EXCEEDED,
+		wantRuns:   1,
+		wantErr:    true,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := createExecutorConfig()
+			config.StreamSize = tc.streamSize
+			runWithShards(t, config, func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+				for shard, conn := range conns {
+					if shard != deniedShard && tc.otherErr != vtrpcpb.Code_OK {
+						conn.MustFailCodes[tc.otherErr] = 1
+					}
+				}
+				conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: tc.target})
+				rows := 0
+				err := executor.StreamExecute(ctx, nil, "TestExecuteStream", session, tc.sql, nil, false, func(qr *sqltypes.Result) error {
+					rows += len(qr.Rows)
+					return nil
+				})
+				if tc.wantErr {
+					require.ErrorContains(t, err, "enforce denied tables")
+				} else {
+					require.NoError(t, err)
+					assert.EqualValues(t, tc.wantRows, session.FoundRows, "FOUND_ROWS()")
+				}
+
+				assert.Equal(t, tc.wantRuns, countRuns(conns[otherShard]), "runs on the other shard")
+				assert.Equal(t, tc.wantRows, rows, "rows sent to the client")
+			})
+		})
+	}
+}
+
+// TestDeniedTablesRetryStreamPrepared checks that a streamed EXECUTE runs again
+// if the client got only the column names, and not once it got rows, which go
+// to the client as they arrive.
+func TestDeniedTablesRetryStreamPrepared(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		result   *sqltypes.Result
+		wantRuns int
+		wantErr  bool
+	}{{
+		name:     "only column names sent",
+		result:   &sqltypes.Result{Fields: sandboxconn.SingleRowResult.Fields},
+		wantRuns: 2,
+	}, {
+		name:     "rows sent",
+		result:   sandboxconn.SingleRowResult,
+		wantRuns: 1,
+		wantErr:  true,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+				_, err := executorExecSession(ctx, executor, session, "prepare s1 from 'select id from `user`'", nil)
+				require.NoError(t, err)
+
+				for _, conn := range conns {
+					conn.ClearQueries()
+					conn.SetResults([]*sqltypes.Result{tc.result})
+				}
+				conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+
+				err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, "execute s1", nil, false, func(*sqltypes.Result) error { return nil })
+				if tc.wantErr {
+					require.ErrorContains(t, err, "enforce denied tables")
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, tc.wantRuns, countRuns(conns[otherShard]), "runs on the other shard")
+			})
+		})
+	}
+}
+
+// TestDeniedTablesRetryLostTransaction checks that VTGate doesn't run a statement
+// again on its own after it rolled back the transaction that the statement was in.
+func TestDeniedTablesRetryLostTransaction(t *testing.T) {
+	const earlierUpdate = "update `user` set a = 5 where id = 4"
+
+	for _, tc := range []struct {
+		name string
+		// fail makes a shard fail in a way that rolls back the transaction.
+		fail func(conn *sandboxconn.SandboxConn)
+	}{{
+		name: "aborted by a shard",
+		fail: func(conn *sandboxconn.SandboxConn) { conn.MustFailCodes[vtrpcpb.Code_ABORTED] = 1 },
+	}, {
+		name: "resources exhausted on a shard",
+		fail: func(conn *sandboxconn.SandboxConn) { conn.MustFailCodes[vtrpcpb.Code_RESOURCE_EXHAUSTED] = 1 },
+	}, {
+		name: "rollback to the savepoint failed",
+		fail: func(conn *sandboxconn.SandboxConn) { conn.MustFailExecute[sqlparser.StmtSRollback] = 1 },
+	}} {
+		for _, autocommit := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/autocommit=%t", tc.name, autocommit), func(t *testing.T) {
+				runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+					session := &vtgatepb.Session{TargetString: KsTestSharded, Autocommit: autocommit}
+					// Each statement gets a new SafeSession, as with a real client.
+					exec := func(sql string) error {
+						_, err := executorExecSession(ctx, executor, econtext.NewSafeSession(session), sql, nil)
+						return err
+					}
+					if autocommit {
+						require.NoError(t, exec("begin"))
+					}
+					require.NoError(t, exec(earlierUpdate))
+					require.True(t, session.InTransaction)
+
+					conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+					tc.fail(conns["60-80"])
+					require.ErrorContains(t, exec(multiShardUpdate), "enforce denied tables")
+
+					assert.False(t, session.InTransaction)
+					assert.Equal(t, 1, countRuns(conns[otherShard]), "runs on the other shard")
+					for shard, conn := range conns {
+						assert.Zero(t, conn.CommitCount.Load(), "commits on shard %s", shard)
+					}
+				})
+			})
+		}
+	}
+
+	// A DDL commits the transaction itself, so nothing is lost.
+	t.Run("committed by a DDL", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			_, err := executorExecSession(ctx, executor, session, "begin", nil)
+			require.NoError(t, err)
+			for _, conn := range conns {
+				conn.EphemeralShardErr = newDeniedTablesError()
+			}
+			_, err = executorExecSession(ctx, executor, session, "alter table `user` add column extra int", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 2, countRuns(conns[otherShard]), "runs on the other shard")
+		})
+	})
+}
+
+// TestDeniedTablesClearsPlans checks that VTGate clears the plan cache when the
+// retries didn't help, and not for each statement that it can't run again.
+func TestDeniedTablesClearsPlans(t *testing.T) {
+	t.Run("not run again", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			epoch := executor.epoch.Load()
+			conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+			_, err := executorExecSession(ctx, executor, session, multiShardAutocommitUpdate, nil)
+			require.ErrorContains(t, err, "enforce denied tables")
+			assert.Equal(t, epoch, executor.epoch.Load())
+		})
+	})
+
+	t.Run("denied again", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			epoch := executor.epoch.Load()
+			for _, conn := range conns {
+				conn.EphemeralShardErr = newDeniedTablesError()
+			}
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, err = executorExecSession(ctx, executor, session, multiShardAutocommitUpdate, nil)
+			}()
+
+			// Every shard denied the first attempt. One denies the second, which
+			// starts when a new vschema arrives.
+			synctest.Wait()
+			conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+			time.Sleep(time.Millisecond)
+			vschema := vindexes.BuildVSchema(executor.vm.GetCurrentSrvVschema(), executor.env.Parser())
+			executor.SaveVSchema(vschema, NewVSchemaStats(vschema, ""))
+			<-done
+
+			require.ErrorContains(t, err, "enforce denied tables")
+			// The new vschema cleared the plans too.
+			assert.Equal(t, epoch+2, executor.epoch.Load())
+		})
+	})
+}

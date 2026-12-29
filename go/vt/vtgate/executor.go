@@ -352,6 +352,9 @@ func (e *Executor) StreamExecute(
 	var err error
 
 	resultHandler := func(ctx context.Context, plan *engine.Plan, vc *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, execStart time.Time) error {
+		// A retry starts the result again.
+		srr.rowsAffected, srr.rowsReturned = 0, 0
+
 		var seenResults atomic.Bool
 		var resultMu sync.Mutex
 		result := &sqltypes.Result{}
@@ -398,6 +401,7 @@ func (e *Executor) StreamExecute(
 					}
 
 					if byteCount >= e.config.StreamSize {
+						vc.SetResultSent()
 						err := callback(result)
 						seenResults.Store(true)
 						result = &sqltypes.Result{}
@@ -413,6 +417,11 @@ func (e *Executor) StreamExecute(
 
 		// 4: Execute!
 		err := vc.StreamExecutePrimitive(ctx, plan.Instructions, bindVars, true, func(qr *sqltypes.Result) error {
+			onlyColumnNames := len(qr.Fields) > 0 && len(qr.Rows) == 0
+			if !canReturnRows(plan.QueryType) && !onlyColumnNames {
+				// This goes to the client as is.
+				vc.SetResultSent()
+			}
 			return srr.storeResultStats(plan.QueryType, qr)
 		})
 

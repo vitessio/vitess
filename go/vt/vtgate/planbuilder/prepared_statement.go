@@ -59,8 +59,9 @@ func buildExecuteStmtPlan(ctx context.Context, vschema plancontext.VSchema, eStm
 	queryHints := plan.QueryHints
 	return &planResult{
 		primitive: &engine.ExecStmt{
-			Params: eStmt.Arguments,
-			Input:  plan.Instructions,
+			Params:    eStmt.Arguments,
+			Input:     plan.Instructions,
+			InputType: plan.QueryType,
 		},
 		tables:     plan.TablesUsed,
 		queryHints: &queryHints,
