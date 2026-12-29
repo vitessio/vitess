@@ -340,7 +340,9 @@ MySQL treats prepared statement parameters sent with `MYSQL_TYPE_JSON` as string
 **Migration**:
 
 - Wait until the last old VTGate is gone before rebuilding affected lookup vindex entries, because old VTGates keep writing the re-serialized text.
-- Rebuilding lookup entries does not fix rows inserted by an old VTGate, because previous versions store the re-serialized text in the row column itself (queries such as `WHERE name IN (...)` with the client text miss both the lookup and the shard row). Rewrite the column itself for those rows.
+- Rebuilding lookup entries does not fix rows inserted by an old VTGate, because previous versions store the re-serialized text in the row column itself (queries such as `WHERE name IN (...)` with the client text miss both the lookup and the shard row). The application has to supply the original client text because re-serializing cannot be reversed from the stored row: it sorts object keys (`{"b":1,"a":2}` becomes `{"a": 2, "b": 1}`), drops duplicate keys (`{"a":1,"a":2}` becomes `{"a": 2}`), and strips trailing fractional zeros (`1.50` becomes `1.5`).
+  - For other columns, one `UPDATE` through a new VTGate with the original value rewrites the row (and for owned lookup vindexes, deletes the old lookup entry by the text in the row and adds the new entry).
+  - When the column is part of the primary vindex or a non-lookup secondary vindex, VTGate refuses to `UPDATE` it (`go/vt/vtgate/planbuilder/operators/update.go`), and for a primary vindex the client text can belong on a different shard than the re-serialized text. Delete those rows and insert them again through a new VTGate with the original value.
 
 See [#21792](https://github.com/vitessio/vitess/pull/21792) for details.
 
