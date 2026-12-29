@@ -1269,7 +1269,7 @@ func (asm *assembler) IntDiv_ii() {
 		if r.i == 0 {
 			env.vm.stack[env.vm.sp-2] = nil
 		} else {
-			l.i = l.i / r.i
+			l.i, env.vm.err = mathIntDiv_ii0(l.i, r.i)
 		}
 		env.vm.sp--
 		return 1
@@ -4902,6 +4902,7 @@ func (asm *assembler) Fn_REGEXP_LIKE(m *icuregex.Matcher, negate bool, c charset
 func (asm *assembler) Fn_REGEXP_LIKE_slow(negate bool, c colldata.Charset, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		var err error
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
@@ -5004,6 +5005,7 @@ func (asm *assembler) Fn_REGEXP_INSTR(m *icuregex.Matcher, c charset.Charset, of
 func (asm *assembler) Fn_REGEXP_INSTR_slow(c colldata.Charset, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 
@@ -5135,6 +5137,7 @@ func (asm *assembler) Fn_REGEXP_SUBSTR(m *icuregex.Matcher, merged collations.Ty
 func (asm *assembler) Fn_REGEXP_SUBSTR_slow(merged collations.TypedCollation, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 		c := colldata.Lookup(merged.Collation).Charset()
@@ -5255,6 +5258,7 @@ func (asm *assembler) Fn_REGEXP_REPLACE(m *icuregex.Matcher, merged collations.T
 func (asm *assembler) Fn_REGEXP_REPLACE_slow(merged collations.TypedCollation, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 		repl := env.vm.stack[env.vm.sp-offset+1].(*evalBytes)

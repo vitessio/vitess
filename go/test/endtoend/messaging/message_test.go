@@ -453,8 +453,7 @@ func TestConnection(t *testing.T) {
 	time.Sleep(time.Second)
 	assertClientCount(t, 1, shard0Primary)
 	assertClientCount(t, 1, shard1Primary)
-	// second connection with vtgate, secont connection
-	// will only be used for client connection counts
+	// second connection with vtgate
 	stream1, err := VtgateGrpcConn(ctx, clusterInstance)
 	require.NoError(t, err)
 	_, err = stream1.MessageStream(userKeyspace, "", nil, name)
@@ -465,18 +464,30 @@ func TestConnection(t *testing.T) {
 	assertClientCount(t, 2, shard1Primary)
 
 	// insert data in primary and validate that we receive this
-	// in message stream
+	// in the message streams
 	session := stream.Session("@primary", nil)
 	// insert data in primary
 	msg2 := fmt.Sprintf(testShardedMessagef, 2)
 	msg5 := fmt.Sprintf(testShardedMessagef, 5)
 	cluster.ExecuteQueriesUsingVtgate(t, session, fmt.Sprintf("insert into sharded_message (id, tenant_id, message) values (2,2,'%s')", msg2))
 	cluster.ExecuteQueriesUsingVtgate(t, session, fmt.Sprintf("insert into sharded_message (id, tenant_id, message) values (5,5,'%s')", msg5))
-	// validate in msg stream
-	_, err = stream.Next()
-	require.NoError(t, err)
-	_, err = stream.Next()
-	require.NoError(t, err)
+	// Both messages are in the same shard, which sends each batch to only one
+	// of its clients, and one batch can hold both messages. So read from both
+	// streams until each message has arrived on either of them.
+	received := make(map[string]bool)
+	timeout := time.After(30 * time.Second)
+	for !received["2"] || !received["5"] {
+		var res *sqltypes.Result
+		select {
+		case res = <-stream.respChan:
+		case res = <-stream1.respChan:
+		case <-timeout:
+			require.Failf(t, "timed out waiting for messages 2 and 5", "received: %v", received)
+		}
+		for _, row := range res.Rows {
+			received[row[0].ToString()] = true
+		}
+	}
 
 	_, err = session.Execute(t.Context(), "update "+name+" set time_acked = 1, time_next = null where id in (2, 5) and time_acked is null", nil, false)
 	require.NoError(t, err)
