@@ -307,6 +307,31 @@ func regexpNullArg(env *collations.Environment, input, pat, mt eval, f string) (
 	return nil, err
 }
 
+// evalRegexpArg evaluates the pattern of a regexp function, or the replacement
+// of REGEXP_REPLACE. MySQL evaluates the match type (argument mt) before them
+// and returns NULL when it is NULL, so an error in them is NULL in that case.
+func evalRegexpArg(env *ExpressionEnv, args TupleExpr, i, mt int) (eval, error) {
+	arg, err := args[i].eval(env)
+	if err != nil && len(args) > mt {
+		if matchType, mtErr := args[mt].eval(env); mtErr == nil && matchType == nil {
+			return nil, nil
+		}
+	}
+	return arg, err
+}
+
+// compileRegexpArg compiles an argument that evalRegexpArg evaluates. The match
+// type is not on the stack yet when the argument fails, so the interpreter
+// decides on the result then.
+func compileRegexpArg(c *compiler, args TupleExpr, i, mt int) (ctype, error) {
+	start := len(c.asm.ins)
+	arg, err := args[i].compile(c)
+	if err == nil && len(args) > mt {
+		c.asm.deoptimizeOnError(start)
+	}
+	return arg, err
+}
+
 type builtinRegexpLike struct {
 	CallExpr
 	Negate bool
@@ -318,7 +343,7 @@ func (r *builtinRegexpLike) eval(env *ExpressionEnv) (eval, error) {
 		return nil, err
 	}
 
-	pat, err := r.Arguments[1].eval(env)
+	pat, err := evalRegexpArg(env, r.Arguments, 1, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +412,7 @@ func (r *builtinRegexpLike) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	pat, err := r.Arguments[1].compile(c)
+	pat, err := compileRegexpArg(c, r.Arguments, 1, 2)
 	if err != nil {
 		return ctype{}, err
 	}
@@ -437,7 +462,7 @@ func (r *builtinRegexpInstr) eval(env *ExpressionEnv) (eval, error) {
 	}
 	hasNull := input == nil
 
-	pat, err := r.Arguments[1].eval(env)
+	pat, err := evalRegexpArg(env, r.Arguments, 1, 5)
 	if err != nil {
 		return nil, err
 	}
@@ -574,7 +599,7 @@ func (r *builtinRegexpInstr) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	pat, err := r.Arguments[1].compile(c)
+	pat, err := compileRegexpArg(c, r.Arguments, 1, 5)
 	if err != nil {
 		return ctype{}, err
 	}
@@ -661,7 +686,7 @@ func (r *builtinRegexpSubstr) eval(env *ExpressionEnv) (eval, error) {
 	}
 	hasNull := input == nil
 
-	pat, err := r.Arguments[1].eval(env)
+	pat, err := evalRegexpArg(env, r.Arguments, 1, 4)
 	if err != nil {
 		return nil, err
 	}
@@ -771,7 +796,7 @@ func (r *builtinRegexpSubstr) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	pat, err := r.Arguments[1].compile(c)
+	pat, err := compileRegexpArg(c, r.Arguments, 1, 4)
 	if err != nil {
 		return ctype{}, err
 	}
@@ -904,12 +929,12 @@ func (r *builtinRegexpReplace) eval(env *ExpressionEnv) (eval, error) {
 	}
 	hasNull := input == nil
 
-	pat, err := r.Arguments[1].eval(env)
+	pat, err := evalRegexpArg(env, r.Arguments, 1, 5)
 	if err != nil {
 		return nil, err
 	}
 
-	replArg, err := r.Arguments[2].eval(env)
+	replArg, err := evalRegexpArg(env, r.Arguments, 2, 5)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,12 +1046,12 @@ func (r *builtinRegexpReplace) compile(c *compiler) (ctype, error) {
 		return ctype{}, err
 	}
 
-	pat, err := r.Arguments[1].compile(c)
+	pat, err := compileRegexpArg(c, r.Arguments, 1, 5)
 	if err != nil {
 		return ctype{}, err
 	}
 
-	repl, err := r.Arguments[2].compile(c)
+	repl, err := compileRegexpArg(c, r.Arguments, 2, 5)
 	if err != nil {
 		return ctype{}, err
 	}
