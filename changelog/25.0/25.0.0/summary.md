@@ -1146,9 +1146,9 @@ See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
 #### <a id="vttablet-demoted-primary-stays-not-serving"/>Demoted primaries stay `NOT_SERVING` across `RefreshState`</a>
 
-A `PRIMARY` tablet demoted by `DemotePrimary` now stays `NOT_SERVING` across topology refreshes and `RefreshState` until VTOrc undoes the demotion, `SetWritable` makes it writable, or its tablet type changes. Previously, a background topology refresh or `RefreshState` could re-enable query service on a demoted primary.
+When `DemotePrimary` stops a writable `PRIMARY` tablet, it now keeps that tablet `NOT_SERVING` across topology refreshes and `RefreshState` until VTOrc undoes the demotion, `SetWritable` makes it writable, its tablet type changes, or the tablet restarts (the state is kept in memory only). Demotions of a `PRIMARY` whose MySQL is already `read_only` skip this flag and query-service shutdown. Previously, a background topology refresh or `RefreshState` could re-enable query service on a demoted primary.
 
-**Impact**: VTOrc undoes the demotion automatically. Without VTOrc, runbooks that relied on `RefreshState` alone to bring a demoted primary back to `SERVING` must either run `PlannedReparentShard` to another tablet, or run `vtctldclient SetWritable <tablet-alias> true` followed by `vtctldclient RefreshState <tablet-alias>`. Note that `SetWritable` followed by `RefreshState` leaves primary-side semi-sync disabled (matching previous behavior on `main`), so under a `semi_sync` durability policy that path allows writes without replica acknowledgements.
+**Impact**: VTOrc undoes the demotion automatically. Without VTOrc, runbooks that relied on `RefreshState` alone to bring a demoted primary back to `SERVING` must either run `PlannedReparentShard` to another tablet, or run `vtctldclient SetWritable <tablet-alias> true` (which clears the in-memory demotion state and re-evaluates serving state directly). Note that `SetWritable` leaves primary-side semi-sync disabled (matching previous behavior on `main`), so under a `semi_sync` durability policy that path allows writes without replica acknowledgements.
 
 See [#21796](https://github.com/vitessio/vitess/pull/21796) for details.
 

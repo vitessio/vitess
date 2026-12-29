@@ -665,39 +665,45 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 		slog.Bool("was_read_only", wasReadOnly),
 	)
 
-	stoppedServing := false
 	// If we are a primary tablet and not yet read-only, stop accepting new
 	// queries and wait for in-flight queries to complete. If we are not primary,
 	// or if we are already read-only, there's no need to stop the queryservice
 	// in order to ensure the guarantee we are being asked to provide, which is
 	// that no writes are occurring.
 	if wasPrimary && !wasReadOnly {
+		// Stop query service before waiting on ts.mu so a blocked topology publish
+		// (for example retryPublish) cannot leave the primary writable and serving.
+		// Use a distinct reason because isPrimaryDemoted is not set yet.
+		log.Info("DemotePrimary disabling query service before acquiring tablet state lock")
+		if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), false, "demoting primary"); err != nil {
+			return nil, vterrors.Wrap(err, "SetServingType(serving=false) failed")
+		}
+
+		stoppedServing := true
 		if revertPartialFailure {
 			wasPrimaryDemoted, err := tm.tmState.markPrimaryDemoted(ctx)
 			if err != nil {
+				// Query service was stopped before waiting on ts.mu. Reconcile against
+				// current tablet state so a canceled caller does not leave a healthy
+				// primary NOT_SERVING.
+				if reconcileErr := tm.tmState.reconcileServing(context.WithoutCancel(ctx)); reconcileErr != nil {
+					log.Warn("reconcileServing failed after canceled demotion", slog.Any("error", reconcileErr), slog.String("error_code", vterrors.Code(reconcileErr).String()))
+				}
 				return nil, err
 			}
 			defer func() {
 				if finalErr != nil {
-					tm.tmState.SetPrimaryDemoted(wasPrimaryDemoted)
-					if wasServing && stoppedServing {
-						log.Info("reverting query service to serving")
-						if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), true, ""); err != nil {
-							log.Warn("SetServingType(serving=true) failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
+					if stoppedServing {
+						log.Info("reverting primary demotion state")
+						if err := tm.tmState.restorePrimaryDemoted(context.WithoutCancel(ctx), wasPrimaryDemoted); err != nil {
+							log.Warn("restorePrimaryDemoted failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 						}
+					} else {
+						tm.tmState.SetPrimaryDemoted(wasPrimaryDemoted)
 					}
 				}
 			}()
 		} else {
-			// When demotion will not revert on failure (for example endPrimaryTerm
-			// or SetReplicationSource after another tablet became primary), stop
-			// query service before waiting on ts.mu so a blocked topology publish
-			// cannot leave the old primary writable and serving. Use a distinct
-			// reason because isPrimaryDemoted is not set yet.
-			log.Info("DemotePrimary disabling query service before acquiring tablet state lock")
-			if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), false, "demoting primary"); err != nil {
-				return nil, vterrors.Wrap(err, "SetServingType(serving=false) failed")
-			}
 			// Record demotion even if ctx expired while waiting on ts.mu, then stop
 			// query service again below in case a refresh re-enabled serving in between.
 			tm.tmState.SetPrimaryDemoted(true)
@@ -709,6 +715,7 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 		// considered successful. If we are already not serving, this will be
 		// idempotent.
 		log.Info("DemotePrimary disabling query service")
+		stoppedServing = false
 		if err := tm.QueryServiceControl.SetServingType(tablet.Type, protoutil.TimeFromProto(tablet.PrimaryTermStartTime).UTC(), false, "primary demoted"); err != nil {
 			return nil, vterrors.Wrap(err, "SetServingType(serving=false) failed")
 		}

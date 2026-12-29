@@ -99,7 +99,9 @@ func (tm *TabletManager) SetReadOnly(ctx context.Context, rdonly bool) error {
 	}
 
 	if !rdonly {
-		tm.tmState.SetPrimaryDemoted(false)
+		if err := tm.tmState.clearPrimaryDemoted(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }

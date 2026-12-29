@@ -279,12 +279,21 @@ func (ts *tmState) changeTabletType(ctx, topoCtx context.Context, tabletType top
 		}
 	}
 
-	err := ts.updateTypeAndPublish(ctx, tabletType, primaryTermStartTime, action)
+	err := ts.updateTypeAndPublishLocked(ctx, tabletType, primaryTermStartTime, action)
 	return err
 }
 
-// updateTypeAndPublish updates the tablet type in the internal state, and publishes the changes.
+// updateTypeAndPublish acquires ts.mu, updates the tablet type in the internal
+// state, and publishes the changes.
 func (ts *tmState) updateTypeAndPublish(ctx context.Context, tabletType topodatapb.TabletType, primaryTermStartTime *vttime.Time, action DBAction) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.updateTypeAndPublishLocked(ctx, tabletType, primaryTermStartTime, action)
+}
+
+// updateTypeAndPublishLocked updates the tablet type in the internal state, and
+// publishes the changes. The caller must hold ts.mu.
+func (ts *tmState) updateTypeAndPublishLocked(ctx context.Context, tabletType topodatapb.TabletType, primaryTermStartTime *vttime.Time, action DBAction) error {
 	if tabletType == topodatapb.TabletType_PRIMARY {
 		if action == DBActionSetReadWrite {
 			// We need to redo the prepared transactions in read only mode using the dba user to ensure we don't lose them.
@@ -747,4 +756,51 @@ func (ts *tmState) markPrimaryDemoted(ctx context.Context) (bool, error) {
 	wasDemoted := ts.isPrimaryDemoted
 	ts.isPrimaryDemoted = true
 	return wasDemoted, nil
+}
+
+// clearPrimaryDemoted clears isPrimaryDemoted under ts.mu and, if it was set,
+// reconciles query service against the current tablet state via updateLocked.
+func (ts *tmState) clearPrimaryDemoted(ctx context.Context) error {
+	if ts == nil {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !ts.isPrimaryDemoted {
+		return nil
+	}
+	ts.isPrimaryDemoted = false
+	if !ts.isOpen || ts.ctx.Err() != nil {
+		return nil
+	}
+	return ts.updateLocked(ctx)
+}
+
+// restorePrimaryDemoted restores isPrimaryDemoted to demoted under ts.mu and
+// reconciles query service against the current tablet state via updateLocked.
+func (ts *tmState) restorePrimaryDemoted(ctx context.Context, demoted bool) error {
+	if ts == nil {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.isPrimaryDemoted = demoted
+	if !ts.isOpen || ts.ctx.Err() != nil {
+		return nil
+	}
+	return ts.updateLocked(ctx)
+}
+
+// reconcileServing runs updateLocked under ts.mu when the tablet state is open
+// and has not been closed.
+func (ts *tmState) reconcileServing(ctx context.Context) error {
+	if ts == nil {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !ts.isOpen || ts.ctx.Err() != nil {
+		return nil
+	}
+	return ts.updateLocked(ctx)
 }
