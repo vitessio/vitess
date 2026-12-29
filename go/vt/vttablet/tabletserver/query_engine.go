@@ -117,6 +117,13 @@ func (ep *TabletPlan) buildAuthorized() {
 		// grants neither, so not even every role on every table covers them.
 		ep.AuthorizedUndetermined = &tableacl.ACLResult{ACL: tacl.DenyAllACL{}}
 	default:
+		// This includes a statement that calls a stored function, although one can
+		// have its definer's privileges too. MySQL lets a function do less than a
+		// procedure: no dynamic SQL, and no DDL except to create and drop temporary
+		// tables. But with the privileges for it, a function can still do what table
+		// ACL doesn't grant, such as use files on the server, SET GLOBAL or SHUTDOWN.
+		// We accept that risk: a caller with every role on every table must be trusted
+		// with every function that the operator creates.
 		ep.AuthorizedUndetermined = tableacl.AuthorizedForAllTables()
 	}
 }
