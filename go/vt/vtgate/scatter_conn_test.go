@@ -2561,7 +2561,7 @@ func TestSetOfEqualValueIsNoChangeBehindOnAnother(t *testing.T) {
 func TestAcceptedSettingSkippedInTransaction(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
-	otherSbc := env.primaries["40-60"]
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
 	session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
 	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
 	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = 'No/Such_Zone'", noSuchZone)
@@ -2575,7 +2575,11 @@ func TestAcceptedSettingSkippedInTransaction(t *testing.T) {
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 0", nil)
 	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
 	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = '+05:00'", notSettableInTx)
+	// -20 catches up, then its probe returns the new value, as MySQL does
+	firstSbc.SetResults([]*sqltypes.Result{{}, evalResult("+05:00")})
 	env.exec(t, session, "set time_zone = '+05:00'")
+	require.Equal(t, "'+05:00'", session.SystemVariables["time_zone"])
+	sent(firstSbc)
 	sent(otherSbc)
 	env.exec(t, session, otherShard)
 	assertSent(t, otherSbc, sentQuery{sql: otherSelect, reservedID: other.ReservedId})
@@ -2612,7 +2616,10 @@ func TestMarkKeepsAcceptedVersion(t *testing.T) {
 	assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": other.TransactionId}, uncertainOf(other))
 	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
 	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = '+00:00'", notSettableInTx)
+	// the probe returns the new value, as MySQL does
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+00:00")})
 	env.exec(t, session, "set time_zone = '+00:00'")
+	require.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
 	sent(firstSbc)
 	sent(otherSbc)
 
