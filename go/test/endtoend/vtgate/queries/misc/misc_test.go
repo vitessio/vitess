@@ -72,7 +72,7 @@ func TestBitVals(t *testing.T) {
 // digits, leading zeros included, so b'000000001' is 0x0001 and b'0' is 0x00.
 func TestBitLiteralVindexColumn(t *testing.T) {
 	mcmp, closer := start(t)
-	defer closer()
+	t.Cleanup(closer)
 
 	mcmp.Exec("insert into tbl_vbin(id, vb) values (1, b'000000001'), (2, b'0')")
 
