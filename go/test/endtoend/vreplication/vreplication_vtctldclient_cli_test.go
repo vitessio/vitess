@@ -31,6 +31,7 @@ import (
 
 	"vitess.io/vitess/go/json2"
 	"vitess.io/vitess/go/test/endtoend/cluster"
+	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/wrangler"
 
@@ -434,6 +435,7 @@ func testMoveTablesFlags3(t *testing.T, sourceKeyspace, targetKeyspace string, t
 		catchup(t, tab, defaultWorkflowName, "MoveTables")
 	}
 	mt.SwitchReadsAndWrites()
+	confirmPartialCleanupRefused(t, "complete", targetKeyspace, "customer2")
 	mt.Complete()
 	// Confirm that the source tables were renamed.
 	require.True(t, checkTablesExist(t, "zone1-100", []string{"_customer2_old"}))
@@ -452,8 +454,40 @@ func testMoveTablesFlags3(t *testing.T, sourceKeyspace, targetKeyspace string, t
 	validateTableRoutingRule(t, "customer", "replica", sourceKeyspace, targetKeyspace)
 	validateTableRoutingRule(t, "customer", "", targetKeyspace, sourceKeyspace)
 	confirmStates(t, &wf, wrangler.WorkflowStateNotSwitched, wrangler.WorkflowStateReadsSwitched)
+	confirmPartialCleanupRefused(t, "cancel", targetKeyspace, "customer")
 	mt.Cancel()
 	confirmNoRoutingRules(t)
+}
+
+// confirmPartialCleanupRefused confirms that a MoveTables cancel or complete is refused when --shards leaves out one of
+// the workflow's shards, and that the table, the streams and the routing rules are all left alone.
+func confirmPartialCleanupRefused(t *testing.T, action, targetKeyspace, table string) {
+	t.Helper()
+	getStreamStates := func() map[string][]string {
+		states := make(map[string][]string)
+		for shard, shardStreams := range getWorkflow(targetKeyspace, defaultWorkflowName).Workflows[0].ShardStreams {
+			for _, stream := range shardStreams.Streams {
+				states[shard] = append(states[shard], fmt.Sprintf("%d:%s", stream.Id, stream.State))
+			}
+		}
+		return states
+	}
+	streamStates := getStreamStates()
+	require.Len(t, streamStates, 2)
+	routingRules := getRoutingRules(t)
+	require.NotEmpty(t, routingRules.Rules)
+
+	output, err := vc.VtctldClient.ExecuteCommandWithOutput("MoveTables", "--target-keyspace", targetKeyspace,
+		"--workflow", defaultWorkflowName, action, "--shards", "-80")
+	require.Error(t, err, output)
+	require.Contains(t, output, "missing: 80-")
+
+	// The source primary and the primaries of both target shards.
+	for _, alias := range []string{"zone1-100", "zone1-200", "zone1-300"} {
+		require.True(t, checkTablesExist(t, alias, []string{table}), "table %s is gone from %s", table, alias)
+	}
+	require.Equal(t, streamStates, getStreamStates())
+	utils.MustMatch(t, routingRules, getRoutingRules(t))
 }
 
 // Create two workflows in order to confirm that listing all workflows works.
