@@ -24,16 +24,39 @@ import (
 )
 
 // TestSubcommandsAcceptConnectionFlags checks that every subcommand accepts
-// --server and the zk2topo connection flags, which are defined on the root
-// command.
+// --server, the logging flags and the zk2topo connection flags, which are
+// defined on the root command.
 func TestSubcommandsAcceptConnectionFlags(t *testing.T) {
 	for _, sub := range Root.Commands() {
 		if sub.Name() == "help" || sub.Name() == "completion" {
 			continue
 		}
 		t.Run(sub.Name(), func(t *testing.T) {
+			// Parsing sets package level flag variables. Put them back so later
+			// tests don't see this test's values, for example the auth ACL that
+			// zk2topo uses when --topo-zk-auth-file is set.
+			flags := Root.PersistentFlags()
+			oldServer := server
+			saved := map[string]string{}
+			for _, name := range []string{
+				"topo-zk-tls-cert", "topo-zk-tls-key", "topo-zk-tls-ca", "topo-zk-auth-file",
+				"log-level", "log-format",
+			} {
+				if f := flags.Lookup(name); f != nil {
+					saved[name] = f.Value.String()
+				}
+			}
+			t.Cleanup(func() {
+				server = oldServer
+				for name, value := range saved {
+					require.NoError(t, flags.Set(name, value))
+				}
+			})
+
 			args := []string{
 				"--server", "zk1:2181,zk2:2181",
+				"--log-level", "debug",
+				"--log-format", "text",
 				"--topo-zk-tls-cert", "/tmp/cert.pem",
 				"--topo-zk-tls-key", "/tmp/key.pem",
 				"--topo-zk-tls-ca", "/tmp/ca.pem",
@@ -51,6 +74,8 @@ func TestSubcommandsAcceptConnectionFlags(t *testing.T) {
 				"topo-zk-tls-key":   "/tmp/key.pem",
 				"topo-zk-tls-ca":    "/tmp/ca.pem",
 				"topo-zk-auth-file": "/tmp/auth",
+				"log-level":         "debug",
+				"log-format":        "text",
 			} {
 				f := cmd.Flags().Lookup(name)
 				require.NotNil(t, f, name)
