@@ -518,7 +518,8 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 	const orderShard = "c0-e0"
 
 	for _, tc := range []struct {
-		name string
+		name       string
+		vindexType string // of the first lookup vindex, lookup_unique if empty
 		// commitParam makes the writes of the first lookup vindex commit on their own.
 		commitParam   string
 		unowned       bool // the first lookup vindex, which VTGate then only reads
@@ -557,8 +558,9 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 		wantRuns:      2,
 		wantOrderRuns: 1,
 	}, {
-		// The rows for the new attempt are the same here.
+		// The new attempt upserts the same lookup rows.
 		name:          "client's own table denied",
+		vindexType:    "lookup",
 		commitParam:   "multi_shard_autocommit",
 		deny:          orderShard,
 		wantRuns:      2,
@@ -567,7 +569,7 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
 				saveOrdersVSchema(t, executor,
-					ordersLookup{column: "a", vindexType: "lookup_unique", commitParam: tc.commitParam, unowned: tc.unowned},
+					ordersLookup{column: "a", vindexType: cmp.Or(tc.vindexType, "lookup_unique"), commitParam: tc.commitParam, unowned: tc.unowned},
 					ordersLookup{column: "b", vindexType: "lookup"})
 
 				// What an earlier statement of the session committed doesn't count.
