@@ -819,9 +819,13 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// Usually the vstreamer will also error out when this happens, and vstreamer re-initializes its table map.
 			// But if the vstreamer is not aware of the restart, we could get an id that matches one in the cache, but
 			// is for a different table. We then invalidate and recompute the plan for this id.
-			isInternal := tm.Database == sidecar.GetName()
-			if plan.TableMap.Database == tm.Database && plan.TableMap.Name == tm.Name &&
-				isInternal == plan.IsInternal {
+			// The database decides whether a table is planned as a sidecar
+			// table, so a plan for the same database and table name is reused
+			// as is. Comparing IsInternal as well would rebuild the plan, and
+			// send its FIELD event, for every TABLE_MAP of a table when the
+			// stream's database is the sidecar database: its tables then get
+			// ordinary plans, with IsInternal false.
+			if plan.TableMap.Database == tm.Database && plan.TableMap.Name == tm.Name {
 				return nil, nil
 			}
 			delete(vs.plans, id)

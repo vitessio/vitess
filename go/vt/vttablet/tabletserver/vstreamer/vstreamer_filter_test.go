@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/constants/sidecar"
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/binlog"
 	"vitess.io/vitess/go/race"
@@ -115,6 +116,32 @@ func TestParseEventTableMapIDReuse(t *testing.T) {
 			assert.Equal(t, "customer", vevents[0].FieldEvent.TableName)
 		})
 	}
+}
+
+// TestParseEventTableMapSidecarKeyspace checks that when the stream's
+// database is the sidecar database, a repeated TABLE_MAP event of a streamed
+// table reuses its plan instead of building it, and sending its FIELD event,
+// again.
+func TestParseEventTableMapSidecarKeyspace(t *testing.T) {
+	format := mysql.NewMySQL56BinlogFormat()
+	vs := newFilterTestVStreamer(format, []*binlogdatapb.Rule{{Match: "/^customer$/"}})
+	vs.cp = dbconfigs.New(&mysql.ConnParams{DbName: sidecar.GetName()})
+	vs.ctx = t.Context()
+	vs.se = engine.se
+	vs.vse = engine
+	vs.filter.FieldEventMode = binlogdatapb.Filter_BEST_EFFORT
+
+	ev := dbTableMapEvent(format, sidecar.GetName(), "customer")
+	vevents, err := vs.parseEvent(ev, nil)
+	require.NoError(t, err)
+	require.Len(t, vevents, 1)
+	plan := vs.plans[42]
+	require.NotNil(t, plan)
+
+	vevents, err = vs.parseEvent(ev, nil)
+	require.NoError(t, err)
+	assert.Empty(t, vevents)
+	assert.Same(t, plan, vs.plans[42])
 }
 
 // TestParseEventTableMapNotInFilterAllocs checks that a TABLE_MAP event of a
