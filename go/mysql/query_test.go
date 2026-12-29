@@ -1262,6 +1262,32 @@ func TestReadQueryResultClosesOnMalformedPacket(t *testing.T) {
 			},
 		},
 		{
+			// The row ends at a column boundary, so there is nothing left to
+			// read for the second column.
+			name: "row with a missing column",
+			write: func(t *testing.T, sConn *Conn) {
+				twoRow := []sqltypes.Value{goodRow[0], goodRow[0]}
+				shortRow := []byte{3, 'a', 'b', 'c'}
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: []*querypb.Field{fields[0], fields[0]}}))
+				require.NoError(t, sConn.writeRow(twoRow))
+				writeRaw(t, sConn, shortRow)
+				writeRaw(t, sConn, shortRow)
+				require.NoError(t, sConn.writeRow(twoRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
+			name: "empty packet instead of a row",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(goodRow))
+				writeRaw(t, sConn, nil)
+				writeRaw(t, sConn, nil)
+				require.NoError(t, sConn.writeRow(goodRow))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+		},
+		{
 			name: "malformed column definition",
 			write: func(t *testing.T, sConn *Conn) {
 				require.NoError(t, sConn.sendColumnCount(2))
@@ -1468,6 +1494,22 @@ func TestReadQueryResultKeepsConnOnClientRangeServerError(t *testing.T) {
 			},
 			maxrows: 1,
 		},
+		{
+			name: "error instead of the EOF after the fields of a later result while draining after maxrows",
+			write: func(t *testing.T, sConn *Conn) {
+				require.NoError(t, sConn.writeFields(&sqltypes.Result{Fields: fields}))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeEndResult(true, 0, 0, 0))
+				require.NoError(t, sConn.sendColumnCount(uint64(len(fields))))
+				for _, f := range fields {
+					require.NoError(t, sConn.writeColumnDefinition(f))
+				}
+				require.NoError(t, sConn.writeErrorPacket(sqlerror.CRServerLost, sqlerror.SSUnknownSQLState, "lost connection to backend"))
+			},
+			eofOnly: true,
+			maxrows: 1,
+		},
 	}
 
 	type mode struct {
@@ -1573,6 +1615,8 @@ func TestReadQueryResultDrainsAllResultsAfterMaxrows(t *testing.T) {
 	tests := []struct {
 		name  string
 		write func(t *testing.T, sConn *Conn)
+		// eofOnly is set for cases that only exist without CLIENT_DEPRECATE_EOF.
+		eofOnly bool
 		// closed is set when the client can't find the end of the response,
 		// so it must close the connection instead of draining.
 		closed bool
@@ -1606,10 +1650,26 @@ func TestReadQueryResultDrainsAllResultsAfterMaxrows(t *testing.T) {
 			},
 			closed: true,
 		},
+		{
+			name:    "row instead of the EOF after the fields of a later result",
+			eofOnly: true,
+			write: func(t *testing.T, sConn *Conn) {
+				writeResultSet(t, sConn, 2, true)
+				require.NoError(t, sConn.sendColumnCount(1))
+				require.NoError(t, sConn.writeColumnDefinition(fields[0]))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeRow(row))
+				require.NoError(t, sConn.writeEndResult(false, 0, 0, 0))
+			},
+			closed: true,
+		},
 	}
 
 	for _, tt := range tests {
 		for _, deprecateEOF := range []bool{false, true} {
+			if deprecateEOF && tt.eofOnly {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/deprecateEOF=%v", tt.name, deprecateEOF), func(t *testing.T) {
 				listener, sConn, cConn := createSocketPair(t)
 				t.Cleanup(func() {
