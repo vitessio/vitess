@@ -987,6 +987,104 @@ func TestRestoreFallbackReturnsLastRestoreErrorWhenNoOlderBackupRemains(t *testi
 	require.Equal(t, FormatRFC3339(olderTime), manifest.BackupTime)
 }
 
+// TestRestoreFallbackSkipsABackupWhoseEngineCannotBeFound checks that once an attempt removed the
+// existing data, a backup whose engine is not registered counts as a failed attempt. The restore
+// goes on to the next-older backup instead of leaving the tablet with no data.
+func TestRestoreFallbackSkipsABackupWhoseEngineCannotBeFound(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "oldest", time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "middle", "unregistered-engine", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newest", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(bh backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		if bh.Name() == "newest" {
+			return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup")}
+		}
+		return FakeBackupEngineExecuteRestoreReturn{&BackupManifest{BackupMethod: fakeBackupEngineName}, nil}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+	require.NoError(t, err, env.logger.Events)
+
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 2)
+	require.Equal(t, "newest", env.backupEngine.ExecuteRestoreCalls[0].BackupHandle.Name())
+	require.Equal(t, "oldest", env.backupEngine.ExecuteRestoreCalls[1].BackupHandle.Name())
+}
+
+// TestRestoreFallbackReturnsTheFailureThatRemovedTheDataWhenNoEngineFits checks that when the
+// older backups cannot be restored because no engine is registered for them, Restore returns the
+// error of the attempt that removed the data, which says why the restore went that far.
+func TestRestoreFallbackReturnsTheFailureThatRemovedTheDataWhenNoEngineFits(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	newestTime := time.Now().Add(-1 * time.Hour)
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandleForEngine(t, "oldest", "unregistered-engine", time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "middle", "unregistered-engine", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newest", newestTime),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup newest")}
+	}
+
+	manifest, err := Restore(env.ctx, env.restoreParams)
+
+	require.ErrorContains(t, err, "corrupt backup newest")
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+	// The manifest is the one of the backup whose restore failed, which callers read the engine from.
+	require.NotNil(t, manifest)
+	require.Equal(t, FormatRFC3339(newestTime), manifest.BackupTime)
+}
+
+// TestRestoreFallbackSkippedBackupsUseTheAttemptBudget checks that a backup that is skipped because
+// its engine cannot be found counts toward maxRestoreAttempts, so the fallback stays bounded.
+func TestRestoreFallbackSkippedBackupsUseTheAttemptBudget(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "oldest", time.Now().Add(-4*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "older", "unregistered-engine", time.Now().Add(-3*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "middle", "unregistered-engine", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandle(t, "newest", time.Now().Add(-1*time.Hour)),
+		},
+	}
+	env.backupEngine.ExecuteRestoreReturnF = func(backupstorage.BackupHandle) FakeBackupEngineExecuteRestoreReturn {
+		return FakeBackupEngineExecuteRestoreReturn{nil, errors.New("corrupt backup newest")}
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+
+	// The newest backup and the two backups without an engine use the three attempts.
+	require.ErrorContains(t, err, "corrupt backup newest")
+	require.Len(t, env.backupEngine.ExecuteRestoreCalls, 1)
+}
+
+// TestRestoreFailsFastWhenTheEngineOfTheFirstBackupCannotBeFound checks that a restore that has
+// removed nothing still fails when the selected backup has no registered engine, so the existing
+// data stays.
+func TestRestoreFailsFastWhenTheEngineOfTheFirstBackupCannotBeFound(t *testing.T) {
+	enableRestoreFallback(t)
+	env := createFakeBackupRestoreEnv(t)
+	env.backupStorage.ListBackupsReturn = FakeBackupStorageListBackupsReturn{
+		BackupHandles: []backupstorage.BackupHandle{
+			newFakeFullBackupHandle(t, "oldest", time.Now().Add(-2*time.Hour)),
+			newFakeFullBackupHandleForEngine(t, "newest", "unregistered-engine", time.Now().Add(-1*time.Hour)),
+		},
+	}
+
+	_, err := Restore(env.ctx, env.restoreParams)
+
+	require.ErrorContains(t, err, "no such BackupEngine implementation is registered")
+	require.Empty(t, env.backupEngine.ExecuteRestoreCalls)
+}
+
 // fakeRunningServerBackupEngine is a fake backup engine that, like mysqlshell, restores into a
 // running mysqld instead of starting one after the restore.
 type fakeRunningServerBackupEngine struct {

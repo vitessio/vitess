@@ -499,10 +499,29 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 			return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "empty restore path")
 		}
 		bh := restorePath.FullBackupHandle()
-		re, backupManifest, err = GetRestoreEngineAndManifest(ctx, bh)
+		var selectedManifest *BackupManifest
+		re, selectedManifest, err = GetRestoreEngineAndManifest(ctx, bh)
 		if err != nil {
-			return nil, vterrors.Wrap(err, "Failed to find restore engine")
+			// Once an attempt removed the data, a backup that cannot be restored for lack of an engine,
+			// or of a readable MANIFEST, is one more failed attempt: the next-older backup is the only
+			// way left to a tablet with data. Before that, nothing was removed, and the restore fails
+			// with the existing data in place.
+			if lastRestoreErr == nil {
+				return nil, vterrors.Wrap(err, "Failed to find restore engine")
+			}
+			attempts++
+			params.Logger.Warn("Restore: cannot find the restore engine of a backup, falling back to an older backup",
+				slog.String("backup_name", bh.Name()),
+				slog.Int("attempt", attempts),
+				slog.Int("max_attempts", maxRestoreAttempts),
+				slog.Any("error", err))
+			if attempts >= maxRestoreAttempts || ctx.Err() != nil {
+				return backupManifest, lastRestoreErr
+			}
+			params.excludeBackupNames[bh.Name()] = true
+			continue
 		}
+		backupManifest = selectedManifest
 		params.Logger.Info("Restore: found restore path", slog.String("restore_path", restorePath.String()))
 		if params.DryRun {
 			return nil, nil
