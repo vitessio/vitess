@@ -244,6 +244,9 @@ type QueryEngine struct {
 
 	// Loggers
 	accessCheckerLogger *logutil.ThrottledLogger
+	// functionDryRunLogger logs the calls to stored functions that a table ACL dry run
+	// allows and strict table ACL denies.
+	functionDryRunLogger *logutil.ThrottledLogger
 
 	redactUIQuery bool
 }
@@ -319,6 +322,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	planbuilder.PassthroughDMLs = config.PassthroughDML
 
 	qe.accessCheckerLogger = logutil.NewThrottledLogger("accessChecker", 1*time.Second)
+	qe.functionDryRunLogger = logutil.NewThrottledLogger("functionDryRun", time.Minute)
 
 	env.Exporter().NewGaugeFunc("MaxResultSize", "Query engine max result size", qe.maxResultSize.Load)
 	env.Exporter().NewGaugeFunc("WarnResultSize", "Query engine warn result size", qe.warnResultSize.Load)

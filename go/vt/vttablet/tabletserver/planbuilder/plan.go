@@ -197,7 +197,7 @@ type Plan struct {
 	// stored function, which only MySQL can tell.
 	TablesUndetermined bool
 	// StoredFunction is the name of a stored function that the statement
-	// calls, for the denial to name. It is empty when there is none, when
+	// calls, for the denial or the dry run's log to name. It is empty when there is none, when
 	// BuildPermissions flags the statement already, or when neither strict
 	// table ACL nor its dry run is on.
 	StoredFunction string

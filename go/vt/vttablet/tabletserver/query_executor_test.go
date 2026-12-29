@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,6 +47,7 @@ import (
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/callinfo"
 	"vitess.io/vitess/go/vt/callinfo/fakecallinfo"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/sidecardb"
@@ -1605,8 +1608,21 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 				qre := newTestQueryExecutor(ctx, tsv, tc.query, 0)
 				pseudoBefore := tsv.stats.TableaclPseudoDenied.Counts()[statsKey]
 				calledBefore := db.GetQueryCalledNum(tc.sent)
+				logs := logtest.Capture(t, slog.LevelWarn)
 				_, err := qre.Execute()
 				require.NoError(t, err, "a dry run must not enforce the ACL")
+				// The log names the function, which the counter can't.
+				records := slices.DeleteFunc(logs.Records(t), func(record map[string]any) bool {
+					return record["logger"] != "functionDryRun"
+				})
+				if tc.denial != callsFunction {
+					assert.Empty(t, records)
+				} else if assert.Len(t, records, 1) {
+					assert.Equal(t, "f", records[0]["function"])
+					assert.Equal(t, tc.planID.String(), records[0]["plan_type"])
+					assert.Equal(t, "u2", records[0]["user"])
+					assert.Equal(t, []any{"eng", "beta"}, records[0]["groups"])
+				}
 				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.sent), "the statement must reach the backend")
 				assert.Equal(t, pseudoBefore+1, tsv.stats.TableaclPseudoDenied.Counts()[statsKey], "a dry run must count the denial under the undetermined-table key")
 			})

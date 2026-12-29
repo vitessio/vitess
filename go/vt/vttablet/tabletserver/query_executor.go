@@ -1054,6 +1054,17 @@ func (qre *QueryExecutor) checkUndeterminedTableAccess(callerID *querypb.VTGateC
 	}
 	if qre.tsv.qe.enableTableACLDryRun {
 		aclState = acl.ACLPseudoDenied
+		if function := qre.plan.StoredFunction; function != "" {
+			// The counter has only the plan type and the user, which don't tell the
+			// operator what to look for.
+			qre.tsv.qe.functionDryRunLogger.Warn("table ACL dry run: allowing a statement that calls a "+
+				"function not built into MySQL, which strict table ACL denies",
+				slog.String("plan_type", qre.plan.PlanID.String()),
+				slog.String("user", callerID.Username),
+				slog.Any("groups", aclGroups(callerID)),
+				slog.String("function", function),
+			)
+		}
 		return nil
 	}
 	if !qre.tsv.qe.strictTableACL {
