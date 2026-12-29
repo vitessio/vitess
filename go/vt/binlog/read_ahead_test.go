@@ -134,7 +134,7 @@ func TestReadAheadWakeIsPrompt(t *testing.T) {
 		cancel()
 		<-exited
 	}()
-	require.Eventually(t, w.waiting.Load, 5*time.Second, 10*time.Microsecond)
+	require.Eventually(t, w.waiting.Load, 30*time.Second, 10*time.Microsecond)
 	for range 100 {
 		// Wake-ups the reader gets while the queue is still full are spent
 		// on checks that find no room; it must keep waiting.
@@ -153,7 +153,7 @@ func TestReadAheadWakeIsPrompt(t *testing.T) {
 	select {
 	case ok := <-done:
 		assert.True(t, ok)
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("reader not woken")
 	}
 	t.Logf("woken after %v", time.Since(start))

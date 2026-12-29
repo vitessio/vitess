@@ -103,8 +103,8 @@ func startGroupTestStream(t *testing.T, pos string, overrides map[string]string,
 }
 
 // captureBinlog returns the binlog events from pos, as a vstreamer reads
-// them, until none arrives for a second. Write the events first.
-func captureBinlog(t *testing.T, pos string) []mysql.BinlogEvent {
+// them, up to the one for which done returns true. Write the events first.
+func captureBinlog(t *testing.T, pos string, done func(evs []mysql.BinlogEvent) bool) []mysql.BinlogEvent {
 	t.Helper()
 	start, err := replication.DecodePosition(pos)
 	require.NoError(t, err)
@@ -116,17 +116,33 @@ func captureBinlog(t *testing.T, pos string) []mysql.BinlogEvent {
 	events, _, err := conn.StartBinlogDumpFromPosition(ctx, "", start)
 	require.NoError(t, err)
 	var evs []mysql.BinlogEvent
+	deadline := time.After(groupTestWait)
 	for {
 		select {
 		case ev, ok := <-events:
 			require.True(t, ok, "binlog stream ended")
-			if !ev.IsHeartbeat() {
-				evs = append(evs, ev)
+			if ev.IsHeartbeat() {
+				continue
 			}
-		case <-time.After(time.Second):
-			return evs
+			evs = append(evs, ev)
+			if done(evs) {
+				return evs
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out reading the binlog", "got %d events", len(evs))
 		}
 	}
+}
+
+// xidsSeen counts the transaction commits in evs.
+func xidsSeen(evs []mysql.BinlogEvent) int {
+	n := 0
+	for _, ev := range evs {
+		if ev.IsXID() {
+			n++
+		}
+	}
+	return n
 }
 
 // replayGroupStream runs a batching stream at pos on evs, all queued before
@@ -530,7 +546,11 @@ func TestVStreamerGroupFlushWhenQueueDrains(t *testing.T) {
 	pos := primaryPosition(t)
 	const txns = 3
 	execStatements(t, append(inserts("group_t1", 0, txns), "flush binary logs"))
-	evs := captureBinlog(t, pos)
+	// Read through the commits and on to the new binlog file's format
+	// description.
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
+		return xidsSeen(evs) == txns && evs[len(evs)-1].IsFormatDescription()
+	})
 	require.False(t, evs[len(evs)-1].IsXID(), "no rotation events after the last transaction")
 
 	// Each commit, the last one too, finds the next event waiting and is
@@ -574,7 +594,7 @@ func TestVStreamerGroupJournalAfterFlush(t *testing.T) {
 		"commit",
 		"insert into group_t1 values (2, 'v2')",
 	})
-	evs := captureBinlog(t, pos)
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == 3 })
 	var xids []int
 	for i, ev := range evs {
 		if ev.IsXID() {
