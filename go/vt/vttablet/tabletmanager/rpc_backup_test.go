@@ -367,6 +367,33 @@ func TestBackupLeavesReplicaSourceSemiSyncOff(t *testing.T) {
 	}
 }
 
+// TestBackupWithUnknownDurabilityPolicy checks that a replica's backup still
+// succeeds, instead of panicking on a nil policy, when this vttablet doesn't
+// know the keyspace's durability policy.
+func TestBackupWithUnknownDurabilityPolicy(t *testing.T) {
+	ctx, tm, _, qsc, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+	handle := useFakeBackupStorage(t)
+	// The cleanup only looks up the durability policy once it has found the
+	// shard primary.
+	primary := newTestTablet(t, 2, "ks", "0", nil)
+	primary.Type = topodatapb.TabletType_PRIMARY
+	require.NoError(t, tm.TopoServer.CreateTablet(ctx, primary))
+	_, err := tm.TopoServer.UpdateShardFields(ctx, "ks", "0", func(si *topo.ShardInfo) error {
+		si.PrimaryAlias = primary.Alias
+		return nil
+	})
+	require.NoError(t, err)
+	reparenttestutil.SetKeyspaceDurability(ctx, t, tm.TopoServer, "ks", "unknown-policy")
+	logger := logutil.NewMemoryLogger()
+
+	err = tm.Backup(ctx, logger, &tabletmanagerdatapb.BackupRequest{BackupEngine: new(primaryDrainEngine)})
+	require.NoError(t, err)
+	assert.Len(t, handle.EndBackupCalls, 1)
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+	assert.True(t, qsc.IsServing())
+	assert.Contains(t, logger.String(), "Failed to get durability with name")
+}
+
 // ctxSemiSyncMysqlDaemon fails SetSemiSyncEnabled once its context is done, as
 // a real MySQL connection does.
 type ctxSemiSyncMysqlDaemon struct {

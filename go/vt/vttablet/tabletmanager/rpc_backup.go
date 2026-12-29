@@ -242,6 +242,7 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 			durability, err := policy.GetDurabilityPolicy(durabilityName)
 			if err != nil {
 				l.Error("Failed to get durability with name", slog.String("durability_policy", durabilityName), slog.Any("error", err))
+				return
 			}
 
 			isSemiSync := policy.IsReplicaSemiSync(durability, shardPrimary.Tablet, tabletInfo.Tablet)
