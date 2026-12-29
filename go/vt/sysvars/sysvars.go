@@ -394,11 +394,14 @@ func MergeFlags(name, stored, assigned string) string {
 		named[flagName(flag)] = true
 	}
 	merged := slices.DeleteFunc(storedFlags, func(flag string) bool { return named[flagName(flag)] })
-	// MySQL accepts a prefix of the default command only at the end of a
-	// list, so a stored one is written out in full before flags follow it.
+	// MySQL accepts a prefix of the default command, or of a flag's value,
+	// only at the end of a list, so a stored one is written out in full
+	// before flags follow it.
 	for i, flag := range merged {
 		if isDefaultFlag(flag) {
 			merged[i] = "default"
+		} else {
+			merged[i] = fullFlagValue(flag)
 		}
 	}
 	return "'" + strings.Join(append(merged, assignedFlags...), ",") + "'"
@@ -419,6 +422,23 @@ func flagList(literal string) ([]string, bool) {
 		return nil, true
 	}
 	return strings.Split(inner, ","), true
+}
+
+// fullFlagValue writes a flag whose value is a prefix of exactly one of off,
+// on and default, ignoring case, with that value in full. MySQL reads it as
+// that value.
+func fullFlagValue(flag string) string {
+	name, value, _ := strings.Cut(flag, "=")
+	var starts []string
+	for _, full := range []string{"off", "on", "default"} {
+		if value != "" && strings.HasPrefix(full, strings.ToLower(value)) {
+			starts = append(starts, full)
+		}
+	}
+	if len(starts) != 1 || len(value) == len(starts[0]) {
+		return flag
+	}
+	return name + "=" + starts[0]
 }
 
 // flagName returns a flag's name. MySQL ignores case and trailing spaces in
