@@ -1013,10 +1013,10 @@ func TestCatchUpInsideTransaction(t *testing.T) {
 }
 
 // TestFlagVariableCatchUp: SETs of different optimizer_switch flags all reach
-// a reserved connection made after them, as MySQL merges each assignment into
-// the current flags. The connection gets the stored value, as a catch-up does.
-// An empty assignment changes nothing, and a binary string merges like any
-// other.
+// the reserved connection on -80 and the settings pool on 80-, as MySQL
+// merges each assignment into the current flags. The settings pool applies
+// the stored value to 80-'s query. An empty assignment changes nothing, and
+// a binary string merges like any other.
 func TestFlagVariableCatchUp(t *testing.T) {
 	conn, err := mysql.Connect(t.Context(), &vtParams)
 	require.NoError(t, err)
@@ -1041,17 +1041,17 @@ func TestFlagVariableCatchUp(t *testing.T) {
 // reserved connection runs on the tablet's settings pool, which applies the
 // stored list, so a SET merges into it as MySQL does.
 func TestFlagVariableMergesOnSettingsPool(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	utils.Exec(t, conn, "set optimizer_trace = 'enabled=on'")
-	utils.Exec(t, conn, "select 1 from dual")
-	utils.Exec(t, conn, "set optimizer_trace = 'one_line=on'")
-	value, _ := connValue(t, conn, "optimizer_trace")
+	session := grpcSession(t, keyspaceName)
+	grpcExec(t, session, "set optimizer_trace = 'enabled=on'")
+	grpcExec(t, session, "select 1 from dual")
+	grpcExec(t, session, "set optimizer_trace = 'one_line=on'")
+	value, _ := grpcConnValue(t, session, "optimizer_trace")
 	assert.Contains(t, value, "enabled=on")
 	assert.Contains(t, value, "one_line=on")
+	require.True(t, session.SessionPb().InReservedConn)
+	for _, ss := range session.SessionPb().ShardSessions {
+		assert.Zero(t, ss.ReservedId, ss.Target.Shard)
+	}
 }
 
 // TestSetExplicitDefaultsInTransaction: a SET of explicit_defaults_for_timestamp
