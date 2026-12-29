@@ -75,11 +75,20 @@ func (w *readAheadWaker) received() {
 // update forgets the events the consumer has received, given how many are
 // still queued (len of the channel). A stale, too large queued count only
 // makes readAhead more conservative.
+//
+// The remaining sizes move to the front of the slice, so its backing array
+// is reused: reslicing from the front would shrink its capacity, and a
+// stream sending one event at a time would then allocate for every event.
+// At most one channel's worth of sizes is ever queued, so the copy is short.
 func (ra *readAhead) update(queued int) {
-	for len(ra.sizes) > queued {
-		ra.queuedBytes -= ra.sizes[0]
-		ra.sizes = ra.sizes[1:]
+	gone := len(ra.sizes) - queued
+	if gone <= 0 {
+		return
 	}
+	for _, size := range ra.sizes[:gone] {
+		ra.queuedBytes -= size
+	}
+	ra.sizes = ra.sizes[:copy(ra.sizes, ra.sizes[gone:])]
 }
 
 // fits reports whether an event of size bytes can be queued now. An empty

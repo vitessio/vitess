@@ -171,3 +171,28 @@ func TestEventReceivedWithoutReadAhead(t *testing.T) {
 	require.NotNil(t, bc.readAheadWaker)
 	bc.EventReceived()
 }
+
+// TestReadAheadNoSteadyAllocs checks that keeping track of the queued events
+// does not allocate once the queue has grown: a caught-up stream sends and
+// forgets one event at a time, for every event.
+func TestReadAheadNoSteadyAllocs(t *testing.T) {
+	ra := &readAhead{maxBytes: 1 << 20, waker: newReadAheadWaker()}
+	for range readAheadSlots {
+		ra.sent(1)
+	}
+	ra.update(0)
+	oneAtATime := testing.AllocsPerRun(1000, func() {
+		ra.sent(100)
+		ra.update(0)
+	})
+	assert.Zero(t, oneAtATime, "allocations per event, one at a time")
+	full := testing.AllocsPerRun(100, func() {
+		for range readAheadSlots {
+			ra.sent(100)
+		}
+		ra.update(readAheadSlots / 2)
+		ra.update(0)
+	})
+	assert.Zero(t, full, "allocations per queue fill")
+	assert.Zero(t, ra.queuedBytes)
+}
