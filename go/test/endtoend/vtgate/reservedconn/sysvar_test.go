@@ -1204,6 +1204,14 @@ func grpcSession(t *testing.T, target string) *vtgateconn.VTGateSession {
 	t.Cleanup(conn.Close)
 	session := conn.Session(target, nil)
 	session.SessionPb().EnableSystemSettings = true
+	// A gRPC session lives with the client, so closing the transport keeps
+	// its reserved connections until the session is closed. The test's
+	// context is done by the time cleanup runs.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = session.CloseSession(ctx)
+	})
 	return session
 }
 
