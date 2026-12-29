@@ -301,6 +301,24 @@ func TestCreateVReplicationWorkflow(t *testing.T) {
 	}
 }
 
+// TestCreateVReplicationWorkflowRejectsEmptyName ensures that the tablet
+// manager refuses to create streams under an empty workflow name, which it
+// could never read or delete again.
+func TestCreateVReplicationWorkflowRejectsEmptyName(t *testing.T) {
+	ctx := t.Context()
+	targetKs := "targetks"
+	shard := "0"
+	tenv := newTestEnv(t, ctx, targetKs, []string{shard})
+	t.Cleanup(tenv.close)
+	targetTablet := tenv.addTablet(t, 300, targetKs, shard)
+	t.Cleanup(func() { tenv.deleteTablet(targetTablet.tablet) })
+
+	_, err := tenv.tmc.CreateVReplicationWorkflow(ctx, targetTablet.tablet, &tabletmanagerdatapb.CreateVReplicationWorkflowRequest{
+		BinlogSource: []*binlogdatapb.BinlogSource{{Keyspace: "sourceks", Shard: shard}},
+	})
+	require.ErrorContains(t, err, "no workflow provided")
+}
+
 // TestMoveTablesUnsharded tests the query sequence originating from a
 // VtctldServer MoveTablesCreate request to ensure that the
 // VReplication stream(s) are created correctly and expected
