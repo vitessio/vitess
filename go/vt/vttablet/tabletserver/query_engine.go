@@ -198,6 +198,9 @@ type QueryEngine struct {
 	settings         *SettingsCache
 	queryRuleSources *rules.Map
 
+	// settingsEpoch goes up when a cached setting can be one that is refused now.
+	settingsEpoch atomic.Uint32
+
 	// Pools
 	conns       *connpool.Pool
 	streamConns *connpool.Pool
@@ -606,7 +609,9 @@ func (qe *QueryEngine) GetConnSetting(ctx context.Context, settings []string) (*
 	}
 
 	cacheKey := SettingsCacheKey(buf.String())
-	connSetting, _, err := qe.settings.GetOrLoad(cacheKey, 0, func() (*smartconnpool.Setting, error) {
+	// Read before the check, so that an answer from before the epoch went up isn't kept.
+	epoch := qe.settingsEpoch.Load()
+	connSetting, _, err := qe.settings.GetOrLoad(cacheKey, epoch, func() (*smartconnpool.Setting, error) {
 		// build the setting queries
 		parser := qe.env.Environment().Parser()
 		rejectSubqueries, dryRunSetting := settingsRejectSubqueries(settings, parser, qe.strictTableACL, qe.enableTableACLDryRun)
@@ -683,6 +688,14 @@ func (qe *QueryEngine) ClearQueryPlanCache() {
 	})
 }
 
+// dropAllowedCalls drops the cached plans and connection settings, since they can call a
+// function that MySQL no longer has built in. The function checker must have forgotten the
+// function before, or the caches could take it back.
+func (qe *QueryEngine) dropAllowedCalls() {
+	qe.ClearQueryPlanCache()
+	qe.settingsEpoch.Add(1)
+}
+
 func (qe *QueryEngine) ForEachPlan(each func(plan *TabletPlan) bool) {
 	curSchema := qe.schema.Load()
 	qe.plans.Range(curSchema.epoch, func(_ PlanCacheKey, plan *TabletPlan) bool {
@@ -722,8 +735,8 @@ func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, a
 	qe.schemaMu.Unlock()
 
 	// The reverse: a stored function can have replaced a loadable one that cached plans
-	// allow. Those plans go once MySQL says so.
-	qe.functions.startRefresh(qe.ClearQueryPlanCache)
+	// and connection settings call. Those go once MySQL says so.
+	qe.functions.startRefresh(qe.dropAllowedCalls)
 
 	// Piggyback on the schema-reload cadence (the notifier also runs when it
 	// is registered at query-service open): mirror mysqld's wait_timeout for

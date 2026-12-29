@@ -1804,9 +1804,9 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 	})
 
 	// The answer is cached with the plan. A denial must not outlive a schema reload,
-	// because a loadable function can have been created since, and a plan that is allowed
-	// must not outlive a change of the loadable functions.
-	t.Run("a schema reload drops the plans with an old answer", func(t *testing.T) {
+	// because a loadable function can have been created since, and a plan or a connection
+	// setting that is allowed must not outlive a change of the loadable functions.
+	t.Run("a schema reload drops the plans and settings with an old answer", func(t *testing.T) {
 		const query = "select udf()"
 		check := functionCheckQuery("udf")
 		notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "FUNCTION does not exist")
@@ -1825,6 +1825,23 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 			require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
 		}
 
+		// A reload that changes no answer keeps the setting: a pooled connection that has
+		// it applied would need a reset for another one.
+		settings := []string{"set @@time_zone = udf()"}
+		allowed, err := tsv.qe.GetConnSetting(ctx, settings)
+		require.NoError(t, err)
+		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
+		refreshEnded := func() bool {
+			functions := tsv.qe.functions
+			functions.mu.Lock()
+			defer functions.mu.Unlock()
+			return functions.refreshing == nil
+		}
+		require.Eventually(t, refreshEnded, 30*time.Second, 10*time.Millisecond)
+		kept, err := tsv.qe.GetConnSetting(ctx, settings)
+		require.NoError(t, err)
+		assert.Same(t, allowed, kept)
+
 		// The reverse: a stored function has replaced the loadable one. The tablet asks
 		// MySQL in the background.
 		db.AddRejectedQuery(check, notFound)
@@ -1832,9 +1849,11 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		denied := func(c *assert.CollectT) {
 			err := newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions()
 			assert.ErrorContains(c, err, "it calls function 'udf'")
+			_, err = tsv.qe.GetConnSetting(ctx, settings)
+			assert.ErrorContains(c, err, "must not call function 'udf'")
 		}
 		assert.EventuallyWithT(t, denied, 30*time.Second, 10*time.Millisecond)
-		assert.NotEmpty(t, tsv.qe.schema.Load().tables, "only the plans go")
+		assert.NotEmpty(t, tsv.qe.schema.Load().tables, "the tables stay")
 	})
 }
 
