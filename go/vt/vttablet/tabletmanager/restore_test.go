@@ -234,6 +234,13 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		t.Cleanup(func() { mysqlctl.DisableActiveReparents = previous })
 	})
 	shardRecordNamesThisTablet := prepareFunc(func(t *testing.T, tm *TabletManager, ts *topo.Server) {
+		// Give the tablet a MySQL hostname, as a restarted former primary has, so that only the
+		// shard record decides.
+		_, err := ts.UpdateTabletFields(t.Context(), tm.Tablet().Alias, func(tablet *topodatapb.Tablet) error {
+			tablet.MysqlHostname = "localhost"
+			return nil
+		})
+		require.NoError(t, err)
 		setShardPrimary(t, ts, tm.Tablet().Alias)
 	})
 	primaryRecordMissing := prepareFunc(func(t *testing.T, _ *TabletManager, ts *topo.Server) {
