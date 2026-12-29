@@ -489,6 +489,23 @@ func (c *crlChecker) bindCRLs(issuer *x509.Certificate) ([]*x509.RevocationList,
 	return newestCompleteCRLs(crls), nil
 }
 
+// crlsValidatedBy returns the CRLs of crls that issuer validates, as
+// bindCRLs binds them, passing over the ones it does not validate rather
+// than failing on them: they are another CA's, or were validated under a CA
+// certificate that issuer replaced.
+func crlsValidatedBy(crls []*x509.RevocationList, issuer *x509.Certificate) []*x509.RevocationList {
+	var validated []*x509.RevocationList
+	for _, crl := range crls {
+		if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) || namesAnotherKey(crl, issuer) {
+			continue
+		}
+		if crl.CheckSignatureFrom(issuer) == nil {
+			validated = append(validated, crl)
+		}
+	}
+	return validated
+}
+
 // newestCompleteCRLs keeps, of several complete CRLs that one issuer
 // certificate validated, the newest for each scope alone: a complete
 // CRL supersedes the ones issued before it, and an entry of an older

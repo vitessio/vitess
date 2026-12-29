@@ -339,15 +339,14 @@ func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
 	require.NoError(t, res.serverErr, "the config handed to ServerConfigWithCRL must stay as it was")
 }
 
-// TestServerConfigWithCRLKeepsTheRevocationsAlreadyInForce checks that the CRLs
-// a server applies to a config it keeps are joined with the CRLs that config
-// already checks rather than put in place of them. Mid-rotation the CRL file
-// holds another CA's CRL, which says nothing about the CA that config still
-// trusts, and a client that config refuses has to stay refused. And that joining
-// them does not make a revocation permanent: of the CRLs of one issuer the newest
-// is the one that applies, so the CRL that takes a certificate off hold is enough
-// on its own.
-func TestServerConfigWithCRLKeepsTheRevocationsAlreadyInForce(t *testing.T) {
+// TestKeepCRLsOfTrustedCAs checks that, while a CA certificate stays trusted,
+// its last CRL stays in force when the CRL file holds none of it, and only then.
+// Mid-rotation the CRL file can hold another CA's CRL alone, which says nothing
+// about the CA still trusted, and a client that CA's CRL refuses has to stay
+// refused. A CRL file that does hold a CRL of the CA is taken as it is, so a
+// certificate taken off hold comes back, and nothing is kept for a CA that is no
+// longer trusted, nor more than the newest CRL of a CA however many it was given.
+func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 
@@ -375,31 +374,64 @@ func TestServerConfigWithCRLKeepsTheRevocationsAlreadyInForce(t *testing.T) {
 	}
 	requireRefused(config, certs.RevokedClientCert, certs.RevokedClientKey, "the CRL of the config in force must revoke this client for this test to be meaningful")
 
-	t.Run("another CA's CRL keeps the revocations already in force", func(t *testing.T) {
+	t.Run("another CA's CRL keeps the last CRL of the CA still trusted", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
 		require.NoError(t, err)
-		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), MergeCRLs(inForce, fresh))
+		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
+		require.ErrorContains(t, err, "Clients", "a CRL file that holds no CRL of a CA still trusted must be reported, naming the CA")
+		require.Len(t, kept, 2, "the CRL file's CRL and the last CRL of the CA still trusted")
+		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), kept)
 		require.NoError(t, err)
 		requireRefused(withCRL, certs.RevokedClientCert, certs.RevokedClientKey, "the CRL of a CA that is not in use yet must not drop the revocations already in force")
 		accepted(withCRL, certs.ClientCert, certs.ClientKey, "a client of the CA in force that no CRL revokes must still be accepted")
 	})
 
-	t.Run("the newest CRL of the CA in force is the one that applies", func(t *testing.T) {
+	t.Run("a CRL file that holds a CRL of the CA is taken as it is", func(t *testing.T) {
 		fresh := crlsThatRevokeNothing(t, certs.ClientCA, 3)
-		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), MergeCRLs(inForce, fresh))
+		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
 		require.NoError(t, err)
-		accepted(withCRL, certs.RevokedClientCert, certs.RevokedClientKey, "the newer CRL of the CA in force supersedes the one in force, or a certificate taken off hold stays revoked forever")
-		accepted(withCRL, certs.ClientCert, certs.ClientKey, "a client of the CA in force that no CRL revokes must still be accepted")
+		require.Equal(t, fresh, kept, "the CRL file's CRL of the CA replaces the one in force")
+		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), kept)
+		require.NoError(t, err)
+		accepted(withCRL, certs.RevokedClientCert, certs.RevokedClientKey, "a certificate taken off hold must be accepted again")
+
+		// An earlier CRL of the CA, as an operator who put the earlier CRL file
+		// back gives it, is taken as it is too.
+		earlier := crlsThatRevokeNothing(t, certs.ClientCA, 1)
+		kept, err = KeepCRLsOfTrustedCAs(inForce, earlier, fileContents(t, certs.ClientCA))
+		require.NoError(t, err)
+		require.Equal(t, earlier, kept, "a CRL file put back to an earlier CRL of the CA must take effect")
 	})
 
-	t.Run("a CRL read again is not applied again", func(t *testing.T) {
-		// A reload on a timer reads the same CRL file again and again while the
-		// key that cannot be used keeps the config from changing: what is in
-		// force is the CRLs of that file, not one copy per read.
+	t.Run("nothing is kept for a CA no longer trusted", func(t *testing.T) {
+		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
+		require.NoError(t, err)
+		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, other.ClientCA))
+		require.NoError(t, err)
+		require.Equal(t, fresh, kept, "the CRL of a CA the CA file no longer holds must be dropped")
+	})
+
+	t.Run("only the newest CRL of a CA is kept", func(t *testing.T) {
+		// With a key that cannot be read again, no reload of every file
+		// succeeds, and the CRL file of another CA keeps the last CRL of this
+		// one: however many CRLs of this CA were in force, one is kept.
+		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
+		require.NoError(t, err)
+		crls := inForce
+		for number := int64(3); number < 23; number++ {
+			crls = append(crls, crlsThatRevokeNothing(t, certs.ClientCA, number)...)
+			crls, err = KeepCRLsOfTrustedCAs(crls, fresh, fileContents(t, certs.ClientCA))
+			require.Error(t, err)
+		}
+		require.Len(t, crls, 2, "the CRL file's CRL and the newest CRL of the CA still trusted, not every CRL of it")
+	})
+
+	t.Run("a CRL read again unchanged is kept once", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, certs.ClientCRL))
 		require.NoError(t, err)
-		require.Len(t, MergeCRLs(inForce, fresh), len(inForce), "the CRL file's own CRLs are what is in force, once")
-		require.Len(t, MergeCRLs(MergeCRLs(inForce, fresh), fresh), len(inForce), "reading the same CRL again adds nothing to what is in force")
+		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
+		require.NoError(t, err)
+		require.Len(t, kept, len(inForce))
 	})
 }
 

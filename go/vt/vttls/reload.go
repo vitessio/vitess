@@ -21,10 +21,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
 
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -70,6 +72,13 @@ var (
 	// ReloadCachedFiles, or to the zero digest once ClientConfig read
 	// contents that ReloadCachedFiles has not seen.
 	watchedCRLs sync.Map
+	// clientCRLsInForce maps the crlWatch of each CRL file that ClientConfig
+	// read to the CRLs that the config it last built from that file checks,
+	// which the next config is built with when the file no longer holds a CRL
+	// of a CA still trusted; see keepCRLsOfTrustedCAs. clientCRLsMu is held
+	// from reading an entry to storing the next one.
+	clientCRLsInForce sync.Map
+	clientCRLsMu      sync.Mutex
 
 	// reloadMu is held by ReloadCachedFiles, and by the first load of
 	// the files of a clientFilesKey or of a CRL file until it is cached
@@ -223,12 +232,47 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 	if err != nil {
 		return nil, err
 	}
-	checker, err := newCRLCheckerFrom(crls, issuers)
+	clientCRLsMu.Lock()
+	defer clientCRLsMu.Unlock()
+	var previous []*x509.RevocationList
+	if p, ok := clientCRLsInForce.Load(w); ok {
+		previous = p.([]*x509.RevocationList)
+	}
+	// While a CA certificate stays trusted, its last CRL stays in force when
+	// the CRL file holds none of it, as for a server: halfway through a
+	// rotation to another CA, the CRL file can hold that CA's CRL alone. A
+	// config is still built, as one was before, and ReloadCachedFiles reports
+	// the CRL file; it is logged here when what is kept changes.
+	inForce, missing := keepCRLsOfTrustedCAs(previous, crls, issuers)
+	checker, err := newCRLCheckerFrom(inForce, issuers)
 	if err != nil {
 		return nil, err
 	}
+	if missing != nil && !sameCRLs(previous, inForce) {
+		log.Warn("A client's CRL file holds no CRL of a CA it still trusts; that CA's last CRL stays in force",
+			slog.String("crl", w.crl), slog.Any("error", missing))
+	}
+	clientCRLsInForce.Store(w, inForce)
 	watchCRL(w, body)
 	return checker, nil
+}
+
+// sameCRLs reports whether a and b hold the same CRLs, in any order.
+func sameCRLs(a, b []*x509.RevocationList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	raws := make(map[string]int, len(a))
+	for _, crl := range a {
+		raws[string(crl.Raw)]++
+	}
+	for _, crl := range b {
+		if raws[string(crl.Raw)] == 0 {
+			return false
+		}
+		raws[string(crl.Raw)]--
+	}
+	return true
 }
 
 // watchCRL has ReloadCachedFiles watch the CRL file of w, whose
@@ -253,7 +297,9 @@ func watchCRL(w crlWatch, body []byte) {
 // config keeps all that was loaded before, and the error is returned.
 // A CRL file that cannot be read or parsed, or that the CA of its
 // configuration does not validate, is reported, and does not count as
-// a change; ClientConfig fails while it stays that way.
+// a change; ClientConfig fails while it stays that way. A CRL file that
+// holds no CRL of a CA still trusted, whose last CRL the configs keep
+// in force, is reported too, and counts as a change when it changed.
 // ReloadCachedFiles reports whether any file changed.
 func ReloadCachedFiles() (changed bool, err error) {
 	reloadMu.Lock()
@@ -288,16 +334,31 @@ func ReloadCachedFiles() (changed bool, err error) {
 		if err == nil {
 			crls, err = parseCRLSet(watch.crl, body)
 		}
+		var missing error
 		if err == nil {
 			var issuers []*x509.Certificate
 			if f, ok := cachedClientFiles.Load(watch.files); ok {
 				issuers = f.(*clientFiles).caCertificates
 			}
-			_, err = newCRLCheckerFrom(crls, issuers)
+			// The CRLs the configs built from this file check are the ones
+			// the next config is built with when the file holds no CRL of a
+			// CA still trusted, as loadClientCRL builds it.
+			var previous []*x509.RevocationList
+			if p, ok := clientCRLsInForce.Load(watch); ok {
+				previous = p.([]*x509.RevocationList)
+			}
+			var inForce []*x509.RevocationList
+			inForce, missing = keepCRLsOfTrustedCAs(previous, crls, issuers)
+			_, err = newCRLCheckerFrom(inForce, issuers)
 		}
 		if err != nil {
 			errs = append(errs, vterrors.Wrapf(err, "failed to load crl file: %s", watch.crl))
 			return true
+		}
+		// The CRL file is used all the same, with the last CRL of each CA
+		// it holds none of, and reported on every reload until it is fixed.
+		if missing != nil {
+			errs = append(errs, vterrors.Wrapf(missing, "crl file: %s", watch.crl))
 		}
 		if digest := sha256.Sum256(body); digest != seen.([sha256.Size]byte) {
 			// A config built meanwhile may have stored the zero

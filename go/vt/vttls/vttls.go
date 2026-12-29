@@ -404,12 +404,12 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 
 // ParseCRLs returns the CRLs that the contents of the CRL file crl hold, the
 // CRLs a server's config checks client certificates against. A server keeps
-// the CRLs of the config it has in use, and gives them to ServerConfigWithCRL
-// with the CRLs of the CRL file, so that applying the file to a config it keeps
-// keeps the revocations already in force. A CRL file that holds nothing
-// parsable, an empty one above all, is an error here: a server that keeps its
-// config has to be told its CRL file cannot be used, rather than have that file
-// quietly left out of what it checks against.
+// the CRLs of the config it has in use, and gives them to KeepCRLsOfTrustedCAs
+// with the CRLs of the CRL file, so that a CRL file that no longer has a CRL
+// for a CA the server still trusts does not drop that CA's revocations. A CRL
+// file that holds nothing parsable, an empty one above all, is an error here:
+// a server that keeps its config has to be told its CRL file cannot be used,
+// rather than have that file quietly left out of what it checks against.
 func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 	if !crl.used() {
 		return nil, nil
@@ -417,38 +417,79 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 	return parseCRLSet(crl.Path, crl.Contents)
 }
 
-// MergeCRLs returns the CRLs of kept and of fresh, each of them once. A server
-// that keeps a config applies its CRL file with the CRLs that config already
-// checks, see ServerConfigWithCRL, and keeps the two together for the next time
-// it does.
+// KeepCRLsOfTrustedCAs returns fresh, the CRLs that a CRL file holds now,
+// together with the CRLs of inForce, the ones a config checked until now, that
+// a certificate of the CA file ca still needs: for every certificate of ca, the
+// newest CRLs of inForce that it validates, of each scope that no CRL of fresh
+// that it validates has. The error names those certificates, and is nil when
+// nothing of inForce was kept.
 //
-// Nothing is dropped here as superseded by another CRL of the same issuer:
-// newestCompleteCRLs makes that decision among the CRLs one issuer certificate
-// validated, and which certificate validates a CRL is known only to a checker
-// built for it, so two generations of one issuer, or the CRLs of two CAs that
-// share a name as a re-keyed CA and its predecessor do, are all kept here. A
-// checker built from them keeps the newest of each issuer and scope, so what is
-// kept costs memory and enforces nothing beyond what the newest of its issuer
-// enforces. A CRL read again unchanged, as a reload on a timer reads the same
-// file again and again, is not kept twice.
-func MergeCRLs(kept, fresh []*x509.RevocationList) []*x509.RevocationList {
-	merged := make([]*x509.RevocationList, 0, len(kept)+len(fresh))
-	seen := make(map[string]struct{}, len(kept)+len(fresh))
-	for _, crls := range [][]*x509.RevocationList{kept, fresh} {
-		for _, crl := range crls {
-			if crl == nil {
-				continue
-			}
-			// Raw is the CRL's own DER encoding, so it tells one CRL read twice
-			// from two CRLs that happen to agree on a number.
-			if _, done := seen[string(crl.Raw)]; done {
-				continue
-			}
-			seen[string(crl.Raw)] = struct{}{}
-			merged = append(merged, crl)
+// While a CA certificate stays trusted, its last CRL stays in force until the
+// CRL file holds a CRL of that CA again: halfway through a rotation to another
+// CA, the CRL file can hold that CA's CRL alone, or a CRL file for several CAs
+// can be read while half-written, and either says nothing about the CA still
+// trusted. Dropping its CRL then would admit a client that is refused a moment
+// before. A CRL file that does hold a CRL of the CA is taken as it is, so a
+// CRL file put back to an earlier one takes effect, and the CRL of a CA that ca
+// no longer holds is dropped. What is returned holds at most one CRL of
+// inForce per CA certificate and scope, so it does not grow with every CRL a
+// process is given.
+func KeepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, ca TLSFileContents) ([]*x509.RevocationList, error) {
+	return keepCRLsOfTrustedCAs(inForce, fresh, parseX509Certificates(ca.Contents))
+}
+
+func keepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate) ([]*x509.RevocationList, error) {
+	// What a reload on a timer finds nearly every time: the CRL file holds
+	// every CRL in force, so nothing is missing and no signature is checked.
+	inFresh := make(map[string]struct{}, len(fresh))
+	for _, crl := range fresh {
+		inFresh[string(crl.Raw)] = struct{}{}
+	}
+	missing := false
+	for _, crl := range inForce {
+		if _, found := inFresh[string(crl.Raw)]; !found {
+			missing = true
+			break
 		}
 	}
-	return merged
+	if !missing {
+		return fresh, nil
+	}
+
+	kept := append([]*x509.RevocationList(nil), fresh...)
+	seenIssuers := make(map[string]struct{}, len(issuers))
+	var names []string
+	for _, issuer := range issuers {
+		if _, done := seenIssuers[string(issuer.Raw)]; done {
+			continue
+		}
+		seenIssuers[string(issuer.Raw)] = struct{}{}
+		scopes := make(map[string]struct{})
+		for _, crl := range crlsValidatedBy(fresh, issuer) {
+			scopes[crlScope(crl)] = struct{}{}
+		}
+		carried := false
+		for _, crl := range newestCompleteCRLs(crlsValidatedBy(inForce, issuer)) {
+			if _, found := scopes[crlScope(crl)]; found {
+				continue
+			}
+			if _, found := inFresh[string(crl.Raw)]; found {
+				continue
+			}
+			inFresh[string(crl.Raw)] = struct{}{}
+			kept = append(kept, crl)
+			carried = true
+		}
+		if carried {
+			names = append(names, issuer.Subject.String())
+		}
+	}
+	if len(names) == 0 {
+		return kept, nil
+	}
+	return kept, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
+		"the CRL file holds no CRL of the trusted CA certificate(s) %s, whose last CRL therefore stays in force: put a CRL of each of them in the CRL file, or remove them from the CA file",
+		strings.Join(names, "; "))
 }
 
 // ServerConfigWithCRL returns a copy of config, which ServerConfig built
@@ -456,14 +497,9 @@ func MergeCRLs(kept, fresh []*x509.RevocationList) []*x509.RevocationList {
 // the certificates of ca. The certificate, key and CA of config stay as they
 // are: a server reloads its CRL alone with it.
 //
-// crls are what a caller read with ParseCRLs, usually the CRL file's CRLs
-// together with the CRLs config already checks, which MergeCRLs joins. They
-// belong together because the CRL file can hold another CA's CRL while a
-// rotation is going on, which says nothing about the CA this config still
-// trusts: a config that is kept has to keep the revocations it puts in force,
-// or a client the server refuses today is admitted by the CRL of a CA that is
-// not in use yet. Of two CRLs of one issuer the newest is the one that
-// applies, so a CRL that supersedes one in force takes effect all the same.
+// crls are what a caller read with ParseCRLs, with the CRLs that
+// KeepCRLsOfTrustedCAs keeps in force for the CAs that the CRL file has no CRL
+// of. Of two CRLs of one issuer the newest is the one that applies.
 func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls []*x509.RevocationList) (*tls.Config, error) {
 	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(ca.Contents))
 	if err != nil {

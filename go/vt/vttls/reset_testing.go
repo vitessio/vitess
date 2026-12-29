@@ -30,4 +30,5 @@ func ResetCachedFilesForTest() {
 	defer reloadMu.Unlock()
 	cachedClientFiles.Clear()
 	watchedCRLs.Clear()
+	clientCRLsInForce.Clear()
 }
