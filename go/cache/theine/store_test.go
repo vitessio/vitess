@@ -189,9 +189,11 @@ func TestDelayedNewForDeletedEntryIsIgnored(t *testing.T) {
 	shard := store.shards[index]
 	shard.mu.Lock()
 	entry, ok := shard.get(key)
-	require.True(t, ok)
-	require.True(t, shard.delete(entry))
+	deleted := ok && shard.delete(entry)
+	// Unlock before asserting: the store.Close cleanup takes this lock too.
 	shard.mu.Unlock()
+	require.True(t, ok)
+	require.True(t, deleted)
 
 	store.Close()
 	store.EnsureOpen()
