@@ -1773,7 +1773,7 @@ func (s *Server) validateCleanupShards(ctx context.Context, ts *trafficSwitcher,
 	}
 	slices.Sort(missing)
 	return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
-		"the specified shards (%s) do not include all of the shards that have streams for the %s workflow in the %s keyspace (missing: %s); include them or do not specify any shards",
+		"the specified shards (%s) do not include all of the shards that have streams for the %s workflow in the %s keyspace (missing: %s); this operation cleans up the workflow on all of its shards, so either include them or do not specify any shards",
 		strings.Join(shards, ","), ts.WorkflowName(), ts.TargetKeyspaceName(), strings.Join(missing, ","))
 }
 

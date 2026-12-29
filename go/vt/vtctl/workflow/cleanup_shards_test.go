@@ -90,7 +90,7 @@ func (c *changeRecordingTMClient) DeleteVReplicationWorkflow(ctx context.Context
 // streams or has an unknown one, and that they accept the other lists.
 func TestCleanupShards(t *testing.T) {
 	const (
-		missingErr = "(missing: 80-)"
+		missingErr = "(missing: 80-); this operation cleans up the workflow on all of its shards"
 		unknownErr = "shard nope not found in keyspace targetks"
 	)
 	all := []string{"-80", "80-"}
@@ -117,6 +117,7 @@ func TestCleanupShards(t *testing.T) {
 		{name: "delete, subset of a Migrate", workflowType: &migrate, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, unknown shard", streamShards: all, shards: []string{"-80", "80-", "nope"}, wantCode: vtrpcpb.Code_NOT_FOUND, wantErr: unknownErr},
 		{name: "delete, only shard with streams", streamShards: []string{"80-"}, shards: []string{"80-"}, wantChanged: []string{"sourceks/80-", "targetks/80-"}},
+		{name: "delete, retry with a shard that has no streams left", streamShards: []string{"80-"}, shards: all, wantChanged: []string{"sourceks/80-", "targetks/-80", "targetks/80-"}},
 		{name: "delete, subset of a LookupVindex", workflowType: &lookup, streamShards: all, shards: []string{"-80"}, wantChanged: []string{"targetks/-80"}},
 		{name: "complete, no shards", complete: true, streamShards: all, wantChanged: everything},
 		{name: "complete, all shards", complete: true, streamShards: all, shards: all, wantChanged: everything},
