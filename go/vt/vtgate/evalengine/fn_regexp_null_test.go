@@ -36,14 +36,17 @@ import (
 // MySQL 8.4.
 func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 	// MySQL 8.4 fails with ER_REGEXP_MISSING_CLOSE_BRACKET (3696),
-	// ER_REGEXP_ILLEGAL_ARGUMENT (3685) and, for a bad match type,
-	// ER_WRONG_ARGUMENTS (1210).
+	// ER_REGEXP_ILLEGAL_ARGUMENT (3685), for a bad match type with
+	// ER_WRONG_ARGUMENTS (1210), and for a pattern or a replacement that
+	// overflows with ER_DATA_OUT_OF_RANGE (1690).
 	const (
 		errBracket = vterrors.RegexpMissingCloseBracket
 		errIllegal = vterrors.RegexpIllegalArgument
 		errWrong   = vterrors.WrongArguments
+		errRange   = vterrors.DataOutOfRange
 	)
 	null := sqltypes.NullBindVariable
+	notJSON := sqltypes.StringBindVariable("not json")
 	testCases := []struct {
 		expr   string
 		s, p   *querypb.BindVariable
@@ -98,6 +101,22 @@ func TestRegexpNullArgumentWithBadPattern(t *testing.T) {
 		{expr: `REGEXP_REPLACE(:s, 'DOG', 'bar', 1, 1, 'i')`, s: null, result: `NULL`},
 		{expr: `REGEXP_REPLACE('dog cat dog', :p, 'bar', 1, :s)`, s: null, p: sqltypes.StringBindVariable("dog"), result: `NULL`},
 		{expr: `REGEXP_REPLACE('dog cat dog', 'dog', 'bar', :s)`, s: null, result: `NULL`},
+
+		// MySQL evaluates the match type before the pattern and the replacement,
+		// so a NULL match type gives NULL when evaluating them fails.
+		{expr: `REGEXP_LIKE(:s, CAST(:p AS JSON), NULL)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_LIKE(:s, CAST(:p AS JSON), :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_LIKE('a', CAST(:p AS JSON), :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_INSTR(:s, CAST(:p AS JSON), 1, 1, 0, :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_SUBSTR(:s, CAST(:p AS JSON), 1, 1, :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_REPLACE(:s, CAST(:p AS JSON), 'x', 1, 1, :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_REPLACE(:s, 'a', CAST(:p AS JSON), 1, 1, :s)`, s: null, p: notJSON, result: `NULL`},
+		{expr: `REGEXP_LIKE(:s, :p + 9223372036854775807)`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_LIKE(:s, :p + 9223372036854775807, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_INSTR(:s, :p + 9223372036854775807, 1, 1, 0, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_SUBSTR(:s, :p + 9223372036854775807, 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_REPLACE(:s, :p + 9223372036854775807, 'x', 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
+		{expr: `REGEXP_REPLACE(:s, 'a', :p + 9223372036854775807, 1, 1, 'i')`, s: null, p: sqltypes.Int64BindVariable(1), err: errRange},
 
 		// Without a NULL argument the results do not change.
 		{expr: `:s REGEXP :p`, s: sqltypes.StringBindVariable("abc"), p: sqltypes.StringBindVariable("b"), result: `INT64(1)`},

@@ -104,6 +104,20 @@ func (asm *assembler) emit(f frame, instruction string, args ...any) {
 	asm.ins = append(asm.ins, f)
 }
 
+// deoptimizeOnError makes the instructions from start on fall back to the
+// interpreter when they fail.
+func (asm *assembler) deoptimizeOnError(start int) {
+	for i, ins := range asm.ins[start:] {
+		asm.ins[start+i] = func(env *ExpressionEnv) int {
+			next := ins(env)
+			if env.vm.err != nil {
+				env.vm.err = errDeoptimize
+			}
+			return next
+		}
+	}
+}
+
 func (asm *assembler) Add_dd() {
 	asm.adjustStack(-1)
 
