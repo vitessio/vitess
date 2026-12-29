@@ -686,7 +686,7 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 				// Query service was stopped before waiting on ts.mu. Reconcile against
 				// current tablet state so a canceled caller does not leave a healthy
 				// primary NOT_SERVING.
-				if reconcileErr := tm.tmState.reconcileServing(context.WithoutCancel(ctx)); reconcileErr != nil {
+				if reconcileErr := tm.tmState.reconcileServing(); reconcileErr != nil {
 					log.Warn("reconcileServing failed after canceled demotion", slog.Any("error", reconcileErr), slog.String("error_code", vterrors.Code(reconcileErr).String()))
 				}
 				return nil, err
@@ -695,7 +695,7 @@ func (tm *TabletManager) demotePrimaryLocked(ctx context.Context, revertPartialF
 				if finalErr != nil {
 					if stoppedServing {
 						log.Info("reverting primary demotion state")
-						if err := tm.tmState.restorePrimaryDemoted(context.WithoutCancel(ctx), wasPrimaryDemoted); err != nil {
+						if err := tm.tmState.restorePrimaryDemoted(wasPrimaryDemoted); err != nil {
 							log.Warn("restorePrimaryDemoted failed during revert", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 						}
 					} else {

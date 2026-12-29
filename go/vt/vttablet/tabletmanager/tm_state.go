@@ -759,8 +759,9 @@ func (ts *tmState) markPrimaryDemoted(ctx context.Context) (bool, error) {
 }
 
 // clearPrimaryDemoted clears isPrimaryDemoted under ts.mu and, if it was set,
-// reconciles query service against the current tablet state via updateLocked.
-func (ts *tmState) clearPrimaryDemoted(ctx context.Context) error {
+// reconciles query service against the current tablet state without calling
+// updateLocked (which can block on VREngine/VDiffEngine locks or MySQL).
+func (ts *tmState) clearPrimaryDemoted() error {
 	if ts == nil {
 		return nil
 	}
@@ -773,12 +774,13 @@ func (ts *tmState) clearPrimaryDemoted(ctx context.Context) error {
 	if !ts.isOpen || ts.ctx.Err() != nil {
 		return nil
 	}
-	return ts.updateLocked(ctx)
+	return ts.reconcileServingLocked()
 }
 
 // restorePrimaryDemoted restores isPrimaryDemoted to demoted under ts.mu and
-// reconciles query service against the current tablet state via updateLocked.
-func (ts *tmState) restorePrimaryDemoted(ctx context.Context, demoted bool) error {
+// reconciles query service against the current tablet state without calling
+// updateLocked (which can block on VREngine/VDiffEngine locks or MySQL).
+func (ts *tmState) restorePrimaryDemoted(demoted bool) error {
 	if ts == nil {
 		return nil
 	}
@@ -788,12 +790,12 @@ func (ts *tmState) restorePrimaryDemoted(ctx context.Context, demoted bool) erro
 	if !ts.isOpen || ts.ctx.Err() != nil {
 		return nil
 	}
-	return ts.updateLocked(ctx)
+	return ts.reconcileServingLocked()
 }
 
-// reconcileServing runs updateLocked under ts.mu when the tablet state is open
-// and has not been closed.
-func (ts *tmState) reconcileServing(ctx context.Context) error {
+// reconcileServing updates query service against the current tablet state under
+// ts.mu when the tablet state is open and has not been closed.
+func (ts *tmState) reconcileServing() error {
 	if ts == nil {
 		return nil
 	}
@@ -802,5 +804,11 @@ func (ts *tmState) reconcileServing(ctx context.Context) error {
 	if !ts.isOpen || ts.ctx.Err() != nil {
 		return nil
 	}
-	return ts.updateLocked(ctx)
+	return ts.reconcileServingLocked()
+}
+
+func (ts *tmState) reconcileServingLocked() error {
+	reason := ts.canServe(ts.tablet.Type)
+	ptsTime := protoutil.TimeFromProto(ts.tablet.PrimaryTermStartTime).UTC()
+	return ts.tm.QueryServiceControl.SetServingType(ts.tablet.Type, ptsTime, reason == "", reason)
 }

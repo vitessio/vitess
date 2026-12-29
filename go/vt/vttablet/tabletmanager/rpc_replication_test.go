@@ -31,11 +31,13 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/capabilities"
 	"vitess.io/vitess/go/mysql/fakesqldb"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/protoutil"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/topo"
@@ -43,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager/semisyncmonitor"
+	"vitess.io/vitess/go/vt/vttablet/tabletmanager/vreplication"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver"
 	"vitess.io/vitess/go/vt/vttablet/tabletservermock"
 
@@ -1384,7 +1387,7 @@ func TestDemotePrimaryRevertClearsDemotedBeforeServing(t *testing.T) {
 		setServingTypeHook: func(tabletType topodatapb.TabletType, ptsTimestamp time.Time, serving bool, reason string) error {
 			if serving && revertTriggered.CompareAndSwap(false, true) {
 				// restorePrimaryDemoted holds ts.mu across clearing isPrimaryDemoted and
-				// calling updateLocked, so read the field directly on this goroutine and
+				// calling reconcileServingLocked, so read the field directly on this goroutine and
 				// launch the concurrent refresh in another goroutine.
 				demotedDuringRevert.Store(tm.tmState.isPrimaryDemoted)
 				go func() {
@@ -1707,59 +1710,267 @@ func TestDemotePrimaryRevertReconcilesTabletControl(t *testing.T) {
 	}
 }
 
+type blockingVRDBClient struct {
+	dbName    string
+	blockNext atomic.Bool
+	entered   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+}
+
+func (c *blockingVRDBClient) DBName() string                { return c.dbName }
+func (c *blockingVRDBClient) Connect() error                { return nil }
+func (c *blockingVRDBClient) Begin() error                  { return nil }
+func (c *blockingVRDBClient) Commit() error                 { return nil }
+func (c *blockingVRDBClient) Rollback() error               { return nil }
+func (c *blockingVRDBClient) Close()                        {}
+func (c *blockingVRDBClient) IsClosed() bool                { return false }
+func (c *blockingVRDBClient) SetMultiStatements(bool) error { return nil }
+func (c *blockingVRDBClient) SupportsCapability(capabilities.FlavorCapability) (bool, error) {
+	return false, nil
+}
+func (c *blockingVRDBClient) ExecuteFetchMulti(string, int) ([]*sqltypes.Result, error) {
+	return nil, nil
+}
+func (c *blockingVRDBClient) ExecuteFetch(query string, _ int) (*sqltypes.Result, error) {
+	if c.blockNext.Load() && query == "select * from _vt.vreplication" {
+		c.once.Do(func() { close(c.entered) })
+		<-c.release
+	}
+	return &sqltypes.Result{}, nil
+}
+
+// TestDemotePrimaryReconcileDoesNotBlockOnVREngine verifies that
+// restorePrimaryDemoted, reconcileServing, and clearPrimaryDemoted update query
+// service directly without calling updateLocked, so they complete promptly even
+// when VREngine.Exec holds the VREngine mutex.
+func TestDemotePrimaryReconcileDoesNotBlockOnVREngine(t *testing.T) {
+	newBlockedTM := func(t *testing.T) (*TabletManager, *mysqlctl.FakeMysqlDaemon, func()) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		t.Cleanup(cancel)
+		ts := memorytopo.NewServer(ctx, "cell1")
+		tm := newTestTM(t, ts, 1, "ks", "0", nil)
+		fakeDb := tm.MysqlDaemon.(*mysqlctl.FakeMysqlDaemon)
+		fakeDb.DB().SetNeverFail(true)
+		fakeDb.SuperReadOnly.Store(false)
+		fakeDb.ReadOnly = false
+
+		client := &blockingVRDBClient{
+			dbName:  "vt_ks",
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		factory := func() binlogplayer.DBClient { return client }
+		vre := vreplication.NewTestEngine(ts, "cell1", fakeDb, factory, factory, "vt_ks", nil)
+		tm.VREngine = vre
+		require.NoError(t, tm.ChangeType(ctx, topodatapb.TabletType_PRIMARY, false))
+		require.True(t, vre.IsOpen())
+
+		client.blockNext.Store(true)
+		execDone := make(chan error, 1)
+		go func() {
+			_, err := vre.Exec("select * from _vt.vreplication")
+			execDone <- err
+		}()
+
+		select {
+		case <-client.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for VREngine.Exec to hold engine mutex")
+		}
+
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() { close(client.release) })
+			select {
+			case err := <-execDone:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for blocked VREngine.Exec to exit")
+			}
+			vre.Close()
+		}
+		t.Cleanup(release)
+		return tm, fakeDb, release
+	}
+
+	t.Run("rollback on failed demotion", func(t *testing.T) {
+		tm, fakeDb, _ := newBlockedTM(t)
+		fakeDb.SetSuperReadOnlyError = errors.New("simulated failure setting super_read_only")
+
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := tm.DemotePrimary(t.Context(), false /* force */)
+			doneCh <- err
+		}()
+
+		select {
+		case err := <-doneCh:
+			require.ErrorContains(t, err, "simulated failure setting super_read_only")
+		case <-time.After(5 * time.Second):
+			t.Fatal("DemotePrimary rollback blocked while VREngine mutex was held")
+		}
+		assert.False(t, tm.tmState.IsPrimaryDemoted())
+		assert.True(t, tm.QueryServiceControl.IsServing())
+	})
+
+	t.Run("cancel waiting for tmState", func(t *testing.T) {
+		tm, _, _ := newBlockedTM(t)
+		baseQSC := tm.QueryServiceControl
+		preLockStopped := make(chan struct{})
+		var stopOnce sync.Once
+		tm.QueryServiceControl = &fakeQueryServiceControlDemoteRace{
+			Controller: baseQSC,
+			setServingTypeHook: func(_ topodatapb.TabletType, _ time.Time, serving bool, reason string) error {
+				if !serving && reason == "demoting primary" {
+					stopOnce.Do(func() { close(preLockStopped) })
+				}
+				return nil
+			},
+		}
+
+		tm.tmState.mu.Lock()
+		demoteCtx, cancelDemote := context.WithCancel(t.Context())
+		defer cancelDemote()
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := tm.DemotePrimary(demoteCtx, false /* force */)
+			doneCh <- err
+		}()
+
+		select {
+		case <-preLockStopped:
+		case <-time.After(5 * time.Second):
+			tm.tmState.mu.Unlock()
+			t.Fatal("timed out waiting for pre-lock SetServingType(false)")
+		}
+		cancelDemote()
+		tm.tmState.mu.Unlock()
+
+		select {
+		case err := <-doneCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("DemotePrimary cancel reconciliation blocked while VREngine mutex was held")
+		}
+		assert.False(t, tm.tmState.IsPrimaryDemoted())
+		assert.True(t, tm.QueryServiceControl.IsServing())
+	})
+
+	t.Run("SetReadOnly(false) on demoted primary", func(t *testing.T) {
+		tm, _, _ := newBlockedTM(t)
+		// SetReadOnly runs after demotion stops serving and sets isPrimaryDemoted.
+		// Set up the demoted flag directly so VREngine.Exec stays blocked throughout.
+		require.NoError(t, tm.QueryServiceControl.SetServingType(topodatapb.TabletType_PRIMARY, protoutil.TimeFromProto(tm.Tablet().PrimaryTermStartTime).UTC(), false, "primary demoted"))
+		tm.tmState.SetPrimaryDemoted(true)
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- tm.SetReadOnly(t.Context(), false)
+		}()
+
+		select {
+		case err := <-doneCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("SetReadOnly(false) blocked while VREngine mutex was held")
+		}
+		assert.False(t, tm.tmState.IsPrimaryDemoted())
+		assert.True(t, tm.QueryServiceControl.IsServing())
+	})
+}
+
 // TestUndoDemotePrimaryConcurrentRefreshRace verifies UndoDemotePrimary synchronizes
 // updateTypeAndPublish with concurrent RefreshFromTopoInfo calls under ts.mu.
 func TestUndoDemotePrimaryConcurrentRefreshRace(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	ts := memorytopo.NewServer(ctx, "cell1")
-	tm := newTestTM(t, ts, 1, "ks", "0", nil)
-	_, err := ts.UpdateTabletFields(ctx, tm.Tablet().Alias, func(tablet *topodatapb.Tablet) error {
-		tablet.Type = topodatapb.TabletType_PRIMARY
-		tablet.PrimaryTermStartTime = protoutil.TimeToProto(time.Now())
-		return nil
-	})
-	require.NoError(t, err)
-
-	srvKeyspace, err := tm.TopoServer.GetSrvKeyspace(ctx, tm.tabletAlias.Cell, "ks")
-	require.NoError(t, err)
-
-	done := make(chan struct{})
-	// Drain tabletservermock's StateChanges channel so concurrent refreshes do not block.
-	var drainWG sync.WaitGroup
-	if mockQSC, ok := tm.QueryServiceControl.(*tabletservermock.Controller); ok {
-		drainWG.Go(func() {
-			for {
-				select {
-				case <-done:
-					return
-				case <-mockQSC.StateChanges:
-				}
-			}
+	newUndoTM := func(t *testing.T, ctx context.Context) (*TabletManager, *topodatapb.SrvKeyspace) {
+		t.Helper()
+		ts := memorytopo.NewServer(ctx, "cell1")
+		tm := newTestTM(t, ts, 1, "ks", "0", nil)
+		_, err := ts.UpdateTabletFields(ctx, tm.Tablet().Alias, func(tablet *topodatapb.Tablet) error {
+			tablet.Type = topodatapb.TabletType_PRIMARY
+			tablet.PrimaryTermStartTime = protoutil.TimeToProto(time.Now())
+			return nil
 		})
+		require.NoError(t, err)
+		srvKeyspace, err := tm.TopoServer.GetSrvKeyspace(ctx, tm.tabletAlias.Cell, "ks")
+		require.NoError(t, err)
+		return tm, srvKeyspace
 	}
 
-	refreshErrCh := make(chan error, 1)
-	go func() {
-		for i := range 20 {
-			_ = i
-			if err := tm.tmState.RefreshFromTopoInfo(ctx, nil, srvKeyspace); err != nil {
-				refreshErrCh <- err
-				return
-			}
-			runtime.Gosched()
-		}
-		refreshErrCh <- nil
-	}()
+	t.Run("holds tmState lock in updateTypeAndPublish", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		tm, _ := newUndoTM(t, ctx)
 
-	undoErr := tm.UndoDemotePrimary(ctx, false)
-	require.NoError(t, <-refreshErrCh)
-	close(done)
-	drainWG.Wait()
-	require.NoError(t, undoErr)
-	assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
-	assert.False(t, tm.tmState.IsPrimaryDemoted())
-	assert.True(t, tm.QueryServiceControl.IsServing())
+		baseQSC := tm.QueryServiceControl
+		var (
+			setServingCalls atomic.Int32
+			unlockedCall    atomic.Bool
+		)
+		tm.QueryServiceControl = &fakeQueryServiceControlDemoteRace{
+			Controller: baseQSC,
+			setServingTypeHook: func(_ topodatapb.TabletType, _ time.Time, _ bool, _ string) error {
+				setServingCalls.Add(1)
+				if tm.tmState.mu.TryLock() {
+					tm.tmState.mu.Unlock()
+					unlockedCall.Store(true)
+				}
+				return nil
+			},
+		}
+
+		require.NoError(t, tm.UndoDemotePrimary(ctx, false))
+		require.Positive(t, setServingCalls.Load(), "expected UndoDemotePrimary to call SetServingType via updateTypeAndPublish")
+		assert.False(t, unlockedCall.Load(), "updateTypeAndPublish must hold ts.mu when calling SetServingType")
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		assert.False(t, tm.tmState.IsPrimaryDemoted())
+		assert.True(t, tm.QueryServiceControl.IsServing())
+	})
+
+	t.Run("concurrent refresh", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		tm, srvKeyspace := newUndoTM(t, ctx)
+
+		done := make(chan struct{})
+		// Drain tabletservermock's StateChanges channel so concurrent refreshes do not block.
+		var drainWG sync.WaitGroup
+		if mockQSC, ok := tm.QueryServiceControl.(*tabletservermock.Controller); ok {
+			drainWG.Go(func() {
+				for {
+					select {
+					case <-done:
+						return
+					case <-mockQSC.StateChanges:
+					}
+				}
+			})
+		}
+
+		refreshErrCh := make(chan error, 1)
+		go func() {
+			for i := range 20 {
+				_ = i
+				if err := tm.tmState.RefreshFromTopoInfo(ctx, nil, srvKeyspace); err != nil {
+					refreshErrCh <- err
+					return
+				}
+				runtime.Gosched()
+			}
+			refreshErrCh <- nil
+		}()
+
+		undoErr := tm.UndoDemotePrimary(ctx, false)
+		require.NoError(t, <-refreshErrCh)
+		close(done)
+		drainWG.Wait()
+		require.NoError(t, undoErr)
+		assert.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+		assert.False(t, tm.tmState.IsPrimaryDemoted())
+		assert.True(t, tm.QueryServiceControl.IsServing())
+	})
 }
 
 // TestUndoDemotePrimaryStateChange tests that UndoDemotePrimary
