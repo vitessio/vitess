@@ -307,6 +307,9 @@ func TestVStreamerGroupPacketSize(t *testing.T) {
 // events count toward the packet size while grouping: they are streamed even
 // for transactions whose rows are filtered out.
 func TestVStreamerGroupRowsQuerySize(t *testing.T) {
+	if !checkIfOptionIsSupported(t, "binlog_rows_query_log_events") {
+		t.Skip("binlog_rows_query_log_events not supported")
+	}
 	groupTestTable(t)
 	pos := primaryPosition(t)
 	const txns, packetSize = 100, 16000
