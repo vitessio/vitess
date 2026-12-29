@@ -120,6 +120,11 @@ func (hj *HashJoin) AddColumn(ctx *plancontext.PlanningContext, reuseExisting bo
 		} else if _, pureOffset := hj.addColumn(ctx, expr.Expr); !pureOffset {
 			panic(vterrors.VT12001("hash join: late column " + sqlparser.String(expr.Expr)))
 		}
+		// An expression over several input columns has one column but several offsets, so the two can be misaligned.
+		offset, last := len(hj.columns.columns)-1, len(hj.ColumnOffsets)-1
+		if offset > last || hj.ColumnOffsets[offset] != hj.ColumnOffsets[last] {
+			panic(vterrors.VT12001("hash join: late column " + sqlparser.String(expr.Expr)))
+		}
 	}
 	return len(hj.columns.columns) - 1
 }
