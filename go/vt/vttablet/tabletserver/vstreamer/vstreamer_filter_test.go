@@ -67,11 +67,13 @@ func newFilterTestVStreamer(format mysql.BinlogFormat, rules []*binlogdatapb.Rul
 	}
 }
 
-// TestParseEventTableMapIDReuse checks that a TABLE_MAP event of a table
-// that the stream skips does not hide a streamed table that later gets the
-// same table id, as can happen when mysqld restarts without the vstreamer
-// noticing. All events use table id 42; only the last one is for the
-// streamed table vttest.customer, and it must produce its FIELD event.
+// TestParseEventTableMapIDReuse checks that a table id that moves to another
+// table, as can happen when mysqld restarts without the vstreamer noticing,
+// is planned again: a TABLE_MAP event of a table that the stream skips must
+// not hide a streamed table that later gets the same id, and a streamed
+// table's plan must not be reused for a table of the same name in another
+// database. All events use table id 42; the last one is for the streamed
+// table vttest.customer, and it must produce its FIELD event.
 func TestParseEventTableMapIDReuse(t *testing.T) {
 	format := mysql.NewMySQL56BinlogFormat()
 	type table struct{ database, name string }
@@ -85,6 +87,7 @@ func TestParseEventTableMapIDReuse(t *testing.T) {
 		{"internal table", []table{{"vttest", "_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"}}},
 		{"streamed table, then table not in filter", []table{customer, {"vttest", "orders"}}},
 		{"streamed table, then table in another database", []table{customer, {"otherdb", "orders"}}},
+		{"streamed table, then same table name in another database", []table{customer, {"otherdb", "customer"}}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

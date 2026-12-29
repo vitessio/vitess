@@ -820,7 +820,8 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			// But if the vstreamer is not aware of the restart, we could get an id that matches one in the cache, but
 			// is for a different table. We then invalidate and recompute the plan for this id.
 			isInternal := tm.Database == sidecar.GetName()
-			if plan.Table.Name == tm.Name && isInternal == plan.IsInternal {
+			if plan.TableMap.Database == tm.Database && plan.TableMap.Name == tm.Name &&
+				isInternal == plan.IsInternal {
 				return nil, nil
 			}
 			delete(vs.plans, id)
