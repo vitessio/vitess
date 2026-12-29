@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
 
@@ -108,6 +109,7 @@ func TestCleanupShards(t *testing.T) {
 		workflowType *binlogdatapb.VReplicationWorkflowType
 		streamShards []string
 		shards       []string
+		shardErr     error // Returned when the record of the shard 80- is read on its own.
 		wantCode     vtrpcpb.Code
 		wantErr      string
 		wantChanged  []string
@@ -119,6 +121,7 @@ func TestCleanupShards(t *testing.T) {
 		{name: "delete, subset of a Migrate", workflowType: &migrate, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, unknown shard", streamShards: all, shards: []string{"-80", "80-", "nope"}, wantCode: vtrpcpb.Code_NOT_FOUND, wantErr: unknownErr},
 		{name: "delete, malformed shard", streamShards: all, shards: []string{"-80", "80-", "-8"}, wantCode: vtrpcpb.Code_INVALID_ARGUMENT, wantErr: `invalid shard name "-8"`},
+		{name: "delete, unreadable shard", streamShards: []string{"-80"}, shards: all, shardErr: vterrors.New(vtrpcpb.Code_UNAVAILABLE, "topo is down"), wantCode: vtrpcpb.Code_UNAVAILABLE, wantErr: "failed to read shard targetks/80-"},
 		{name: "delete, all shards, unsharded source", unsharded: true, streamShards: all, shards: all, wantChanged: []string{"sourceks/0", "targetks/-80", "targetks/80-"}},
 		{name: "delete, subset, unsharded source", unsharded: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, only shard with streams", streamShards: []string{"80-"}, shards: []string{"80-"}, wantChanged: []string{"sourceks/80-", "targetks/80-"}},
@@ -155,6 +158,9 @@ func TestCleanupShards(t *testing.T) {
 			rulesBefore, err := env.ts.GetRoutingRules(ctx)
 			require.NoError(t, err)
 
+			if tc.shardErr != nil {
+				env.topoFactory.AddOperationError(memorytopo.Get, "targetks/shards/80-/Shard", tc.shardErr)
+			}
 			tmc := &changeRecordingTMClient{testTMClient: env.tmc, streamShards: tc.streamShards, changed: map[string]bool{}}
 			ws := NewServer(vtenv.NewTestEnv(), env.ts, tmc)
 			if tc.complete {
