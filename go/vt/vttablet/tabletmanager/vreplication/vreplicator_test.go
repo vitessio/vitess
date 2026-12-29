@@ -72,6 +72,7 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 	tests := []struct {
 		name             string
 		ddl              string
+		deferredKeys     string
 		identityCols     []string
 		mismatchCols     []string
 		typeMismatchCols []string
@@ -265,6 +266,38 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			identityCols: []string{"a", "b"},
 		},
 		{
+			// Keys that a copy phase dropped are enforced again later, so they
+			// count like the target's own. Two streams saved uk_email.
+			name: "deferred unique keys emit keys",
+			ddl: "create table t1 (id int not null, email varchar(64) not null, a int, b int, " +
+				"primary key(id), unique key uk_a(a))",
+			deferredKeys: "alter table t1 add unique key uk_email(email), add key k_b(b), " +
+				"add unique key uk_email(email)",
+			identityCols:   []string{"id"},
+			wantUniqueKeys: [][]string{{"a"}, {"email"}},
+		},
+		{
+			name:         "deferred prefix unique key serializes",
+			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id))",
+			deferredKeys: "alter table t1 add unique key uk_email(email(8))",
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonDerivedUniqueKey,
+		},
+		{
+			name:         "deferred unique key without an identity serializes",
+			ddl:          "create table t1 (a int, b int)",
+			deferredKeys: "alter table t1 add unique key uk_a(a)",
+			wantReason:   writesetReasonUniqueWithoutIdentity,
+		},
+		{
+			// No row can be found by a primary key equivalent that is deferred.
+			name:         "deferred primary key equivalent serializes",
+			ddl:          "create table t1 (a int not null, b int)",
+			deferredKeys: "alter table t1 add unique key uk_ab(a, b)",
+			identityCols: []string{"a", "b"},
+			wantReason:   writesetReasonNoPrimaryKey,
+		},
+		{
 			// A non-unique secondary index adds no writeset key.
 			name:         "non-unique secondary index adds no key",
 			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), key k_email(email))",
@@ -291,7 +324,16 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 					plan.WritesetTypeMismatchColumns[col] = struct{}{}
 				}
 			}
-			uniqueKeys, serializeReason := writesetUniqueKeysFromSpec(plan, tableSpec)
+			var deferredKeys []*sqlparser.IndexDefinition
+			if tc.deferredKeys != "" {
+				statement, err := parser.ParseStrictDDL(tc.deferredKeys)
+				require.NoError(t, err)
+				for _, option := range statement.(*sqlparser.AlterTable).AlterOptions {
+					addKey := option.(*sqlparser.AddIndexDefinition)
+					deferredKeys = append(deferredKeys, addKey.IndexDefinition)
+				}
+			}
+			uniqueKeys, serializeReason := writesetUniqueKeysFromSpec(plan, tableSpec, deferredKeys)
 			assert.Equal(t, tc.wantReason, serializeReason)
 			assert.Equal(t, tc.wantUniqueKeys, uniqueKeys)
 		})

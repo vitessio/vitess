@@ -4339,97 +4339,182 @@ func targetCharsetField(t *testing.T, vp *vplayer, tableName, colName string, fi
 	return nil
 }
 
+// keyReadHookMysqld calls afterFirstRead, if set, once the target's schema or
+// its deferred keys have been read, whichever comes first.
+type keyReadHookMysqld struct {
+	mysqlctl.MysqlDaemon
+	afterFirstRead func()
+}
+
+func (m *keyReadHookMysqld) callHook() {
+	if hook := m.afterFirstRead; hook != nil {
+		m.afterFirstRead = nil
+		hook()
+	}
+}
+
+func (m *keyReadHookMysqld) GetSchema(
+	ctx context.Context, dbName string, request *tabletmanagerdatapb.GetSchemaRequest,
+) (*tabletmanagerdatapb.SchemaDefinition, error) {
+	defer m.callHook()
+	return m.MysqlDaemon.GetSchema(ctx, dbName, request)
+}
+
+func (m *keyReadHookMysqld) FetchSuperQuery(ctx context.Context, query string) (*sqltypes.Result, error) {
+	if strings.Contains(query, "post_copy_action") {
+		defer m.callHook()
+	}
+	return m.MysqlDaemon.FetchSuperQuery(ctx, query)
+}
+
 // TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey pins that a plain
 // unique secondary no longer force-serializes: the scheduled txn carries a
 // writeset that includes the unique-key conflict key (so colliding unique
 // values serialize against each other while non-colliding rows run in
 // parallel), rather than being marked forceGlobal.
+// The same holds for a key that another stream dropped for its copy phase.
 func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
-	ctx := testCtx(t)
-	vp, _ := testVPlayer(t)
-	scheduler := newApplyScheduler(ctx)
-	state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
-	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
-
-	tableName := "parallel_apply_unique_secondary_idx"
-	qualifiedTableName := vrepldb + "." + tableName
-	execStatements(t, []string{
-		"create table " + qualifiedTableName + " (id int not null, email varchar(128) not null, primary key(id), unique key uk_email(email))",
-	})
-	t.Cleanup(func() {
-		execStatements(t, []string{"drop table if exists " + qualifiedTableName})
-	})
-
-	realDB := &realDBClient{nolog: true}
-	require.NoError(t, realDB.Connect())
-	t.Cleanup(realDB.Close)
-
-	vp.vr.dbClient = newVDBClient(realDB, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
-	vp.dbClient = vp.vr.dbClient
-	vp.vr.mysqld = &infoSchemaMysqld{MysqlDaemon: env.Mysqld}
-	vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
-	vp.vr.source.Filter = &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}}
-
-	colInfoMap, err := vp.vr.buildColInfoMap(ctx)
-	require.NoError(t, err)
-	vp.vr.colInfoMap = colInfoMap
-
-	vp.replicatorPlan, err = vp.vr.buildReplicatorPlan(
-		vp.vr.source,
-		vp.vr.colInfoMap,
-		nil,
-		vp.vr.stats,
-		vp.vr.vre.env.CollationEnv(),
-		vp.vr.vre.env.Parser(),
-	)
-	require.NoError(t, err)
-
-	require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
-		Type: binlogdatapb.VEventType_FIELD,
-		FieldEvent: &binlogdatapb.FieldEvent{
-			TableName: tableName,
-			Fields: []*querypb.Field{
-				{Name: "id", Type: querypb.Type_INT32},
-				targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
+	tests := []struct {
+		name string
+		// prepare is called before the FIELD event, which reads the target's keys.
+		prepare func(t *testing.T, copying *vreplicator, mysqld *keyReadHookMysqld, tableName string)
+	}{
+		{name: "on the target"},
+		{
+			name: "deferred",
+			prepare: func(t *testing.T, copying *vreplicator, _ *keyReadHookMysqld, tableName string) {
+				require.NoError(t, copying.stashSecondaryKeys(t.Context(), tableName))
 			},
 		},
-	}, false))
-	require.NoError(t, vp.dbClient.Rollback())
+		{
+			name: "deferred between the reads of the schema and of the deferred keys",
+			prepare: func(t *testing.T, copying *vreplicator, mysqld *keyReadHookMysqld, tableName string) {
+				mysqld.afterFirstRead = func() {
+					require.NoError(t, copying.stashSecondaryKeys(t.Context(), tableName))
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testCtx(t)
+			vp, _ := testVPlayer(t)
+			scheduler := newApplyScheduler(ctx)
+			state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
+			vp.vr.workflowConfig.ParallelReplicationWorkers = 2
 
-	// Confirm the FIELD handler classified the plain unique secondary as
-	// hashable (emits a writeset key) rather than force-serializing.
-	require.False(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
-	require.Equal(t, [][]string{{"email"}}, vp.tablePlans[tableName].UniqueKeyColumns)
+			tableName := "parallel_apply_unique_secondary_idx"
+			qualifiedTableName := vrepldb + "." + tableName
+			t.Cleanup(func() {
+				execStatements(t, []string{
+					"delete from _vt.vreplication where id = 1",
+					"drop table if exists " + qualifiedTableName,
+					"delete from _vt.post_copy_action where vrepl_id = 1",
+				})
+			})
+			execStatements(t, []string{
+				"create table " + qualifiedTableName + " (id int not null, email varchar(128) not null, primary key(id), unique key uk_email(email))",
+				// The stream that copies.
+				"insert into _vt.vreplication (id, workflow, source, pos, max_tps, max_replication_lag, " +
+					"time_updated, transaction_timestamp, state, db_name, options) " +
+					"values (1, 'test', '', '', 99999, 99999, 0, 0, 'Copying', '" + vrepldb + "', '{}')",
+				// It has also dropped a key of a table that this test doesn't use.
+				"insert into _vt.post_copy_action (vrepl_id, table_name, action) values (1, 'other', " +
+					`'{"type": 1, "task": "alter table other add unique key uk_name(name)"}')`,
+			})
 
-	err = vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
-		{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
-		{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
-			TableName: tableName,
-			RowChanges: []*binlogdatapb.RowChange{{
-				After: &querypb.Row{Values: []byte("1a"), Lengths: []int64{1, 1}},
-			}},
-		}, Timestamp: 100},
-		{Type: binlogdatapb.VEventType_COMMIT},
-	}})
-	require.NoError(t, err)
+			realDB := &realDBClient{nolog: true}
+			require.NoError(t, realDB.Connect())
+			t.Cleanup(realDB.Close)
 
-	got, err := scheduler.nextReady(ctx)
-	require.NoError(t, err)
-	// The txn runs in parallel (not force-serialized) and carries the
-	// unique-key conflict key for email="a".
-	assert.False(t, got.forceGlobal)
-	expectedUniqueKey := map[uint64]struct{}{}
-	require.NoError(t, writesetKeysForUniqueKey(
-		tableName, 0, []int{1},
-		vp.tablePlans[tableName].Fields,
-		nil,
-		[]sqltypes.Value{sqltypes.NewInt32(1), sqltypes.NewVarChar("a")},
-		expectedUniqueKey,
-	))
-	require.Len(t, expectedUniqueKey, 1)
-	for key := range expectedUniqueKey {
-		assert.Contains(t, got.writeset, key,
-			"scheduled txn writeset must include the unique-key conflict key")
+			vp.vr.dbClient = newVDBClient(realDB, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
+			vp.dbClient = vp.vr.dbClient
+			vp.vr.vre = &Engine{
+				env: vtenv.NewTestEnv(),
+				dbClientFactoryFiltered: func() binlogplayer.DBClient {
+					return &realDBClient{nolog: true}
+				},
+			}
+			mysqld := &keyReadHookMysqld{MysqlDaemon: &infoSchemaMysqld{MysqlDaemon: env.Mysqld}}
+			vp.vr.mysqld = mysqld
+			// Another stream that copies into the same table.
+			copying := &vreplicator{
+				id:             vp.vr.id,
+				vre:            vp.vr.vre,
+				dbClient:       vp.vr.dbClient,
+				mysqld:         env.Mysqld,
+				stats:          vp.vr.stats,
+				workflowConfig: vp.vr.workflowConfig,
+				WorkflowType:   int32(binlogdatapb.VReplicationWorkflowType_Reshard),
+			}
+			vp.vr.id++
+			vp.vr.source.Filter = &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}}
+
+			colInfoMap, err := vp.vr.buildColInfoMap(ctx)
+			require.NoError(t, err)
+			vp.vr.colInfoMap = colInfoMap
+
+			vp.replicatorPlan, err = vp.vr.buildReplicatorPlan(
+				vp.vr.source,
+				vp.vr.colInfoMap,
+				nil,
+				vp.vr.stats,
+				vp.vr.vre.env.CollationEnv(),
+				vp.vr.vre.env.Parser(),
+			)
+			require.NoError(t, err)
+
+			if tc.prepare != nil {
+				tc.prepare(t, copying, mysqld, tableName)
+			}
+			require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
+				Type: binlogdatapb.VEventType_FIELD,
+				FieldEvent: &binlogdatapb.FieldEvent{
+					TableName: tableName,
+					Fields: []*querypb.Field{
+						{Name: "id", Type: querypb.Type_INT32},
+						targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
+					},
+				},
+			}, false))
+			require.NoError(t, vp.dbClient.Rollback())
+
+			// Confirm the FIELD handler classified the plain unique secondary as
+			// hashable (emits a writeset key) rather than force-serializing.
+			require.False(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
+			require.Equal(t, [][]string{{"email"}}, vp.tablePlans[tableName].UniqueKeyColumns)
+
+			err = vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
+				{Type: binlogdatapb.VEventType_GTID, Gtid: "MySQL56/3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"},
+				{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
+					TableName: tableName,
+					RowChanges: []*binlogdatapb.RowChange{{
+						After: &querypb.Row{Values: []byte("1a"), Lengths: []int64{1, 1}},
+					}},
+				}, Timestamp: 100},
+				{Type: binlogdatapb.VEventType_COMMIT},
+			}})
+			require.NoError(t, err)
+
+			got, err := scheduler.nextReady(ctx)
+			require.NoError(t, err)
+			// The txn runs in parallel (not force-serialized) and carries the
+			// unique-key conflict key for email="a".
+			assert.False(t, got.forceGlobal)
+			expectedUniqueKey := map[uint64]struct{}{}
+			require.NoError(t, writesetKeysForUniqueKey(
+				tableName, 0, []int{1},
+				vp.tablePlans[tableName].Fields,
+				nil,
+				[]sqltypes.Value{sqltypes.NewInt32(1), sqltypes.NewVarChar("a")},
+				expectedUniqueKey,
+			))
+			require.Len(t, expectedUniqueKey, 1)
+			for key := range expectedUniqueKey {
+				assert.Contains(t, got.writeset, key,
+					"scheduled txn writeset must include the unique-key conflict key")
+			}
+		})
 	}
 }
 

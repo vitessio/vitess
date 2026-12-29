@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vitess.io/vitess/go/constants/sidecar"
 	"vitess.io/vitess/go/mysql/capabilities"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
@@ -1206,8 +1207,9 @@ func (vr *vreplicator) getTargetTableSpec(ctx context.Context, tableName string)
 	return createTable.GetTableSpec(), nil
 }
 
-// writesetUniqueKeys analyzes the target table's unique secondary indexes
-// for parallel-apply writeset hashing. nil plan -> (nil, "", nil).
+// writesetUniqueKeys analyzes the target table's unique secondary indexes, and
+// the ones that a copy phase has dropped for now, for parallel-apply writeset
+// hashing. nil plan -> (nil, "", nil).
 func (vr *vreplicator) writesetUniqueKeys(
 	ctx context.Context, tableName string, plan *TablePlan,
 ) (uniqueKeys [][]string, serializeReason string, err error) {
@@ -1218,8 +1220,61 @@ func (vr *vreplicator) writesetUniqueKeys(
 	if err != nil {
 		return nil, "", err
 	}
-	uniqueKeys, serializeReason = writesetUniqueKeysFromSpec(plan, tableSpec)
+	// Read the deferred keys after the schema. A stream saves its keys before it
+	// drops them, and deletes the saved ones after it has added them again. So a
+	// key that both reads miss was added again in between, and a conflict on it
+	// makes the applier fail and fall back to the serial applier. (Or the stream
+	// was deleted, and nothing adds the key again.) The other way around, a key
+	// that is dropped in between would be missed until the end of that stream's
+	// copy.
+	deferredKeys, err := vr.deferredSecondaryKeys(ctx, tableName)
+	if err != nil {
+		return nil, "", err
+	}
+	uniqueKeys, serializeReason = writesetUniqueKeysFromSpec(plan, tableSpec, deferredKeys)
 	return uniqueKeys, serializeReason, nil
+}
+
+// deferredSecondaryKeys returns the secondary keys that streams have dropped
+// from the target table for their copy phase and not added again yet (see
+// stashSecondaryKeys). When several streams copy into the table, the last one to
+// finish adds the keys, while the others replicate already. Its ALTER TABLE fails
+// if they write a value again before they free it. Several streams can have saved
+// the same key.
+func (vr *vreplicator) deferredSecondaryKeys(
+	ctx context.Context, tableName string,
+) ([]*sqlparser.IndexDefinition, error) {
+	query := fmt.Sprintf("select action from %s.%s where table_name = %s",
+		sidecar.GetIdentifier(), postCopyActionTableName, encodeString(tableName))
+	qr, err := vr.mysqld.FetchSuperQuery(ctx, query)
+	if err != nil {
+		return nil, vterrors.Wrapf(err, "failed to read the deferred secondary keys of table %s",
+			tableName)
+	}
+	var keys []*sqlparser.IndexDefinition
+	for _, row := range qr.Rows {
+		var action PostCopyAction
+		if err := json.Unmarshal(row[0].Raw(), &action); err != nil {
+			return nil, vterrors.Wrapf(err, "failed to decode a post copy action of table %s",
+				tableName)
+		}
+		statement, err := vr.vre.env.Parser().ParseStrictDDL(action.Task)
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to parse a post copy action of table %s",
+				tableName)
+		}
+		alter, ok := statement.(*sqlparser.AlterTable)
+		if !ok {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+				"unexpected post copy action of table %s: %s", tableName, action.Task)
+		}
+		for _, option := range alter.AlterOptions {
+			if addKey, ok := option.(*sqlparser.AddIndexDefinition); ok {
+				keys = append(keys, addKey.IndexDefinition)
+			}
+		}
+	}
+	return keys, nil
 }
 
 // The reasons that writesetUniqueKeysFromSpec returns.
@@ -1238,7 +1293,8 @@ const (
 )
 
 // writesetUniqueKeysFromSpec analyzes the target table's unique secondary
-// indexes for parallel-apply writeset hashing, mirroring MySQL's WRITESET
+// indexes, and its deferred ones (see deferredSecondaryKeys), for
+// parallel-apply writeset hashing, mirroring MySQL's WRITESET
 // dependency tracking (which hashes every unique key, not just the PK:
 // uniqueness constraints make transactions on DIFFERENT rows order-dependent,
 // e.g. one txn freeing a unique value and another claiming it).
@@ -1253,7 +1309,7 @@ const (
 //     identity — or when it has neither a PK nor a PK equivalent, in which
 //     case the table's transactions force-serialize.
 func writesetUniqueKeysFromSpec(
-	plan *TablePlan, tableSpec *sqlparser.TableSpec,
+	plan *TablePlan, tableSpec *sqlparser.TableSpec, deferredKeys []*sqlparser.IndexDefinition,
 ) (uniqueKeys [][]string, serializeReason string) {
 	if plan == nil || tableSpec == nil {
 		return nil, ""
@@ -1270,6 +1326,7 @@ func writesetUniqueKeysFromSpec(
 			secondaryKeys = append(secondaryKeys, index)
 		}
 	}
+	enforcedKeys := slices.Concat(secondaryKeys, deferredKeys)
 
 	identityCols := plan.IdentityColumns
 	if len(identityCols) == 0 {
@@ -1277,7 +1334,7 @@ func writesetUniqueKeysFromSpec(
 		// enforce uniqueness we cannot reason about via PK-based writeset
 		// keys. Force serialization for any unique-not-null secondary so two
 		// parallel inserts cannot collide at apply time.
-		for _, secondaryKey := range secondaryKeys {
+		for _, secondaryKey := range enforcedKeys {
 			if secondaryKey == nil || secondaryKey.Info == nil {
 				continue
 			}
@@ -1348,11 +1405,12 @@ func writesetUniqueKeysFromSpec(
 		// target may have to scan the table to find the row of each UPDATE
 		// and DELETE. Applied in parallel, such transactions get in each
 		// other's way far beyond their writesets. MySQL's own replica
-		// doesn't parallelize them by writeset either.
+		// doesn't parallelize them by writeset either. A deferred key does
+		// not count, as no row can be found by it yet.
 		return nil, writesetReasonNoPrimaryKey
 	}
 
-	for _, secondaryKey := range secondaryKeys {
+	for _, secondaryKey := range enforcedKeys {
 		if secondaryKey == nil || secondaryKey.Info == nil || !secondaryKey.Info.IsUnique() {
 			continue
 		}
@@ -1412,7 +1470,12 @@ func writesetUniqueKeysFromSpec(
 				return nil, writesetReasonUniqueKeyType
 			}
 		}
-		uniqueKeys = append(uniqueKeys, indexColNames)
+		// Each further copy of the same key would only be hashed again.
+		if !slices.ContainsFunc(uniqueKeys, func(columns []string) bool {
+			return slices.Equal(columns, indexColNames)
+		}) {
+			uniqueKeys = append(uniqueKeys, indexColNames)
+		}
 	}
 	return uniqueKeys, ""
 }
