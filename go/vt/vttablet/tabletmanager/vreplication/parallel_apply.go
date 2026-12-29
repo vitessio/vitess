@@ -597,7 +597,7 @@ func shouldPublishExecIgnoreDDLBarrier(ctx context.Context, vp *vplayer, stateme
 //
 // These tables keep the barrier until their FIELD event arrives:
 //   - a renamed table, as only the source's fields can build the plan for its
-//     new name;
+//     new name, unless a later DDL renames it back;
 //   - every table after an unparsed DDL, which may have renamed or recreated
 //     any of them;
 //   - a dropped table, and one recreated after a drop: its name counts as
@@ -1406,6 +1406,9 @@ type parallelScheduleState struct {
 	// table's FIELD would bump the global tablePlansVersion but not replace
 	// the DDL-affected table's plan pointer.
 	//
+	// Each scheduleItems call starts from a copy of the commitLoop's entries
+	// (vplayer.postDDLStalePlans) and drops the resolved ones.
+	//
 	// nil means no DDL barrier is active.
 	postDDLStalePlans map[string]postDDLStalePlan
 	// postDDLDroppedTables records dropped tables that have been explicitly
@@ -1655,15 +1658,12 @@ func (vp *vplayer) scheduleItems(ctx context.Context, scheduler *applyScheduler,
 	pendingFieldRefreshTables := maps.Clone(vp.pendingFieldRefreshTables)
 	if ddlExecEnabled {
 		state.postDDLDroppedTables = cloneDroppedTables(vp.postDDLDroppedTables)
-		if len(vp.postDDLStalePlans) != 0 {
-			if state.postDDLStalePlans == nil {
-				state.postDDLStalePlans = make(map[string]postDDLStalePlan, len(vp.postDDLStalePlans))
-			}
-			for name, stale := range vp.postDDLStalePlans {
-				state.postDDLStalePlans[name] = clonePostDDLStalePlan(stale)
-			}
-		}
-		state.postDDLConservative = state.postDDLConservative || vp.postDDLConservative
+		// Replace the last fetch's entries rather than add to them: the
+		// commitLoop deletes an entry when it rebuilds the table's plan. For a
+		// table that was renamed away and back, the old entry would wait for a
+		// FIELD event under the other name, which never comes.
+		state.postDDLStalePlans = clonePostDDLStalePlans(vp.postDDLStalePlans)
+		state.postDDLConservative = vp.postDDLConservative
 	}
 	vp.serialMu.Unlock()
 

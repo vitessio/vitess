@@ -8338,11 +8338,14 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 		// noMysqld makes the target schema unreadable when the DDLs commit.
 		noMysqld bool
 		// rebuilt is whether the last DDL's commit rebuilds the plan of
-		// tableName and clears the barrier.
+		// tableName and clears that table's barrier.
 		rebuilt bool
 		// dropped is whether tableName ends dropped, so that its barrier
 		// clears with no rebuild or FIELD event.
 		dropped bool
+		// otherPending is whether the other table's barrier is still up after
+		// the plan of tableName is rebuilt.
+		otherPending bool
 		// unsafe is the cascade-unsafe tables that the last DDL's commit
 		// reads, with their reasons.
 		unsafe map[string]string
@@ -8401,6 +8404,37 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			ddls("rename table " + oldTableName + " to " + tableName),
 		},
 	}, {
+		// The scheduler copied the first rename's barrier, which waits for the
+		// old name, before the last rename's commit rebuilds the plan.
+		name: "table renamed, altered and renamed back in separate fetches",
+		steps: []step{
+			ddls("rename table " + tableName + " to " + oldTableName),
+			ddls("alter table " + oldTableName + " add unique key uk_email(email)"),
+			ddls("rename table " + oldTableName + " to " + tableName),
+		},
+		rebuilt: true,
+	}, {
+		name: "table renamed, altered and renamed back while a rename's barrier is pending",
+		steps: []step{
+			ddls("rename table " + otherTableName + " to " + otherTableName + "_old"),
+			ddls("rename table " + tableName + " to " + oldTableName),
+			ddls("alter table " + oldTableName + " add unique key uk_email(email)"),
+			ddls("rename table " + oldTableName + " to " + tableName),
+		},
+		rebuilt:      true,
+		otherPending: true,
+	}, {
+		// Neither table is back under its own name.
+		name: "rename onto the table's name in separate fetches",
+		steps: []step{
+			ddls("rename table " + tableName + " to " + oldTableName),
+			ddls("rename table " + otherTableName + " to " + tableName),
+		},
+	}, {
+		// The barrier waits for both names' FIELD events.
+		name:  "table renamed and its name created again in separate fetches",
+		steps: []step{ddls("rename table " + tableName + " to " + oldTableName), ddls(createTable)},
+	}, {
 		name:    "table dropped, recreated and dropped in one fetch",
 		steps:   []step{ddls("drop table "+tableName, createTable, "drop table "+tableName)},
 		dropped: true,
@@ -8427,7 +8461,7 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 				"create table " + vrepldb + "." + otherTableName + " (id int not null, primary key(id))",
 			})
 			t.Cleanup(func() {
-				execStatements(t, []string{"drop table if exists " + vrepldb + "." + tableName + ", " + vrepldb + "." + otherTableName + ", " + vrepldb + "." + oldTableName})
+				execStatements(t, []string{"drop table if exists " + vrepldb + "." + tableName + ", " + vrepldb + "." + otherTableName + ", " + vrepldb + "." + otherTableName + "_old, " + vrepldb + "." + oldTableName})
 			})
 
 			realDB := &realDBClient{nolog: true}
@@ -8573,13 +8607,15 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			tableForceGlobal := scheduleRow(tableName, "1a", 1, 1)
 			if tc.rebuilt {
 				otherForceGlobal := scheduleRow(otherTableName, "2", 1)
-				// No barrier is left, so the scheduleLoop no longer drains
-				// after every fetch, and neither row transaction is forced
-				// global.
+				// The table has no barrier left, so its row transaction is not
+				// forced global. The other table's is only if a rename's
+				// barrier is still up for it. Without one, the scheduleLoop no
+				// longer drains after every fetch.
 				assert.False(t, state.ddlSeen)
-				assert.Nil(t, state.postDDLStalePlans)
+				assert.NotContains(t, state.postDDLStalePlans, tableName)
+				assert.Equal(t, tc.otherPending, state.postDDLStalePlans != nil)
 				assert.False(t, tableForceGlobal)
-				assert.False(t, otherForceGlobal)
+				assert.Equal(t, tc.otherPending, otherForceGlobal)
 				assert.NotSame(t, planBeforeLastDDL, vp.tablePlans[tableName])
 				assert.False(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
 				assert.Equal(t, [][]string{{"email"}}, vp.tablePlans[tableName].UniqueKeyColumns)
