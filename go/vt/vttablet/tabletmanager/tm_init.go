@@ -1328,27 +1328,33 @@ const replicationInitWatchInterval = time.Second
 func (tm *TabletManager) initializeReplicationUnlessShardLocked(ctx context.Context, logger logutil.Logger, tabletType topodatapb.TabletType, restored *replication.Position) (string, error) {
 	primaryPos, err := tm.initializeReplication(ctx, tabletType)
 	if _, ok := errors.AsType[*shardLockUnavailableError](err); ok {
-		// A commit waiting for semi-sync acknowledgements would keep a former
-		// primary writable, and VTOrc's repair would hold the shard lock behind
-		// it. The fence releases the commit, which recovery's errant GTID check
-		// then rejects, and makes the tablet reject writes. A failed fence fails
-		// initialization, as under the lock: that check misses a commit that a
-		// later repoint releases.
-		fenceCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
-		fenced, fenceErr := tm.fenceFormerPrimary(fenceCtx)
-		cancel()
-		if fenceErr != nil {
-			return "", vterrors.Wrapf(fenceErr, "cannot fence a former primary before deferring replication initialization (%v)", err)
-		}
-		if fenced {
-			logger.Info("fenced a former primary before deferring replication initialization")
-		}
-		logger.Warn("deferring replication initialization, staying out of rotation until replication runs from the shard primary", slog.Any("error", err))
-		id := tm.tmState.deferReplicationInit(ctx, err, restored)
-		tm.tmState.goWatch(func(ctx context.Context) { tm.watchReplicationInit(ctx, id) })
-		return "", nil
+		return "", tm.deferReplicationInitialization(ctx, logger, err, restored)
 	}
 	return primaryPos, err
+}
+
+// deferReplicationInitialization keeps the tablet out of rotation until
+// replication runs from the shard primary, because cause stopped it from
+// starting. A commit waiting for semi-sync acknowledgements would keep a former
+// primary writable, and VTOrc's repair would hold the shard lock behind it. The
+// fence releases the commit, which recovery's errant GTID check then rejects,
+// and makes the tablet reject writes. A failed fence fails the deferral, as it
+// fails initialization under the lock: that check misses a commit that a later
+// repoint releases.
+func (tm *TabletManager) deferReplicationInitialization(ctx context.Context, logger logutil.Logger, cause error, restored *replication.Position) error {
+	fenceCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	fenced, fenceErr := tm.fenceFormerPrimary(fenceCtx)
+	cancel()
+	if fenceErr != nil {
+		return vterrors.Wrapf(fenceErr, "cannot fence a former primary before deferring replication initialization (%v)", cause)
+	}
+	if fenced {
+		logger.Info("fenced a former primary before deferring replication initialization")
+	}
+	logger.Warn("deferring replication initialization, staying out of rotation until replication runs from the shard primary", slog.Any("error", cause))
+	id := tm.tmState.deferReplicationInit(ctx, cause, restored)
+	tm.tmState.goWatch(func(ctx context.Context) { tm.watchReplicationInit(ctx, id) })
+	return nil
 }
 
 // watchReplicationInit checks the deferred replication initialization id until

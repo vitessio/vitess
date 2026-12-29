@@ -59,6 +59,10 @@ var (
 	statsRestoreBackup     *stats.String
 )
 
+// errNoReplicationSource is why finishing a restore defers replication initialization when the restore
+// expected replication to catch its data up and none could be started.
+var errNoReplicationSource = vterrors.New(vtrpcpb.Code_UNAVAILABLE, "no replication source was available when the restore finished")
+
 func registerRestoreFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &restoreFromBackup, "restore-from-backup", restoreFromBackup, "(init restore parameter) will check BackupStorage for a recent backup at startup and start there")
 	fs.StringSliceVar(&restoreFromBackupAllowedEngines, "restore-from-backup-allowed-engines", restoreFromBackupAllowedEngines, "(init restore parameter) if set, only backups taken with the specified engines are eligible to be restored")
@@ -214,7 +218,7 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 		Stats:                 backupstats.RestoreStats(),
 		MysqlShutdownTimeout:  mysqlShutdownTimeout,
 		AllowedBackupEngines:  request.AllowedBackupEngines,
-		CatchesUpAfterRestore: tm.replicationCatchesUpAfterRestore(ctx, logger, keyspaceInfo),
+		CatchesUpAfterRestore: mysqlctl.RestoreFallbackEnabled() && tm.replicationCatchesUpAfterRestore(ctx, logger, keyspaceInfo),
 	}
 	restoreToTimestamp := protoutil.TimeFromProto(request.RestoreToTimestamp).UTC()
 	if request.RestoreToPos != "" && !restoreToTimestamp.IsZero() {
@@ -289,6 +293,7 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 			// Reconnect to primary only for "NORMAL" keyspaces
 			replCmd.action = replicationActionStart
 			replCmd.position = &pos
+			replCmd.sourceExpected = params.CatchesUpAfterRestore
 		}
 	case err == mysqlctl.ErrNoBackup:
 		// Starting with empty database.
@@ -467,7 +472,7 @@ func (tm *TabletManager) disableReplication(ctx context.Context) error {
 // startReplication connects restored data to the primary. Restore has already
 // set the GTID position to pos, so this only stops and clears the copied
 // replication configuration before initializing replication.
-func (tm *TabletManager) startReplication(ctx context.Context, logger logutil.Logger, pos replication.Position, tabletType topodatapb.TabletType) error {
+func (tm *TabletManager) startReplication(ctx context.Context, logger logutil.Logger, pos replication.Position, tabletType topodatapb.TabletType, sourceExpected bool) error {
 	// Stopping and clearing replication cannot revive a receiver, so they do not
 	// need the shard lock. Do them even if the context expires.
 	if err := tm.MysqlDaemon.StopReplication(context.Background(), nil); err != nil {
@@ -479,9 +484,17 @@ func (tm *TabletManager) startReplication(ctx context.Context, logger logutil.Lo
 
 	primaryPosStr, err := tm.initializeReplicationUnlessShardLocked(ctx, logger, tabletType, &pos)
 	// If we ran into an error while initializing replication, then there is no point in waiting for catch-up.
-	// Also, if there is no primary tablet in the shard, we don't need to proceed further.
-	if err != nil || primaryPosStr == "" {
+	if err != nil {
 		return err
+	}
+	// If there is no primary tablet in the shard, we don't need to proceed further. A restore that
+	// expected a replication source, such as one that went ahead when it checked for a primary that has
+	// since shut down, must not serve the restored data without one.
+	if primaryPosStr == "" {
+		if sourceExpected && !tm.tmState.replicationInitPending() {
+			return tm.deferReplicationInitialization(ctx, logger, errNoReplicationSource, &pos)
+		}
+		return nil
 	}
 
 	primaryPos, err := replication.DecodePosition(primaryPosStr)
@@ -573,6 +586,10 @@ type replicationCommand struct {
 	action replicationAction
 	// position is used by the replicationActionStart action.
 	position *replication.Position
+	// sourceExpected is used by the replicationActionStart action. It means that the restore went ahead
+	// expecting replication to catch the restored data up, so finishing it defers replication
+	// initialization, instead of serving the restored data, if no replication source is available.
+	sourceExpected bool
 }
 
 // restoreState represents the state of a restoreStateManager.
@@ -652,7 +669,7 @@ func (rt *restoreStateManager) finish(ctx context.Context, replCmd replicationCo
 			return vterrors.New(vtrpcpb.Code_INTERNAL, "cannot start replication with nil position")
 		}
 		rt.logger.Info("Restore: starting replication at position", slog.String("position", replication.EncodePosition(*replCmd.position)))
-		if err := rt.tm.startReplication(ctx, rt.logger, *replCmd.position, rt.prevTabletType); err != nil {
+		if err := rt.tm.startReplication(ctx, rt.logger, *replCmd.position, rt.prevTabletType, replCmd.sourceExpected); err != nil {
 			return vterrors.Wrapf(err, "failed to start replication with position %q", replCmd.position.String())
 		}
 	}

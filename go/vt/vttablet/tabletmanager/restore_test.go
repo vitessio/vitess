@@ -179,7 +179,7 @@ func TestStartReplicationKeepsRestoredBinlogs(t *testing.T) {
 	// The shard has no primary, so initializeReplication returns before reparenting.
 	fake.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "FAKE RESET REPLICA ALL"}
 	fake.ExpectedExecuteSuperQueryCurrent = 0
-	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), pos, topodatapb.TabletType_REPLICA))
+	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), pos, topodatapb.TabletType_REPLICA, false))
 	assert.Equal(t, len(fake.ExpectedExecuteSuperQueryList), fake.ExpectedExecuteSuperQueryCurrent)
 }
 
@@ -211,6 +211,9 @@ func TestRestoreManifestAttrs(t *testing.T) {
 // hostname or cannot be read starts no replication, so it returns the restore error.
 // Where a normal keyspace has nothing to catch up to, a restore of the newest backup still stops and
 // resets the replication configuration that came back with the data.
+// With the flag set, a restore that found a primary to replicate from but finds none once the data is
+// restored, because the primary shut down meanwhile, keeps the tablet out of rotation until replication
+// runs from the shard primary. Without the flag, it does not.
 func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 	flags := servenv.GetFlagSetFor("vttablet")
 	require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true"))
@@ -264,6 +267,13 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		prepare        prepareFunc
 		restoresNewest bool
 		fallsBack      bool
+		// flagOff runs the restore without --restore-fallback-to-older-backup.
+		flagOff bool
+		// primaryStops makes the primary's tablet record lose its MySQL hostname while the data is restored,
+		// as it does when the primary shuts down cleanly.
+		primaryStops bool
+		// deferred means that the tablet stays out of rotation until replication runs.
+		deferred bool
 	}{
 		{name: "normal keyspace", fallsBack: true},
 		{name: "snapshot keyspace", snapshot: true},
@@ -276,6 +286,9 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		{name: "active reparents disabled, newest backup restores", prepare: activeReparentsDisabled, restoresNewest: true},
 		{name: "shard record names this tablet as the primary, newest backup restores", prepare: shardRecordNamesThisTablet, restoresNewest: true},
 		{name: "primary without a MySQL hostname, newest backup restores", prepare: primaryWithoutMysqlHostname, restoresNewest: true},
+		{name: "primary shuts down during the restore of the newest backup", restoresNewest: true, primaryStops: true, deferred: true},
+		{name: "primary shuts down during the restore of an older backup", fallsBack: true, primaryStops: true, deferred: true},
+		{name: "primary shuts down during the restore, flag off", restoresNewest: true, primaryStops: true, flagOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -288,6 +301,10 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			setupHookDir(t)
 			if tc.prepare != nil {
 				tc.prepare(t, tm, ts)
+			}
+			if tc.flagOff {
+				require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false"))
+				t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true")) })
 			}
 
 			snapshotTime := time.Now().UTC().Truncate(time.Second)
@@ -342,6 +359,15 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 
 			engine := &mysqlctl.FakeBackupEngine{
 				ExecuteRestoreReturnF: func(bh backupstorage.BackupHandle) mysqlctl.FakeBackupEngineExecuteRestoreReturn {
+					if tc.primaryStops {
+						si, err := ts.GetShard(ctx, "ks", "0")
+						require.NoError(t, err)
+						_, err = ts.UpdateTabletFields(ctx, si.PrimaryAlias, func(primary *topodatapb.Tablet) error {
+							primary.MysqlHostname = ""
+							return nil
+						})
+						require.NoError(t, err)
+					}
 					if bh.Name() == newestName && !tc.restoresNewest {
 						return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Err: errors.New("read tcp: connection reset by peer")}
 					}
@@ -360,18 +386,26 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			}
 			md.SetReplicationPositionPos = manifests[restoredName].Position
 			md.ExpectedExecuteSuperQueryList = []string{"FAKE RESET BINARY LOGS AND GTIDS", "FAKE SET GLOBAL gtid_purged"}
-			if tc.fallsBack {
-				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL", "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
-			}
-			if tc.restoresNewest {
+			if tc.fallsBack || tc.restoresNewest {
 				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL")
+			}
+			if tc.fallsBack && !tc.primaryStops {
+				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
 			}
 
 			err := tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.RestoreFromBackupRequest{})
+			assertDeferred := func() {
+				assert.Equal(t, tc.deferred, tm.tmState.replicationInitPending())
+				if tc.deferred {
+					assert.False(t, qsc.IsServing())
+					assert.Contains(t, tm.tmState.replicationInitError, "no replication source")
+				}
+			}
 			if tc.restoresNewest {
 				require.NoError(t, err)
 				assert.Len(t, engine.ExecuteRestoreCalls, 1)
 				require.NoError(t, md.CheckSuperQueryList())
+				assertDeferred()
 				return
 			}
 			if !tc.fallsBack {
@@ -382,6 +416,7 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			assert.Len(t, engine.ExecuteRestoreCalls, 2)
 			require.NoError(t, err)
 			require.NoError(t, md.CheckSuperQueryList())
+			assertDeferred()
 		})
 	}
 }

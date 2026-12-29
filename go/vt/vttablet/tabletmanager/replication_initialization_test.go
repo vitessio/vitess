@@ -449,7 +449,7 @@ func TestRestoreFinalizationShardLockFailures(t *testing.T) {
 				}
 				require.NoError(t, tm.tmState.ChangeTabletType(t.Context(), topodatapb.TabletType_RESTORE, DBActionNone))
 				md.ExpectedExecuteSuperQueryList = nil
-				replCmd := replicationCommand{action: action}
+				replCmd := replicationCommand{action: action, sourceExpected: true}
 				if action == replicationActionStart {
 					// Restore already set the GTID position, so finalization must not reset it.
 					md.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "FAKE RESET REPLICA ALL"}
@@ -487,6 +487,9 @@ func TestRestoreFinalizationShardLockFailures(t *testing.T) {
 					// The tablet becomes a replica type, out of rotation until replication runs.
 					assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
 					assert.Contains(t, logger.String(), "deferring replication initialization")
+					// The shard lock is why initialization is deferred, even for a restore that expected a source.
+					assert.Contains(t, tm.tmState.replicationInitError, "cannot initialize replication for ks/0")
+					assert.Equal(t, uint64(1), tm.tmState.lastReplicationInit)
 					return
 				}
 				require.ErrorContains(t, err, "cannot initialize replication for ks/0")
@@ -1154,7 +1157,7 @@ func TestDeferredRestoreRecordsRestoredPosition(t *testing.T) {
 	restored, err := replication.ParsePosition(gtidFlavor, serverUUID+":1-200")
 	require.NoError(t, err)
 
-	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), restored, topodatapb.TabletType_REPLICA))
+	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), restored, topodatapb.TabletType_REPLICA, false))
 	require.NoError(t, md.CheckSuperQueryList())
 	tm.tmState.mu.Lock()
 	id := tm.tmState.pendingReplicationInit

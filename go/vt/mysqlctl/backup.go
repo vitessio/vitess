@@ -108,6 +108,11 @@ var (
 	restoreFallbackToOlderBackup = false
 )
 
+// RestoreFallbackEnabled reports whether --restore-fallback-to-older-backup is set.
+func RestoreFallbackEnabled() bool {
+	return restoreFallbackToOlderBackup
+}
+
 // EmptyBackupMessage is logged when a backup has no new data to back up.
 const EmptyBackupMessage = "no new data to backup, skipping it"
 
