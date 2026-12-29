@@ -46,13 +46,21 @@ var (
 	_ hashable = (*evalJSON)(nil)
 )
 
+func parseJSONBytes(b []byte) (*evalJSON, error) {
+	var p json.Parser
+	j, err := p.ParseBytes(b)
+	if err != nil {
+		return nil, vterrors.New(vtrpcpb.Code_INVALID_ARGUMENT, err.Error())
+	}
+	return j, nil
+}
+
 func intoJSON(fn string, e eval) (*evalJSON, error) {
 	switch e := e.(type) {
 	case *evalJSON:
 		return e, nil
 	case *evalBytes:
-		var p json.Parser
-		return p.ParseBytes(e.bytes)
+		return parseJSONBytes(e.bytes)
 	default:
 		return nil, errJSONType(fn)
 	}
@@ -115,8 +123,7 @@ func evalConvert_cj(e *evalBytes) (*evalJSON, error) {
 	if err != nil {
 		return nil, err
 	}
-	var p json.Parser
-	return p.ParseBytes(jsonText)
+	return parseJSONBytes(jsonText)
 }
 
 func evalConvertArg_cj(e *evalBytes) (*evalJSON, error) {

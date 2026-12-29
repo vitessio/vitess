@@ -21,6 +21,7 @@
         - [`BackupHandle` interface gains `Wait()` method](#backup-handle-wait-method)
         - [VTOrc: `--cells-to-watch` removed in favor of `--cells-no-recovery`](#vtorc-cells-no-recovery)
         - [Connection character sets restricted](#vttablet-connection-charsets-restricted)
+        - [Client JSON bind parameters are evaluated as text strings](#vtgate-json-param-varchar)
         - [VTGate reports `REPLACE` statements as `REPLACE`](#vtgate-replace-statement-type)
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
@@ -325,6 +326,23 @@ See [#20021](https://github.com/vitessio/vitess/issues/20021) for details.
 `--db-charset`, and the other places a MySQL connection character set is configured, no longer accept `sjis`, `cp932`, `gb18030`, `gbk`, `big5`, `ucs2`, `utf16`, `utf16le` or `utf32`, whether given as a character set or as one of its collations. A tablet configured with one of them fails to start, VTGate refuses a `SET` of `character_set_client`, `character_set_connection`, `character_set_results` or `collation_connection` to one of them, or to a name that is not a character set or collation, which it used to answer with OK and ignore, and VTTablet refuses a setting or `SET` statement that would switch a session's connection to one of them. A client may still ask for one of them at the handshake: VTGate reads its statements byte by byte, as the tablet's connection to MySQL does, so they cannot break out of a literal.
 
 Vitess parses and escapes SQL text byte by byte, and in these character sets the second byte of a character can be a backslash or a back quote, so text in them was misparsed or corrupted on its way through Vitess. Use `utf8mb4` as the connection character set instead. Tables and columns can still be declared with any of these character sets; MySQL converts between them and the connection character set.
+
+#### <a id="vtgate-json-param-varchar"/>Client JSON bind parameters are evaluated as text strings</a>
+
+MySQL treats prepared statement parameters sent with `MYSQL_TYPE_JSON` as strings in the connection character set, parsing them as JSON only when passed to JSON functions. VTGate previously evaluated client-supplied `Type_JSON` bind variables directly as JSON documents. It now normalizes client `Type_JSON` bind variables (including tuple elements) to `Type_VARCHAR` at ingress (`Execute` and `StreamExecute`) so comparisons and JSON functions match MySQL. Engine-generated `Type_JSON` bind variables from shard rows keep JSON semantics.
+
+**Impact**: Three operator-visible behaviors change:
+
+- String vindex routing and storage in `INSERT`: previously VTGate parsed and re-serialized JSON text (for example `{"a":1}` to `{"a": 1}`) when evaluating a JSON parameter for a string vindex column. It now hashes and stores the client text as sent. During a rolling upgrade, old and new VTGates can hash and store non-canonical JSON text differently, and lookups expecting the re-serialized form stop matching it.
+- Owned lookup vindexes on `UPDATE`: previously `UPDATE` sent the client text (`{"a":1}`) to the shard and wrote re-serialized text (`{"a": 1}`) to the lookup table. After upgrading, `SELECT`, `UPDATE`, and `DELETE` queries with `=` search for `{"a":1}` and miss those older lookup entries; re-running the same `UPDATE` skips the lookup write when the value is unchanged.
+- Tablet query rules with string or regex bind-variable conditions (`getstring` in `go/vt/vttablet/tabletserver/rules/rules.go`): previously rules treated `Type_JSON` parameters as a type mismatch (`QRMismatch`). They now match on the parameter value.
+
+**Migration**:
+
+- Wait until the last old VTGate is gone before rebuilding affected lookup vindex entries, because old VTGates keep writing the re-serialized text.
+- Rebuilding lookup entries does not fix rows inserted by an old VTGate, because previous versions store the re-serialized text in the row column itself (queries such as `WHERE name IN (...)` with the client text miss both the lookup and the shard row). Rewrite the column itself for those rows.
+
+See [#21792](https://github.com/vitessio/vitess/pull/21792) for details.
 
 #### <a id="vtgate-replace-statement-type"/>VTGate reports `REPLACE` statements as `REPLACE`</a>
 

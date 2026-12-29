@@ -494,6 +494,52 @@ func TestVTGateJSONBindVariables(t *testing.T) {
 	assert.Equal(t, querypb.Type_INT64, jsonThenIntTuple.Values[1].Type)
 }
 
+// TestVTGateMalformedJSONBindVariables verifies that malformed client JSON and
+// VARCHAR bind variables return INVALID_ARGUMENT across Execute, ExecuteBatch,
+// and StreamExecute so VTGate does not downgrade them to UNKNOWN and log bind
+// variable payloads.
+func TestVTGateMalformedJSONBindVariables(t *testing.T) {
+	vtg, _, ctx := createVtgateEnv(t)
+
+	jsonBad := &querypb.BindVariable{Type: querypb.Type_JSON, Value: []byte("{")}
+	varcharBad := sqltypes.StringBindVariable("{")
+
+	tcases := []struct {
+		name string
+		sql  string
+		bv   *querypb.BindVariable
+	}{
+		{name: "json_extract with json param", sql: "SELECT JSON_EXTRACT(:j, '$.a')", bv: jsonBad},
+		{name: "json_extract with varchar param", sql: "SELECT JSON_EXTRACT(:j, '$.a')", bv: varcharBad},
+		{name: "cast as json with json param", sql: "SELECT CAST(:j AS JSON)", bv: jsonBad},
+		{name: "cast as json with varchar param", sql: "SELECT CAST(:j AS JSON)", bv: varcharBad},
+	}
+
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			bindVars := map[string]*querypb.BindVariable{"j": tc.bv}
+
+			_, _, err := vtg.Execute(ctx, nil, &vtgatepb.Session{}, tc.sql, bindVars, false)
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), "Execute error: %v", err)
+
+			_, qrs, err := vtg.ExecuteBatch(ctx, &vtgatepb.Session{}, []string{tc.sql}, []map[string]*querypb.BindVariable{bindVars})
+			require.NoError(t, err)
+			require.Len(t, qrs, 1)
+			require.Error(t, qrs[0].QueryError)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(qrs[0].QueryError), "ExecuteBatch error: %v", qrs[0].QueryError)
+
+			_, err = vtg.StreamExecute(ctx, nil, &vtgatepb.Session{}, tc.sql, bindVars, false, func(_ *sqltypes.Result) error {
+				return nil
+			})
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), "StreamExecute error: %v", err)
+		})
+	}
+
+	assert.Equal(t, querypb.Type_JSON, jsonBad.Type)
+}
+
 // TestNormalizeClientBindVariables verifies that normalizeClientBindVariables
 // rewrites client JSON scalar and tuple elements to VARCHAR without mutating
 // caller inputs and without copying payload byte slices.

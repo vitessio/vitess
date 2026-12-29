@@ -35,8 +35,10 @@ import (
 	"vitess.io/vitess/go/mysql/collations/colldata"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/evalengine"
 	"vitess.io/vitess/go/vt/vtgate/evalengine/testcases"
 )
@@ -1585,6 +1587,49 @@ func TestJSONDoubleConversion(t *testing.T) {
 			require.NoError(t, err)
 			evaluated, err := env.EvaluateVM(program)
 			check(t, tc.result, tc.err, evaluated, err)
+		})
+	}
+}
+
+// TestJSONParseErrorCode verifies that malformed JSON text passed to JSON
+// parsing functions and CAST(... AS JSON) fails with INVALID_ARGUMENT in both
+// the interpreter and the compiled VM.
+func TestJSONParseErrorCode(t *testing.T) {
+	expressions := []string{
+		`JSON_EXTRACT(:v, '$.a')`,
+		`CAST(:v AS JSON)`,
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, expression := range expressions {
+		t.Run(expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(expression)
+			require.NoError(t, err)
+
+			translated, err := evalengine.Translate(expr, &evalengine.Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+			})
+			require.NoError(t, err)
+			untyped, ok := translated.(*evalengine.UntypedExpr)
+			require.True(t, ok)
+
+			env := evalengine.NewExpressionEnv(
+				t.Context(),
+				map[string]*querypb.BindVariable{"v": sqltypes.StringBindVariable("{")},
+				evalengine.NewEmptyVCursor(venv, nil),
+			)
+
+			_, err = env.EvaluateAST(untyped)
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), "interpreted error: %v", err)
+
+			program, err := untyped.Compile(env)
+			require.NoError(t, err)
+			_, err = env.EvaluateVM(program)
+			require.Error(t, err)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), "compiled error: %v", err)
 		})
 	}
 }
