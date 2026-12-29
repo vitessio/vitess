@@ -807,15 +807,15 @@ The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStr
 
 During a traffic switch, such as `MoveTables SwitchTraffic`, a shard can reject a statement with a denied-tables error. VTGate used to run the statement again on all shards, even if other shards had already committed it or part of a streamed result had already gone to the client. A `MULTI_SHARD_AUTOCOMMIT` write could be applied more than once, and a client could get the same rows more than once, without an error.
 
-VTGate now returns the denied-tables error if a shard may have kept the effects of the statement, if part of the result went to the client, or if the client's open transaction was rolled back. This also applies to DDL, and to a DML that may have committed rows of a lookup vindex on their own. Other statements still run again. That includes a `SELECT` with side effects, such as `INTO OUTFILE S3`, and a DML whose committed lookup rows were upserted, or were written by a lookup vindex that a lookup table owns.
+VTGate now returns the denied-tables error if a shard may have kept the effects of the statement, if part of the result went to the client, or if the client's open transaction was rolled back. This also applies to DDL, and to a DML that may have committed rows of a lookup vindex on their own. Outside an open transaction, other statements still run again. That includes a `SELECT` with side effects, such as `INTO OUTFILE S3`, and a DML whose committed lookup rows were upserted, or were written by a lookup vindex that a lookup table owns.
 
 **Impact**: During a traffic switch, clients can get a denied-tables error for statements that VTGate used to run again. If the error of a DML says that the statement, or its write to the lookup vindex table, may have been committed on some shards, check the data before retrying it. The error doesn't say this in every case:
 
 - For a DDL or a `CALL`, it doesn't say that some shards may have run it. Check the schema or the data on each shard.
-- In an open client transaction, it may say only that the DML was reverted, although lookup vindex rows were committed.
-- If the other shards failed without a known outcome, such as with a timeout, it contains only the errors of the shards.
+- In an open client transaction, it may not mention lookup vindex rows that were committed, even if it says that the DML was reverted.
+- If the other shards of a `MULTI_SHARD_AUTOCOMMIT` DML all failed without a known outcome, such as with a timeout, it contains only the errors of the shards.
 
-The error of a `MULTI_SHARD_AUTOCOMMIT` DML that fails on only some shards for another reason also says this now, and no longer says that the transaction was rolled back.
+The error of a `MULTI_SHARD_AUTOCOMMIT` DML that fails on only some shards for another reason now says that the statement may have been committed on some shards, and no longer says that the transaction was rolled back.
 
 See [#22756](https://github.com/vitessio/vitess/pull/22756) for details.
 
