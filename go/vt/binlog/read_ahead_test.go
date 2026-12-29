@@ -121,8 +121,19 @@ func TestReadAheadWakeIsPrompt(t *testing.T) {
 	ch <- 100
 	ra.sent(100)
 
-	done := make(chan bool)
-	go func() { done <- ra.waitToFit(t.Context(), 100, func() int { return len(ch) }) }()
+	// If a check below fails, the reader must still end, and before
+	// readAheadFallbackPoll is restored: cancel it and wait for it.
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan bool, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		done <- ra.waitToFit(ctx, 100, func() int { return len(ch) })
+	}()
+	defer func() {
+		cancel()
+		<-exited
+	}()
 	require.Eventually(t, w.waiting.Load, 5*time.Second, 10*time.Microsecond)
 	for range 100 {
 		// Wake-ups the reader gets while the queue is still full are spent
