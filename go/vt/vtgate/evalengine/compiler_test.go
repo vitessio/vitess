@@ -990,6 +990,18 @@ func TestCompilerSingle(t *testing.T) {
 			expression: `TRIM(TRAILING '0' FROM '1.500')`,
 			result:     `VARCHAR("1.5")`,
 		},
+		{
+			// The list of the IN leaves values on the VM stack above the arguments of INTERVAL.
+			expression: `INTERVAL(1 IN (1, column0), 1)`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
+		{
+			// The leftover values are rows here, which INTERVAL cannot compare.
+			expression: `CASE WHEN (column0, 1) IN ((5, 5), (6, 6), (7, 7), (8, 8), (9, 9)) THEN 0 ELSE INTERVAL(column0, 1) END`,
+			values:     []sqltypes.Value{sqltypes.NewInt64(1)},
+			result:     `INT64(1)`,
+		},
 	}
 
 	tz, _ := time.LoadLocation("Europe/Madrid")
