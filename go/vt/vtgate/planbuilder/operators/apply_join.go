@@ -182,15 +182,22 @@ func (aj *ApplyJoin) GetColumns(ctx *plancontext.PlanningContext) []*sqlparser.A
 			if lhsCols == nil {
 				lhsCols = aj.LHS.GetColumns(ctx)
 			}
-			cols[idx] = lhsCols[FromLeftOffset(column)]
+			cols[idx] = columnAt(lhsCols, FromLeftOffset(column))
 		} else {
 			if rhsCols == nil {
 				rhsCols = aj.RHS.GetColumns(ctx)
 			}
-			cols[idx] = rhsCols[FromRightOffset(column)]
+			cols[idx] = columnAt(rhsCols, FromRightOffset(column))
 		}
 	}
 	return cols
+}
+
+func columnAt(cols []*sqlparser.AliasedExpr, offset int) *sqlparser.AliasedExpr {
+	if offset >= len(cols) {
+		panic(vterrors.VT13001(fmt.Sprintf("offset [%d] out of range [%d]", offset, len(cols))))
+	}
+	return cols[offset]
 }
 
 func (aj *ApplyJoin) GetSelectExprs(ctx *plancontext.PlanningContext) []sqlparser.SelectExpr {

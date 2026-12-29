@@ -111,6 +111,16 @@ func (hj *HashJoin) AddColumn(ctx *plancontext.PlanningContext, reuseExisting bo
 	}
 
 	hj.columns.add(expr.Expr)
+	if hj.offset {
+		// The offsets are planned already, so the inputs have to return the new column too.
+		if ctx.SemTable.RecursiveDeps(expr.Expr).IsSolvedBy(TableID(hj.LHS)) {
+			// This includes constants, which the join can't return on its own.
+			offset := hj.LHS.AddColumn(ctx, true, false, expr)
+			hj.ColumnOffsets = append(hj.ColumnOffsets, ToLeftOffset(offset))
+		} else if _, pureOffset := hj.addColumn(ctx, expr.Expr); !pureOffset {
+			panic(vterrors.VT12001("hash join: late column " + sqlparser.String(expr.Expr)))
+		}
+	}
 	return len(hj.columns.columns) - 1
 }
 
