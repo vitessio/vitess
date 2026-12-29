@@ -1078,7 +1078,7 @@ func actionInfo(ctx context.Context, target *querypb.Target, session *econtext.S
 		info.rowsAffected = shardSession.RowsAffected
 		info.needsSettingsCatchUp = sessionInfo.NeedsSettingsCatchUp
 		info.settingsVersion = sessionInfo.SettingsVersion
-		info.uncertainSettings = sessionInfo.UncertainSettings
+		info.appliedSettings = sessionInfo.AppliedSettings
 	}
 	// Set tablet alias for routing if tablet-specific targeting is active
 	if targetAlias := session.GetTargetTabletAlias(); targetAlias != nil {
@@ -1108,7 +1108,7 @@ func lockInfo(target *querypb.Target, session *econtext.SafeSession, lockFuncTyp
 			lockSession := session.LockSessionInfo()
 			info.needsSettingsCatchUp = lockSession.NeedsSettingsCatchUp
 			info.settingsVersion = lockSession.SettingsVersion
-			info.uncertainSettings = lockSession.UncertainSettings
+			info.appliedSettings = lockSession.AppliedSettings
 		}
 	}
 	// Only GetLock needs to start a reserved connection.
@@ -1133,12 +1133,12 @@ type shardActionInfo struct {
 	ignoreOldSession bool
 	rowsAffected     bool
 
-	// needsSettingsCatchUp, settingsVersion and uncertainSettings are whether
+	// needsSettingsCatchUp, settingsVersion and appliedSettings are whether
 	// the reserved connection needs the session's settings, its settings
-	// version and its marks.
+	// version and its setting states.
 	needsSettingsCatchUp bool
 	settingsVersion      uint64
-	uncertainSettings    map[string]int64
+	appliedSettings      map[string]*vtgatepb.SettingState
 }
 
 func (sai *shardActionInfo) TransactionID() int64 {
@@ -1175,15 +1175,15 @@ func (sai *shardActionInfo) updateTransactionAndReservedID(txID int64, rID int64
 }
 
 // catchUpSettings brings a reserved connection up to the session's settings
-// before a query runs on it. It sends each variable whose version is above
-// the connection's settings version and each variable the connection is
-// marked uncertain for, then sets the connection's settings version. It
-// runs before a begin, so a stored transaction_isolation applies to the
-// transaction.
+// before a query runs on it. It sends each variable the connection doesn't
+// hold, then sets the connection's settings version. It runs before a begin,
+// so a stored transaction_isolation applies to the transaction.
 //
 // A reset value that isn't a constant is sent in a set of its own, and the
 // other variables in one combined set. When MySQL refuses the combined set,
-// it applies none of it, and each of its variables is sent alone, once. A
+// it applies none of it, and each of its variables is sent alone, once. Each
+// variable MySQL accepts is recorded on the connection at once, so a later
+// catch-up doesn't send it again, even when another variable is refused. A
 // statement that uses the settings fails with a refusal until the client
 // sends a corrective SET, and one that doesn't, as settingsUse lists, runs
 // anyway. A SET
@@ -1202,7 +1202,7 @@ func catchUpSettings(ctx context.Context, primitive engine.Primitive, qs queryse
 		opts = opts.CloneVT()
 		opts.FetchLastInsertId = false
 	}
-	cu := session.SettingsSince(info.settingsVersion, info.uncertainSettings)
+	cu := session.SettingsSince(info.settingsVersion, info.appliedSettings)
 	var refusal error
 	for _, setting := range cu.Settings {
 		if !setting.SendAlone {

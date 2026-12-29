@@ -158,6 +158,61 @@ func (CommitOrder) EnumDescriptor() ([]byte, []int) {
 	return file_vtgate_proto_rawDescGZIP(), []int{1}
 }
 
+type SettingState_Application int32
+
+const (
+	// APPLIED: MySQL accepted a set of the variable to value, the session's
+	// value at version.
+	SettingState_APPLIED SettingState_Application = 0
+	// UNCERTAIN: a set of the variable on the connection ended with no
+	// known outcome, under transaction_id, 0 outside a transaction.
+	// A mark for a value the session kept after a failed set carries 0
+	// inside a transaction too, and so does a lock connection's mark for a
+	// list of flags the session replaced. vtgate sends the session's value
+	// before the connection runs another query, a list of flags from the
+	// default.
+	SettingState_UNCERTAIN SettingState_Application = 1
+)
+
+// Enum value maps for SettingState_Application.
+var (
+	SettingState_Application_name = map[int32]string{
+		0: "APPLIED",
+		1: "UNCERTAIN",
+	}
+	SettingState_Application_value = map[string]int32{
+		"APPLIED":   0,
+		"UNCERTAIN": 1,
+	}
+)
+
+func (x SettingState_Application) Enum() *SettingState_Application {
+	p := new(SettingState_Application)
+	*p = x
+	return p
+}
+
+func (x SettingState_Application) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SettingState_Application) Descriptor() protoreflect.EnumDescriptor {
+	return file_vtgate_proto_enumTypes[2].Descriptor()
+}
+
+func (SettingState_Application) Type() protoreflect.EnumType {
+	return &file_vtgate_proto_enumTypes[2]
+}
+
+func (x SettingState_Application) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SettingState_Application.Descriptor instead.
+func (SettingState_Application) EnumDescriptor() ([]byte, []int) {
+	return file_vtgate_proto_rawDescGZIP(), []int{1, 0}
+}
+
 // Session objects are exchanged like cookies through various
 // calls to VTGate. The behavior differs between V2 & V3 APIs.
 // V3 APIs are Execute, ExecuteBatch and StreamExecute. All
@@ -470,6 +525,81 @@ func (x *Session) GetSystemVariableVersions() map[string]uint64 {
 	return nil
 }
 
+// SettingState is what vtgate knows of one system variable on one reserved
+// connection.
+type SettingState struct {
+	state       protoimpl.MessageState   `protogen:"open.v1"`
+	Application SettingState_Application `protobuf:"varint,1,opt,name=application,proto3,enum=vtgate.SettingState_Application" json:"application,omitempty"`
+	// version and value are the session's version and value of the variable
+	// that MySQL last accepted on the connection. An UNCERTAIN state keeps
+	// them from the APPLIED state it replaced, and version 0 when there was
+	// none.
+	Version uint64 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	// transaction_id is the transaction an UNCERTAIN set was sent under.
+	TransactionId int64  `protobuf:"varint,3,opt,name=transaction_id,json=transactionId,proto3" json:"transaction_id,omitempty"`
+	Value         string `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SettingState) Reset() {
+	*x = SettingState{}
+	mi := &file_vtgate_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SettingState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SettingState) ProtoMessage() {}
+
+func (x *SettingState) ProtoReflect() protoreflect.Message {
+	mi := &file_vtgate_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SettingState.ProtoReflect.Descriptor instead.
+func (*SettingState) Descriptor() ([]byte, []int) {
+	return file_vtgate_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SettingState) GetApplication() SettingState_Application {
+	if x != nil {
+		return x.Application
+	}
+	return SettingState_APPLIED
+}
+
+func (x *SettingState) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *SettingState) GetTransactionId() int64 {
+	if x != nil {
+		return x.TransactionId
+	}
+	return 0
+}
+
+func (x *SettingState) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
 // PrepareData keeps the prepared statement and other information related for execution of it.
 type PrepareData struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
@@ -481,7 +611,7 @@ type PrepareData struct {
 
 func (x *PrepareData) Reset() {
 	*x = PrepareData{}
-	mi := &file_vtgate_proto_msgTypes[1]
+	mi := &file_vtgate_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -493,7 +623,7 @@ func (x *PrepareData) String() string {
 func (*PrepareData) ProtoMessage() {}
 
 func (x *PrepareData) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[1]
+	mi := &file_vtgate_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -506,7 +636,7 @@ func (x *PrepareData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareData.ProtoReflect.Descriptor instead.
 func (*PrepareData) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{1}
+	return file_vtgate_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *PrepareData) GetPrepareStatement() string {
@@ -536,7 +666,7 @@ type ReadAfterWrite struct {
 
 func (x *ReadAfterWrite) Reset() {
 	*x = ReadAfterWrite{}
-	mi := &file_vtgate_proto_msgTypes[2]
+	mi := &file_vtgate_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -548,7 +678,7 @@ func (x *ReadAfterWrite) String() string {
 func (*ReadAfterWrite) ProtoMessage() {}
 
 func (x *ReadAfterWrite) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[2]
+	mi := &file_vtgate_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -561,7 +691,7 @@ func (x *ReadAfterWrite) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadAfterWrite.ProtoReflect.Descriptor instead.
 func (*ReadAfterWrite) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{2}
+	return file_vtgate_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ReadAfterWrite) GetReadAfterWriteGtid() string {
@@ -601,7 +731,7 @@ type ExecuteMultiRequest struct {
 
 func (x *ExecuteMultiRequest) Reset() {
 	*x = ExecuteMultiRequest{}
-	mi := &file_vtgate_proto_msgTypes[3]
+	mi := &file_vtgate_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -613,7 +743,7 @@ func (x *ExecuteMultiRequest) String() string {
 func (*ExecuteMultiRequest) ProtoMessage() {}
 
 func (x *ExecuteMultiRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[3]
+	mi := &file_vtgate_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -626,7 +756,7 @@ func (x *ExecuteMultiRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteMultiRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteMultiRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{3}
+	return file_vtgate_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ExecuteMultiRequest) GetCallerId() *vtrpc.CallerID {
@@ -668,7 +798,7 @@ type ExecuteMultiResponse struct {
 
 func (x *ExecuteMultiResponse) Reset() {
 	*x = ExecuteMultiResponse{}
-	mi := &file_vtgate_proto_msgTypes[4]
+	mi := &file_vtgate_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -680,7 +810,7 @@ func (x *ExecuteMultiResponse) String() string {
 func (*ExecuteMultiResponse) ProtoMessage() {}
 
 func (x *ExecuteMultiResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[4]
+	mi := &file_vtgate_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -693,7 +823,7 @@ func (x *ExecuteMultiResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteMultiResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteMultiResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{4}
+	return file_vtgate_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ExecuteMultiResponse) GetError() *vtrpc.RPCError {
@@ -734,7 +864,7 @@ type ExecuteRequest struct {
 
 func (x *ExecuteRequest) Reset() {
 	*x = ExecuteRequest{}
-	mi := &file_vtgate_proto_msgTypes[5]
+	mi := &file_vtgate_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -746,7 +876,7 @@ func (x *ExecuteRequest) String() string {
 func (*ExecuteRequest) ProtoMessage() {}
 
 func (x *ExecuteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[5]
+	mi := &file_vtgate_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -759,7 +889,7 @@ func (x *ExecuteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{5}
+	return file_vtgate_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ExecuteRequest) GetCallerId() *vtrpc.CallerID {
@@ -807,7 +937,7 @@ type ExecuteResponse struct {
 
 func (x *ExecuteResponse) Reset() {
 	*x = ExecuteResponse{}
-	mi := &file_vtgate_proto_msgTypes[6]
+	mi := &file_vtgate_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -819,7 +949,7 @@ func (x *ExecuteResponse) String() string {
 func (*ExecuteResponse) ProtoMessage() {}
 
 func (x *ExecuteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[6]
+	mi := &file_vtgate_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -832,7 +962,7 @@ func (x *ExecuteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{6}
+	return file_vtgate_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ExecuteResponse) GetError() *vtrpc.RPCError {
@@ -872,7 +1002,7 @@ type ExecuteBatchRequest struct {
 
 func (x *ExecuteBatchRequest) Reset() {
 	*x = ExecuteBatchRequest{}
-	mi := &file_vtgate_proto_msgTypes[7]
+	mi := &file_vtgate_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -884,7 +1014,7 @@ func (x *ExecuteBatchRequest) String() string {
 func (*ExecuteBatchRequest) ProtoMessage() {}
 
 func (x *ExecuteBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[7]
+	mi := &file_vtgate_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -897,7 +1027,7 @@ func (x *ExecuteBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteBatchRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteBatchRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{7}
+	return file_vtgate_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ExecuteBatchRequest) GetCallerId() *vtrpc.CallerID {
@@ -938,7 +1068,7 @@ type ExecuteBatchResponse struct {
 
 func (x *ExecuteBatchResponse) Reset() {
 	*x = ExecuteBatchResponse{}
-	mi := &file_vtgate_proto_msgTypes[8]
+	mi := &file_vtgate_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -950,7 +1080,7 @@ func (x *ExecuteBatchResponse) String() string {
 func (*ExecuteBatchResponse) ProtoMessage() {}
 
 func (x *ExecuteBatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[8]
+	mi := &file_vtgate_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -963,7 +1093,7 @@ func (x *ExecuteBatchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteBatchResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteBatchResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{8}
+	return file_vtgate_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ExecuteBatchResponse) GetError() *vtrpc.RPCError {
@@ -1003,7 +1133,7 @@ type StreamExecuteRequest struct {
 
 func (x *StreamExecuteRequest) Reset() {
 	*x = StreamExecuteRequest{}
-	mi := &file_vtgate_proto_msgTypes[9]
+	mi := &file_vtgate_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1015,7 +1145,7 @@ func (x *StreamExecuteRequest) String() string {
 func (*StreamExecuteRequest) ProtoMessage() {}
 
 func (x *StreamExecuteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[9]
+	mi := &file_vtgate_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1028,7 +1158,7 @@ func (x *StreamExecuteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamExecuteRequest.ProtoReflect.Descriptor instead.
 func (*StreamExecuteRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{9}
+	return file_vtgate_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StreamExecuteRequest) GetCallerId() *vtrpc.CallerID {
@@ -1069,7 +1199,7 @@ type StreamExecuteResponse struct {
 
 func (x *StreamExecuteResponse) Reset() {
 	*x = StreamExecuteResponse{}
-	mi := &file_vtgate_proto_msgTypes[10]
+	mi := &file_vtgate_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1081,7 +1211,7 @@ func (x *StreamExecuteResponse) String() string {
 func (*StreamExecuteResponse) ProtoMessage() {}
 
 func (x *StreamExecuteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[10]
+	mi := &file_vtgate_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1094,7 +1224,7 @@ func (x *StreamExecuteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamExecuteResponse.ProtoReflect.Descriptor instead.
 func (*StreamExecuteResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{10}
+	return file_vtgate_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *StreamExecuteResponse) GetResult() *query.QueryResult {
@@ -1127,7 +1257,7 @@ type StreamExecuteMultiRequest struct {
 
 func (x *StreamExecuteMultiRequest) Reset() {
 	*x = StreamExecuteMultiRequest{}
-	mi := &file_vtgate_proto_msgTypes[11]
+	mi := &file_vtgate_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1139,7 +1269,7 @@ func (x *StreamExecuteMultiRequest) String() string {
 func (*StreamExecuteMultiRequest) ProtoMessage() {}
 
 func (x *StreamExecuteMultiRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[11]
+	mi := &file_vtgate_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1152,7 +1282,7 @@ func (x *StreamExecuteMultiRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamExecuteMultiRequest.ProtoReflect.Descriptor instead.
 func (*StreamExecuteMultiRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{11}
+	return file_vtgate_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *StreamExecuteMultiRequest) GetCallerId() *vtrpc.CallerID {
@@ -1193,7 +1323,7 @@ type StreamExecuteMultiResponse struct {
 
 func (x *StreamExecuteMultiResponse) Reset() {
 	*x = StreamExecuteMultiResponse{}
-	mi := &file_vtgate_proto_msgTypes[12]
+	mi := &file_vtgate_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1205,7 +1335,7 @@ func (x *StreamExecuteMultiResponse) String() string {
 func (*StreamExecuteMultiResponse) ProtoMessage() {}
 
 func (x *StreamExecuteMultiResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[12]
+	mi := &file_vtgate_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1218,7 +1348,7 @@ func (x *StreamExecuteMultiResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamExecuteMultiResponse.ProtoReflect.Descriptor instead.
 func (*StreamExecuteMultiResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{12}
+	return file_vtgate_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *StreamExecuteMultiResponse) GetResult() *query.ResultWithError {
@@ -1263,7 +1393,7 @@ type ResolveTransactionRequest struct {
 
 func (x *ResolveTransactionRequest) Reset() {
 	*x = ResolveTransactionRequest{}
-	mi := &file_vtgate_proto_msgTypes[13]
+	mi := &file_vtgate_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1275,7 +1405,7 @@ func (x *ResolveTransactionRequest) String() string {
 func (*ResolveTransactionRequest) ProtoMessage() {}
 
 func (x *ResolveTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[13]
+	mi := &file_vtgate_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1288,7 +1418,7 @@ func (x *ResolveTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveTransactionRequest.ProtoReflect.Descriptor instead.
 func (*ResolveTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{13}
+	return file_vtgate_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ResolveTransactionRequest) GetCallerId() *vtrpc.CallerID {
@@ -1314,7 +1444,7 @@ type ResolveTransactionResponse struct {
 
 func (x *ResolveTransactionResponse) Reset() {
 	*x = ResolveTransactionResponse{}
-	mi := &file_vtgate_proto_msgTypes[14]
+	mi := &file_vtgate_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1326,7 +1456,7 @@ func (x *ResolveTransactionResponse) String() string {
 func (*ResolveTransactionResponse) ProtoMessage() {}
 
 func (x *ResolveTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[14]
+	mi := &file_vtgate_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1339,7 +1469,7 @@ func (x *ResolveTransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveTransactionResponse.ProtoReflect.Descriptor instead.
 func (*ResolveTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{14}
+	return file_vtgate_proto_rawDescGZIP(), []int{15}
 }
 
 type VStreamFlags struct {
@@ -1383,7 +1513,7 @@ type VStreamFlags struct {
 
 func (x *VStreamFlags) Reset() {
 	*x = VStreamFlags{}
-	mi := &file_vtgate_proto_msgTypes[15]
+	mi := &file_vtgate_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1395,7 +1525,7 @@ func (x *VStreamFlags) String() string {
 func (*VStreamFlags) ProtoMessage() {}
 
 func (x *VStreamFlags) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[15]
+	mi := &file_vtgate_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1408,7 +1538,7 @@ func (x *VStreamFlags) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VStreamFlags.ProtoReflect.Descriptor instead.
 func (*VStreamFlags) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{15}
+	return file_vtgate_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *VStreamFlags) GetMinimizeSkew() bool {
@@ -1512,7 +1642,7 @@ type VStreamRequest struct {
 
 func (x *VStreamRequest) Reset() {
 	*x = VStreamRequest{}
-	mi := &file_vtgate_proto_msgTypes[16]
+	mi := &file_vtgate_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1524,7 +1654,7 @@ func (x *VStreamRequest) String() string {
 func (*VStreamRequest) ProtoMessage() {}
 
 func (x *VStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[16]
+	mi := &file_vtgate_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1537,7 +1667,7 @@ func (x *VStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VStreamRequest.ProtoReflect.Descriptor instead.
 func (*VStreamRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{16}
+	return file_vtgate_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *VStreamRequest) GetCallerId() *vtrpc.CallerID {
@@ -1585,7 +1715,7 @@ type VStreamResponse struct {
 
 func (x *VStreamResponse) Reset() {
 	*x = VStreamResponse{}
-	mi := &file_vtgate_proto_msgTypes[17]
+	mi := &file_vtgate_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1597,7 +1727,7 @@ func (x *VStreamResponse) String() string {
 func (*VStreamResponse) ProtoMessage() {}
 
 func (x *VStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[17]
+	mi := &file_vtgate_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1610,7 +1740,7 @@ func (x *VStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VStreamResponse.ProtoReflect.Descriptor instead.
 func (*VStreamResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{17}
+	return file_vtgate_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *VStreamResponse) GetEvents() []*binlogdata.VEvent {
@@ -1636,7 +1766,7 @@ type PrepareRequest struct {
 
 func (x *PrepareRequest) Reset() {
 	*x = PrepareRequest{}
-	mi := &file_vtgate_proto_msgTypes[18]
+	mi := &file_vtgate_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1648,7 +1778,7 @@ func (x *PrepareRequest) String() string {
 func (*PrepareRequest) ProtoMessage() {}
 
 func (x *PrepareRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[18]
+	mi := &file_vtgate_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1661,7 +1791,7 @@ func (x *PrepareRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareRequest.ProtoReflect.Descriptor instead.
 func (*PrepareRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{18}
+	return file_vtgate_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *PrepareRequest) GetCallerId() *vtrpc.CallerID {
@@ -1703,7 +1833,7 @@ type PrepareResponse struct {
 
 func (x *PrepareResponse) Reset() {
 	*x = PrepareResponse{}
-	mi := &file_vtgate_proto_msgTypes[19]
+	mi := &file_vtgate_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1715,7 +1845,7 @@ func (x *PrepareResponse) String() string {
 func (*PrepareResponse) ProtoMessage() {}
 
 func (x *PrepareResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[19]
+	mi := &file_vtgate_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1728,7 +1858,7 @@ func (x *PrepareResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareResponse.ProtoReflect.Descriptor instead.
 func (*PrepareResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{19}
+	return file_vtgate_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *PrepareResponse) GetError() *vtrpc.RPCError {
@@ -1773,7 +1903,7 @@ type CloseSessionRequest struct {
 
 func (x *CloseSessionRequest) Reset() {
 	*x = CloseSessionRequest{}
-	mi := &file_vtgate_proto_msgTypes[20]
+	mi := &file_vtgate_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1785,7 +1915,7 @@ func (x *CloseSessionRequest) String() string {
 func (*CloseSessionRequest) ProtoMessage() {}
 
 func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[20]
+	mi := &file_vtgate_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1798,7 +1928,7 @@ func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSessionRequest.ProtoReflect.Descriptor instead.
 func (*CloseSessionRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{20}
+	return file_vtgate_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *CloseSessionRequest) GetCallerId() *vtrpc.CallerID {
@@ -1828,7 +1958,7 @@ type CloseSessionResponse struct {
 
 func (x *CloseSessionResponse) Reset() {
 	*x = CloseSessionResponse{}
-	mi := &file_vtgate_proto_msgTypes[21]
+	mi := &file_vtgate_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1840,7 +1970,7 @@ func (x *CloseSessionResponse) String() string {
 func (*CloseSessionResponse) ProtoMessage() {}
 
 func (x *CloseSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[21]
+	mi := &file_vtgate_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1853,7 +1983,7 @@ func (x *CloseSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSessionResponse.ProtoReflect.Descriptor instead.
 func (*CloseSessionResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{21}
+	return file_vtgate_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *CloseSessionResponse) GetError() *vtrpc.RPCError {
@@ -1902,7 +2032,7 @@ type BinlogDumpGTIDRequest struct {
 
 func (x *BinlogDumpGTIDRequest) Reset() {
 	*x = BinlogDumpGTIDRequest{}
-	mi := &file_vtgate_proto_msgTypes[22]
+	mi := &file_vtgate_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1914,7 +2044,7 @@ func (x *BinlogDumpGTIDRequest) String() string {
 func (*BinlogDumpGTIDRequest) ProtoMessage() {}
 
 func (x *BinlogDumpGTIDRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[22]
+	mi := &file_vtgate_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1927,7 +2057,7 @@ func (x *BinlogDumpGTIDRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BinlogDumpGTIDRequest.ProtoReflect.Descriptor instead.
 func (*BinlogDumpGTIDRequest) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{22}
+	return file_vtgate_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *BinlogDumpGTIDRequest) GetCallerId() *vtrpc.CallerID {
@@ -2007,7 +2137,7 @@ type BinlogDumpResponse struct {
 
 func (x *BinlogDumpResponse) Reset() {
 	*x = BinlogDumpResponse{}
-	mi := &file_vtgate_proto_msgTypes[23]
+	mi := &file_vtgate_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2019,7 +2149,7 @@ func (x *BinlogDumpResponse) String() string {
 func (*BinlogDumpResponse) ProtoMessage() {}
 
 func (x *BinlogDumpResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[23]
+	mi := &file_vtgate_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2032,7 +2162,7 @@ func (x *BinlogDumpResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BinlogDumpResponse.ProtoReflect.Descriptor instead.
 func (*BinlogDumpResponse) Descriptor() ([]byte, []int) {
-	return file_vtgate_proto_rawDescGZIP(), []int{23}
+	return file_vtgate_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *BinlogDumpResponse) GetRaw() []byte {
@@ -2054,27 +2184,25 @@ type Session_ShardSession struct {
 	// rows_affected tracks if any query has modified the rows.
 	RowsAffected bool `protobuf:"varint,6,opt,name=rows_affected,json=rowsAffected,proto3" json:"rows_affected,omitempty"`
 	// settings_version is the Session.settings_version the reserved
-	// connection last caught up to: it holds the session's value of every
-	// system variable whose version is at or below it and that it isn't
-	// marked for in uncertain_settings. Before a query on a
-	// reserved connection, vtgate sends it the variables whose version is
-	// above.
+	// connection last caught up to. It holds the session's value of every
+	// system variable whose version is at or below it, except a variable
+	// that applied_settings marks UNCERTAIN. Before a query on a reserved
+	// connection, vtgate sends it each variable whose version is above,
+	// unless applied_settings shows the connection already holds it, and
+	// each UNCERTAIN one.
 	SettingsVersion uint64 `protobuf:"varint,7,opt,name=settings_version,json=settingsVersion,proto3" json:"settings_version,omitempty"`
-	// uncertain_settings maps each variable whose last set on this
-	// connection ended with no known outcome to the transaction ID it was
-	// sent under, 0 outside a transaction. A mark for a value the session
-	// kept after a failed set carries 0 inside a transaction too, and so
-	// does a lock connection's mark for a list of flags the session
-	// replaced. vtgate sends the session's value of each before the
-	// connection runs another query, a list of flags from the default.
-	UncertainSettings map[string]int64 `protobuf:"bytes,8,rep,name=uncertain_settings,json=uncertainSettings,proto3" json:"uncertain_settings,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// applied_settings records, for a variable the connection's
+	// settings_version doesn't describe, what vtgate knows of its value on
+	// the connection. A catch-up that brings the connection to the
+	// session's settings_version clears it.
+	AppliedSettings map[string]*SettingState `protobuf:"bytes,8,rep,name=applied_settings,json=appliedSettings,proto3" json:"applied_settings,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Session_ShardSession) Reset() {
 	*x = Session_ShardSession{}
-	mi := &file_vtgate_proto_msgTypes[24]
+	mi := &file_vtgate_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2086,7 +2214,7 @@ func (x *Session_ShardSession) String() string {
 func (*Session_ShardSession) ProtoMessage() {}
 
 func (x *Session_ShardSession) ProtoReflect() protoreflect.Message {
-	mi := &file_vtgate_proto_msgTypes[24]
+	mi := &file_vtgate_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2151,9 +2279,9 @@ func (x *Session_ShardSession) GetSettingsVersion() uint64 {
 	return 0
 }
 
-func (x *Session_ShardSession) GetUncertainSettings() map[string]int64 {
+func (x *Session_ShardSession) GetAppliedSettings() map[string]*SettingState {
 	if x != nil {
-		return x.UncertainSettings
+		return x.AppliedSettings
 	}
 	return nil
 }
@@ -2162,7 +2290,7 @@ var File_vtgate_proto protoreflect.FileDescriptor
 
 const file_vtgate_proto_rawDesc = "" +
 	"\n" +
-	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\x80\x13\n" +
+	"\fvtgate.proto\x12\x06vtgate\x1a\x10binlogdata.proto\x1a\vquery.proto\x1a\x0etopodata.proto\x1a\vvtrpc.proto\"\x8e\x13\n" +
 	"\aSession\x12%\n" +
 	"\x0ein_transaction\x18\x01 \x01(\bR\rinTransaction\x12C\n" +
 	"\x0eshard_sessions\x18\x02 \x03(\v2\x1c.vtgate.Session.ShardSessionR\rshardSessions\x12\x1e\n" +
@@ -2198,7 +2326,7 @@ const file_vtgate_proto_rawDesc = "" +
 	"\x11migration_context\x18\x1b \x01(\tR\x10migrationContext\x120\n" +
 	"\x14error_until_rollback\x18\x1c \x01(\bR\x12errorUntilRollback\x12)\n" +
 	"\x10settings_version\x18\x1d \x01(\x04R\x0fsettingsVersion\x12e\n" +
-	"\x18system_variable_versions\x18\x1e \x03(\v2+.vtgate.Session.SystemVariableVersionsEntryR\x16systemVariableVersions\x1a\xce\x03\n" +
+	"\x18system_variable_versions\x18\x1e \x03(\v2+.vtgate.Session.SystemVariableVersionsEntryR\x16systemVariableVersions\x1a\xdc\x03\n" +
 	"\fShardSession\x12%\n" +
 	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12%\n" +
 	"\x0etransaction_id\x18\x02 \x01(\x03R\rtransactionId\x128\n" +
@@ -2207,11 +2335,11 @@ const file_vtgate_proto_rawDesc = "" +
 	"reservedId\x12\x1b\n" +
 	"\tread_only\x18\x05 \x01(\bR\breadOnly\x12#\n" +
 	"\rrows_affected\x18\x06 \x01(\bR\frowsAffected\x12)\n" +
-	"\x10settings_version\x18\a \x01(\x04R\x0fsettingsVersion\x12b\n" +
-	"\x12uncertain_settings\x18\b \x03(\v23.vtgate.Session.ShardSession.UncertainSettingsEntryR\x11uncertainSettings\x1aD\n" +
-	"\x16UncertainSettingsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\x1a\\\n" +
+	"\x10settings_version\x18\a \x01(\x04R\x0fsettingsVersion\x12\\\n" +
+	"\x10applied_settings\x18\b \x03(\v21.vtgate.Session.ShardSession.AppliedSettingsEntryR\x0fappliedSettings\x1aX\n" +
+	"\x14AppliedSettingsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
+	"\x05value\x18\x02 \x01(\v2\x14.vtgate.SettingStateR\x05value:\x028\x01\x1a\\\n" +
 	"\x19UserDefinedVariablesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.query.BindVariableR\x05value:\x028\x01\x1aB\n" +
@@ -2226,7 +2354,15 @@ const file_vtgate_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x13.vtgate.PrepareDataR\x05value:\x028\x01\x1aI\n" +
 	"\x1bSystemVariableVersionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01J\x04\b\x03\x10\x04\"]\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01J\x04\b\x03\x10\x04\"\xd4\x01\n" +
+	"\fSettingState\x12B\n" +
+	"\vapplication\x18\x01 \x01(\x0e2 .vtgate.SettingState.ApplicationR\vapplication\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\x12%\n" +
+	"\x0etransaction_id\x18\x03 \x01(\x03R\rtransactionId\x12\x14\n" +
+	"\x05value\x18\x04 \x01(\tR\x05value\")\n" +
+	"\vApplication\x12\v\n" +
+	"\aAPPLIED\x10\x00\x12\r\n" +
+	"\tUNCERTAIN\x10\x01\"]\n" +
 	"\vPrepareData\x12+\n" +
 	"\x11prepare_statement\x18\x01 \x01(\tR\x10prepareStatement\x12!\n" +
 	"\fparams_count\x18\x02 \x01(\x05R\vparamsCount\"\xac\x01\n" +
@@ -2357,127 +2493,131 @@ func file_vtgate_proto_rawDescGZIP() []byte {
 	return file_vtgate_proto_rawDescData
 }
 
-var file_vtgate_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_vtgate_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_vtgate_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_vtgate_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_vtgate_proto_goTypes = []any{
 	(TransactionMode)(0),               // 0: vtgate.TransactionMode
 	(CommitOrder)(0),                   // 1: vtgate.CommitOrder
-	(*Session)(nil),                    // 2: vtgate.Session
-	(*PrepareData)(nil),                // 3: vtgate.PrepareData
-	(*ReadAfterWrite)(nil),             // 4: vtgate.ReadAfterWrite
-	(*ExecuteMultiRequest)(nil),        // 5: vtgate.ExecuteMultiRequest
-	(*ExecuteMultiResponse)(nil),       // 6: vtgate.ExecuteMultiResponse
-	(*ExecuteRequest)(nil),             // 7: vtgate.ExecuteRequest
-	(*ExecuteResponse)(nil),            // 8: vtgate.ExecuteResponse
-	(*ExecuteBatchRequest)(nil),        // 9: vtgate.ExecuteBatchRequest
-	(*ExecuteBatchResponse)(nil),       // 10: vtgate.ExecuteBatchResponse
-	(*StreamExecuteRequest)(nil),       // 11: vtgate.StreamExecuteRequest
-	(*StreamExecuteResponse)(nil),      // 12: vtgate.StreamExecuteResponse
-	(*StreamExecuteMultiRequest)(nil),  // 13: vtgate.StreamExecuteMultiRequest
-	(*StreamExecuteMultiResponse)(nil), // 14: vtgate.StreamExecuteMultiResponse
-	(*ResolveTransactionRequest)(nil),  // 15: vtgate.ResolveTransactionRequest
-	(*ResolveTransactionResponse)(nil), // 16: vtgate.ResolveTransactionResponse
-	(*VStreamFlags)(nil),               // 17: vtgate.VStreamFlags
-	(*VStreamRequest)(nil),             // 18: vtgate.VStreamRequest
-	(*VStreamResponse)(nil),            // 19: vtgate.VStreamResponse
-	(*PrepareRequest)(nil),             // 20: vtgate.PrepareRequest
-	(*PrepareResponse)(nil),            // 21: vtgate.PrepareResponse
-	(*CloseSessionRequest)(nil),        // 22: vtgate.CloseSessionRequest
-	(*CloseSessionResponse)(nil),       // 23: vtgate.CloseSessionResponse
-	(*BinlogDumpGTIDRequest)(nil),      // 24: vtgate.BinlogDumpGTIDRequest
-	(*BinlogDumpResponse)(nil),         // 25: vtgate.BinlogDumpResponse
-	(*Session_ShardSession)(nil),       // 26: vtgate.Session.ShardSession
-	nil,                                // 27: vtgate.Session.UserDefinedVariablesEntry
-	nil,                                // 28: vtgate.Session.SystemVariablesEntry
-	nil,                                // 29: vtgate.Session.AdvisoryLockEntry
-	nil,                                // 30: vtgate.Session.PrepareStatementEntry
-	nil,                                // 31: vtgate.Session.SystemVariableVersionsEntry
-	nil,                                // 32: vtgate.Session.ShardSession.UncertainSettingsEntry
-	(*query.ExecuteOptions)(nil),       // 33: query.ExecuteOptions
-	(*query.QueryWarning)(nil),         // 34: query.QueryWarning
-	(*vtrpc.CallerID)(nil),             // 35: vtrpc.CallerID
-	(*vtrpc.RPCError)(nil),             // 36: vtrpc.RPCError
-	(*query.QueryResult)(nil),          // 37: query.QueryResult
-	(*query.BoundQuery)(nil),           // 38: query.BoundQuery
-	(*query.ResultWithError)(nil),      // 39: query.ResultWithError
-	(topodata.TabletType)(0),           // 40: topodata.TabletType
-	(*binlogdata.VGtid)(nil),           // 41: binlogdata.VGtid
-	(*binlogdata.Filter)(nil),          // 42: binlogdata.Filter
-	(*binlogdata.VEvent)(nil),          // 43: binlogdata.VEvent
-	(*query.Field)(nil),                // 44: query.Field
-	(*topodata.TabletAlias)(nil),       // 45: topodata.TabletAlias
-	(*query.Target)(nil),               // 46: query.Target
-	(*query.BindVariable)(nil),         // 47: query.BindVariable
+	(SettingState_Application)(0),      // 2: vtgate.SettingState.Application
+	(*Session)(nil),                    // 3: vtgate.Session
+	(*SettingState)(nil),               // 4: vtgate.SettingState
+	(*PrepareData)(nil),                // 5: vtgate.PrepareData
+	(*ReadAfterWrite)(nil),             // 6: vtgate.ReadAfterWrite
+	(*ExecuteMultiRequest)(nil),        // 7: vtgate.ExecuteMultiRequest
+	(*ExecuteMultiResponse)(nil),       // 8: vtgate.ExecuteMultiResponse
+	(*ExecuteRequest)(nil),             // 9: vtgate.ExecuteRequest
+	(*ExecuteResponse)(nil),            // 10: vtgate.ExecuteResponse
+	(*ExecuteBatchRequest)(nil),        // 11: vtgate.ExecuteBatchRequest
+	(*ExecuteBatchResponse)(nil),       // 12: vtgate.ExecuteBatchResponse
+	(*StreamExecuteRequest)(nil),       // 13: vtgate.StreamExecuteRequest
+	(*StreamExecuteResponse)(nil),      // 14: vtgate.StreamExecuteResponse
+	(*StreamExecuteMultiRequest)(nil),  // 15: vtgate.StreamExecuteMultiRequest
+	(*StreamExecuteMultiResponse)(nil), // 16: vtgate.StreamExecuteMultiResponse
+	(*ResolveTransactionRequest)(nil),  // 17: vtgate.ResolveTransactionRequest
+	(*ResolveTransactionResponse)(nil), // 18: vtgate.ResolveTransactionResponse
+	(*VStreamFlags)(nil),               // 19: vtgate.VStreamFlags
+	(*VStreamRequest)(nil),             // 20: vtgate.VStreamRequest
+	(*VStreamResponse)(nil),            // 21: vtgate.VStreamResponse
+	(*PrepareRequest)(nil),             // 22: vtgate.PrepareRequest
+	(*PrepareResponse)(nil),            // 23: vtgate.PrepareResponse
+	(*CloseSessionRequest)(nil),        // 24: vtgate.CloseSessionRequest
+	(*CloseSessionResponse)(nil),       // 25: vtgate.CloseSessionResponse
+	(*BinlogDumpGTIDRequest)(nil),      // 26: vtgate.BinlogDumpGTIDRequest
+	(*BinlogDumpResponse)(nil),         // 27: vtgate.BinlogDumpResponse
+	(*Session_ShardSession)(nil),       // 28: vtgate.Session.ShardSession
+	nil,                                // 29: vtgate.Session.UserDefinedVariablesEntry
+	nil,                                // 30: vtgate.Session.SystemVariablesEntry
+	nil,                                // 31: vtgate.Session.AdvisoryLockEntry
+	nil,                                // 32: vtgate.Session.PrepareStatementEntry
+	nil,                                // 33: vtgate.Session.SystemVariableVersionsEntry
+	nil,                                // 34: vtgate.Session.ShardSession.AppliedSettingsEntry
+	(*query.ExecuteOptions)(nil),       // 35: query.ExecuteOptions
+	(*query.QueryWarning)(nil),         // 36: query.QueryWarning
+	(*vtrpc.CallerID)(nil),             // 37: vtrpc.CallerID
+	(*vtrpc.RPCError)(nil),             // 38: vtrpc.RPCError
+	(*query.QueryResult)(nil),          // 39: query.QueryResult
+	(*query.BoundQuery)(nil),           // 40: query.BoundQuery
+	(*query.ResultWithError)(nil),      // 41: query.ResultWithError
+	(topodata.TabletType)(0),           // 42: topodata.TabletType
+	(*binlogdata.VGtid)(nil),           // 43: binlogdata.VGtid
+	(*binlogdata.Filter)(nil),          // 44: binlogdata.Filter
+	(*binlogdata.VEvent)(nil),          // 45: binlogdata.VEvent
+	(*query.Field)(nil),                // 46: query.Field
+	(*topodata.TabletAlias)(nil),       // 47: topodata.TabletAlias
+	(*query.Target)(nil),               // 48: query.Target
+	(*query.BindVariable)(nil),         // 49: query.BindVariable
 }
 var file_vtgate_proto_depIdxs = []int32{
-	26, // 0: vtgate.Session.shard_sessions:type_name -> vtgate.Session.ShardSession
-	33, // 1: vtgate.Session.options:type_name -> query.ExecuteOptions
+	28, // 0: vtgate.Session.shard_sessions:type_name -> vtgate.Session.ShardSession
+	35, // 1: vtgate.Session.options:type_name -> query.ExecuteOptions
 	0,  // 2: vtgate.Session.transaction_mode:type_name -> vtgate.TransactionMode
-	34, // 3: vtgate.Session.warnings:type_name -> query.QueryWarning
-	26, // 4: vtgate.Session.pre_sessions:type_name -> vtgate.Session.ShardSession
-	26, // 5: vtgate.Session.post_sessions:type_name -> vtgate.Session.ShardSession
-	27, // 6: vtgate.Session.user_defined_variables:type_name -> vtgate.Session.UserDefinedVariablesEntry
-	28, // 7: vtgate.Session.system_variables:type_name -> vtgate.Session.SystemVariablesEntry
-	26, // 8: vtgate.Session.lock_session:type_name -> vtgate.Session.ShardSession
-	4,  // 9: vtgate.Session.read_after_write:type_name -> vtgate.ReadAfterWrite
-	29, // 10: vtgate.Session.advisory_lock:type_name -> vtgate.Session.AdvisoryLockEntry
-	30, // 11: vtgate.Session.prepare_statement:type_name -> vtgate.Session.PrepareStatementEntry
-	31, // 12: vtgate.Session.system_variable_versions:type_name -> vtgate.Session.SystemVariableVersionsEntry
-	35, // 13: vtgate.ExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 14: vtgate.ExecuteMultiRequest.session:type_name -> vtgate.Session
-	36, // 15: vtgate.ExecuteMultiResponse.error:type_name -> vtrpc.RPCError
-	2,  // 16: vtgate.ExecuteMultiResponse.session:type_name -> vtgate.Session
-	37, // 17: vtgate.ExecuteMultiResponse.results:type_name -> query.QueryResult
-	35, // 18: vtgate.ExecuteRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 19: vtgate.ExecuteRequest.session:type_name -> vtgate.Session
-	38, // 20: vtgate.ExecuteRequest.query:type_name -> query.BoundQuery
-	36, // 21: vtgate.ExecuteResponse.error:type_name -> vtrpc.RPCError
-	2,  // 22: vtgate.ExecuteResponse.session:type_name -> vtgate.Session
-	37, // 23: vtgate.ExecuteResponse.result:type_name -> query.QueryResult
-	35, // 24: vtgate.ExecuteBatchRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 25: vtgate.ExecuteBatchRequest.session:type_name -> vtgate.Session
-	38, // 26: vtgate.ExecuteBatchRequest.queries:type_name -> query.BoundQuery
-	36, // 27: vtgate.ExecuteBatchResponse.error:type_name -> vtrpc.RPCError
-	2,  // 28: vtgate.ExecuteBatchResponse.session:type_name -> vtgate.Session
-	39, // 29: vtgate.ExecuteBatchResponse.results:type_name -> query.ResultWithError
-	35, // 30: vtgate.StreamExecuteRequest.caller_id:type_name -> vtrpc.CallerID
-	38, // 31: vtgate.StreamExecuteRequest.query:type_name -> query.BoundQuery
-	2,  // 32: vtgate.StreamExecuteRequest.session:type_name -> vtgate.Session
-	37, // 33: vtgate.StreamExecuteResponse.result:type_name -> query.QueryResult
-	2,  // 34: vtgate.StreamExecuteResponse.session:type_name -> vtgate.Session
-	35, // 35: vtgate.StreamExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 36: vtgate.StreamExecuteMultiRequest.session:type_name -> vtgate.Session
-	39, // 37: vtgate.StreamExecuteMultiResponse.result:type_name -> query.ResultWithError
-	2,  // 38: vtgate.StreamExecuteMultiResponse.session:type_name -> vtgate.Session
-	35, // 39: vtgate.ResolveTransactionRequest.caller_id:type_name -> vtrpc.CallerID
-	35, // 40: vtgate.VStreamRequest.caller_id:type_name -> vtrpc.CallerID
-	40, // 41: vtgate.VStreamRequest.tablet_type:type_name -> topodata.TabletType
-	41, // 42: vtgate.VStreamRequest.vgtid:type_name -> binlogdata.VGtid
-	42, // 43: vtgate.VStreamRequest.filter:type_name -> binlogdata.Filter
-	17, // 44: vtgate.VStreamRequest.flags:type_name -> vtgate.VStreamFlags
-	43, // 45: vtgate.VStreamResponse.events:type_name -> binlogdata.VEvent
-	35, // 46: vtgate.PrepareRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 47: vtgate.PrepareRequest.session:type_name -> vtgate.Session
-	38, // 48: vtgate.PrepareRequest.query:type_name -> query.BoundQuery
-	36, // 49: vtgate.PrepareResponse.error:type_name -> vtrpc.RPCError
-	2,  // 50: vtgate.PrepareResponse.session:type_name -> vtgate.Session
-	44, // 51: vtgate.PrepareResponse.fields:type_name -> query.Field
-	35, // 52: vtgate.CloseSessionRequest.caller_id:type_name -> vtrpc.CallerID
-	2,  // 53: vtgate.CloseSessionRequest.session:type_name -> vtgate.Session
-	36, // 54: vtgate.CloseSessionResponse.error:type_name -> vtrpc.RPCError
-	35, // 55: vtgate.BinlogDumpGTIDRequest.caller_id:type_name -> vtrpc.CallerID
-	40, // 56: vtgate.BinlogDumpGTIDRequest.tablet_type:type_name -> topodata.TabletType
-	45, // 57: vtgate.BinlogDumpGTIDRequest.tablet_alias:type_name -> topodata.TabletAlias
-	46, // 58: vtgate.Session.ShardSession.target:type_name -> query.Target
-	45, // 59: vtgate.Session.ShardSession.tablet_alias:type_name -> topodata.TabletAlias
-	32, // 60: vtgate.Session.ShardSession.uncertain_settings:type_name -> vtgate.Session.ShardSession.UncertainSettingsEntry
-	47, // 61: vtgate.Session.UserDefinedVariablesEntry.value:type_name -> query.BindVariable
-	3,  // 62: vtgate.Session.PrepareStatementEntry.value:type_name -> vtgate.PrepareData
-	63, // [63:63] is the sub-list for method output_type
-	63, // [63:63] is the sub-list for method input_type
-	63, // [63:63] is the sub-list for extension type_name
-	63, // [63:63] is the sub-list for extension extendee
-	0,  // [0:63] is the sub-list for field type_name
+	36, // 3: vtgate.Session.warnings:type_name -> query.QueryWarning
+	28, // 4: vtgate.Session.pre_sessions:type_name -> vtgate.Session.ShardSession
+	28, // 5: vtgate.Session.post_sessions:type_name -> vtgate.Session.ShardSession
+	29, // 6: vtgate.Session.user_defined_variables:type_name -> vtgate.Session.UserDefinedVariablesEntry
+	30, // 7: vtgate.Session.system_variables:type_name -> vtgate.Session.SystemVariablesEntry
+	28, // 8: vtgate.Session.lock_session:type_name -> vtgate.Session.ShardSession
+	6,  // 9: vtgate.Session.read_after_write:type_name -> vtgate.ReadAfterWrite
+	31, // 10: vtgate.Session.advisory_lock:type_name -> vtgate.Session.AdvisoryLockEntry
+	32, // 11: vtgate.Session.prepare_statement:type_name -> vtgate.Session.PrepareStatementEntry
+	33, // 12: vtgate.Session.system_variable_versions:type_name -> vtgate.Session.SystemVariableVersionsEntry
+	2,  // 13: vtgate.SettingState.application:type_name -> vtgate.SettingState.Application
+	37, // 14: vtgate.ExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 15: vtgate.ExecuteMultiRequest.session:type_name -> vtgate.Session
+	38, // 16: vtgate.ExecuteMultiResponse.error:type_name -> vtrpc.RPCError
+	3,  // 17: vtgate.ExecuteMultiResponse.session:type_name -> vtgate.Session
+	39, // 18: vtgate.ExecuteMultiResponse.results:type_name -> query.QueryResult
+	37, // 19: vtgate.ExecuteRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 20: vtgate.ExecuteRequest.session:type_name -> vtgate.Session
+	40, // 21: vtgate.ExecuteRequest.query:type_name -> query.BoundQuery
+	38, // 22: vtgate.ExecuteResponse.error:type_name -> vtrpc.RPCError
+	3,  // 23: vtgate.ExecuteResponse.session:type_name -> vtgate.Session
+	39, // 24: vtgate.ExecuteResponse.result:type_name -> query.QueryResult
+	37, // 25: vtgate.ExecuteBatchRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 26: vtgate.ExecuteBatchRequest.session:type_name -> vtgate.Session
+	40, // 27: vtgate.ExecuteBatchRequest.queries:type_name -> query.BoundQuery
+	38, // 28: vtgate.ExecuteBatchResponse.error:type_name -> vtrpc.RPCError
+	3,  // 29: vtgate.ExecuteBatchResponse.session:type_name -> vtgate.Session
+	41, // 30: vtgate.ExecuteBatchResponse.results:type_name -> query.ResultWithError
+	37, // 31: vtgate.StreamExecuteRequest.caller_id:type_name -> vtrpc.CallerID
+	40, // 32: vtgate.StreamExecuteRequest.query:type_name -> query.BoundQuery
+	3,  // 33: vtgate.StreamExecuteRequest.session:type_name -> vtgate.Session
+	39, // 34: vtgate.StreamExecuteResponse.result:type_name -> query.QueryResult
+	3,  // 35: vtgate.StreamExecuteResponse.session:type_name -> vtgate.Session
+	37, // 36: vtgate.StreamExecuteMultiRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 37: vtgate.StreamExecuteMultiRequest.session:type_name -> vtgate.Session
+	41, // 38: vtgate.StreamExecuteMultiResponse.result:type_name -> query.ResultWithError
+	3,  // 39: vtgate.StreamExecuteMultiResponse.session:type_name -> vtgate.Session
+	37, // 40: vtgate.ResolveTransactionRequest.caller_id:type_name -> vtrpc.CallerID
+	37, // 41: vtgate.VStreamRequest.caller_id:type_name -> vtrpc.CallerID
+	42, // 42: vtgate.VStreamRequest.tablet_type:type_name -> topodata.TabletType
+	43, // 43: vtgate.VStreamRequest.vgtid:type_name -> binlogdata.VGtid
+	44, // 44: vtgate.VStreamRequest.filter:type_name -> binlogdata.Filter
+	19, // 45: vtgate.VStreamRequest.flags:type_name -> vtgate.VStreamFlags
+	45, // 46: vtgate.VStreamResponse.events:type_name -> binlogdata.VEvent
+	37, // 47: vtgate.PrepareRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 48: vtgate.PrepareRequest.session:type_name -> vtgate.Session
+	40, // 49: vtgate.PrepareRequest.query:type_name -> query.BoundQuery
+	38, // 50: vtgate.PrepareResponse.error:type_name -> vtrpc.RPCError
+	3,  // 51: vtgate.PrepareResponse.session:type_name -> vtgate.Session
+	46, // 52: vtgate.PrepareResponse.fields:type_name -> query.Field
+	37, // 53: vtgate.CloseSessionRequest.caller_id:type_name -> vtrpc.CallerID
+	3,  // 54: vtgate.CloseSessionRequest.session:type_name -> vtgate.Session
+	38, // 55: vtgate.CloseSessionResponse.error:type_name -> vtrpc.RPCError
+	37, // 56: vtgate.BinlogDumpGTIDRequest.caller_id:type_name -> vtrpc.CallerID
+	42, // 57: vtgate.BinlogDumpGTIDRequest.tablet_type:type_name -> topodata.TabletType
+	47, // 58: vtgate.BinlogDumpGTIDRequest.tablet_alias:type_name -> topodata.TabletAlias
+	48, // 59: vtgate.Session.ShardSession.target:type_name -> query.Target
+	47, // 60: vtgate.Session.ShardSession.tablet_alias:type_name -> topodata.TabletAlias
+	34, // 61: vtgate.Session.ShardSession.applied_settings:type_name -> vtgate.Session.ShardSession.AppliedSettingsEntry
+	49, // 62: vtgate.Session.UserDefinedVariablesEntry.value:type_name -> query.BindVariable
+	5,  // 63: vtgate.Session.PrepareStatementEntry.value:type_name -> vtgate.PrepareData
+	4,  // 64: vtgate.Session.ShardSession.AppliedSettingsEntry.value:type_name -> vtgate.SettingState
+	65, // [65:65] is the sub-list for method output_type
+	65, // [65:65] is the sub-list for method input_type
+	65, // [65:65] is the sub-list for extension type_name
+	65, // [65:65] is the sub-list for extension extendee
+	0,  // [0:65] is the sub-list for field type_name
 }
 
 func init() { file_vtgate_proto_init() }
@@ -2490,8 +2630,8 @@ func file_vtgate_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vtgate_proto_rawDesc), len(file_vtgate_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   31,
+			NumEnums:      3,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

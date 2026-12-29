@@ -4323,7 +4323,7 @@ func TestUntargetedSetRejectedValue(t *testing.T) {
 			sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
 		)
 		assert.NotContains(t, session.SystemVariables, "time_zone")
-		assert.Empty(t, ss.UncertainSettings)
+		assert.Empty(t, uncertainOf(ss))
 
 		env.exec(t, session, "select 1 from user where id = 1")
 		assertSent(t, first, sentQuery{sql: "select 1 from `user` where id = 1", reservedID: ss.ReservedId})
@@ -4396,11 +4396,11 @@ func TestUntargetedSetSendFails(t *testing.T) {
 			assert.EqualValues(t, 1, session.SystemVariableVersions["time_zone"])
 			// -20 accepted the value. 40-60 is marked unless MySQL refused
 			// it there.
-			assert.Equal(t, map[string]int64{"time_zone": 0}, first.UncertainSettings)
+			assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(first))
 			if tc.otherMarked {
-				assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
+				assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(other))
 			} else {
-				assert.Empty(t, other.UncertainSettings)
+				assert.Empty(t, uncertainOf(other))
 			}
 			sent(firstSbc)
 			sent(otherSbc)
@@ -4410,7 +4410,7 @@ func TestUntargetedSetSendFails(t *testing.T) {
 				sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
 				sentQuery{sql: bothSelect, reservedID: first.ReservedId},
 			)
-			assert.Empty(t, first.UncertainSettings)
+			assert.Empty(t, uncertainOf(first))
 		})
 	}
 }
@@ -4434,7 +4434,7 @@ func TestUntargetedSetSendResetsDeletedName(t *testing.T) {
 		sentQuery{sql: "set time_zone = default", reservedID: other.ReservedId},
 		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
 	)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 }
 
 // TestUntargetedSetSendLostConnection: a connection lost during the SET's
@@ -4449,7 +4449,7 @@ func TestUntargetedSetSendLostConnection(t *testing.T) {
 	env.exec(t, session, "set time_zone = '+01:00'")
 	ss := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
 	assert.NotEqual(t, oldID, ss.ReservedId)
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Empty(t, uncertainOf(ss))
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
@@ -4537,7 +4537,7 @@ func TestUntargetedSetPartlyRefusedOnSettingsPoolTransaction(t *testing.T) {
 			for _, shard := range []string{"-20", "40-60"} {
 				ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
 				if ss.ReservedId != 0 {
-					assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings, shard)
+					assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(ss), shard)
 				}
 			}
 			sent(first)
@@ -4668,14 +4668,14 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 		failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
 		require.ErrorContains(t, env.execErr(session, "set time_zone = 'No/Such_Zone'"), "Unknown or incorrect time zone")
 		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
-		assert.Empty(t, ss.UncertainSettings)
+		assert.Empty(t, uncertainOf(ss))
 		sent(first)
 
 		first.SetResults([]*sqltypes.Result{evalResult("+02:00")})
 		failSQL(first, "set time_zone = '+02:00'", deadline())
 		require.ErrorContains(t, env.execErr(session, "set time_zone = concat('+02', ':00')"), "deadline")
 		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
-		assert.Equal(t, map[string]int64{"time_zone": 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(ss))
 		sent(first)
 
 		env.exec(t, session, "select 1 from user")
@@ -4683,7 +4683,7 @@ func TestTargetedSetOnReservedConnection(t *testing.T) {
 			sentQuery{sql: "set time_zone = '+01:00'", reservedID: ss.ReservedId},
 			sentQuery{sql: "select 1 from `user`", reservedID: ss.ReservedId},
 		)
-		assert.Empty(t, ss.UncertainSettings)
+		assert.Empty(t, uncertainOf(ss))
 	})
 	t.Run("reserved on another target", func(t *testing.T) {
 		env := newSettingsEnv(t)
@@ -4770,7 +4770,7 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 	for _, shard := range []string{"-20", "40-60"} {
 		ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
 		require.NotZero(t, ss.TransactionId)
-		assert.Empty(t, ss.UncertainSettings, shard)
+		assert.Empty(t, uncertainOf(ss), shard)
 	}
 
 	env.exec(t, session, firstShard)
@@ -5238,7 +5238,7 @@ func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 		sentQuery{sql: "set default_week_format = 2", reservedID: ss.ReservedId},
 	)
 	assert.Equal(t, "2", session.SystemVariables["default_week_format"])
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Empty(t, uncertainOf(ss))
 
 	failSQL(first, "set default_week_format = 2, time_zone = 'No/Such_Zone'", noSuchZone)
 	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
@@ -5246,8 +5246,8 @@ func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 	sent(first)
 
 	env.exec(t, session, "set time_zone = '+00:00'")
-	assert.Equal(t, []string{"set default_week_format = 2, time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Equal(t, []string{"set time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
+	assert.Empty(t, uncertainOf(ss))
 	env.exec(t, session, firstShard)
 	assert.Len(t, sent(first), 1, "the connection is caught up")
 }
@@ -5278,8 +5278,8 @@ func TestUntargetedSetVarSendsToReservedConnections(t *testing.T) {
 		assert.NotContains(t, session.SystemVariables, "optimizer_switch")
 		// -20 accepted the value the session doesn't store, and 40-60
 		// refused it.
-		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, first.UncertainSettings)
-		assert.Empty(t, other.UncertainSettings)
+		assert.Equal(t, map[string]int64{"optimizer_switch": 0}, uncertainOf(first))
+		assert.Empty(t, uncertainOf(other))
 	})
 	t.Run("transaction with no reserved connection", func(t *testing.T) {
 		env := newSettingsEnv(t)
@@ -5389,7 +5389,7 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		require.ErrorContains(t, env.execErr(session, "set time_zone = '+02:00'"), "Unknown or incorrect time zone")
 		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+02:00'", reservedID: lockID})
 		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
-		assert.Empty(t, session.LockSession.UncertainSettings)
+		assert.Empty(t, uncertainOf(session.LockSession))
 
 		env.exec(t, session, "set time_zone = '+03:00'")
 		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+03:00'", reservedID: lockID})
@@ -5515,16 +5515,13 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 		failSQL(otherSbc, "set min_examined_row_limit = 10", denied, denied)
 		require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
 		assert.NotContains(t, session.SystemVariables, "min_examined_row_limit")
-		assert.Empty(t, other.UncertainSettings)
+		assert.Empty(t, uncertainOf(other))
 		sent(firstSbc)
 		sent(otherSbc)
 
 		env.exec(t, session, bothShards)
 		assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
-		assertSent(t, otherSbc,
-			sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
-			sentQuery{sql: bothSelect, reservedID: other.ReservedId},
-		)
+		assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
 	})
 	// A shard that refused the set isn't marked when another shard may hold
 	// the value, so a later query there doesn't reset a value it never took.
@@ -5540,7 +5537,7 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 				failSQL(otherSbc, "set min_examined_row_limit = 10", otherErr)
 			}
 			require.ErrorContains(t, env.execErr(session, "set min_examined_row_limit = 10"), "Access denied")
-			assert.Empty(t, first.UncertainSettings)
+			assert.Empty(t, uncertainOf(first))
 			sent(firstSbc)
 			sent(otherSbc)
 
@@ -5560,7 +5557,7 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 				env.exec(t, session, bothShards)
 				assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
 				if otherErr != nil {
-					assert.Empty(t, other.UncertainSettings)
+					assert.Empty(t, uncertainOf(other))
 					assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
 				} else {
 					sent(otherSbc)
@@ -5593,7 +5590,7 @@ func TestSetRefusedWithoutPrivilege(t *testing.T) {
 		for range 2 {
 			env.exec(t, session, bothShards)
 			assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
-			assert.NotContains(t, other.UncertainSettings, "min_examined_row_limit")
+			assert.NotContains(t, uncertainOf(other), "min_examined_row_limit")
 			assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
 		}
 	})
@@ -5668,7 +5665,7 @@ func TestSetUnknownOnOneShard(t *testing.T) {
 				failSQL(otherSbc, "set show_old_temporals = default", unknown, unknown)
 			}
 			require.ErrorContains(t, env.execErr(session, "set show_old_temporals = 1"), "Unknown system variable")
-			assert.Empty(t, first.UncertainSettings)
+			assert.Empty(t, uncertainOf(first))
 			sent(firstSbc)
 			sent(otherSbc)
 
@@ -5676,7 +5673,7 @@ func TestSetUnknownOnOneShard(t *testing.T) {
 				env.exec(t, session, bothShards)
 				assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
 				assert.Contains(t, sqls(sent(otherSbc)), bothSelect)
-				assert.Empty(t, other.UncertainSettings)
+				assert.Empty(t, uncertainOf(other))
 			}
 		})
 	}

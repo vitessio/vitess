@@ -1979,7 +1979,7 @@ func TestCatchUpFallsBackToEachVariable(t *testing.T) {
 	session.SetSystemVariable("time_zone", "'+00:00'")
 	env.exec(t, session, otherShard)
 	assertSent(t, otherSbc,
-		sentQuery{sql: "set sql_safe_updates = 1, time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+00:00'", reservedID: other.ReservedId},
 		sentQuery{sql: "select /*+ SET_VAR(sql_safe_updates = 1) */ 1 from `user` where id = 3", reservedID: other.ReservedId},
 	)
 	assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
@@ -1996,7 +1996,7 @@ func TestCatchUpFallbackClearsAcceptedMark(t *testing.T) {
 	env.exec(t, session, otherShard)
 	sent(otherSbc)
 	// a set of sql_safe_updates ended with no known outcome
-	other.UncertainSettings = map[string]int64{"sql_safe_updates": 0}
+	setUncertain(other, map[string]int64{"sql_safe_updates": 0})
 	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
 	failSQL(otherSbc, "set sql_safe_updates = 1, time_zone = 'No/Such_Zone'", noSuchZone)
 	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
@@ -2007,7 +2007,7 @@ func TestCatchUpFallbackClearsAcceptedMark(t *testing.T) {
 		sentQuery{sql: "set sql_safe_updates = 1", reservedID: other.ReservedId},
 		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
 	)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 
 	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
 	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId})
@@ -2024,14 +2024,14 @@ func TestCatchUpTimeoutMarksEveryName(t *testing.T) {
 	session.SetSystemVariable("time_zone", "'+02:00'")
 	failSQL(otherSbc, "set sql_safe_updates = 1, time_zone = '+02:00'", deadline())
 	require.ErrorContains(t, env.execErr(session, otherShard), "deadline")
-	assert.Equal(t, map[string]int64{"sql_safe_updates": 0, "time_zone": 0}, other.UncertainSettings)
+	assert.Equal(t, map[string]int64{"sql_safe_updates": 0, "time_zone": 0}, uncertainOf(other))
 	assert.Zero(t, other.SettingsVersion)
 	sent(otherSbc)
 
 	env.exec(t, session, otherShard)
 	assert.Equal(t, sentQuery{sql: "set sql_safe_updates = 1, time_zone = '+02:00'", reservedID: other.ReservedId}, sent(otherSbc)[0])
 	assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 }
 
 // TestCatchUpLostConnectionLeavesNoMark: a catch-up that loses the
@@ -2047,7 +2047,7 @@ func TestCatchUpLostConnectionLeavesNoMark(t *testing.T) {
 
 	ss := shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY)
 	assert.NotEqual(t, oldID, ss.ReservedId)
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Empty(t, uncertainOf(ss))
 	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion)
 }
 
@@ -2077,7 +2077,7 @@ func TestCatchUpMarkedFlags(t *testing.T) {
 	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
 	failSQL(otherSbc, "set optimizer_switch = 'index_merge=off'", deadline())
 	require.Error(t, env.execErr(session, otherShard))
-	require.Len(t, other.UncertainSettings, 1)
+	require.Len(t, uncertainOf(other), 1)
 	require.Less(t, other.SettingsVersion, session.SystemVariableVersions["optimizer_switch"])
 	sent(otherSbc)
 
@@ -2085,7 +2085,7 @@ func TestCatchUpMarkedFlags(t *testing.T) {
 	got := sent(otherSbc)
 	require.NotEmpty(t, got)
 	assert.Equal(t, sentQuery{sql: "set optimizer_switch = 'default,index_merge=off'", reservedID: other.ReservedId}, got[0])
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 }
 
 // TestCatchUpNonConstantReset: a marked sql_mode the session doesn't store
@@ -2095,7 +2095,7 @@ func TestCatchUpNonConstantReset(t *testing.T) {
 	env := newSettingsEnv(t)
 	session, _, other := twoShardSession(t, env, false)
 	otherSbc := env.primaries["40-60"]
-	other.UncertainSettings = map[string]int64{"sql_mode": 0}
+	setUncertain(other, map[string]int64{"sql_mode": 0})
 	session.SetSystemVariable("time_zone", "'+01:00'")
 
 	env.exec(t, session, otherShard)
@@ -2104,7 +2104,7 @@ func TestCatchUpNonConstantReset(t *testing.T) {
 		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
 		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
 	)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 	assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
 }
 
@@ -2129,11 +2129,11 @@ func TestMarkedResendInSameTransaction(t *testing.T) {
 			failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", deadline())
 			failSQL(env.primaries["-20"], "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 			require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
-			assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID}, other.UncertainSettings)
+			assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID}, uncertainOf(other))
 			require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
 			sent(otherSbc)
 			if !sameTx {
-				other.UncertainSettings["explicit_defaults_for_timestamp"] = txID + 100
+				setUncertain(other, map[string]int64{"explicit_defaults_for_timestamp": txID + 100})
 			}
 
 			failSQL(otherSbc, "set explicit_defaults_for_timestamp = default", notSettableInTx)
@@ -2141,7 +2141,7 @@ func TestMarkedResendInSameTransaction(t *testing.T) {
 			if !sameTx {
 				require.ErrorContains(t, err, "can't be set within a transaction")
 				assertSent(t, otherSbc, sentQuery{sql: "set explicit_defaults_for_timestamp = default", reservedID: other.ReservedId})
-				assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID + 100}, other.UncertainSettings)
+				assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": txID + 100}, uncertainOf(other))
 				return
 			}
 			require.NoError(t, err)
@@ -2149,7 +2149,7 @@ func TestMarkedResendInSameTransaction(t *testing.T) {
 				sentQuery{sql: "set explicit_defaults_for_timestamp = default", reservedID: other.ReservedId},
 				sentQuery{sql: otherSelect, reservedID: other.ReservedId},
 			)
-			assert.Empty(t, other.UncertainSettings)
+			assert.Empty(t, uncertainOf(other))
 			assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
 			env.exec(t, session, "commit")
 		})
@@ -2175,7 +2175,7 @@ func TestMarkedResendOnlyName(t *testing.T) {
 	failSQL(env.primaries["-20"], "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
 	require.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
-	require.Len(t, other.UncertainSettings, 1)
+	require.Len(t, uncertainOf(other), 1)
 	sent(otherSbc)
 
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
@@ -2184,7 +2184,7 @@ func TestMarkedResendOnlyName(t *testing.T) {
 		sentQuery{sql: "set explicit_defaults_for_timestamp = 0", reservedID: other.ReservedId},
 		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
 	)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 	assert.Equal(t, session.SettingsVersion, other.SettingsVersion)
 	env.exec(t, session, "commit")
 }
@@ -2214,15 +2214,12 @@ func TestRestoreSkipsRefusedBehindConnectionInTransaction(t *testing.T) {
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx, notSettableInTx)
 	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
 	require.NotContains(t, session.SystemVariables, "explicit_defaults_for_timestamp")
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 	sent(otherSbc)
 
 	env.exec(t, session, otherShard)
-	assertSent(t, otherSbc,
-		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
-		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
-	)
-	assert.Empty(t, other.UncertainSettings)
+	assertSent(t, otherSbc, sentQuery{sql: otherSelect, reservedID: other.ReservedId})
+	assert.Empty(t, uncertainOf(other))
 	env.exec(t, session, "commit")
 }
 
@@ -2240,7 +2237,7 @@ func TestRestoreMarksMarkedConnection(t *testing.T) {
 	env.exec(t, session, bothShards)
 	sent(firstSbc)
 	sent(otherSbc)
-	other.UncertainSettings = map[string]int64{"time_zone": 0, "sql_safe_updates": 0}
+	setUncertain(other, map[string]int64{"time_zone": 0, "sql_safe_updates": 0})
 
 	safeUpdates := refusal(sqlerror.ERWrongValueForVar, "Variable 'sql_safe_updates' can't be set to the value of 'default'")
 	failSQL(firstSbc, "set time_zone = '+01:00'", noSuchZone)
@@ -2254,7 +2251,7 @@ func TestRestoreMarksMarkedConnection(t *testing.T) {
 		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
 	)
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
-	assert.Equal(t, map[string]int64{"time_zone": 0, "sql_safe_updates": 0}, other.UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 0, "sql_safe_updates": 0}, uncertainOf(other))
 }
 
 // TestMarkedResendOwedChange: a marked name whose version is above the
@@ -2269,14 +2266,14 @@ func TestMarkedResendOwedChange(t *testing.T) {
 	session.SetSystemVariable("explicit_defaults_for_timestamp", "1")
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", deadline())
 	require.Error(t, env.execErr(session, otherShard))
-	require.Len(t, other.UncertainSettings, 1)
+	require.Len(t, uncertainOf(other), 1)
 	settingsVersion := other.SettingsVersion
 	sent(otherSbc)
 
 	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	require.ErrorContains(t, env.execErr(session, otherShard), "can't be set within a transaction")
 	assertSent(t, otherSbc, sentQuery{sql: "set explicit_defaults_for_timestamp = 1", reservedID: other.ReservedId})
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 	assert.Equal(t, settingsVersion, other.SettingsVersion)
 }
 
@@ -2291,7 +2288,7 @@ func TestMarkedResendFails(t *testing.T) {
 	failSQL(otherSbc, "set time_zone = '+01:00'", deadline(), deadline())
 	require.ErrorContains(t, env.execErr(session, otherShard), "deadline")
 	require.ErrorContains(t, env.execErr(session, otherShard), "deadline")
-	assert.Equal(t, map[string]int64{"time_zone": 0}, other.UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(other))
 	assert.Zero(t, other.SettingsVersion)
 	sent(otherSbc)
 
@@ -2300,7 +2297,7 @@ func TestMarkedResendFails(t *testing.T) {
 		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
 		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
 	)
-	assert.Empty(t, other.UncertainSettings)
+	assert.Empty(t, uncertainOf(other))
 }
 
 // TestCatchUpLockSessionMark: a lock query whose catch-up times out marks
@@ -2318,12 +2315,12 @@ func TestCatchUpLockSessionMark(t *testing.T) {
 	failSQL(first, "set time_zone = '+01:00'", deadline())
 	require.ErrorContains(t, env.execErr(session, "select is_used_lock('a') from dual"), "deadline")
 	require.NotNil(t, session.LockSession)
-	assert.Equal(t, map[string]int64{"time_zone": 0}, session.LockSession.UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 0}, uncertainOf(session.LockSession))
 	sent(first)
 
 	env.executor.scatterConn.runLockQuery(env.ctx, session)
 	assertSent(t, first, sentQuery{sql: "select 1", reservedID: lockID})
-	assert.Len(t, session.LockSession.UncertainSettings, 1)
+	assert.Len(t, uncertainOf(session.LockSession), 1)
 
 	env.exec(t, session, "select release_lock('a') from dual")
 	assertSent(t, first,
@@ -2425,7 +2422,7 @@ func TestCorrectEachValueShardsDisagreeAbout(t *testing.T) {
 
 	env.exec(t, session, "set default_week_format = 1")
 	assertSent(t, otherSbc,
-		sentQuery{sql: "set default_week_format = 1, time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: "set default_week_format = 1", reservedID: other.ReservedId},
 		sentQuery{sql: "set default_week_format = 1", reservedID: other.ReservedId},
 	)
 	sent(firstSbc)
@@ -2524,6 +2521,126 @@ func TestSetOfEqualValueIsNoChange(t *testing.T) {
 	env.exec(t, session, "rollback")
 }
 
+// TestAcceptedSettingSkippedInTransaction: MySQL accepts
+// explicit_defaults_for_timestamp alone on 40-60 and refuses time_zone, so
+// the connection stays behind. In a transaction, a corrective time_zone SET
+// catches it up without sending explicit_defaults_for_timestamp again, which
+// MySQL would refuse there whatever the value.
+func TestAcceptedSettingSkippedInTransaction(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = 'No/Such_Zone'", noSuchZone)
+	refuseAlways(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
+	sent(otherSbc)
+
+	env.exec(t, session, "begin")
+	// MySQL accepts the variable before the SET opens the transaction on
+	// 40-60, and refuses it in the transaction
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 0", nil)
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = '+05:00'", notSettableInTx)
+	env.exec(t, session, "set time_zone = '+05:00'")
+	sent(otherSbc)
+	env.exec(t, session, otherShard)
+	assertSent(t, otherSbc, sentQuery{sql: otherSelect, reservedID: other.ReservedId})
+	env.exec(t, session, "rollback")
+}
+
+// TestMarkKeepsAcceptedVersion: 40-60 holds the accepted
+// explicit_defaults_for_timestamp = 0 while behind on time_zone. In a
+// transaction, a SET of the variable to 1 times out there and is restored,
+// which marks the connection. The next catch-up gets 1766 under the same
+// transaction, which shows the set applied nothing, so the connection holds
+// 0 again and doesn't owe it.
+func TestMarkKeepsAcceptedVersion(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	// as SETs targeted at -20 leave it
+	first.SettingsVersion = session.SettingsVersion
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = 'No/Such_Zone'", noSuchZone)
+	refuseAlways(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.Error(t, env.execErr(session, otherShard))
+	env.exec(t, session, "begin")
+	sent(firstSbc)
+	sent(otherSbc)
+
+	refuseAlways(firstSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 1, time_zone = 'No/Such_Zone'", notSettableInTx)
+	// the catch-up's set, then the SET's own, which ends with no known outcome
+	failSQL(otherSbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx, deadline())
+	require.Error(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"))
+	require.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	assert.Equal(t, map[string]int64{"explicit_defaults_for_timestamp": other.TransactionId}, uncertainOf(other))
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0", notSettableInTx)
+	refuseAlways(otherSbc, "set explicit_defaults_for_timestamp = 0, time_zone = '+00:00'", notSettableInTx)
+	env.exec(t, session, "set time_zone = '+00:00'")
+	sent(firstSbc)
+	sent(otherSbc)
+
+	env.exec(t, session, otherShard)
+	assertSent(t, otherSbc, sentQuery{sql: otherSelect, reservedID: other.ReservedId})
+	env.exec(t, session, "rollback")
+}
+
+// TestCatchUpRecordsAcceptedBeforeTimeout: MySQL refuses the combined set and
+// accepts default_week_format alone, then time_zone alone times out. The
+// connection records the accepted variable before the timeout, so the next
+// catch-up sends only time_zone.
+func TestCatchUpRecordsAcceptedBeforeTimeout(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	session.SetSystemVariable("default_week_format", "1")
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	refuseAlways(otherSbc, "set default_week_format = 1, time_zone = 'No/Such_Zone'", noSuchZone)
+	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", deadline())
+	refuseAlways(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.ErrorContains(t, env.execErr(session, otherShard), "deadline")
+	sent(otherSbc)
+
+	require.ErrorContains(t, env.execErr(session, otherShard), "Unknown or incorrect time zone")
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId})
+}
+
+// TestAcceptedValueChangedWithoutVersion: 40-60 holds the accepted
+// default_week_format = 1 while behind on time_zone. A vtgate that keeps no
+// versions then stores 2 under the same version, so the next catch-up sends
+// 2, as the connection doesn't hold it.
+func TestAcceptedValueChangedWithoutVersion(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	session.SetSystemVariable("default_week_format", "1")
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	refuseAlways(otherSbc, "set default_week_format = 1, time_zone = 'No/Such_Zone'", noSuchZone)
+	refuseAlways(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	require.Error(t, env.execErr(session, otherShard))
+	sent(otherSbc)
+	session.SystemVariables["default_week_format"] = "2"
+	session.SetSystemVariable("time_zone", "'+00:00'")
+
+	env.exec(t, session, otherShard)
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set default_week_format = 2, time_zone = '+00:00'", reservedID: other.ReservedId},
+		sentQuery{sql: otherSelect, reservedID: other.ReservedId},
+	)
+}
+
+// refuseAlways makes sbc refuse sql with err on each of the next ten sends,
+// as MySQL refuses it each time.
+func refuseAlways(sbc *sandboxconn.SandboxConn, sql string, err error) {
+	for range 10 {
+		failSQL(sbc, sql, err)
+	}
+}
+
 // TestUncheckedFlagsReplacedWithoutReservedConn: a session with no reserved
 // connection carries a list of flags in a SET_VAR hint, which MySQL ignores
 // whole when one flag is bad, so a SET replaces the stored list rather than
@@ -2539,4 +2656,27 @@ func TestUncheckedFlagsReplacedWithoutReservedConn(t *testing.T) {
 	first.SetResults([]*sqltypes.Result{evalResult("index_merge=off")})
 	env.exec(t, session, "set optimizer_switch = 'index_merge=off'")
 	assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
+}
+
+// uncertainOf returns the transaction ID of each name ss marks UNCERTAIN.
+func uncertainOf(ss *vtgatepb.Session_ShardSession) map[string]int64 {
+	var marks map[string]int64
+	for name, state := range ss.AppliedSettings {
+		if state.Application == vtgatepb.SettingState_UNCERTAIN {
+			if marks == nil {
+				marks = map[string]int64{}
+			}
+			marks[name] = state.TransactionId
+		}
+	}
+	return marks
+}
+
+// setUncertain marks each name in marks UNCERTAIN on ss under its
+// transaction ID, in place of ss's setting states.
+func setUncertain(ss *vtgatepb.Session_ShardSession, marks map[string]int64) {
+	ss.AppliedSettings = map[string]*vtgatepb.SettingState{}
+	for name, txID := range marks {
+		ss.AppliedSettings[name] = &vtgatepb.SettingState{Application: vtgatepb.SettingState_UNCERTAIN, TransactionId: txID}
+	}
 }

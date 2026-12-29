@@ -402,7 +402,7 @@ func TestSettingsSince(t *testing.T) {
 	}, catchUpSQL(cu))
 	assert.Equal(t, cu.Settings, cu.Combined())
 
-	cu = session.SettingsSince(3, map[string]int64{"time_zone": 0})
+	cu = session.SettingsSince(3, marks(map[string]int64{"time_zone": 0}))
 	assert.Equal(t, []string{"set time_zone = '+01:00'", "set time_zone = '+01:00'"}, catchUpSQL(cu))
 
 	cu = session.SettingsSince(3, nil)
@@ -410,7 +410,7 @@ func TestSettingsSince(t *testing.T) {
 	assert.Empty(t, cu.SQL)
 
 	// marked names the session doesn't store
-	cu = session.SettingsSince(3, map[string]int64{"default_week_format": 0, "unique_checks": 0})
+	cu = session.SettingsSince(3, marks(map[string]int64{"default_week_format": 0, "unique_checks": 0}))
 	// the global isn't a constant, so unique_checks is sent by itself
 	assert.Equal(t, []string{
 		"set default_week_format = default",
@@ -429,7 +429,7 @@ func TestSettingsSinceFlagsMark(t *testing.T) {
 	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
 	session.SetSystemVariable("optimizer_trace", "_binary'enabled=on'")
 
-	cu := session.SettingsSince(2, map[string]int64{"optimizer_switch": 0, "optimizer_trace": 0})
+	cu := session.SettingsSince(2, marks(map[string]int64{"optimizer_switch": 0, "optimizer_trace": 0}))
 	assert.Equal(t, []string{
 		"set optimizer_switch = 'default,index_merge=off', optimizer_trace = _binary'default,enabled=on'",
 		"set optimizer_switch = 'default,index_merge=off'",
@@ -441,10 +441,10 @@ func TestSettingsSinceFlagsMark(t *testing.T) {
 	// the list merges into whatever flag a lost set changed
 	cu = session.SettingsSince(0, nil)
 	assert.Equal(t, "set optimizer_switch = 'index_merge=off', optimizer_trace = _binary'enabled=on'", cu.SQL)
-	cu = session.SettingsSince(0, map[string]int64{"optimizer_switch": 0})
+	cu = session.SettingsSince(0, marks(map[string]int64{"optimizer_switch": 0}))
 	assert.Equal(t, "set optimizer_switch = 'default,index_merge=off', optimizer_trace = _binary'enabled=on'", cu.SQL)
 
-	cu = session.SettingsSince(2, map[string]int64{"optimizer_trace_features": 0})
+	cu = session.SettingsSince(2, marks(map[string]int64{"optimizer_trace_features": 0}))
 	assert.Equal(t, "set optimizer_trace_features = default", cu.SQL, "a name the session doesn't store")
 }
 
@@ -472,11 +472,11 @@ func TestReplacedFlagsMarkLockSession(t *testing.T) {
 	session.SetSystemVariable("optimizer_switch", "_binary'mrr=off'")
 	session.SetLockSession(&vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "-80"}, ReservedId: 1})
 	session.SetSystemVariable("optimizer_switch", "_binary'mrr=off'")
-	assert.Empty(t, session.LockSession.UncertainSettings, "an unchanged list")
+	assert.Empty(t, uncertainOf(session.LockSession), "an unchanged list")
 
 	session.SetSystemVariable("optimizer_switch", "'index_merge=off'")
-	assert.Equal(t, map[string]int64{"optimizer_switch": 0}, session.LockSession.UncertainSettings)
-	cu := session.SettingsSince(session.LockSession.SettingsVersion, session.LockSession.UncertainSettings)
+	assert.Equal(t, map[string]int64{"optimizer_switch": 0}, uncertainOf(session.LockSession))
+	cu := session.SettingsSince(session.LockSession.SettingsVersion, session.LockSession.AppliedSettings)
 	assert.Equal(t, "set optimizer_switch = 'default,index_merge=off'", cu.SQL)
 }
 
@@ -512,15 +512,61 @@ func TestSetSystemVariableToSend(t *testing.T) {
 	assert.NotContains(t, session.SystemVariables, "sql_safe_updates")
 	assert.NotContains(t, session.SystemVariableVersions, "sql_safe_updates")
 
-	// the session carries versions and marks through a round trip
+	// the session carries versions and setting states through a round trip
 	session.MarkUncertain(alias, 5, []string{"time_zone"}, 7)
+	cu := session.SettingsSince(behind.SettingsVersion, behind.AppliedSettings)
+	require.Equal(t, "time_zone", cu.Settings[0].Name)
+	session.AcceptSetting(alias, 6, cu.Settings[0])
 	data, err := session.MarshalVT()
 	require.NoError(t, err)
 	got := &vtgatepb.Session{}
 	require.NoError(t, got.UnmarshalVT(data))
 	assert.True(t, proto.Equal(session.Session, got))
-	assert.Equal(t, map[string]int64{"time_zone": 7}, got.ShardSessions[0].UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 7}, uncertainOf(got.ShardSessions[0]))
+	assert.True(t, proto.Equal(&vtgatepb.SettingState{Version: 1, Value: "'+01:00'"}, got.ShardSessions[1].AppliedSettings["time_zone"]))
 	assert.NotEmpty(t, got.SystemVariableVersions)
+}
+
+// TestRestoreMarksWhereTheValueReached checks that a failed SET's restore
+// marks a connection that was behind only when its catch-up may have applied
+// the SET's value: it caught the connection up, or MySQL accepted the value
+// alone. A connection where MySQL refused the value, or that never got it,
+// holds the restored value and isn't marked.
+func TestRestoreMarksWhereTheValueReached(t *testing.T) {
+	alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
+	for name, tc := range map[string]struct {
+		catchUp func(session *SafeSession, s Setting)
+		want    map[string]int64
+	}{
+		"caught up": {func(session *SafeSession, s Setting) {
+			session.AcceptSetting(alias, 6, s)
+			session.RecordSettingsVersion(alias, 6, session.SettingsVersion)
+		}, map[string]int64{"min_examined_row_limit": 0}},
+		"accepted alone, then a refusal": {func(session *SafeSession, s Setting) {
+			session.AcceptSetting(alias, 6, s)
+		}, map[string]int64{"min_examined_row_limit": 0}},
+		"refused alone, then a timeout": {func(session *SafeSession, s Setting) {
+			session.Refused(alias, 6, 0, 0, s, sqlerror.ERWrongValueForVar)
+			session.MarkUncertain(alias, 6, []string{"time_zone"}, 0)
+		}, map[string]int64{"time_zone": 0}},
+		"not sent": {func(*SafeSession, Setting) {}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session, ss := settingsSession(alias)
+			behind := &vtgatepb.Session_ShardSession{Target: &querypb.Target{Keyspace: "ks", Shard: "80-"}, TabletAlias: alias, ReservedId: 6}
+			session.ShardSessions = append(session.ShardSessions, behind)
+			session.SetSystemVariable("time_zone", "'+01:00'")
+			session.RecordSettingsVersion(alias, 5, session.SettingsVersion)
+
+			restore := session.SetSystemVariableToSend("min_examined_row_limit", "10", []*querypb.Target{ss.Target, behind.Target})
+			require.NotNil(t, restore)
+			cu := session.SettingsSince(behind.SettingsVersion, nil)
+			require.Equal(t, "min_examined_row_limit", cu.Settings[0].Name)
+			tc.catchUp(session, cu.Settings[0])
+			restore()
+			assert.Equal(t, tc.want, uncertainOf(behind))
+		})
+	}
 }
 
 // TestUncertainMarks checks that marks force a catch-up and stay with the
@@ -534,15 +580,15 @@ func TestUncertainMarks(t *testing.T) {
 	session.MarkUncertain(alias, 5, []string{"time_zone", "sql_mode"}, 3)
 	session.MarkUncertain(alias, 5, []string{"time_zone"}, 4)
 	session.MarkUncertain(alias, 6, []string{"profiling"}, 4)
-	assert.Equal(t, map[string]int64{"time_zone": 3, "sql_mode": 3}, ss.UncertainSettings, "a mark keeps its transaction")
+	assert.Equal(t, map[string]int64{"time_zone": 3, "sql_mode": 3}, uncertainOf(ss), "a mark keeps its transaction")
 
 	info, err := session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
 	require.NoError(t, err)
 	assert.True(t, info.NeedsSettingsCatchUp, "a current settings version with a mark")
-	assert.Equal(t, ss.UncertainSettings, info.UncertainSettings)
+	assert.Equal(t, ss.AppliedSettings, info.AppliedSettings)
 
 	session.RecordSettingsVersion(alias, 5, 1)
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Empty(t, uncertainOf(ss))
 	info, err = session.FindAndChangeSessionIfInSingleTxMode("ks", "-80", topodatapb.TabletType_UNKNOWN, vtgatepb.TransactionMode_MULTI)
 	require.NoError(t, err)
 	assert.False(t, info.NeedsSettingsCatchUp)
@@ -552,7 +598,7 @@ func TestUncertainMarks(t *testing.T) {
 	ss.TransactionId = 0
 	session.ResetTx()
 	require.Len(t, session.ShardSessions, 1)
-	assert.Equal(t, map[string]int64{"time_zone": 3}, session.ShardSessions[0].UncertainSettings)
+	assert.Equal(t, map[string]int64{"time_zone": 3}, uncertainOf(session.ShardSessions[0]))
 
 	// a slot with no reservation never catches up
 	ss.ReservedId = 0
@@ -562,7 +608,7 @@ func TestUncertainMarks(t *testing.T) {
 
 	// a new reserved ID is a connection that received every setting
 	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{reservedID: 8, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
-	assert.Empty(t, ss.UncertainSettings)
+	assert.Empty(t, uncertainOf(ss))
 
 	session.MarkUncertain(alias, 8, []string{"time_zone"}, 0)
 	require.NoError(t, session.ResetShard(alias))
@@ -591,7 +637,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 
 		session.MarkSystemVariableKept(ss.Target, setting.Name)
 		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
-		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{setting.Name: 0}, uncertainOf(ss))
 	})
 	t.Run("a kept value over a mark in the transaction", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
@@ -600,9 +646,9 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
 
 		session.MarkSystemVariableKept(ss.Target, setting.Name)
-		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{setting.Name: 0}, uncertainOf(ss))
 		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
-		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{setting.Name: 0}, uncertainOf(ss))
 	})
 	t.Run("a timeout in the transaction after the restore's mark", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
@@ -612,7 +658,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 
 		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
 		assert.False(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
-		assert.Equal(t, map[string]int64{setting.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{setting.Name: 0}, uncertainOf(ss))
 	})
 	t.Run("a mark in the transaction at the connection's version", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
@@ -623,7 +669,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 
 		session.MarkUncertain(alias, 5, []string{setting.Name}, 7)
 		assert.True(t, session.Refused(alias, 5, 7, ss.SettingsVersion, setting, sqlerror.ERVariableNotSettableInTransaction))
-		assert.Empty(t, ss.UncertainSettings)
+		assert.Empty(t, uncertainOf(ss))
 	})
 	// MySQL refuses the variable with these codes for every value, so the set
 	// that marked the connection was refused too: 1227 to a user without the
@@ -637,7 +683,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 			session.MarkUncertain(alias, 5, []string{restricted.Name}, 0)
 
 			assert.True(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, code))
-			assert.Empty(t, ss.UncertainSettings)
+			assert.Empty(t, uncertainOf(ss))
 		})
 	}
 	t.Run("a reset refused for its value", func(t *testing.T) {
@@ -646,7 +692,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		session.MarkUncertain(alias, 5, []string{restricted.Name}, 0)
 
 		assert.False(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERWrongValueForVar))
-		assert.Equal(t, map[string]int64{restricted.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{restricted.Name: 0}, uncertainOf(ss))
 	})
 	t.Run("a stored value refused for a privilege", func(t *testing.T) {
 		alias := &topodatapb.TabletAlias{Cell: "cell", Uid: 1}
@@ -656,7 +702,7 @@ func TestRefusedKeepsMarks(t *testing.T) {
 		session.MarkSystemVariableKept(ss.Target, restricted.Name)
 
 		assert.False(t, session.Refused(alias, 5, 0, ss.SettingsVersion, restricted, sqlerror.ERSpecifiedAccessDenied))
-		assert.Equal(t, map[string]int64{restricted.Name: 0}, ss.UncertainSettings)
+		assert.Equal(t, map[string]int64{restricted.Name: 0}, uncertainOf(ss))
 	})
 }
 
@@ -669,7 +715,7 @@ func TestSettingsSinceNonConstantReset(t *testing.T) {
 
 	session.SetSystemVariable("sql_safe_updates", "1")
 
-	cu := session.SettingsSince(0, map[string]int64{"sql_mode": 0})
+	cu := session.SettingsSince(0, marks(map[string]int64{"sql_mode": 0}))
 	assert.Equal(t, []string{
 		"set sql_safe_updates = 1, time_zone = '+01:00'",
 		"set sql_mode = " + sqlmode.NeutralizedGlobalExpr,
@@ -678,11 +724,11 @@ func TestSettingsSinceNonConstantReset(t *testing.T) {
 	}, catchUpSQL(cu))
 	assert.True(t, cu.Settings[0].SendAlone)
 
-	cu = session.SettingsSince(2, map[string]int64{"sql_mode": 0})
+	cu = session.SettingsSince(2, marks(map[string]int64{"sql_mode": 0}))
 	assert.Empty(t, cu.SQL, "nothing is combined")
 	require.Len(t, cu.Settings, 1)
 
-	cu = session.SettingsSince(0, map[string]int64{"profiling": 0})
+	cu = session.SettingsSince(0, marks(map[string]int64{"profiling": 0}))
 	assert.Equal(t, "set profiling = default, sql_safe_updates = 1, time_zone = '+01:00'", cu.SQL, "default is a constant")
 }
 
@@ -701,4 +747,28 @@ func TestAppendOrUpdateKeepsVersionOnSameConnection(t *testing.T) {
 
 	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{reservedID: 8, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
 	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, "a new reservation is current")
+}
+
+// marks returns setting states that mark each name UNCERTAIN under its
+// transaction ID.
+func marks(m map[string]int64) map[string]*vtgatepb.SettingState {
+	states := map[string]*vtgatepb.SettingState{}
+	for name, txID := range m {
+		states[name] = &vtgatepb.SettingState{Application: vtgatepb.SettingState_UNCERTAIN, TransactionId: txID}
+	}
+	return states
+}
+
+// uncertainOf returns the transaction ID of each name ss marks UNCERTAIN.
+func uncertainOf(ss *vtgatepb.Session_ShardSession) map[string]int64 {
+	var m map[string]int64
+	for name, state := range ss.AppliedSettings {
+		if state.Application == vtgatepb.SettingState_UNCERTAIN {
+			if m == nil {
+				m = map[string]int64{}
+			}
+			m[name] = state.TransactionId
+		}
+	}
+	return m
 }
