@@ -3426,6 +3426,14 @@ func TestLiteralLimitMerge(t *testing.T) {
 			wantRows:  2,
 		},
 		{
+			name:      "unnormalized_zero_limit_with_offset",
+			normalize: false,
+			query:     "select id from user limit 0 offset 20000",
+			wantSQL:   "select id from `user` limit 0",
+			wantRows:  0,
+			useCap:    true,
+		},
+		{
 			name:      "unnormalized_derived_limit",
 			normalize: false,
 			prepared:  false,
@@ -3549,7 +3557,7 @@ func TestLiteralLimitMerge(t *testing.T) {
 					})
 					require.NoError(t, err)
 				}
-				if tc.wantRows > 0 {
+				if tc.useCap || tc.wantRows > 0 {
 					assert.Len(t, rows, tc.wantRows)
 				}
 

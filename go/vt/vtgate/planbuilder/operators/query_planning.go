@@ -414,10 +414,11 @@ func mergeRowcounts(top bool, outer, inner *sqlparser.Limit) (*sqlparser.Limit, 
 	}
 	offset := outer.Offset
 	if inner.Offset != nil {
-		offset, ok = literalUpperLimit(outer.Offset, inner.Offset)
+		innerOffset, ok := limitLiteral(inner.Offset)
 		if !ok {
 			return nil, false
 		}
+		offset = saturatingAddLiteral(outerOffset, innerOffset)
 	}
 	count := min(outerCount, innerCount-min(innerCount, outerOffset))
 	return &sqlparser.Limit{
@@ -463,9 +464,7 @@ func hasArgumentLimit(op Operator) bool {
 func createPushedLimit(src Operator, orig *Limit) Operator {
 	pushedLimit := sqlparser.Clone(orig.AST)
 	if pushedLimit.Offset != nil {
-		// we can't push down an offset, so we need to convert it to a rowcount
-		// by adding it to the already existing rowcount, and then let the LIMIT running on the vtgate do the rest
-		// this way we can still limit the number of rows that are returned
+		// VTGate applies the offset. Only push the number of rows it needs.
 		if upper, ok := literalUpperLimit(pushedLimit.Rowcount, pushedLimit.Offset); ok {
 			pushedLimit.Rowcount = upper
 		} else {
@@ -476,8 +475,8 @@ func createPushedLimit(src Operator, orig *Limit) Operator {
 	return newLimit(src, pushedLimit, false)
 }
 
-// literalUpperLimit adds integer rowcount and offset literals, saturating at
-// math.MaxUint64 on overflow, like the Limit primitive.
+// literalUpperLimit mirrors the Limit primitive: a zero count needs no rows,
+// otherwise the upper limit is the saturating sum of count and offset.
 func literalUpperLimit(rowcount, offset sqlparser.Expr) (sqlparser.Expr, bool) {
 	count, ok := limitLiteral(rowcount)
 	if !ok {
@@ -487,10 +486,17 @@ func literalUpperLimit(rowcount, offset sqlparser.Expr) (sqlparser.Expr, bool) {
 	if !ok {
 		return nil, false
 	}
-	if count > math.MaxUint64-off {
-		return sqlparser.NewIntLiteral(strconv.FormatUint(math.MaxUint64, 10)), true
+	if count == 0 {
+		return sqlparser.NewIntLiteral("0"), true
 	}
-	return sqlparser.NewIntLiteral(strconv.FormatUint(count+off, 10)), true
+	return saturatingAddLiteral(count, off), true
+}
+
+func saturatingAddLiteral(a, b uint64) *sqlparser.Literal {
+	if a > math.MaxUint64-b {
+		return sqlparser.NewIntLiteral(strconv.FormatUint(math.MaxUint64, 10))
+	}
+	return sqlparser.NewIntLiteral(strconv.FormatUint(a+b, 10))
 }
 
 // limitLiteral returns the value of a non-negative integer literal used as a LIMIT

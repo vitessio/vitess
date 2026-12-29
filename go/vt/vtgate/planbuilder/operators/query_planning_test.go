@@ -447,6 +447,12 @@ func TestCreatePushedLimit(t *testing.T) {
 			want:     sqlparser.NewIntLiteral("15"),
 		},
 		{
+			name:     "zero count needs no rows even with an offset",
+			rowcount: sqlparser.NewIntLiteral("0"),
+			offset:   sqlparser.NewIntLiteral("18446744073709551615"),
+			want:     sqlparser.NewIntLiteral("0"),
+		},
+		{
 			name:     "sum above MaxInt64 remains exact",
 			rowcount: sqlparser.NewIntLiteral("1"),
 			offset:   sqlparser.NewIntLiteral("9223372036854775807"),
