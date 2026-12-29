@@ -1234,9 +1234,9 @@ func (vc *VCursorImpl) SysVarVersioned(name string) bool {
 	return vc.SafeSession.SysVarVersioned(name)
 }
 
-// HoldsSettings implements the SessionActions interface
-func (vc *VCursorImpl) HoldsSettings(rs *srvtopo.ResolvedShard) bool {
-	return vc.SafeSession.HoldsSettings(rs.Target)
+// HoldsSetting implements the SessionActions interface
+func (vc *VCursorImpl) HoldsSetting(rs *srvtopo.ResolvedShard, name string) bool {
+	return vc.SafeSession.HoldsSetting(rs.Target, name)
 }
 
 // SetRunsAfterRefusedCatchUp implements the SessionActions interface

@@ -356,7 +356,7 @@ func (t *noopVCursor) SysVarVersioned(string) bool {
 	return true
 }
 
-func (t *noopVCursor) HoldsSettings(*srvtopo.ResolvedShard) bool {
+func (t *noopVCursor) HoldsSetting(*srvtopo.ResolvedShard, string) bool {
 	return true
 }
 

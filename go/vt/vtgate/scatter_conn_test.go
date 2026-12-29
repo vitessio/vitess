@@ -2497,8 +2497,8 @@ func TestCorrectiveSetOfExpressionOnRefusingProbeShard(t *testing.T) {
 }
 
 // TestSetOfEqualValueIsNoChange: the probe compares a value vtgate can't
-// evaluate with the connection's, as the variable's type, so a value MySQL
-// counts as equal to the stored one isn't sent. In a transaction MySQL
+// evaluate with the connection's under MySQL's comparison rules, so a value
+// MySQL counts as equal to the stored one isn't sent. In a transaction MySQL
 // refuses a set of explicit_defaults_for_timestamp whatever the value, so
 // sending 'off' over 0 would fail the SET.
 func TestSetOfEqualValueIsNoChange(t *testing.T) {
@@ -2517,6 +2517,34 @@ func TestSetOfEqualValueIsNoChange(t *testing.T) {
 	firstSbc.SetResults([]*sqltypes.Result{{}})
 	env.exec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
 	assertSent(t, firstSbc, sentQuery{sql: "select concat('of', 'f') from dual where @@explicit_defaults_for_timestamp != concat('of', 'f')", reservedID: first.ReservedId})
+	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	env.exec(t, session, "rollback")
+}
+
+// TestSetOfEqualValueIsNoChangeBehindOnAnother: the probe connection is
+// behind on time_zone, which MySQL refuses there, but holds
+// explicit_defaults_for_timestamp, so the probe still decides the SET of
+// that variable, and 'off' isn't sent over 0 in a transaction.
+func TestSetOfEqualValueIsNoChangeBehindOnAnother(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, _ := twoShardSession(t, env, false)
+	firstSbc := env.primaries["-20"]
+	firstSbc.SetResults([]*sqltypes.Result{intResult("0")})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = 0")
+	// a value stored while no connection checked it leaves -20 behind
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	env.exec(t, session, "begin")
+	sent(firstSbc)
+
+	refuseAlways(firstSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	refuseAlways(firstSbc, "set explicit_defaults_for_timestamp = 'off'", notSettableInTx)
+	// MySQL counts 'off' as 0, so the probe returns no row
+	firstSbc.SetResults([]*sqltypes.Result{{}, evalResult("off")})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
+	assertSent(t, firstSbc,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: first.ReservedId},
+		sentQuery{sql: "select concat('of', 'f') from dual where @@explicit_defaults_for_timestamp != concat('of', 'f')", reservedID: first.ReservedId},
+	)
 	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
 	env.exec(t, session, "rollback")
 }

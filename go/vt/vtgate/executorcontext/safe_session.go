@@ -919,18 +919,18 @@ func (session *SafeSession) SysVarVersioned(name string) bool {
 	return ok
 }
 
-// HoldsSettings reports whether the connection the session has on target
-// holds the session's settings: a reserved connection at the session's
-// settings version with no marks, or none, as the tablet applies the
-// settings to a query with no reserved connection.
-func (session *SafeSession) HoldsSettings(target *querypb.Target) bool {
+// HoldsSetting reports whether the connection the session has on target
+// holds the session's value of name, as holdsLocked tells, or there is
+// none, as the tablet applies the settings to a query with no reserved
+// connection.
+func (session *SafeSession) HoldsSetting(target *querypb.Target, name string) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
 	if ss == nil || ss.ReservedId == 0 {
 		return true
 	}
-	return ss.SettingsVersion == session.SettingsVersion && !hasUncertain(ss.AppliedSettings)
+	return session.holdsLocked(ss.SettingsVersion, ss.AppliedSettings, name)
 }
 
 // LockSessionTarget returns the lock session's target, or nil when the

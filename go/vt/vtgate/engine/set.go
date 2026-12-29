@@ -663,14 +663,15 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 			value = qr.Rows[0][0]
 		}
 	}
-	// The probe compares the value with the connection's, which MySQL
-	// judges as the variable's type, so a connection that holds the
-	// session's settings decides the change, as on main. One whose catch-up
-	// MySQL refused holds its old value, so a value the session stores is
-	// judged against the stored one. A stored value with no version may be
-	// missing on another connection, so outside a transaction it is sent.
+	// The probe compares @@name with the value under MySQL's comparison
+	// rules, not the rules MySQL applies when it sets the variable. A
+	// connection that holds the session's value of the variable decides the
+	// change. One that doesn't may hold an old value, so a value the session
+	// stores is judged against the stored one. A stored value with no
+	// version may be missing on another connection, so outside a
+	// transaction it is sent.
 	_, stored := vcursor.Session().GetSysVar(svs.Name)
-	behind := stored && !vcursor.Session().HoldsSettings(rss[0])
+	behind := stored && !vcursor.Session().HoldsSetting(rss[0], svs.Name)
 	resend := stored && !vcursor.Session().SysVarVersioned(svs.Name) && !vcursor.Session().InTransaction()
 	if !behind && !resend {
 		if !changed {

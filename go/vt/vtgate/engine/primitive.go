@@ -207,10 +207,10 @@ type (
 		// one, so a connection may not hold it.
 		SysVarVersioned(name string) bool
 
-		// HoldsSettings reports whether the connection the session has on
-		// rs holds the session's settings: it is at the session's version
-		// with no marks, or the tablet applies the settings to each query.
-		HoldsSettings(rs *srvtopo.ResolvedShard) bool
+		// HoldsSetting reports whether the connection the session has on
+		// rs holds the session's value of name, or the tablet applies the
+		// settings to each query.
+		HoldsSetting(rs *srvtopo.ResolvedShard, name string) bool
 
 		// SetSysVarToSend stores the system variable ahead of a set sent to
 		// the shard sessions on rss. It returns a func that restores the
