@@ -325,10 +325,11 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// while grouping, so that a run of filtered-out transactions (BEGIN, GTID,
 	// COMMIT, no rows) is bounded too. A ROWS_QUERY event carries its
 	// statement, streamed even when the filter drops the rows, so that counts
-	// in full; FIELD and JOURNAL events are rare enough to size exactly.
+	// in full, as does a DDL; FIELD and JOURNAL events are rare enough to size
+	// exactly.
 	groupedEventSize := func(vevent *binlogdatapb.VEvent) int {
 		switch vevent.Type {
-		case binlogdatapb.VEventType_ROWS_QUERY:
+		case binlogdatapb.VEventType_ROWS_QUERY, binlogdatapb.VEventType_DDL:
 			return groupedEventOverhead + len(vevent.Statement)
 		case binlogdatapb.VEventType_FIELD, binlogdatapb.VEventType_JOURNAL:
 			return vevent.SizeVT()
@@ -392,10 +393,18 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				txnHasJournal = true
 			}
 			if shouldBuffer(vevent) {
-				bufferedEvents = append(bufferedEvents, vevent)
 				if maxGroup > 1 {
-					curSize += groupedEventSize(vevent)
+					size := groupedEventSize(vevent)
+					// Send the held transactions first if this event would
+					// take the message over the packet size.
+					if groupedTxns > 0 && curSize+size > vs.config.VStreamPacketSize {
+						if err := flushGroup(); err != nil {
+							return err
+						}
+					}
+					curSize += size
 				}
+				bufferedEvents = append(bufferedEvents, vevent)
 			}
 		case binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER,
 			binlogdatapb.VEventType_HEARTBEAT, binlogdatapb.VEventType_VERSION:
@@ -410,6 +419,14 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			// GTID+DDL stream) would remain buffered until a later heartbeat and
 			// could grow without bound on a busy stream.
 			if shouldBuffer(vevent) {
+				// A large DDL goes without the held transactions if together
+				// they would go over the packet size.
+				if vevent.Type == binlogdatapb.VEventType_DDL && groupedTxns > 0 &&
+					curSize+groupedEventSize(vevent) > vs.config.VStreamPacketSize {
+					if err := flushGroup(); err != nil {
+						return err
+					}
+				}
 				bufferedEvents = append(bufferedEvents, vevent)
 			}
 			if vevent.Type == binlogdatapb.VEventType_COMMIT && maxGroup > 1 {

@@ -346,6 +346,84 @@ func TestVStreamerGroupRowsQuerySize(t *testing.T) {
 	require.Less(t, maxBytes, packetSize+len(comment)+100, "statements not bounded by the packet size")
 }
 
+// TestVStreamerGroupLargeStatement checks that a ROWS_QUERY or DDL statement
+// that would take a group over the packet size goes without the held
+// transactions: each transaction fits alone, so together they must not make
+// a message the receiver may refuse.
+func TestVStreamerGroupLargeStatement(t *testing.T) {
+	if !checkIfOptionIsSupported(t, "binlog_rows_query_log_events") {
+		t.Skip("binlog_rows_query_log_events not supported")
+	}
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const rounds, held, packetSize = 10, 3, 16000
+	small, large := strings.Repeat("s", 3000), strings.Repeat("l", 14000)
+	stmts := []string{"set session binlog_rows_query_log_events = 1"}
+	id, inserted := 0, 0
+	insert := func(comment string) {
+		stmts = append(stmts, fmt.Sprintf("insert into group_noise values (%d) /* %s */", id, comment))
+		id++
+		inserted++
+	}
+	for i := range rounds {
+		for range held {
+			insert(small)
+		}
+		if i%2 == 0 {
+			insert(large)
+		} else {
+			stmts = append(stmts, fmt.Sprintf("alter table group_t1 comment 'r%d' /* %s */", i, large))
+		}
+	}
+	insert(small) // Ends the backlog with a commit.
+	// The connection goes back to a pool: leave the setting off for the
+	// tests that use it next.
+	stmts = append(stmts, "set session binlog_rows_query_log_events = 0")
+	execStatements(t, stmts)
+
+	gs := startGroupTestStream(t, pos, map[string]string{
+		"vstream-catchup-batching": "true",
+		"vstream-packet-size":      strconv.Itoa(packetSize),
+	}, nil)
+	// Keep every message: a DDL sent on its own carries no COMMIT.
+	var msgs [][]*binlogdatapb.VEvent
+	deadline := time.After(groupTestWait)
+	for commits := 0; commits < inserted; {
+		select {
+		case m := <-gs.msgs:
+			commits += countType(m.evs, binlogdatapb.VEventType_COMMIT)
+			msgs = append(msgs, m.evs)
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for commits", "got %d of %d", commits, inserted)
+		}
+	}
+	maxPerMsg, largeQueries, largeDDLs := 0, 0, 0
+	for _, evs := range msgs {
+		txns := countType(evs, binlogdatapb.VEventType_COMMIT) + countType(evs, binlogdatapb.VEventType_DDL)
+		maxPerMsg = max(maxPerMsg, txns)
+		n := 0
+		for _, ev := range evs {
+			switch ev.Type {
+			case binlogdatapb.VEventType_ROWS_QUERY, binlogdatapb.VEventType_DDL:
+				n += len(ev.Statement)
+				if strings.Contains(ev.Statement, large) {
+					if ev.Type == binlogdatapb.VEventType_DDL {
+						largeDDLs++
+					} else {
+						largeQueries++
+					}
+				}
+			}
+		}
+		if txns > 1 {
+			require.LessOrEqual(t, n, packetSize, "a large statement was grouped with held transactions")
+		}
+	}
+	require.Greater(t, maxPerMsg, 1, "no grouping happened")
+	require.Equal(t, rounds/2, largeQueries, "large ROWS_QUERY events not streamed")
+	require.Equal(t, rounds/2, largeDDLs, "large DDLs not streamed")
+}
+
 // TestVStreamerGroupRowMetadataSize checks that a row's metadata, not only
 // its values, counts toward the packet size while grouping: rows of NULLs
 // carry next to no values but still cost bytes in the message.
