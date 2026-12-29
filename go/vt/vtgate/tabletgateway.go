@@ -463,6 +463,8 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 // isRefusal returns true if the tablet refused a request because it was not serving. The refusal must end the message,
 // because a MySQL error with the same code quotes the query and its bind variables, which can contain the same text.
+// A refusal from the query list after the shutdown grace period normally ends with the caller ID, so it does not match
+// and the primary stays excluded.
 func isRefusal(err error) bool {
 	msg := err.Error()
 	return vterrors.Code(err) == vtrpcpb.Code_CLUSTER_EVENT &&
