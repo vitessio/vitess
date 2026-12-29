@@ -137,8 +137,9 @@ func (hj *HashJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, un
 	}
 
 	// check if it already exists
-	wsExpr := weightStringFor(hj.columns.columns[offset].expr)
-	if index := hj.FindCol(ctx, wsExpr, false); index != -1 {
+	expr := hj.columns.columns[offset].expr
+	wsExpr := weightStringFor(expr)
+	if index := hj.FindCol(ctx, wsExpr, false); index != -1 && hj.FindCol(ctx, expr, false) == offset {
 		return index
 	}
 
