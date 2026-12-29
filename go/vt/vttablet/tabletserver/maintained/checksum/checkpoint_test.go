@@ -18,6 +18,7 @@ package checksum
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	"vitess.io/vitess/go/mysql"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vttablet/rowhash"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/maintained"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/vstreamer/testenv"
 )
@@ -59,8 +61,8 @@ func newCheckpointEngine(t *testing.T, m maintained.Maintainer, dir string) *mai
 }
 
 // TestChecksumCheckpointRoundTrip: a value decoded from its encoding is the
-// same value, buckets included, and Decode refuses another table's or
-// bucket width's.
+// same value, buckets included, and Decode refuses another hash version's,
+// table's or bucket width's.
 func TestChecksumCheckpointRoundTrip(t *testing.T) {
 	exec(t, "create table cck (id bigint primary key, v varchar(20), n int)",
 		"insert into cck with recursive s(n) as (select 1 union all select n + 1 from s where n < 300) select n, concat('v', n), n % 7 from s")
@@ -80,6 +82,15 @@ func TestChecksumCheckpointRoundTrip(t *testing.T) {
 		require.ErrorContains(t, err, "bucket width")
 		_, err = m.Decode(Spec{Table: "cck", BucketWidth: spec.BucketWidth, HashBuckets: 8}, data)
 		require.ErrorContains(t, err, "hash buckets")
+
+		var c map[string]any
+		require.NoError(t, json.Unmarshal(data, &c))
+		assert.EqualValues(t, rowhash.Version, c["hash_version"])
+		c["hash_version"] = rowhash.Version + 1
+		other, err := json.Marshal(c)
+		require.NoError(t, err)
+		_, err = m.Decode(spec, other)
+		require.ErrorContains(t, err, "hash version")
 	}
 }
 

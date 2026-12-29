@@ -51,6 +51,11 @@ import (
 	"vitess.io/vitess/go/vt/vthash"
 )
 
+// Version identifies how rows are hashed. Change it with any change that
+// hashes some row differently, so that hashes from before and after the
+// change are never compared, or added together, as if they were alike.
+const Version = 1
+
 // Mode selects how text values are compared.
 type Mode uint8
 

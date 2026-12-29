@@ -198,6 +198,7 @@ func TestCompareTableChecksumIncomparable(t *testing.T) {
 		value tableChecksumValue
 		want  string
 	}{
+		{"hash version", tableChecksumValue{HashVersion: 2, Sum: "aa", Rows: 1, Coverage: "full"}, "hashes rows with version 2, the primary with version 0"},
 		{"coverage", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "partial", ExcludedColumns: []string{"b"}}, "coverage"},
 		{"buckets", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "full", BucketColumn: "id", BucketWidth: 10}, "buckets (id, width 10) differ from the primary's (none)"},
 		{"hash buckets", tableChecksumValue{Sum: "aa", Rows: 1, Coverage: "full", BucketColumn: "hash(id) mod 64", HashBuckets: 64}, "buckets (hash(id) mod 64) differ"},

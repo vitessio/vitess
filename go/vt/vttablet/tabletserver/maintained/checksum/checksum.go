@@ -569,6 +569,9 @@ func (v *value) Truncate() error {
 
 // Snapshot is a checksum as captured and displayed.
 type Snapshot struct {
+	// HashVersion is the rowhash.Version the sums were computed with:
+	// sums of different versions can't be compared.
+	HashVersion int `json:"hash_version"`
 	// Sum is the sum of the covered columns' row hashes, as 32 hex digits.
 	Sum string `json:"sum"`
 	// Rows is the table's row count.
@@ -588,7 +591,7 @@ type Snapshot struct {
 }
 
 func (v *value) Snapshot() any {
-	s := Snapshot{Sum: v.sum.String(), Rows: v.rows, Coverage: v.coverage}
+	s := Snapshot{HashVersion: rowhash.Version, Sum: v.sum.String(), Rows: v.rows, Coverage: v.coverage}
 	for _, c := range v.cols {
 		if !c.covered {
 			s.ExcludedColumns = append(s.ExcludedColumns, c.Name)

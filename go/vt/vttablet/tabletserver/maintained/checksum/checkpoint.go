@@ -34,6 +34,9 @@ var _ maintained.CheckpointMaintainer = (*Maintainer)(nil)
 // then binds the value to the table's columns as it describes them, which
 // fails if they changed.
 type checkpoint struct {
+	// HashVersion is the rowhash.Version the sums were computed with. A
+	// checkpoint of another version is refused, and the value seeded anew.
+	HashVersion  int                `json:"hash_version"`
 	Table        string             `json:"table"`
 	Coverage     Coverage           `json:"coverage"`
 	Columns      []checkpointColumn `json:"columns"`
@@ -64,7 +67,7 @@ type checkpointBucket struct {
 // Encode is maintained.CheckpointMaintainer.Encode.
 func (m *Maintainer) Encode(_ maintained.Spec, mv maintained.Value) ([]byte, error) {
 	v := mv.(*value)
-	c := checkpoint{Table: v.table, Coverage: v.coverage, Sum: v.sum, Rows: v.rows}
+	c := checkpoint{HashVersion: rowhash.Version, Table: v.table, Coverage: v.coverage, Sum: v.sum, Rows: v.rows}
 	for _, col := range v.cols {
 		c.Columns = append(c.Columns, checkpointColumn{Name: col.Name, Type: col.Type, Collation: col.Collation, PK: col.pk, Covered: col.covered})
 	}
@@ -86,7 +89,7 @@ func (m *Maintainer) Encode(_ maintained.Spec, mv maintained.Value) ([]byte, err
 }
 
 // Decode is maintained.CheckpointMaintainer.Decode. It refuses a checkpoint
-// of another table, bucket width or number of hash buckets. A value keeps the coverage it was
+// of another hash version, table, bucket width or number of hash buckets. A value keeps the coverage it was
 // seeded with: a full one that the stream then sends partial rows to is
 // invalidated, and seeded anew with partial coverage, as it would be
 // without a checkpoint.
@@ -99,6 +102,8 @@ func (m *Maintainer) Decode(spec maintained.Spec, data []byte) (maintained.Value
 	switch {
 	case !ok:
 		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "not a checksum spec: %T", spec)
+	case c.HashVersion != rowhash.Version:
+		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "a checkpoint of hash version %d, not %d", c.HashVersion, rowhash.Version)
 	case c.Table != s.Table:
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "a checkpoint of table %s, not %s", c.Table, s.Table)
 	case c.BucketWidth != s.BucketWidth:

@@ -50,6 +50,7 @@ const (
 // tableChecksumValue is a table checksum as a tablet's MaintainedCapture
 // returns it: the JSON form of the checksum maintainer's Snapshot.
 type tableChecksumValue struct {
+	HashVersion     int      `json:"hash_version"`
 	Sum             string   `json:"sum"`
 	Rows            int64    `json:"rows"`
 	Coverage        string   `json:"coverage"`
@@ -131,6 +132,9 @@ func compareTableChecksum(target replication.Position, primary, replica *tableCh
 	case !replica.pos.Equal(target):
 		return incomparable("the replica's checksum is at %s, not at the primary's position %s: the replica has transactions the primary lacks, or was already past the position",
 			replication.EncodePosition(replica.pos), replication.EncodePosition(target))
+	case replica.value.HashVersion != primary.value.HashVersion:
+		return incomparable("the replica hashes rows with version %d, the primary with version %d: upgrade them to the same release",
+			replica.value.HashVersion, primary.value.HashVersion)
 	case replica.value.Coverage != primary.value.Coverage || !slices.Equal(replica.value.ExcludedColumns, primary.value.ExcludedColumns):
 		return incomparable("the replica's coverage (%s, excluding %v) differs from the primary's (%s, excluding %v)",
 			replica.value.Coverage, replica.value.ExcludedColumns, primary.value.Coverage, primary.value.ExcludedColumns)
