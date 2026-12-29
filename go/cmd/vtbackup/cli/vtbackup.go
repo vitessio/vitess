@@ -651,8 +651,16 @@ func runBackup(ctx context.Context, topoServer *topo.Server, mysqld *mysqlctl.My
 	}
 
 	// Perform any requested backup initialization queries after catch-up replication.
-	if err := mysqlctl.ExecuteBackupInitSQL(ctx, backupParams); err != nil {
-		return vterrors.Wrap(err, "failed to execute backup init SQL queries")
+	resetSuperReadOnly, initErr := mysqlctl.ExecuteBackupInitSQL(ctx, backupParams)
+	// Nothing can promote vtbackup's private mysqld, so reset right away, even
+	// if the queries failed.
+	if resetSuperReadOnly != nil {
+		if err := resetSuperReadOnly(); err != nil {
+			log.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", err))
+		}
+	}
+	if initErr != nil {
+		return vterrors.Wrap(initErr, "failed to execute backup init SQL queries")
 	}
 
 	// Set BackupTime after catch-up and init SQL, so the timestamp on the

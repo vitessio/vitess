@@ -1232,6 +1232,8 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 		defer sqldb.Close()
 		mysqld := NewFakeMysqlDaemon(sqldb)
 		defer mysqld.Close()
+		// Start as a replica would, so that there is something to reset.
+		mysqld.SuperReadOnly.Store(true)
 
 		// Set up to fail the query.
 		mysqld.ExpectedExecuteSuperQueryList = []string{"DIFFERENT QUERY"}
@@ -1254,9 +1256,10 @@ func TestExecuteBackupInitSQL(t *testing.T) {
 
 		reset, err := ExecuteBackupInitSQL(ctx, params)
 		require.NoError(t, err) // Should not error because FailOnError is false
-		if reset != nil {
-			require.NoError(t, reset())
-		}
+		// A tolerated failure must still hand the reset to the caller.
+		require.NotNil(t, reset)
+		require.NoError(t, reset())
+		require.True(t, mysqld.SuperReadOnly.Load())
 
 		// Check that the appropriate log message was generated.
 		found := false

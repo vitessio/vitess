@@ -31,6 +31,7 @@ import (
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/netutil"
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
@@ -131,27 +132,19 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 
 	// Perform any requested pre backup initialization queries.
 	resetSuperReadOnly, initErr := mysqlctl.ExecuteBackupInitSQL(ctx, &backupParams)
+	var resetErr error
+	// A non-nil reset means that init SQL turned super_read_only off. We turn it
+	// back on ourselves, so that we can coordinate with promotion.
 	if resetSuperReadOnly != nil {
-		func() {
-			// Serialize the type check and reset with promotion, even for online
-			// backups. Cleanup must also run when the init SQL or RPC was canceled.
-			resetCtx, cancel := context.WithTimeout(context.Background(), topo.RemoteOperationTimeout)
-			defer cancel()
-			if err := tm.lock(resetCtx); err != nil {
-				l.Error("Failed to acquire action lock to reset super_read_only after init SQL queries", slog.Any("error", err))
-				return
-			}
-			defer tm.unlock()
-			if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
-				return
-			}
-			if err := resetSuperReadOnly(); err != nil {
-				l.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", err))
-			}
-		}()
+		if resetErr = tm.restoreSuperReadOnlyAfterInitSQL(ctx); resetErr != nil {
+			l.Error("Failed to reset super_read_only after init SQL queries", slog.Any("error", resetErr))
+		}
 	}
 	if initErr != nil {
 		return vterrors.Wrap(initErr, "failed to execute backup init SQL queries")
+	}
+	if resetErr != nil {
+		return vterrors.Wrap(resetErr, "failed to reset super_read_only after backup init SQL queries")
 	}
 
 	var originalType topodatapb.TabletType
@@ -407,4 +400,65 @@ func shutdownTimeout(l logutil.Logger, tm *vttime.Duration) time.Duration {
 		return mysqlShutdownTimeout
 	}
 	return timeout
+}
+
+var (
+	// initSQLResetTimeout bounds all attempts to turn super_read_only back on
+	// after backup init SQL, including the waits for the action lock.
+	initSQLResetTimeout = time.Minute
+	// initSQLResetRetryInterval is the pause between attempts.
+	initSQLResetRetryInterval = time.Second
+)
+
+const (
+	// initSQLResetLockWait and initSQLResetAttemptTimeout keep each attempt
+	// short, as it holds the action lock that reparents need.
+	initSQLResetLockWait       = time.Second
+	initSQLResetAttemptTimeout = 5 * time.Second
+)
+
+// restoreSuperReadOnlyAfterInitSQL retries turning super_read_only back on,
+// releasing the action lock between attempts. It ignores cancellation of ctx,
+// so that a canceled backup does not leave a replica without super_read_only.
+func (tm *TabletManager) restoreSuperReadOnlyAfterInitSQL(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), initSQLResetTimeout)
+	defer cancel()
+
+	for {
+		err := tm.tryRestoreSuperReadOnly(ctx)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(initSQLResetRetryInterval):
+		}
+	}
+}
+
+// tryRestoreSuperReadOnly makes one attempt under the action lock.
+func (tm *TabletManager) tryRestoreSuperReadOnly(ctx context.Context) error {
+	if err := tm.lock(ctx); err != nil {
+		return vterrors.Wrap(err, "failed to acquire the action lock")
+	}
+	defer tm.unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, initSQLResetAttemptTimeout)
+	defer cancel()
+
+	// A writable primary was promoted while the queries ran, and must stay that
+	// way. A demoted primary still has read_only on, and is safe to reset.
+	if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
+		readOnly, err := tm.MysqlDaemon.IsReadOnly(ctx)
+		if err != nil {
+			log.Warn("Not resetting super_read_only on a primary: failed to read read_only", slog.Any("error", err))
+			return nil
+		}
+		if !readOnly {
+			return nil
+		}
+	}
+	_, err := tm.MysqlDaemon.SetSuperReadOnly(ctx, true, mysqlctl.WithLockWaitTimeout(initSQLResetLockWait))
+	return err
 }
