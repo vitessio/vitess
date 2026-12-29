@@ -343,6 +343,47 @@ func TestVStreamerGroupRowsQuerySize(t *testing.T) {
 	require.Less(t, maxBytes, packetSize+len(comment)+100, "statements not bounded by the packet size")
 }
 
+// TestVStreamerGroupRowMetadataSize checks that a row's metadata, not only
+// its values, counts toward the packet size while grouping: rows of NULLs
+// carry next to no values but still cost bytes in the message.
+func TestVStreamerGroupRowMetadataSize(t *testing.T) {
+	cols := make([]string, 40)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("c%d int", i)
+	}
+	execStatements(t, []string{fmt.Sprintf("create table group_t1(id int, %s, primary key(id))", strings.Join(cols, ", "))})
+	t.Cleanup(func() { execStatements(t, []string{"drop table group_t1"}) })
+	pos := primaryPosition(t)
+	const txns, rowsPerTxn, packetSize = 100, 20, 16000
+	var stmts []string
+	for i := range txns {
+		var vals []string
+		for j := range rowsPerTxn {
+			vals = append(vals, fmt.Sprintf("(%d)", i*rowsPerTxn+j))
+		}
+		stmts = append(stmts, "insert into group_t1(id) values "+strings.Join(vals, ", "))
+	}
+	execStatements(t, stmts)
+
+	gs := startGroupTestStream(t, pos, map[string]string{
+		"vstream-catchup-batching": "true",
+		"vstream-packet-size":      strconv.Itoa(packetSize),
+	}, nil)
+	maxBytes, maxPerMsg := 0, 0
+	for _, evs := range gs.collectCommits(t, txns) {
+		maxPerMsg = max(maxPerMsg, countType(evs, binlogdatapb.VEventType_COMMIT))
+		n := 0
+		for _, ev := range evs {
+			n += ev.SizeVT()
+		}
+		maxBytes = max(maxBytes, n)
+	}
+	require.Greater(t, maxPerMsg, 1, "no grouping happened")
+	// A group stops once it reaches the packet size, so a message can be up
+	// to about twice that.
+	require.Less(t, maxBytes, 2*packetSize, "message size not bounded by the packet size")
+}
+
 // TestVStreamerGroupFlushOnThrottle checks that commits held for grouping are
 // sent as soon as the throttler denies, not at the next heartbeat.
 func TestVStreamerGroupFlushOnThrottle(t *testing.T) {

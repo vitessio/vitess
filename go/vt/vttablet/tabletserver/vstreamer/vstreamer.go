@@ -464,9 +464,15 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			for _, rowChange := range vevent.RowEvent.RowChanges {
 				if rowChange.Before != nil {
 					newSize += len(rowChange.Before.Values)
+					if maxGroup > 1 {
+						newSize += groupedRowSize(rowChange.Before)
+					}
 				}
 				if rowChange.After != nil {
 					newSize += len(rowChange.After.Values)
+					if maxGroup > 1 {
+						newSize += groupedRowSize(rowChange.After)
+					}
 				}
 			}
 			if curSize+newSize > vs.config.VStreamPacketSize {
@@ -654,7 +660,19 @@ const (
 	// groupedEventOverhead is what a non-row event counts toward the packet
 	// size while transactions are grouped.
 	groupedEventOverhead = 64
+	// groupedRowOverhead is what a row image counts toward the packet size,
+	// besides its values and lengths, while transactions are grouped.
+	groupedRowOverhead = 8
 )
+
+// groupedRowSize is what a row image counts toward the packet size, besides
+// its values, while transactions are grouped: its lengths take one or two
+// bytes per column on the wire, so a row of NULLs, with next to no values,
+// still counts. It is cheaper than the row's serialized size, which would
+// walk every row on the hot path.
+func groupedRowSize(row *querypb.Row) int {
+	return groupedRowOverhead + 2*len(row.Lengths)
+}
 
 // catchupReadAheadBytes bounds the binlog events the reader may queue ahead
 // of the stream. A variable for tests.
