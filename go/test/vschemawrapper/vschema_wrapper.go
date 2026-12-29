@@ -294,7 +294,7 @@ func (vw *VSchemaWrapper) AnyKeyspace() (*vindexes.Keyspace, error) {
 	}
 
 	// Find the first keyspace in the map alphabetically to get deterministic results
-	keys := make([]string, size)
+	keys := make([]string, 0, size)
 	for key := range vw.V.Keyspaces {
 		keys = append(keys, key)
 	}
