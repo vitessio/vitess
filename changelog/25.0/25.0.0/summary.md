@@ -52,6 +52,7 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
+        - [Leading zeros of bit literals are kept in binary columns](#vtgate-bit-literal-leading-zeros)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -652,6 +653,19 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 `VStreamsCount` now also drops streams that end without an error, such as a shard stream ended by a resharding journal event. Previously those streams were counted as active forever.
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
+
+#### <a id="vtgate-bit-literal-leading-zeros"/>Leading zeros of bit literals are kept in binary columns</a>
+
+VTGate now gives a bit literal one byte per 8 digits, as MySQL does. Previously it dropped leading zero bytes: `b'000000001'` was `0x01` instead of `0x0001`, and `b'0'` was an empty string instead of `0x00`.
+
+**Impact**: With a `binary`, `binary_md5`, or `xxhash` vindex on a `VARBINARY` or `BIT` column, these literals are now stored and routed by the new bytes. Rows that earlier versions inserted with them are not changed or moved:
+
+- In a `VARBINARY` column, they keep the shorter value. `IN` with the same literals found them before and no longer does.
+- In a `BIT` column, the value is correct, but the row can be in the wrong shard, where `=` with the same literal no longer finds it. Such rows need to be moved.
+
+During a rolling upgrade, old and new VTGates route these literals differently.
+
+See [#22163](https://github.com/vitessio/vitess/pull/22163) for details.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
