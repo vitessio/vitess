@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -349,6 +350,19 @@ func TestCleanupMySQL(t *testing.T) {
 	}
 }
 
+// lockStateBackupHandle records whether the global read lock was held when the
+// MANIFEST upload was waited for.
+type lockStateBackupHandle struct {
+	*FakeBackupHandle
+	mysqld         *FakeMysqlDaemon
+	lockHeldInWait bool
+}
+
+func (handle *lockStateBackupHandle) Wait() {
+	handle.lockHeldInWait = handle.lockHeldInWait || handle.mysqld.GlobalReadLock
+	handle.FakeBackupHandle.Wait()
+}
+
 // this is a helper to write files in a temporary directory
 func generateTestFile(t *testing.T, name, contents string) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o700)
@@ -409,8 +423,9 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 			verified = append(verified, p)
 			return nil
 		}
-		_, err = be.ExecuteBackup(t.Context(), verifyingParams, bh)
+		result, err := be.ExecuteBackup(t.Context(), verifyingParams, bh)
 		require.NoError(t, err)
+		assert.Equal(t, BackupUsable, result)
 		require.False(t, mysql.GlobalReadLock) // lock must be released.
 
 		// check the manifest is valid.
@@ -439,10 +454,14 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		mysql.GlobalReadLock = false // clear lock status.
 		logger.Clear()
 		manifestBuffer := ioutil.NewBytesBufferWriter()
-		bs.StartBackupReturn.BackupHandle = &FakeBackupHandle{
-			Dir:           t.TempDir(),
-			AddFileReturn: FakeBackupHandleAddFileReturn{WriteCloser: manifestBuffer},
+		handle := &lockStateBackupHandle{
+			FakeBackupHandle: &FakeBackupHandle{
+				Dir:           t.TempDir(),
+				AddFileReturn: FakeBackupHandleAddFileReturn{WriteCloser: manifestBuffer},
+			},
+			mysqld: mysql,
 		}
+		bs.StartBackupReturn.BackupHandle = handle
 
 		// this simulates mysqlshell completing, but we don't see the message that is released its lock.
 		generateTestFile(t, be.binaryName, "#!/usr/bin/env bash\nexit 0")
@@ -455,10 +474,78 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		_, err = be.ExecuteBackup(t.Context(), params, bh)
 		require.NoError(t, err)
 		require.False(t, mysql.GlobalReadLock) // lock must be released.
+		// The lock is released before the MANIFEST upload is waited for.
+		require.Positive(t, handle.WaitCalls)
+		assert.False(t, handle.lockHeldInWait, "the global read lock was held while waiting for the MANIFEST upload")
 
 		// make sure we are at least logging the lock wasn't able to be released earlier.
 		require.Contains(t, logger.String(), "could not release global lock earlier",
 			"failed to log error message when unable to release lock during backup")
+	})
+
+	t.Run("a MANIFEST that fails to close makes the backup unusable", func(t *testing.T) {
+		be := &MySQLShellBackupEngine{binaryName: path.Join(t.TempDir(), "mysqlsh.sh")}
+		mysql.GlobalReadLock = false // clear lock status.
+		closeErr := errors.New("MANIFEST upload failed")
+		bs.StartBackupReturn.BackupHandle = &FakeBackupHandle{
+			Dir:           t.TempDir(),
+			AddFileReturn: FakeBackupHandleAddFileReturn{WriteCloser: failingCloseWriter{closeErr}},
+		}
+		generateTestFile(t, be.binaryName, fmt.Sprintf(
+			"#!/usr/bin/env bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
+
+		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
+		require.NoError(t, err)
+
+		result, err := be.ExecuteBackup(t.Context(), params, bh)
+		require.ErrorIs(t, err, closeErr)
+		assert.Equal(t, BackupUnusable, result)
+		require.False(t, mysql.GlobalReadLock)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		uploadErr error
+	}{
+		{name: "asynchronous MANIFEST upload succeeds"},
+		{name: "asynchronous MANIFEST upload fails", uploadErr: errors.New("remote upload rejected")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := &MySQLShellBackupEngine{binaryName: path.Join(t.TempDir(), "mysqlsh.sh")}
+			mysql.GlobalReadLock = false
+			handle := newAsyncManifestBackupHandle(t, tc.uploadErr)
+			generateTestFile(t, be.binaryName, fmt.Sprintf(
+				"#!/usr/bin/env bash\n>&2 echo %s; echo \"backup completed\"; sleep 0.01", mysqlShellLockMessage))
+
+			result, err := be.ExecuteBackup(t.Context(), params, handle)
+			if tc.uploadErr != nil {
+				require.ErrorContains(t, err, tc.uploadErr.Error())
+				require.ErrorContains(t, err, "cannot upload MANIFEST")
+				assert.Equal(t, BackupUnusable, result)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, BackupUsable, result)
+			}
+			require.False(t, mysql.GlobalReadLock)
+		})
+	}
+
+	t.Run("lock released when the position can't be read", func(t *testing.T) {
+		// This doesn't test the early release. It guards the deferred one: the release
+		// after cmdWg.Wait() covers every later return, so this return, before mysqlsh
+		// runs, is the only one left that needs it, and this test fails without it.
+		be := &MySQLShellBackupEngine{binaryName: path.Join(t.TempDir(), "mysqlsh.sh")}
+		mysql.GlobalReadLock = false // clear lock status.
+		mysql.PrimaryPositionError = errors.New("position unavailable")
+		defer func() { mysql.PrimaryPositionError = nil }()
+		bs.StartBackupReturn.BackupHandle = &FakeBackupHandle{Dir: t.TempDir()}
+
+		bh, err := bs.StartBackup(t.Context(), t.TempDir(), t.Name())
+		require.NoError(t, err)
+
+		_, err = be.ExecuteBackup(t.Context(), params, bh)
+		require.ErrorContains(t, err, "failed to fetch position")
+		require.False(t, mysql.GlobalReadLock) // lock must be released.
 	})
 
 	t.Run("lock released when backup fails", func(t *testing.T) {
