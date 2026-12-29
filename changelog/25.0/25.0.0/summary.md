@@ -60,7 +60,7 @@
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
         - [Reparent candidate ordering now respects partially ordered GTID histories](#reparent-gtid-candidate-ordering)
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
-        - [`PlannedReparentShard` checks a sole or named candidate for backups and unknown lag](#prs-sole-candidate-backup-check)
+        - [`PlannedReparentShard` checks a sole or named candidate for backups](#prs-sole-candidate-backup-check)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
         - [Consistent hash ring to partition shard monitoring across instances](#vtorc-consistent-hash-ring)
@@ -774,15 +774,13 @@ The check runs in vtctld. An older vtctld ignores `--required-position` and runs
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
 
-#### <a id="prs-sole-candidate-backup-check"/>`PlannedReparentShard` checks a sole or named candidate for backups and unknown lag</a>
+#### <a id="prs-sole-candidate-backup-check"/>`PlannedReparentShard` checks a sole or named candidate for backups</a>
 
-`PlannedReparentShard` (PRS) used to return a sole eligible candidate immediately when `--tolerable-replication-lag` was `0`, the default, without reading its replication status. It therefore promoted a tablet that was taking an online backup, and did the same for a tablet named with `--new-primary`. PRS now reads the replication status of a sole or named candidate at zero tolerable lag as it does for any other candidate, and refuses a candidate taking a backup.
-
-A sole or named candidate whose replication status reports unknown replication lag (for example after `StopReplication` on the tablet) is now refused at zero tolerance while the shard has a current primary, matching the behavior at non-zero tolerable lag. When the shard has no current primary, unknown replication lag does not block promotion only for a sole or named candidate at zero tolerable lag, where there is no source to catch up from and no other candidate to choose; with multiple candidates or a non-zero tolerable lag the candidate is still refused. A candidate taking a backup is refused in all cases where PRS promotes a tablet. A numeric replication lag continues to be ignored when zero is specified. When `--new-primary` names the tablet that is already the current primary, PRS only repairs the replicas and skips these candidate checks, so a primary taking a backup or reporting unknown replication lag is not refused.
+`PlannedReparentShard` (PRS) used to return a sole eligible candidate immediately when `--tolerable-replication-lag` was `0`, the default, without reading its replication status. It therefore promoted a tablet that was taking an online backup, and did the same for a tablet named with `--new-primary`. PRS now reads the replication status of a sole or named candidate at zero tolerable lag as it does for any other candidate, and refuses a candidate taking a backup. A numeric replication lag continues to be ignored when zero is specified. When `--new-primary` names the tablet that is already the current primary, PRS only repairs the replicas and skips these candidate checks, so a primary taking a backup is not refused.
 
 `PlannedReparentShard` also reports a shard whose recorded primary is in `RESTORE` before running the election, so the error directing the operator to `EmergencyReparentShard` is returned even when an election check would also fail.
 
-**Impact**: a default `PlannedReparentShard` can now be refused where it previously succeeded, including VTOrc's `IncapacitatedPrimary` recovery, which then falls back to `EmergencyReparentShard` when enabled. Unlike PRS, ERS does not wait for the old primary, so the fallback can promote a replica that is behind the old primary; on a shard without semi-sync, writes acknowledged by the old primary can then be lost. This was already possible when several candidates were refused. `EmergencyReparentShard` still promotes a candidate taking a backup when it is the only valid candidate, and does not reject unknown replication lag.
+**Impact**: a default `PlannedReparentShard` can now be refused where it previously succeeded when the sole or named candidate is taking an online backup, including VTOrc's `IncapacitatedPrimary` recovery, which then falls back to `EmergencyReparentShard` when enabled. Unlike PRS, ERS does not wait for the old primary, so the fallback can promote a replica that is behind the old primary; on a shard without semi-sync, writes acknowledged by the old primary can then be lost. This was already possible when several candidates were refused. `EmergencyReparentShard` still promotes a candidate taking a backup when it is the only valid candidate.
 
 See [#22402](https://github.com/vitessio/vitess/issues/22402).
 

@@ -407,7 +407,7 @@ func TestElectNewPrimary(t *testing.T) {
 			errContains: []string{"cannot find a tablet to reparent to", "zone1-0000000101 is taking a backup"},
 		},
 		{
-			name: "Only one replica with unknown replication lag and no tolerable replication lag. We don't elect it.",
+			name: "Only one replica with unknown replication lag and no tolerable replication lag. We elect it.",
 			tmc: &chooseNewPrimaryTestTMClient{
 				replicationStatuses: map[string]*replicationdatapb.Status{
 					"zone1-0000000101": {
@@ -447,10 +447,9 @@ func TestElectNewPrimary(t *testing.T) {
 				Cell: "zone1",
 				Uid:  0,
 			},
-			expected: nil,
-			errContains: []string{
-				"cannot find a tablet to reparent to",
-				"zone1-0000000101 position known but unknown replication status",
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  101,
 			},
 		},
 		{
@@ -630,10 +629,9 @@ func TestElectNewPrimary(t *testing.T) {
 				Cell: "zone1",
 				Uid:  101,
 			},
-			expected: nil,
-			errContains: []string{
-				"cannot find a tablet to reparent to",
-				"zone1-0000000101 position known but unknown replication status",
+			expected: &topodatapb.TabletAlias{
+				Cell: "zone1",
+				Uid:  101,
 			},
 		},
 		{

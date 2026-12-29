@@ -3235,6 +3235,7 @@ type callRecordingTMC struct {
 	mu       sync.Mutex
 	demoted  []string
 	promoted []string
+	waits    []string
 }
 
 func newCallRecordingTMC(tmc tmclient.TabletManagerClient) *callRecordingTMC {
@@ -3257,6 +3258,14 @@ func (c *callRecordingTMC) PromoteReplica(ctx context.Context, tablet *topodatap
 	return c.TabletManagerClient.PromoteReplica(ctx, tablet, semiSync)
 }
 
+func (c *callRecordingTMC) WaitForPosition(ctx context.Context, tablet *topodatapb.Tablet, position string) error {
+	c.mu.Lock()
+	c.waits = append(c.waits, topoproto.TabletAliasString(tablet.Alias)+"@"+position)
+	c.mu.Unlock()
+
+	return c.TabletManagerClient.WaitForPosition(ctx, tablet, position)
+}
+
 func (c *callRecordingTMC) demotedAliases() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -3269,6 +3278,13 @@ func (c *callRecordingTMC) promotedAliases() []string {
 	defer c.mu.Unlock()
 
 	return append([]string(nil), c.promoted...)
+}
+
+func (c *callRecordingTMC) waitForPositionCalls() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]string(nil), c.waits...)
 }
 
 func assertNoPrimaryChangingCalls(t *testing.T, tmc tmclient.TabletManagerClient) {
@@ -3772,6 +3788,79 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			},
 
 			shouldErr: false,
+		},
+		{
+			// A sole replica whose replication lag is unknown at zero tolerable lag is
+			// still elected when the shard has a current primary. PRS must demote the
+			// primary, wait for the replica to reach the demoted primary's position, and
+			// only then promote it.
+			name: "success: graceful promotion with sole unknown-lag candidate waits for demoted primary position",
+			tmc: newCallRecordingTMC(&testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{
+							Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5",
+							ReplicationLagUnknown: true,
+						},
+					},
+				},
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {
+						Status: &replicationdatapb.PrimaryStatus{
+							Position: restoreTestDemotePosition,
+						},
+					},
+				},
+				GetGlobalStatusVarsResults: restoreTestStatusVars("zone1-0000000100", "zone1-0000000200"),
+				PrimaryPositionResults: map[string]struct {
+					Position string
+					Error    error
+				}{
+					"zone1-0000000100": {
+						Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-8",
+					},
+				},
+				PopulateReparentJournalResults: map[string]error{
+					"zone1-0000000200": nil,
+				},
+				PromoteReplicaResults: map[string]struct {
+					Result string
+					Error  error
+				}{
+					"zone1-0000000200": {Result: "reparent journal position"},
+				},
+				SetReplicationSourceResults: map[string]error{
+					"zone1-0000000100": nil,
+					"zone1-0000000200": nil,
+				},
+				WaitForPositionResults: map[string]map[string]error{
+					"zone1-0000000200": {
+						restoreTestDemotePosition: nil,
+					},
+				},
+			}),
+			tablets: []*topodatapb.Tablet{
+				restoreTestTablet(100, topodatapb.TabletType_PRIMARY),
+				restoreTestTablet(200, topodatapb.TabletType_REPLICA),
+			},
+			ev:       &events.Reparent{},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			opts: PlannedReparentOptions{
+				AvoidPrimaryAlias: restoreTestAlias(100),
+			},
+			assertTMC: func(t *testing.T, tmc tmclient.TabletManagerClient) {
+				rec := tmc.(*callRecordingTMC)
+				assert.Equal(t, []string{"zone1-0000000100"}, rec.demotedAliases())
+				assert.Equal(t, []string{"zone1-0000000200"}, rec.promotedAliases())
+				assert.Equal(t, []string{"zone1-0000000200@" + restoreTestDemotePosition}, rec.waitForPositionCalls(), "PRS must wait for the primary-elect to reach the demoted primary's position")
+			},
 		},
 		{
 			name:       "shard not found",
