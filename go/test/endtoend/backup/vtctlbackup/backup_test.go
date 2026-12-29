@@ -17,12 +17,20 @@ limitations under the License.
 package vtctlbackup
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/vt/mysqlctl"
+	"vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 )
 
 // TestBuiltinBackup - main tests backup using vtctl commands
@@ -138,6 +146,80 @@ func TestBuiltinBackupChunkedRestoreNonChunked(t *testing.T) {
 	defer TearDownCluster()
 
 	t.Run("TestChunkedRestoreNonChunked", chunkedRestoreNonChunkedBackup)
+}
+
+// TestBuiltinBackupPrimaryReplacedDuringBackup promotes a replica while the primary runs a
+// backup that drains it. The new primary must keep the shard and the rows that it accepted, and
+// the old one must come back as a read-only replica that replicates from it.
+func TestBuiltinBackupPrimaryReplacedDuringBackup(t *testing.T) {
+	defer setDefaultCommonArgs()
+	// The compressor waits while this file exists, so that the backup can't end before the
+	// new primary has accepted writes.
+	holdBackup := filepath.Join(t.TempDir(), "hold-backup")
+	require.NoError(t, os.WriteFile(holdBackup, nil, 0o600))
+	code, err := LaunchCluster(BuiltinBackup, "xbstream", 0, &CompressionDetails{
+		CompressorEngineName:  "external",
+		ExternalCompressorCmd: fmt.Sprintf(`sh -c "while [ -e '%s' ]; do sleep 0.1; done; exec gzip -c"`, holdBackup),
+		ExternalCompressorExt: ".gz",
+	})
+	require.NoErrorf(t, err, "setup failed with status code %d", code)
+	defer TearDownCluster()
+	defer os.Remove(holdBackup)
+
+	// The test promotes the new primary itself.
+	localCluster.DisableVTOrcRecoveries(t)
+	// The new primary needs another REPLICA to acknowledge its writes.
+	require.NoError(t, localCluster.VtctldClientProcess.ChangeTabletType(replica2, topodata.TabletType_REPLICA))
+	verifyInitialReplication(t)
+	cluster.VerifyRowsInTablet(t, replica2, keyspaceName, 1)
+
+	backupErr := make(chan error, 1)
+	go func() {
+		backupErr <- localCluster.VtctldClientProcess.ExecuteCommand("Backup", "--allow-primary", primary.Alias)
+	}()
+	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_BACKUP))
+
+	// Without --ignore-replicas, the reparent also repoints the old primary. That call waits for
+	// the backup to end, and could then demote a primary that took the shard back.
+	err = localCluster.VtctldClientProcess.ExecuteCommand("EmergencyReparentShard",
+		"--new-primary", replica1.Alias, "--ignore-replicas", primary.Alias, shardKsName)
+	require.NoError(t, err)
+	requireShardPrimary := func() {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			shard, err := localCluster.VtctldClientProcess.GetShard(keyspaceName, shardName)
+			require.NoError(c, err)
+			assert.Equal(c, replica1.Alias, topoproto.TabletAliasString(shard.Shard.PrimaryAlias))
+		}, topoConsistencyTimeout, 100*time.Millisecond)
+	}
+	requireShardPrimary()
+	insertOnNewPrimary := func(msg string) {
+		t.Helper()
+		_, err := replica1.VttabletProcess.QueryTablet(fmt.Sprintf("insert into vt_insert_test (msg) values ('%s')", msg), keyspaceName, true)
+		require.NoError(t, err)
+	}
+	insertOnNewPrimary("during-backup1")
+	insertOnNewPrimary("during-backup2")
+
+	require.NoError(t, os.Remove(holdBackup))
+	select {
+	case err := <-backupErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Minute):
+		require.FailNow(t, "the backup did not end")
+	}
+
+	require.NoError(t, checkTabletType(primary.Alias, topodata.TabletType_REPLICA))
+	require.NoError(t, checkTabletType(replica1.Alias, topodata.TabletType_PRIMARY))
+	requireShardPrimary()
+	superReadOnly, err := primary.VttabletProcess.GetDBVar("super_read_only", keyspaceName)
+	require.NoError(t, err)
+	assert.Equal(t, "ON", superReadOnly)
+
+	// The old primary replicates the rows from during the backup, and new ones.
+	insertOnNewPrimary("after-backup")
+	cluster.VerifyRowsInTablet(t, primary, keyspaceName, 4)
+	assert.ElementsMatch(t, ReadRowsFromTablet(t, replica1), ReadRowsFromTablet(t, primary))
 }
 
 func setDefaultCompressionFlag() {
