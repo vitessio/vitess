@@ -1468,6 +1468,39 @@ func TestCorrectiveSetInTransaction(t *testing.T) {
 	utils.Exec(t, conn, "rollback")
 }
 
+// TestAcceptedSettingSkippedInTransaction: 80-'s connection is behind on
+// explicit_defaults_for_timestamp and on a time zone its MySQL refuses. A
+// corrective SET in a transaction catches it up before the transaction
+// opens there, and MySQL accepts explicit_defaults_for_timestamp alone.
+// The next query in the transaction doesn't send that variable again,
+// which MySQL refuses in a transaction whatever the value, so it runs.
+func TestAcceptedSettingSkippedInTransaction(t *testing.T) {
+	addTestZone(t)
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+	utils.Exec(t, conn, "set time_zone = '+00:00'")
+	for _, shard := range []string{"-80", "80-"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		utils.Exec(t, conn, "create temporary table accepted_tx(id bigint)")
+	}
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
+	// only -80 has Test/Zone
+	utils.Exec(t, conn, "set time_zone = 'Test/Zone'")
+	utils.Exec(t, conn, "use "+keyspaceName)
+
+	utils.Exec(t, conn, "begin")
+	utils.Exec(t, conn, "set time_zone = '+05:00'")
+	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
+	utils.Exec(t, conn, "select id from accepted_tx")
+	value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
+	assert.Equal(t, "OFF", value)
+	value, _ = connValue(t, conn, "time_zone")
+	assert.Equal(t, "+05:00", value)
+	utils.Exec(t, conn, "rollback")
+}
+
 // TestSetVarOnReservedConnections: on a vtgate that advertises MySQL
 // 8.0, a SET of a variable a SET_VAR hint carries goes to the reserved
 // connections. A value MySQL refuses fails the SET, and the reserved
@@ -1643,4 +1676,23 @@ func TestSetOfEqualValueInSingleTransaction(t *testing.T) {
 			grpcExec(t, session, "rollback")
 		})
 	}
+}
+
+// TestSetOfEqualValueBehindOnAnotherVariable: -80, which holds keyspace ID
+// 0 and so runs the probe of an untargeted SET, is behind on a time_zone its
+// MySQL refuses, but holds explicit_defaults_for_timestamp. In a
+// transaction, a SET of that variable to an expression MySQL counts as
+// equal is decided by the probe, so vtgate doesn't send it, which MySQL
+// would refuse in a transaction whatever the value.
+func TestSetOfEqualValueBehindOnAnotherVariable(t *testing.T) {
+	session := grpcSession(t, keyspaceName+":-80")
+	grpcExec(t, session, "create temporary table equal_behind(id bigint)")
+	grpcExec(t, session, "use "+keyspaceName)
+	grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
+	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
+
+	grpcExec(t, session, "begin")
+	grpcExec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
+	assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
+	grpcExec(t, session, "rollback")
 }
