@@ -91,6 +91,7 @@ type vstreamer struct {
 	se           *schema.Engine
 	startPos     string
 	filter       *binlogdatapb.Filter
+	tableMatcher *tableRuleMatcher // built from filter on first use: see filterMatcher
 	send         func([]*binlogdatapb.VEvent) error
 	throttlerApp throttlerapp.Name
 
@@ -541,6 +542,15 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	}
 }
 
+// filterMatcher returns the matcher for the stream's filter, which it builds
+// on first use.
+func (vs *vstreamer) filterMatcher() *tableRuleMatcher {
+	if vs.tableMatcher == nil {
+		vs.tableMatcher = newTableRuleMatcher(vs.filter)
+	}
+	return vs.tableMatcher
+}
+
 // throttleCheckOK checks the throttler for this stream, without waiting.
 func (vs *vstreamer) throttleCheckOK(ctx context.Context) (*throttle.CheckResult, bool) {
 	if vs.throttleCheckForTest != nil {
@@ -712,7 +722,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 					Gtid: replication.EncodePosition(vs.pos),
 				})
 			}
-			if mustSendDDL(q, vs.cp.DBName(), vs.filter, vs.vse.env.Environment().Parser()) {
+			if mustSendDDL(q, vs.cp.DBName(), vs.filterMatcher(), vs.vse.env.Environment().Parser()) {
 				vevents = append(vevents, &binlogdatapb.VEvent{
 					Type:      binlogdatapb.VEventType_DDL,
 					Statement: q.SQL,
@@ -824,7 +834,12 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			vs.plans[id] = nil
 			return nil, nil
 		}
-		if !ruleMatches(tm.Name, vs.filter) {
+		// Unlike the two cases above, an unmatched table gets no cached nil
+		// plan: a cached nil plan is reused for any later table with the same
+		// id, without checking its name. Table ids are reused after a mysqld
+		// restart, so a matching table could then get that id, and its rows
+		// would be skipped.
+		if !vs.filterMatcher().matches(tm.Name) {
 			return nil, nil
 		}
 
