@@ -2027,7 +2027,7 @@ func TestPlannedReparenter_performInitialPromotion(t *testing.T) {
 				"zone1-0000000200": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 200}}},
 			},
 			shouldErr:   true,
-			expectedErr: "retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position",
+			expectedErr: "retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard that has already had a primary, recover the shard with EmergencyReparentShard and pass --required-position",
 		},
 		{
 			// A uniform MariaDB shard. MariaDB reports its executed position in
@@ -3044,8 +3044,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 		{
 			// DemotePrimary reports the executed position, which leaves out transactions that a replica has received
 			// but not applied. Replica 101 holds transactions 11-12 that the primary-elect has not received, so
-			// promoting the primary-elect would discard them, although every executed position is the same.
-			name: "refuses: another replica has received transactions that the primary-elect has not",
+			// promoting the primary-elect would discard them, although every executed position is the same. Naming
+			// the primary does not skip this comparison on a MySQL GTID shard.
+			name: "refuses: another replica has received transactions that the explicit primary-elect has not",
 			tmc: &testutil.TabletManagerClient{
 				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
 				ReplicationStatusResults: map[string]struct {
@@ -3057,8 +3058,9 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
 				},
 			},
-			keyspace: "testkeyspace",
-			shard:    "-",
+			keyspace:             "testkeyspace",
+			shard:                "-",
+			primaryElectExplicit: true,
 			primaryElect: &topodatapb.Tablet{
 				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
 			},
@@ -3127,7 +3129,7 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
 			},
 			shouldErr:        true,
-			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions",
+			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard that has already had a primary, recover the shard with EmergencyReparentShard and pass --required-position with the received position above (a vtctld before v25 ignores the flag), so that it fails instead of promoting a tablet that lacks these transactions",
 		},
 		{
 			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion
@@ -3508,13 +3510,6 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			// excluded from the comparison entirely, so the explicit choice is honored.
 			name: "file-position explicit primary is honored",
 			tmc: &testutil.TabletManagerClient{
-				ReplicationStatusResults: map[string]struct {
-					Position *replicationdatapb.Status
-					Error    error
-				}{
-					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000002:100"}},
-					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: "FilePos/vt-bin.000009:5000"}},
-				},
 				DemotePrimaryResults: map[string]struct {
 					Status *replicationdatapb.PrimaryStatus
 					Error  error
@@ -3617,7 +3612,8 @@ func TestVerifyPrimaryElectDominates_errorGuidance(t *testing.T) {
 	require.ErrorContains(t, err, "contains transactions not found in primary-elect")
 	require.ErrorContains(t, err, "retry PlannedReparentShard once it has applied them")
 	require.ErrorContains(t, err, "EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election")
-	require.ErrorContains(t, err, "--required-position with a GTID set that contains the executed and received transactions of every tablet")
+	require.ErrorContains(t, err, "on a MySQL GTID shard that has already had a primary")
+	require.ErrorContains(t, err, "--required-position with a GTID set that contains the executed and received transactions of every tablet (a vtctld before v25 ignores the flag)")
 	assert.NotContains(t, err.Error(), "the position of tablet")
 }
 

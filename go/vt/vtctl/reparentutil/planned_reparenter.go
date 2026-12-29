@@ -525,7 +525,7 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	// As in the comparison above, the operator's explicit choice of a primary is honored on a file-position shard.
 	honorExplicitChoice := primaryElectExplicit && electReceived.MatchesFlavor(replication.FilePosFlavorID)
 	if electExecuted := positions[primaryElectAliasStr]; !honorExplicitChoice && !electExecuted.AtLeast(electReceived) {
-		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard, recover the shard with EmergencyReparentShard and pass --required-position with the received position above, so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "primary-elect %v has received transactions that it has not applied (executed position: %v, received position: %v); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard that has already had a primary, recover the shard with EmergencyReparentShard and pass --required-position with the received position above (a vtctld before v25 ignores the flag), so that it fails instead of promoting a tablet that lacks these transactions", primaryElectAliasStr, electExecuted, electReceived)
 	}
 
 	return nil
@@ -612,7 +612,7 @@ func verifyPrimaryElectDominates(primaryElectAliasStr string, positions map[stri
 		// elect must still contain every peer's transactions (the design doc forbids
 		// NewPrimaryAlias from bypassing this data-loss safeguard).
 		if !electPos.AtLeast(pos) {
-			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v); the primary-elect is compared by its executed position, so if it has received those transactions without applying them, retry PlannedReparentShard once it has applied them; EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election and can promote a tablet that lacks their transactions, so to recover the shard with it on a MySQL GTID shard, pass --required-position with a GTID set that contains the executed and received transactions of every tablet", alias, pos, primaryElectAliasStr, electPos)
+			return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "tablet %v (position: %v) contains transactions not found in primary-elect %v (position: %v); the primary-elect is compared by its executed position, so if it has received those transactions without applying them, retry PlannedReparentShard once it has applied them; EmergencyReparentShard leaves BACKUP and DRAINED tablets out of the election and can promote a tablet that lacks their transactions, so to recover the shard with it on a MySQL GTID shard that has already had a primary, pass --required-position with a GTID set that contains the executed and received transactions of every tablet (a vtctld before v25 ignores the flag)", alias, pos, primaryElectAliasStr, electPos)
 		}
 	}
 
