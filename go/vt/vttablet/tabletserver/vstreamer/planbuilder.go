@@ -441,7 +441,10 @@ func mustSendStmt(query mysql.Query, dbname string) bool {
 	return true
 }
 
-func mustSendDDL(query mysql.Query, dbname string, filter *binlogdatapb.Filter, parser *sqlparser.Parser) bool {
+// mustSendDDL reports whether the vstreamer must send query. It skips a
+// query on another database, and a DDL statement unless it changes a table
+// in dbname that matcher matches.
+func mustSendDDL(query mysql.Query, dbname string, matcher *tableRuleMatcher, parser *sqlparser.Parser) bool {
 	if query.Database != "" && query.Database != dbname {
 		return false
 	}
@@ -456,15 +459,15 @@ func mustSendDDL(query mysql.Query, dbname string, filter *binlogdatapb.Filter, 
 		return false
 	case sqlparser.DDLStatement:
 		if !stmt.GetTable().IsEmpty() {
-			return tableMatches(stmt.GetTable(), dbname, filter)
+			return tableMatches(stmt.GetTable(), dbname, matcher)
 		}
 		for _, table := range stmt.GetFromTables() {
-			if tableMatches(table, dbname, filter) {
+			if tableMatches(table, dbname, matcher) {
 				return true
 			}
 		}
 		for _, table := range stmt.GetToTables() {
-			if tableMatches(table, dbname, filter) {
+			if tableMatches(table, dbname, matcher) {
 				return true
 			}
 		}
@@ -473,71 +476,47 @@ func mustSendDDL(query mysql.Query, dbname string, filter *binlogdatapb.Filter, 
 	return true
 }
 
-func ruleMatches(tableName string, filter *binlogdatapb.Filter) bool {
-	for _, rule := range filter.Rules {
-		switch {
-		case strings.HasPrefix(rule.Match, "/"):
-			expr := strings.Trim(rule.Match, "/")
-			result, err := regexp.MatchString(expr, tableName)
-			if err != nil {
-				return false
-			}
-			if !result {
-				continue
-			}
-			return true
-		case tableName == rule.Match:
-			return true
-		}
-	}
-	return false
-}
-
-// tableRuleMatcher does what ruleMatches does for one filter, with each
-// rule's regular expression compiled once instead of on every call. The
-// vstreamer checks the filter on every TABLE_MAP event of a table that it
-// does not stream, so compiling there dominated the cost of skipping events.
+// tableRuleMatcher reports whether a filter has a rule for a table name. It
+// compiles each regexp rule once: the vstreamer checks the filter on every
+// TABLE_MAP event of a table that it does not stream, so compiling there
+// dominated the cost of skipping events.
 type tableRuleMatcher struct {
+	// rules ends before the first regexp rule that does not compile: no
+	// table matches that rule or any rule after it.
 	rules []*binlogdatapb.Rule
-	// res holds the compiled expression for each regexp rule, and nil for
-	// other rules. invalid marks a regexp rule that did not compile: like
-	// ruleMatches, matching stops there with no match.
-	res     []*regexp.Regexp
-	invalid []bool
+	// res holds the compiled expression of each regexp rule, and nil for a
+	// table name rule.
+	res []*regexp.Regexp
 }
 
 func newTableRuleMatcher(filter *binlogdatapb.Filter) *tableRuleMatcher {
+	rules := filter.GetRules()
 	m := &tableRuleMatcher{
-		rules:   filter.GetRules(),
-		res:     make([]*regexp.Regexp, len(filter.GetRules())),
-		invalid: make([]bool, len(filter.GetRules())),
+		rules: rules,
+		res:   make([]*regexp.Regexp, len(rules)),
 	}
-	for i, rule := range m.rules {
+	for i, rule := range rules {
 		if !strings.HasPrefix(rule.Match, "/") {
 			continue
 		}
 		re, err := regexp.Compile(strings.Trim(rule.Match, "/"))
 		if err != nil {
-			m.invalid[i] = true
-			continue
+			m.rules, m.res = rules[:i], m.res[:i]
+			break
 		}
 		m.res[i] = re
 	}
 	return m
 }
 
-// matches reports whether tableName matches a rule, like ruleMatches.
+// matches reports whether tableName matches a rule.
 func (m *tableRuleMatcher) matches(tableName string) bool {
 	for i, rule := range m.rules {
-		switch {
-		case strings.HasPrefix(rule.Match, "/"):
-			if m.invalid[i] {
-				return false
-			}
-			if m.res[i].MatchString(tableName) {
+		if re := m.res[i]; re != nil {
+			if re.MatchString(tableName) {
 				return true
 			}
-		case tableName == rule.Match:
+		} else if tableName == rule.Match {
 			return true
 		}
 	}
@@ -545,11 +524,11 @@ func (m *tableRuleMatcher) matches(tableName string) bool {
 }
 
 // tableMatches is similar to buildPlan below and MatchTable in vreplication/table_plan_builder.go.
-func tableMatches(table sqlparser.TableName, dbname string, filter *binlogdatapb.Filter) bool {
+func tableMatches(table sqlparser.TableName, dbname string, matcher *tableRuleMatcher) bool {
 	if table.Qualifier.NotEmpty() && table.Qualifier.String() != dbname {
 		return false
 	}
-	return ruleMatches(table.Name.String(), filter)
+	return matcher.matches(table.Name.String())
 }
 
 func buildPlan(env *vtenv.Environment, ti *Table, vschema *localVSchema, filter *binlogdatapb.Filter) (*Plan, error) {

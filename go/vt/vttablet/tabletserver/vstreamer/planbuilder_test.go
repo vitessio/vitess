@@ -165,7 +165,7 @@ func TestMustSendDDL(t *testing.T) {
 	}}
 	for _, tcase := range testcases {
 		q := mysql.Query{SQL: tcase.sql, Database: tcase.db}
-		got := mustSendDDL(q, "mydb", filter, sqlparser.NewTestParser())
+		got := mustSendDDL(q, "mydb", newTableRuleMatcher(filter), sqlparser.NewTestParser())
 		assert.Equalf(t, tcase.output, got, "%v: %v, want %v", q, got, tcase.output)
 	}
 }
@@ -1199,23 +1199,43 @@ func TestPlanMapBitmap(t *testing.T) {
 }
 
 func TestTableRuleMatcher(t *testing.T) {
-	filters := []*binlogdatapb.Filter{
-		{Rules: []*binlogdatapb.Rule{{Match: "/.*/"}}},
-		{Rules: []*binlogdatapb.Rule{{Match: "/^t[0-9]$/"}, {Match: "other"}}},
-		{Rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/^x/"}}},
-		// An invalid expression stops matching, even if a later rule would match.
-		{Rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/(/"}, {Match: "t2"}}},
-		{Rules: []*binlogdatapb.Rule{}},
-		{},
-	}
 	names := []string{"t1", "t2", "t12", "other", "x_table", "", "T1"}
-	for _, filter := range filters {
-		m := newTableRuleMatcher(filter)
-		for _, name := range names {
-			// The matcher is reused, so repeat to cover the cached path.
-			for range 2 {
-				assert.Equalf(t, ruleMatches(name, filter), m.matches(name), "filter %v, table %q", filter, name)
+	testcases := []struct {
+		name  string
+		rules []*binlogdatapb.Rule
+		want  []string
+	}{{
+		name:  "match all",
+		rules: []*binlogdatapb.Rule{{Match: "/.*/"}},
+		want:  names,
+	}, {
+		name:  "regexp then table name",
+		rules: []*binlogdatapb.Rule{{Match: "/^t[0-9]$/"}, {Match: "other"}},
+		want:  []string{"t1", "t2", "other"},
+	}, {
+		name:  "table name then regexp",
+		rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/^x/"}},
+		want:  []string{"t1", "x_table"},
+	}, {
+		name:  "invalid regexp stops matching",
+		rules: []*binlogdatapb.Rule{{Match: "t1"}, {Match: "/(/"}, {Match: "t2"}},
+		want:  []string{"t1"},
+	}, {
+		name:  "no rules",
+		rules: []*binlogdatapb.Rule{},
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTableRuleMatcher(&binlogdatapb.Filter{Rules: tc.rules})
+			var got []string
+			for _, name := range names {
+				if m.matches(name) {
+					got = append(got, name)
+				}
 			}
-		}
+			assert.Equal(t, tc.want, got)
+		})
 	}
+	// A nil filter matches no table.
+	assert.False(t, newTableRuleMatcher(nil).matches("t1"))
 }
