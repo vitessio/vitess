@@ -35,6 +35,7 @@
     - **[VReplication](#minor-changes-vreplication)**
         - [Default data protection for `_reverse` workflow cancel/complete](#vreplication-reverse-workflow-data-protection)
         - [Unknown `on-ddl` actions are now errors in the applier](#vreplication-unknown-event-error)
+        - [Atomic copies no longer retry errors after their stream has restarted](#vreplication-atomic-copy-restart-error)
         - [Workflow config overrides sent to source tablets are now allowlisted](#vreplication-source-overrides-allowlist)
         - [`vdiff show --no-samples` strips the per-table row-sample report](#vreplication-vdiff-no-samples)
         - [`vdiff update` changes tablet picker options on an existing VDiff](#vreplication-vdiff-update)
@@ -489,6 +490,12 @@ See [#19906](https://github.com/vitessio/vitess/pull/19906) for details.
 #### <a id="vreplication-unknown-event-error"/>Unknown `on-ddl` actions are now errors in the applier</a>
 
 The VReplication applier previously did nothing for a DDL when the workflow's `on-ddl` action was one it did not recognize. It now fails the workflow with an error instead. The applier still skips VStream event types it does not recognize, logging a warning once per type, so that a target keeps replicating from a source on a newer version. The experimental parallel applier is the exception: during the replication phase it fails the workflow on them (the copy phase applies serially and skips them).
+
+#### <a id="vreplication-atomic-copy-restart-error"/>Atomic copies no longer retry errors after their stream has restarted</a>
+
+A `MoveTables` workflow created with `--atomic-copy` can't resume a partial copy, so an error during the copy puts it in the `Error` state. After its stream had restarted during the copy, for example after a tablet crash, a reparent of the target or a `Workflow update`, recoverable errors such as a lost connection to the source were retried instead. They now put the workflow in the `Error` state too, also with the default serial applier: cancel the workflow and create it again.
+
+See [#19535](https://github.com/vitessio/vitess/pull/19535) for details.
 
 #### <a id="vreplication-source-overrides-allowlist"/>Workflow config overrides sent to source tablets are now allowlisted</a>
 
