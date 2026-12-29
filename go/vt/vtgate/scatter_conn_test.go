@@ -2240,6 +2240,7 @@ func TestRestoreMarksMarkedConnection(t *testing.T) {
 	setUncertain(other, map[string]int64{"time_zone": 0, "sql_safe_updates": 0})
 
 	safeUpdates := refusal(sqlerror.ERWrongValueForVar, "Variable 'sql_safe_updates' can't be set to the value of 'default'")
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
 	failSQL(firstSbc, "set time_zone = '+01:00'", noSuchZone)
 	failSQL(otherSbc, "set sql_safe_updates = default, time_zone = '+01:00'", safeUpdates)
 	failSQL(otherSbc, "set sql_safe_updates = default", safeUpdates)
@@ -2411,6 +2412,7 @@ func TestCorrectEachValueShardsDisagreeAbout(t *testing.T) {
 
 	failSQL(otherSbc, "set default_week_format = 8, time_zone = '+00:00'", outOfRange)
 	failSQL(otherSbc, "set default_week_format = 8", outOfRange)
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+00:00")})
 	env.exec(t, session, "set time_zone = '+00:00'")
 	assertSent(t, otherSbc,
 		sentQuery{sql: "set default_week_format = 8, time_zone = '+00:00'", reservedID: other.ReservedId},
@@ -2420,6 +2422,7 @@ func TestCorrectEachValueShardsDisagreeAbout(t *testing.T) {
 	)
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
 
+	firstSbc.SetResults([]*sqltypes.Result{intResult("1")})
 	env.exec(t, session, "set default_week_format = 1")
 	assertSent(t, otherSbc,
 		sentQuery{sql: "set default_week_format = 1", reservedID: other.ReservedId},
@@ -2451,6 +2454,7 @@ func TestCorrectBothValuesShardsDisagreeAbout(t *testing.T) {
 
 	failSQL(otherSbc, "set default_week_format = 8, time_zone = '+00:00'", outOfRange)
 	failSQL(otherSbc, "set default_week_format = 8", outOfRange)
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+00:00"), intResult("1")})
 	env.exec(t, session, "set time_zone = '+00:00', default_week_format = 1")
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
 	assert.Equal(t, "1", session.SystemVariables["default_week_format"])

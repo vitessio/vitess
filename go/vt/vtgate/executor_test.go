@@ -4765,7 +4765,7 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 		failSQL(sbc, "set explicit_defaults_for_timestamp = 1", notSettableInTx)
 	}
 	require.ErrorContains(t, env.execErr(session, "set explicit_defaults_for_timestamp = 1"), "within a transaction")
-	assert.Equal(t, []string{"set default_week_format = 1", "select 1 from dual", "set explicit_defaults_for_timestamp = 1"}, sqls(sent(first)), "the transaction opens with the session's value")
+	assert.Equal(t, []string{"set default_week_format = 1", "select 1 from dual where @@explicit_defaults_for_timestamp != 1", "set explicit_defaults_for_timestamp = 1"}, sqls(sent(first)), "the probe opens the transaction with the session's value")
 	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
 	for _, shard := range []string{"-20", "40-60"} {
 		ss := shardSessionFor(t, session, shard, topodatapb.TabletType_PRIMARY)
@@ -4875,8 +4875,9 @@ func TestSetVarInTransaction(t *testing.T) {
 			sent(first)
 			sent(other)
 
+			first.SetResults([]*sqltypes.Result{intResult("0")})
 			env.exec(t, session, "set foreign_key_checks = 0")
-			assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+			assert.Equal(t, []string{"select 0 from dual where @@foreign_key_checks != 0", "set foreign_key_checks = 0"}, sqls(sent(first)))
 			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
 			assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
 
@@ -4906,8 +4907,9 @@ func TestSetVarInSingleTransaction(t *testing.T) {
 		sent(first)
 		sent(other)
 
+		first.SetResults([]*sqltypes.Result{intResult("0")})
 		env.exec(t, session, "set foreign_key_checks = 0")
-		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(first)))
+		assert.Equal(t, []string{"select 0 from dual where @@foreign_key_checks != 0", "set foreign_key_checks = 0"}, sqls(sent(first)))
 		assert.Equal(t, []string{"set foreign_key_checks = 0"}, sqls(sent(other)))
 		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the shard stays a read shard")
 
@@ -4928,10 +4930,11 @@ func TestSetVarInSingleTransaction(t *testing.T) {
 		sent(first)
 		sent(other)
 
+		first.SetResults([]*sqltypes.Result{intResult("0")})
 		env.exec(t, session, "set foreign_key_checks = 0")
-		assert.Empty(t, sqls(sent(first)))
-		assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, sqls(sent(other)), "the first reserved connection joins the transaction to check the value")
-		assert.True(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).ReadOnly, "the check doesn't take the write shard")
+		assert.Equal(t, []string{"select 0 from dual where @@foreign_key_checks != 0", "set foreign_key_checks = 0"}, sqls(sent(first)), "the probe joins its connection to the transaction, which checks the value")
+		assert.Empty(t, sqls(sent(other)))
+		assert.True(t, shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY).ReadOnly, "the check doesn't take the write shard")
 
 		env.exec(t, session, "update user set a = 3 where id = 1")
 		env.exec(t, session, "commit")
@@ -5014,6 +5017,8 @@ func TestSetVarRefusedInTransaction(t *testing.T) {
 			sent(other)
 
 			refused := refusal(sqlerror.ERWrongValueForVar, "Variable 'foreign_key_checks' can't be set to the value of 'abc'")
+			// MySQL compares 'abc' as 0, so the probe returns it
+			first.SetResults([]*sqltypes.Result{evalResult("abc")})
 			failSQL(first, "set foreign_key_checks = 'abc'", refused)
 			failSQL(other, "set foreign_key_checks = 'abc'", refused)
 			require.ErrorContains(t, env.execErr(session, "set foreign_key_checks = 'abc'"), "can't be set to the value")
@@ -5021,7 +5026,7 @@ func TestSetVarRefusedInTransaction(t *testing.T) {
 			if len(checked) == 0 {
 				checked, untouched = untouched, checked
 			}
-			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 'abc'"}, checked, "one connection joins the transaction to check the value")
+			assert.Equal(t, []string{"select 'abc' from dual where @@foreign_key_checks != 'abc'", "set foreign_key_checks = 'abc'"}, checked, "the probe joins one connection to the transaction, which checks the value")
 			assert.Empty(t, untouched, "the other connection doesn't join the transaction")
 			assert.Equal(t, "1", session.SystemVariables["foreign_key_checks"])
 
@@ -5032,12 +5037,13 @@ func TestSetVarRefusedInTransaction(t *testing.T) {
 
 			env.exec(t, session, "rollback")
 			env.exec(t, session, "begin")
+			first.SetResults([]*sqltypes.Result{intResult("0")})
 			env.exec(t, session, "set foreign_key_checks = 0")
 			checked, untouched = sqls(sent(first)), sqls(sent(other))
 			if len(checked) == 0 {
 				checked, untouched = untouched, checked
 			}
-			assert.Equal(t, []string{"select 1 from dual", "set foreign_key_checks = 0"}, checked)
+			assert.Equal(t, []string{"select 0 from dual where @@foreign_key_checks != 0", "set foreign_key_checks = 0"}, checked)
 			assert.Empty(t, untouched, "an accepted value doesn't join the other connection either")
 			assert.Equal(t, "0", session.SystemVariables["foreign_key_checks"])
 		})
@@ -5170,9 +5176,29 @@ func TestTargetedSetKeyRange(t *testing.T) {
 	assert.Equal(t, sentQuery{sql: "set time_zone = '+01:00'", reservedID: secondID}, sent(second)[0])
 }
 
-// TestUntargetedSetCorrectsWithoutReservedConnection: a session with no
-// connection corrects a value MySQL would refuse with no round trip, and its
-// first reservation applies the correction.
+// TestUntargetedSetVarWithoutReservedConnection: a session with no reserved
+// connection carries sql_safe_updates in a SET_VAR hint. The probe would run
+// without the hint and read the connection's own value, so a SET of a value
+// the session stores is decided in vtgate, with no RPC.
+func TestUntargetedSetVarWithoutReservedConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{intResult("1")})
+	env.exec(t, session, "set sql_safe_updates = 1")
+	require.False(t, session.InReservedConn())
+	sent(first)
+
+	env.exec(t, session, "set sql_safe_updates = 0")
+	assertNothingSent(t, env)
+	assert.Equal(t, "0", session.SystemVariables["sql_safe_updates"])
+}
+
+// TestUntargetedSetCorrectsWithoutReservedConnection: a reserved session with
+// no connection corrects a value MySQL refuses. The reservation for the
+// probe applies the stored value, which MySQL refuses, and so does the one
+// for select 1, so the value is decided in vtgate. The next reservation
+// applies the correction.
 func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
 	env := newSettingsEnv(t)
 	first := env.primaries["-20"]
@@ -5181,8 +5207,12 @@ func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
 	env.exec(t, session, "set time_zone = 'No/Such_Zone'")
 	sent(first)
 
+	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
 	env.exec(t, session, "set time_zone = '+00:00'")
-	assertNothingSent(t, env)
+	assertSent(t, first,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'"},
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'"},
+	)
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
 
 	env.exec(t, session, "select 1 from user where id = 1")
@@ -5191,6 +5221,54 @@ func TestUntargetedSetCorrectsWithoutReservedConnection(t *testing.T) {
 		sentQuery{sql: "set time_zone = '+00:00'"},
 		sentQuery{sql: "select 1 from `user` where id = 1", reservedID: ss.ReservedId},
 	)
+}
+
+// TestUntargetedSetOfEqualSpelling: in a transaction, a reserved connection
+// holds the session's explicit_defaults_for_timestamp. A SET of another
+// spelling of the value goes to the probe, which MySQL answers with no row,
+// so nothing else is sent, and the session keeps its value. A set would fail
+// with 1766 in the transaction.
+func TestUntargetedSetOfEqualSpelling(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := reservedSession(KsTestSharded)
+	session.SetSystemVariable("explicit_defaults_for_timestamp", "0")
+	env.exec(t, session, "begin")
+	env.exec(t, session, firstShard)
+	ss := shardSessionFor(t, session, "-20", topodatapb.TabletType_PRIMARY)
+	sent(first)
+
+	first.SetResults([]*sqltypes.Result{{}})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = 'off'")
+	assertSent(t, first, sentQuery{sql: "select 'off' from dual where @@explicit_defaults_for_timestamp != 'off'", reservedID: ss.ReservedId})
+	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	env.exec(t, session, "rollback")
+}
+
+// TestUntargetedSetRefusedByProbe: a reserved session with no connection
+// runs the probe on the tablet's settings pool. MySQL refuses the probe with
+// an error of its own, and select 1 runs with the session's settings, so the
+// SET fails with the probe's error and keeps the stored value.
+func TestUntargetedSetRefusedByProbe(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	first.SettingsPool = true
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	first.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	require.True(t, session.InReservedConn())
+	sent(first)
+
+	probe := "select 'x' from dual where @@time_zone != 'x'"
+	failSQL(first, probe, refusal(sqlerror.ERCantAggregate2Collations, "Illegal mix of collations for operation '<>'"))
+	require.ErrorContains(t, env.execErr(session, "set time_zone = 'x'"), "Illegal mix of collations")
+	assertSent(t, first,
+		sentQuery{sql: "set time_zone = '+01:00'"},
+		sentQuery{sql: probe},
+		sentQuery{sql: "set time_zone = '+01:00'"},
+		sentQuery{sql: "select 1 from dual"},
+	)
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
 // TestUntargetedSetNullBindKeepsValue: a bind variable that evaluates to NULL
@@ -5213,9 +5291,10 @@ func TestUntargetedSetNullBindKeepsValue(t *testing.T) {
 }
 
 // TestUntargetedSetRunsAfterRefusedCatchUp: a connection that was behind
-// catches up before the SET's set. When MySQL refuses another variable, the
-// SET's set runs anyway, as a SET doesn't depend on it, and the connection
-// stays behind, so its next catch-up sends the refused variable again.
+// catches up before the SET's probe and before its set. When MySQL refuses
+// another variable, the probe and the set run anyway, as a SET doesn't
+// depend on it, and the connection stays behind, so its next catch-up sends
+// the refused variable again.
 func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 	env := newSettingsEnv(t)
 	session := reservedSession(KsTestSharded)
@@ -5229,9 +5308,12 @@ func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 	sent(first)
 
 	failSQL(first, "set default_week_format = 2, time_zone = 'No/Such_Zone'", noSuchZone)
-	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone, noSuchZone)
+	first.SetResults([]*sqltypes.Result{intResult("2")})
 	env.exec(t, session, "set default_week_format = 2")
 	assertSent(t, first,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
+		sentQuery{sql: "select 2 from dual where @@default_week_format != 2", reservedID: ss.ReservedId},
 		sentQuery{sql: "set default_week_format = 2, time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
 		sentQuery{sql: "set default_week_format = 2", reservedID: ss.ReservedId},
 		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: ss.ReservedId},
@@ -5245,8 +5327,10 @@ func TestUntargetedSetRunsAfterRefusedCatchUp(t *testing.T) {
 	require.ErrorContains(t, env.execErr(session, firstShard), "Unknown or incorrect time zone", "a query that uses the settings still fails")
 	sent(first)
 
+	failSQL(first, "set time_zone = 'No/Such_Zone'", noSuchZone)
+	first.SetResults([]*sqltypes.Result{evalResult("+00:00")})
 	env.exec(t, session, "set time_zone = '+00:00'")
-	assert.Equal(t, []string{"set time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
+	assert.Equal(t, []string{"set time_zone = 'No/Such_Zone'", "select '+00:00' from dual where @@time_zone != '+00:00'", "set time_zone = '+00:00'", "set time_zone = '+00:00'"}, sqls(sent(first)))
 	assert.Empty(t, uncertainOf(ss))
 	env.exec(t, session, firstShard)
 	assert.Len(t, sent(first), 1, "the connection is caught up")
@@ -5385,12 +5469,16 @@ func TestLockConnectionCatchesUpAfterSet(t *testing.T) {
 		lockID := session.LockSession.ReservedId
 		sent(firstSbc)
 
+		firstSbc.SetResults([]*sqltypes.Result{evalResult("+02:00")})
 		failSQL(otherSbc, "set time_zone = '+02:00'", refusal(sqlerror.ERUnknownTimeZone, "Unknown or incorrect time zone: '+02:00'"))
 		require.ErrorContains(t, env.execErr(session, "set time_zone = '+02:00'"), "Unknown or incorrect time zone")
 		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+02:00'", reservedID: lockID})
 		assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 		assert.Empty(t, uncertainOf(session.LockSession))
 
+		// -20 accepted the refused SET's value, so the probe follows its
+		// catch-up's set
+		firstSbc.SetResults([]*sqltypes.Result{{}, evalResult("+03:00")})
 		env.exec(t, session, "set time_zone = '+03:00'")
 		assert.NotContains(t, sent(firstSbc), sentQuery{sql: "set time_zone = '+03:00'", reservedID: lockID})
 		env.exec(t, session, "select release_lock('l') from dual")

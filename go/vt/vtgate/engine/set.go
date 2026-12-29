@@ -396,16 +396,9 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		}
 		return nil
 	}
-	storedValue, ok, err := svs.evaluateLocally(vcursor, env)
-	if err != nil {
+	changed, storedValue, err := svs.checkAndUpdateSysVar(ctx, vcursor, env)
+	if err != nil || !changed {
 		return err
-	}
-	if !ok {
-		var changed bool
-		changed, storedValue, err = svs.checkAndUpdateSysVar(ctx, vcursor, env)
-		if err != nil || !changed {
-			return err
-		}
 	}
 	rss := vcursor.Session().ShardSession()
 	if len(rss) == 0 {
@@ -625,9 +618,21 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 	return errs, nil
 }
 
-// checkAndUpdateSysVar evaluates the assignment on a shard. It returns whether it
-// changes the variable's value, and the value to store.
+// checkAndUpdateSysVar evaluates the assignment, on a shard unless vtgate
+// decides it. It returns whether the SET goes on to store and send the
+// value, and the value to store.
 func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (changed bool, storedValue string, err error) {
+	// The same text as the stored value sends nothing, so it needs no
+	// probe. A session with no reserved connection carries its settings in
+	// SET_VAR hints, which the probe doesn't carry, so the probe would read
+	// the connection's own value instead of the session's.
+	localValue, local, err := svs.evaluateLocally(vcursor, res)
+	if err != nil {
+		return false, "", err
+	}
+	if local && (!vcursor.Session().InReservedConn() || !svs.changesStored(vcursor, localValue)) {
+		return true, localValue, nil
+	}
 	sysVarExprValidationQuery := fmt.Sprintf("select %s from dual where @@%s != %s", svs.Expr, svs.Name, svs.Expr)
 	if svs.Name == "sql_mode" {
 		sysVarExprValidationQuery = sqlModeJudgmentQuery(svs.Expr)
@@ -646,6 +651,18 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		defer vcursor.Session().SetExecReadQuery(false)
 	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
+	// A reserved connection runs the probe after a refused catch-up. With
+	// none on the probe's shard, the tablet applies the session's settings
+	// to the probe, and MySQL refuses every query there while it refuses a
+	// stored value. When select 1 fails there with the same error, the
+	// settings failed the probe and not the value, so the value is decided
+	// in vtgate, and a corrective SET goes through.
+	if err != nil && local && IsSettingRejection(err) && (!hasShardSession(vcursor, rss[0].Target) || vcursor.Session().InTransactionWithoutReservedConn(rss[:1])) {
+		_, checkErr := execShard(ctx, nil /*primitive*/, vcursor, "select 1 from dual", nil, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
+		if checkErr != nil && SettingErrorCode(checkErr) == SettingErrorCode(err) {
+			return true, localValue, nil
+		}
+	}
 	if err != nil {
 		return false, "", err
 	}
@@ -698,7 +715,9 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 
 // evaluateLocally evaluates Value in vtgate when the session already stores
 // the variable, encoded as the probe encodes MySQL's result, and reports
-// whether it did. A NULL value goes to the probe, which stores nothing for it.
+// whether it did. MySQL counts some values with other text as equal, such as
+// 'off' and 0, so equal text means no change, and other text doesn't mean a
+// change. A NULL value goes to the probe, which stores nothing for it.
 func (svs *SysVarReservedConn) evaluateLocally(vcursor VCursor, env *evalengine.ExpressionEnv) (storedValue string, ok bool, err error) {
 	if svs.Value == nil {
 		return "", false, nil
