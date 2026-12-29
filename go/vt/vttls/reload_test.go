@@ -446,6 +446,70 @@ func TestReloadCachedFilesDoesNotPassByAFirstCRLRead(t *testing.T) {
 	require.NotEqual(t, generation, CachedFilesGeneration(), "the reload must count the CRL change that a config was built before")
 }
 
+// TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead checks that when
+// the CRL file is replaced while one ClientConfig call reads it, and a
+// second call reads the new file, the CRL kept for a file that no longer
+// holds one of that CA is the newer one.
+func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
+	root := t.TempDir()
+	file := func(name string) string { return path.Join(root, name) }
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, "ca", "02", "server", "server.example.com")
+	tlstest.CreateCRL(root, "ca")
+	crl := file("live-crl.pem")
+	copyFile(t, crl, file("ca-crl.pem"))
+	tlstest.RevokeCertAndRegenerateCRL(root, "ca", "server")
+
+	server, err := ServerConfig(file("server-cert.pem"), file("server-key.pem"), "", "", "")
+	require.NoError(t, err)
+	clientConfig := func() (*tls.Config, error) {
+		return ClientConfig(VerifyIdentity, "", "", file("ca-cert.pem"), crl, "server.example.com")
+	}
+	_, err = clientConfig()
+	require.NoError(t, err)
+
+	// The revoking CRL lands after the next call has read the older one, and
+	// another call reads it. That call is waited for a second: one that does
+	// not wait for the slower call finishes within it.
+	var (
+		reads    atomic.Int32
+		newerErr error
+	)
+	done := make(chan struct{})
+	t.Cleanup(func() { readFile = os.ReadFile })
+	readFile = func(name string) ([]byte, error) {
+		b, err := os.ReadFile(name)
+		if name == crl && reads.Add(1) == 1 {
+			copyFile(t, crl, file("ca-crl.pem"))
+			go func() {
+				defer close(done)
+				_, newerErr = clientConfig()
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+			}
+		}
+		return b, err
+	}
+	_, err = clientConfig()
+	require.NoError(t, err)
+	select {
+	case <-done:
+		require.NoError(t, newerErr)
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "the second ClientConfig did not finish")
+	}
+
+	// A CRL file with another CA's CRL alone leaves the kept one in force.
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	copyFile(t, crl, other.ServerCRL)
+	config, err := clientConfig()
+	require.NoError(t, err)
+	res := handshake(t, server, config)
+	require.ErrorContains(t, res.clientErr, "Certificate revoked")
+}
+
 // TestReloadCachedFilesKeepsAConfigWhoseFilesKeepChanging checks that a
 // config whose files change on every read keeps what it loaded before,
 // and that ReloadCachedFiles reports it.

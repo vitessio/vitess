@@ -75,10 +75,13 @@ var (
 	// clientCRLsInForce maps the crlWatch of each CRL file that ClientConfig
 	// read to the CRLs that the config it last built from that file checks,
 	// which the next config is built with when the file no longer holds a CRL
-	// of a CA still trusted; see keepCRLsOfTrustedCAs. clientCRLsMu is held
-	// from reading an entry to storing the next one.
+	// of a CA still trusted; see keepCRLsOfTrustedCAs.
 	clientCRLsInForce sync.Map
-	clientCRLsMu      sync.Mutex
+	// clientCRLLocks maps the crlWatch of each CRL file that ClientConfig
+	// read to the *sync.Mutex held from reading the file to storing what
+	// is in force, so that a slower call cannot store an older CRL over
+	// the one a later read stored.
+	clientCRLLocks sync.Map
 
 	// reloadMu is held by ReloadCachedFiles, and by the first load of
 	// the files of a clientFilesKey or of a CRL file until it is cached
@@ -224,6 +227,10 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
 	}
+	lock, _ := clientCRLLocks.LoadOrStore(w, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
 	body, err := readFile(w.crl)
 	if err != nil {
 		return nil, err
@@ -232,8 +239,6 @@ func loadClientCRL(w crlWatch, issuers []*x509.Certificate) (*crlChecker, error)
 	if err != nil {
 		return nil, err
 	}
-	clientCRLsMu.Lock()
-	defer clientCRLsMu.Unlock()
 	var previous []*x509.RevocationList
 	if p, ok := clientCRLsInForce.Load(w); ok {
 		previous = p.([]*x509.RevocationList)

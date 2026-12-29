@@ -424,16 +424,19 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 // that it validates has. The error names those certificates, and is nil when
 // nothing of inForce was kept.
 //
-// While a CA certificate stays trusted, its last CRL stays in force until the
-// CRL file holds a CRL of that CA again: halfway through a rotation to another
-// CA, the CRL file can hold that CA's CRL alone, or a CRL file for several CAs
-// can be read while half-written, and either says nothing about the CA still
-// trusted. Dropping its CRL then would admit a client that is refused a moment
-// before. A CRL file that does hold a CRL of the CA is taken as it is, so a
-// CRL file put back to an earlier one takes effect, and the CRL of a CA that ca
-// no longer holds is dropped. What is returned holds at most one CRL of
-// inForce per CA certificate and scope, so it does not grow with every CRL a
-// process is given.
+// While a CA certificate stays in the CA file, its last CRL stays in force
+// until the CRL file holds a CRL of that CA again. This does not extend to an
+// intermediate CA that only a peer's chain holds: its CRL is applied while the
+// CRL file holds it, since only a handshake shows whether it is still trusted.
+// For a CA of the CA file, halfway through a rotation to another CA, the CRL
+// file can hold that CA's CRL alone, or a CRL file for several CAs can be read
+// while half-written, and either says nothing about the CA still trusted.
+// Dropping its CRL then would admit a client that is refused a moment before.
+// A CRL file that does hold a CRL of the CA is taken as it is, so a CRL file
+// put back to an earlier one takes effect, and the CRL of a CA that ca no
+// longer holds is dropped. What is returned holds at most one CRL of inForce
+// per CA certificate and scope, so it does not grow with every CRL a process
+// is given.
 func KeepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, ca TLSFileContents) ([]*x509.RevocationList, error) {
 	return keepCRLsOfTrustedCAs(inForce, fresh, parseX509Certificates(ca.Contents))
 }
