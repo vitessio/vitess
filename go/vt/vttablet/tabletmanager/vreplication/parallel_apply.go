@@ -897,6 +897,16 @@ func txnNeedsWorker(events []*binlogdatapb.VEvent) bool {
 	return false
 }
 
+// txnHasRows reports whether a transaction has a row change to apply. One whose
+// rows the filter dropped can still have a FIELD event, because the source sends
+// that before it filters the rows. Statements don't count: the applier skips some
+// of them without changing any rows, and the others run alone anyway.
+func txnHasRows(events []*binlogdatapb.VEvent) bool {
+	return slices.ContainsFunc(events, func(event *binlogdatapb.VEvent) bool {
+		return event.Type == binlogdatapb.VEventType_ROW
+	})
+}
+
 // applyEventsParallel is the top-level orchestrator for the parallel applier.
 // It creates N worker goroutines and a commitLoop goroutine, then runs
 // scheduleLoop on the calling goroutine. On exit, it tears down the pipeline
@@ -1299,6 +1309,9 @@ type parallelScheduleState struct {
 	// transaction that fires triggers is applied there (see
 	// applyEventsOnMainConn). It is cleared when it commits.
 	streaming bool
+	// streamedRows is whether the transaction applied while streaming is set has
+	// had row changes so far (see txnHasRows). It is cleared with streaming.
+	streamedRows bool
 	// curRowOnly tracks whether the current transaction contains only ROW
 	// events. Set to true on the first ROW event, false on FIELD/DDL/OTHER/
 	// JOURNAL events. Only meaningful when curRowOnlySet is true.
@@ -2314,6 +2327,7 @@ func (vp *vplayer) applyEventsOnMainConn(
 			return vp.applyEventError(err, event, state.curPos, state.curPosKnown)
 		}
 	}
+	state.streamedRows = state.streamedRows || txnHasRows(state.curEvents)
 	clear(state.curEvents)
 	state.curEvents = state.curEvents[:0]
 	state.curBytes = 0
@@ -2336,9 +2350,13 @@ func (vp *vplayer) commitStreamedTxn(
 	// serialMu.
 	vp.serialMu.Lock()
 	err := vp.applyEvent(ctx, commit, state.curMustSave)
+	if (err == nil || err == io.EOF) && state.streamedRows {
+		vp.committed = true
+	}
 	vp.serialMu.Unlock()
 	pos, posKnown := state.curPos, state.curPosKnown
 	state.streaming = false
+	state.streamedRows = false
 	state.resetTxn()
 	if err == io.EOF {
 		return err
@@ -2898,6 +2916,7 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 		// may have recorded a higher position that hasn't been flushed yet.
 		// The idle-timeout saver at the top of scheduleLoop will handle it.
 		vp.serialMu.Lock()
+		vp.committed = vp.committed || txnHasRows(payload.events)
 		vp.recordPositionSave(payload.pos, false)
 		// Skip the per-commit FIELD refresh scan when neither map has entries.
 		// The common ROW-only steady state has no FIELD events to process,
@@ -3055,6 +3074,12 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 					return err
 				}
 				terminalErr = err
+			}
+			// The DDL can have taken long enough to stall the stream, even if
+			// EXEC_IGNORE then ignored its error. Its position is saved, so the
+			// next run goes on after it.
+			if ddlExecuted || vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE {
+				vp.committed = true
 			}
 			if !ddlExecuted && vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE {
 				publishExecIgnoreDDLBarrier, err = shouldPublishExecIgnoreDDLBarrier(ctx, vp, event.Statement)

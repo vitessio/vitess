@@ -450,7 +450,7 @@ func (ct *controller) runBlp(ctx context.Context) (err error) {
 		}
 		if err != nil && vr.parallelApplyStuck {
 			ct.fallBackToSerialApply()
-			log.Warn("parallel apply stalled without committing anything, retrying with the serial applier",
+			log.Warn("parallel apply stalled without committing any row changes, retrying with the serial applier",
 				ct.logAttrs(slog.Any("error", err),
 					slog.String("error_code", vterrors.Code(err).String()))...)
 			return err

@@ -4911,11 +4911,17 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 	savedConfig := *config
 	savedDeadline := vplayerProgressDeadline
 	savedFactory := playerEngine.dbClientFactoryFiltered
+	savedThrottlerClient := playerEngine.throttlerClient
 	t.Cleanup(func() {
 		*config = savedConfig
 		vplayerProgressDeadline = savedDeadline
 		playerEngine.dbClientFactoryFiltered = savedFactory
+		playerEngine.throttlerClient = savedThrottlerClient
 	})
+	throttler := &fakeThrottleChecker{}
+	playerEngine.throttlerClient = throttler
+	allowTimer := time.AfterFunc(0, func() { throttler.deny.Store(false) })
+	t.Cleanup(func() { allowTimer.Stop() })
 	config.ParallelReplicationWorkers = 4
 	config.RetryDelay = time.Millisecond
 	// A fetch holds one packet, which holds one row event of about 8KB (the size
@@ -4939,12 +4945,17 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 
 	// Each transaction takes twice the deadline to apply.
 	tests := []struct {
-		name          string
-		batching      bool
-		rows          int
-		rowDelay      time.Duration
-		wantNoStall   bool
-		wantFallbacks int64
+		name     string
+		batching bool
+		rows     int
+		rowDelay time.Duration
+		// filteredTable is the table that the transactions before the slow one write
+		// to, if any. The filter drops their rows.
+		filteredTable string
+		// throttledStart is how long the throttler denies the start of each run.
+		throttledStart time.Duration
+		wantNoStall    bool
+		wantFallbacks  int64
 	}{
 		// The applier applies the transaction as it arrives, and a fetch of it
 		// takes a small part of the deadline.
@@ -4956,6 +4967,21 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 		// The transaction is small, so a worker applies it, and only the serial
 		// applier gets past it.
 		{name: "small", batching: true, rows: 4, rowDelay: time.Second, wantFallbacks: 1},
+		// As the applier starts more than idleTimeout late, each run saves the
+		// position of its first empty transaction, but not of the ones right after
+		// it. If that counted as progress, the runs would only reach the slow
+		// transaction one by one, long after this test gives up.
+		{
+			name: "small, after transactions on a filtered table", batching: true, rows: 4,
+			rowDelay: time.Second, filteredTable: "stall_filtered",
+			throttledStart: 1500 * time.Millisecond, wantFallbacks: 1,
+		},
+		// The source sends the table's FIELD event with the first of these
+		// transactions in each run, so a worker commits that one.
+		{
+			name: "small, after transactions with filtered rows", batching: true, rows: 4,
+			rowDelay: time.Second, filteredTable: "stall_filtered_rows", wantFallbacks: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4965,19 +4991,28 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 				config.ExperimentalFlags |= batchingFlag
 			}
 			playerEngine.dbClientFactoryFiltered = func() binlogplayer.DBClient {
+				// Each run connects when it starts, and not again later.
+				if tt.throttledStart != 0 {
+					throttler.deny.Store(true)
+					allowTimer.Reset(tt.throttledStart)
+				}
 				return &slowRowsDBClient{realDBClient: &realDBClient{}, rowDelay: tt.rowDelay}
 			}
 			t.Cleanup(func() {
 				execStatements(t, []string{
-					"drop table if exists stall_large, stall_small",
-					fmt.Sprintf("drop table if exists %s.stall_large, %s.stall_small", vrepldb, vrepldb),
+					"drop table if exists stall_large, stall_small, stall_filtered, " +
+						"stall_filtered_rows",
+					fmt.Sprintf("drop table if exists %s.stall_large, %s.stall_small, "+
+						"%s.stall_filtered_rows", vrepldb, vrepldb, vrepldb),
 				})
 			})
+			execStatements(t, []string{"create table stall_filtered(id int, primary key(id))"})
 			for _, prefix := range []string{"", vrepldb + "."} {
 				table := prefix + "stall_large"
 				statements := []string{
 					"create table " + table + "(id int, v int, pad varchar(100), primary key(id))",
 					"create table " + prefix + "stall_small(id int, primary key(id))",
+					"create table " + prefix + "stall_filtered_rows(id int, primary key(id))",
 					"insert into " + table + " values (1, 0, repeat('a', 100))",
 				}
 				for rows := 1; rows < largeTableRows; rows *= 2 {
@@ -4990,13 +5025,23 @@ func TestPlayerSlowTransactionCommits(t *testing.T) {
 				Keyspace: env.KeyspaceName,
 				Shard:    env.ShardName,
 				Filter: &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
-					{Match: "stall_large"}, {Match: "stall_small"},
+					{Match: "stall_large"},
+					{Match: "stall_small"},
+					{Match: "stall_filtered_rows", Filter: "select * from stall_filtered_rows where id > 1000"},
 				}},
 				OnDdl: binlogdatapb.OnDDLAction_IGNORE,
 			}, "")
 			defer cancel()
 
-			statements := []string{fmt.Sprintf("update stall_large set v = 1 where id <= %d", tt.rows)}
+			var statements []string
+			if tt.filteredTable != "" {
+				for i := range 20 {
+					statements = append(statements,
+						fmt.Sprintf("insert into %s values (%d)", tt.filteredTable, i))
+				}
+			}
+			statements = append(statements,
+				fmt.Sprintf("update stall_large set v = 1 where id <= %d", tt.rows))
 			for i := range smallTxns {
 				statements = append(statements, fmt.Sprintf("insert into stall_small values (%d)", i))
 			}

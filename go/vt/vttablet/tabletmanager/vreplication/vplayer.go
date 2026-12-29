@@ -104,9 +104,13 @@ type vplayer struct {
 	// timeLastSaved tracks when the latest pending position was durably saved.
 	// Older saves behind a later unsavedEvent must not refresh it.
 	timeLastSaved time.Time
-	// positionSaved is whether this player has saved a position, so a new run
-	// of the stream starts further on than this one did.
-	positionSaved bool
+	// committed is whether the parallel applier has committed a transaction with
+	// row changes, or got past a DDL that it ran, so a new run doesn't start with
+	// the same work. A transaction whose rows the filter dropped doesn't count, even
+	// if its position was saved or a worker applied its FIELD event: each run can
+	// commit the next one of these without ever getting past the transaction that
+	// follows them.
+	committed bool
 	// lagSnapshot packs the parallel applier's last timestamp seen and clock
 	// offset to the source tablet into a single atomic struct. Storing them
 	// together (vs two independent atomic.Int64 fields) prevents its
@@ -561,7 +565,7 @@ func (vp *vplayer) fetchAndApply(ctx context.Context) (err error) {
 			// cancel and wait for the other thread to finish.
 			cancel()
 			<-applyErr
-			vp.vr.parallelApplyStuck = parallel && stalled && !vp.positionSaved
+			vp.vr.parallelApplyStuck = parallel && stalled && !vp.committed
 		}()
 		// If context is done, don't return an error.
 		select {
@@ -715,7 +719,6 @@ func (vp *vplayer) recordPositionSave(pos replication.Position, clearUnsavedEven
 	if vp.phase == replicatePhase {
 		vp.vr.preserveMessage.Store(false)
 	}
-	vp.positionSaved = true
 	vp.numAccumulatedHeartbeats = 0
 	refreshIdleTimer := clearUnsavedEvent || vp.unsavedEvent == nil || !vp.pos.AtLeast(pos) || vp.pos.Equal(pos)
 	if clearUnsavedEvent {

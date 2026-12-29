@@ -2064,6 +2064,8 @@ func TestScheduleItemsAppliesLargeOpenTransactionAsItArrives(t *testing.T) {
 			assert.Zero(t, countHeartbeatWrites(recording),
 				"a heartbeat must not report caught-up while the transaction is uncommitted")
 			assert.False(t, state.streaming)
+			assert.False(t, state.streamedRows)
+			assert.Equal(t, !tc.statements, vp.committed)
 			assert.Zero(t, vp.parallelOrder.Load(), "nothing is scheduled for the transaction")
 			assert.True(t, scheduler.idle())
 			if tc.stopAtCommit {
@@ -2871,6 +2873,33 @@ func TestScheduleItems_DDLIsForceGlobal(t *testing.T) {
 			assert.Contains(t, recording.queries[1], "update _vt.vreplication set pos=")
 		})
 	}
+
+	// The transactions that run on the main connection can also be ones whose rows
+	// the filter dropped. They commit, but that is no progress.
+	t.Run("transaction without rows on the main connection", func(t *testing.T) {
+		vp, _ := testVPlayer(t)
+		ctx := testCtx(t)
+		recording := useRecordingMainConn(vp)
+		setIDValPlan(t, vp)
+		vp.targetHasTriggers = true
+
+		state := &parallelScheduleState{lastFlushTime: time.Now(), lastHeartbeatRefresh: time.Now()}
+		require.NoError(t, vp.scheduleItems(ctx, newApplyScheduler(ctx), state, [][]*binlogdatapb.VEvent{{
+			gtidEvent(5),
+			{Type: binlogdatapb.VEventType_FIELD, FieldEvent: &binlogdatapb.FieldEvent{
+				TableName: "t1",
+				Fields: []*querypb.Field{
+					{Name: "id", Type: querypb.Type_INT64},
+					{Name: "val", Type: querypb.Type_VARBINARY},
+				},
+			}},
+			{Type: binlogdatapb.VEventType_COMMIT},
+		}}))
+		require.Len(t, recording.queries, 1)
+		assert.Contains(t, recording.queries[0], "update _vt.vreplication set pos=")
+		assert.Zero(t, vp.parallelOrder.Load())
+		assert.False(t, vp.committed)
+	})
 }
 
 // useRecordingMainConn replaces the main connection of vp with one that
@@ -2952,6 +2981,7 @@ func TestScheduleItemsMainConnErrorPosition(t *testing.T) {
 				err = vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{fetch})
 			}
 			require.EqualError(t, err, tt.want)
+			assert.False(t, vp.committed)
 		})
 	}
 }
@@ -7541,6 +7571,7 @@ func TestCommitLoop_UpdatePosOnlyWithoutTimestampRefreshesHeartbeat(t *testing.T
 	assert.Contains(t, recording.queries[0], "update _vt.vreplication set pos=")
 	assert.NotContains(t, recording.queries[0], "transaction_timestamp=")
 	assert.Contains(t, recording.queries[1], "time_heartbeat=")
+	assert.False(t, vp.committed, "a position alone is no progress")
 }
 
 func TestCommitLoop_WorkerCommitDoesNotRefreshIdleTimerBehindLaterUnsavedEvent(t *testing.T) {
@@ -7983,6 +8014,7 @@ func TestCommitLoop_CommitOnlyEOFStillMarksCommitted(t *testing.T) {
 
 	err = vp.commitLoop(ctx, scheduler, commitCh)
 	require.ErrorIs(t, err, io.EOF)
+	assert.False(t, vp.committed, "a DDL that isn't executed is no progress")
 
 	scheduler.mu.Lock()
 	defer scheduler.mu.Unlock()
@@ -8049,6 +8081,7 @@ func TestCommitLoop_EXECIGNOREIdempotentDropForeignKeyRefreshesFKAndTriggerMetad
 
 	err = vp.commitLoop(ctx, scheduler, commitCh)
 	require.NoError(t, err)
+	assert.True(t, vp.committed, "the next run starts after the DDL")
 	assert.Nil(t, vp.fkRefs)
 	assert.Nil(t, vp.parentFKRefs)
 	assert.Equal(t, map[string]string{"parent": writesetReasonTriggers + "parent_ad"}, vp.cascadeUnsafeTables)
@@ -8114,6 +8147,9 @@ func TestCommitLoop_DDLMetadataRefreshError(t *testing.T) {
 			close(commitCh)
 
 			err := vp.commitLoop(ctx, newApplyScheduler(ctx), commitCh)
+			// The next run starts after the DDL, even if it took so long that it
+			// stalled the stream.
+			assert.True(t, vp.committed)
 			if stopped {
 				require.ErrorIs(t, err, context.Canceled)
 				return
@@ -8121,6 +8157,40 @@ func TestCommitLoop_DDLMetadataRefreshError(t *testing.T) {
 			require.ErrorContains(t, err, "failed to refresh FK and trigger metadata after DDL")
 		})
 	}
+
+	// EXEC_IGNORE goes on after a DDL that failed, however long it took. A unique
+	// key makes the applier read the target's schema first, which fails here, as it
+	// does when the stream has stopped by then.
+	t.Run("EXEC_IGNORE, schema read fails", func(t *testing.T) {
+		ctx := testCtx(t)
+		vp, mockDB := testVPlayer(t)
+		vp.vr.source.OnDdl = binlogdatapb.OnDDLAction_EXEC_IGNORE
+		vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
+		setIDValPlan(t, vp)
+		mockDB.AddInvariant("update _vt.vreplication set pos=", &sqltypes.Result{})
+		vp.query = func(ctx context.Context, sql string) (*sqltypes.Result, error) {
+			if strings.HasPrefix(sql, "alter table") {
+				return nil, sqlerror.NewSQLError(sqlerror.ERDupEntry, sqlerror.SSConstraintViolation, "Duplicate entry")
+			}
+			return vp.vr.dbClient.Execute(sql)
+		}
+
+		commitCh := make(chan *applyTxn, 1)
+		commitCh <- &applyTxn{order: 1, forceGlobal: true, payload: &applyTxnPayload{
+			timestamp:  100,
+			commitOnly: true,
+			events: []*binlogdatapb.VEvent{{
+				Type:      binlogdatapb.VEventType_DDL,
+				Statement: "alter table t1 add unique key uk_val(val)",
+				Timestamp: 100,
+			}},
+		}}
+		close(commitCh)
+
+		err := vp.commitLoop(ctx, newApplyScheduler(ctx), commitCh)
+		require.ErrorContains(t, err, "failed to inspect EXEC_IGNORE DDL target schema")
+		assert.True(t, vp.committed)
+	})
 }
 
 func TestCommitLoop_EXECIGNOREIdempotentAddUniqueIndexInvalidatesUniqueSecondaryCache(t *testing.T) {
@@ -8554,6 +8624,7 @@ func TestCommitLoop_WorkerTxnCommitProtocol(t *testing.T) {
 		payload: &applyTxnPayload{
 			pos:       pos,
 			timestamp: 100,
+			events:    []*binlogdatapb.VEvent{deleteRow(1)},
 			query: func(ctx context.Context, sql string) (*sqltypes.Result, error) {
 				return workerClient.Execute(sql)
 			},
@@ -8593,6 +8664,7 @@ func TestCommitLoop_WorkerTxnCommitProtocol(t *testing.T) {
 	require.NotEmpty(t, recording.queries)
 	assert.Contains(t, recording.queries[0], "update _vt.vreplication set pos=")
 	assert.False(t, workerClient.InTransaction, "commitLoop must commit the worker's transaction")
+	assert.True(t, vp.committed)
 	select {
 	case <-doneCh:
 	default:
@@ -8628,6 +8700,7 @@ func TestCommitLoop_WorkerTxnCommitProtocol(t *testing.T) {
 		assert.Contains(t, recording.queries[0], "message=''")
 		assert.False(t, workerClient.InTransaction)
 		assert.False(t, vp.vr.preserveMessage.Load())
+		assert.True(t, vp.committed, "the earlier transaction changed rows")
 	})
 }
 
