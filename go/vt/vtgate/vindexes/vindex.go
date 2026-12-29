@@ -272,6 +272,16 @@ func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 // caller maps it to no destination. Byte-based vindexes and lookups do
 // not use this conversion: their keys keep their original encoding.
 func numericKeyToUint64(id sqltypes.Value, allowNegative bool) (uint64, error) {
+	// A key the legacy conversion already accepts keeps its legacy
+	// value: a FLOAT key whose text is the integer MySQL printed (e.g.
+	// 1152921504606847000 for a DOUBLE(20,0) column) must route by that
+	// integer, not by the float64 it parses to, or rows copied through
+	// vtgate land on a different shard than queries for the stored ID.
+	// ToCastUint64 rejects a leading '-', so negative keys still fall
+	// through to the allowNegative handling below.
+	if num, err := id.ToCastUint64(); err == nil {
+		return num, nil
+	}
 	switch {
 	case id.IsSigned():
 		num, err := strconv.ParseInt(id.ToString(), 10, 64)
@@ -311,7 +321,11 @@ func numericKeyToUint64(id sqltypes.Value, allowNegative bool) (uint64, error) {
 // in [math.MinInt64, math.MaxUint64] when allowNegative.
 func parseIntegralDecimal(s string, allowNegative bool) (uint64, error) {
 	orig := s
-	s = strings.TrimSpace(s)
+	// Trim only spaces and tabs, like ToCastUint64: MySQL does not
+	// skip other whitespace before a number, so a key such as
+	// "\u00a01" or "\n1" is not the integer 1 and must map to no
+	// shard, as it did before this conversion existed.
+	s = strings.Trim(s, " \t")
 	neg := false
 	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
 		neg = s[0] == '-'

@@ -209,6 +209,11 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 		{sqltypes.NewFloat64(1 << 60), sqltypes.NewInt64(1152921504606846976), false},
 		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13), true},
 		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000), false},
+		// MySQL prints a DOUBLE(20,0) value without an exponent, so the
+		// FLOAT key text can be an integer that is not the float64 it
+		// parses to; it must route by the printed integer, as on main.
+		{sqltypes.MakeTrusted(sqltypes.Float64, []byte("1152921504606847000")), sqltypes.NewUint64(1152921504606847000), false},
+		{sqltypes.NewVarChar("+1"), sqltypes.NewInt64(1), false},
 		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615), false},
 		{sqltypes.NewDecimal("-9223372036854775808.00"), sqltypes.NewInt64(-9223372036854775808), true},
 	}
@@ -247,6 +252,10 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 			sqltypes.NewVarChar("1e9223372036854775807"),
 			sqltypes.NewVarChar("1.0e-9223372036854775808"),
 			sqltypes.NewVarChar("-1e9223372036854775807"),
+			// Only spaces and tabs are skipped before a number, as in
+			// ToCastUint64; other leading whitespace is not the integer.
+			sqltypes.NewVarChar("\u00a01"),
+			sqltypes.NewVarChar("\n1"),
 		} {
 			got, err := single.Map(t.Context(), nil, []sqltypes.Value{badKey})
 			require.NoError(t, err, name)
