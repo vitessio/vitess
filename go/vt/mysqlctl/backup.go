@@ -145,7 +145,7 @@ func registerBackupFlags(fs *pflag.FlagSet) {
 }
 
 func registerRestoreFlags(fs *pflag.FlagSet) {
-	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only a full-backup restore falls back, and only if replication then catches the restored data up and the failed restore had already started changing data. Point-in-time and incremental restores never fall back.", maxRestoreAttempts))
+	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only a full-backup restore falls back, and only if replication then catches the restored data up and the failed restore had already started changing data. Point-in-time and incremental restores never fall back. vttablet also requires --enable-replication-reporter or --heartbeat-enable.", maxRestoreAttempts))
 }
 
 // Backup is the main entry point for a backup:

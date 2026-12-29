@@ -25,7 +25,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,7 +181,7 @@ func TestStartReplicationKeepsRestoredBinlogs(t *testing.T) {
 	// The shard has no primary, so initializeReplication returns before reparenting.
 	fake.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "FAKE RESET REPLICA ALL"}
 	fake.ExpectedExecuteSuperQueryCurrent = 0
-	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), pos, topodatapb.TabletType_REPLICA, false))
+	require.NoError(t, tm.startReplication(t.Context(), logutil.NewMemoryLogger(), pos, topodatapb.TabletType_REPLICA))
 	assert.Equal(t, len(fake.ExpectedExecuteSuperQueryList), fake.ExpectedExecuteSuperQueryCurrent)
 }
 
@@ -211,9 +213,6 @@ func TestRestoreManifestAttrs(t *testing.T) {
 // hostname or cannot be read starts no replication, so it returns the restore error.
 // Where a normal keyspace has nothing to catch up to, a restore of the newest backup still stops and
 // resets the replication configuration that came back with the data.
-// With the flag set, a restore that found a primary to replicate from but finds none once the data is
-// restored, because the primary shut down meanwhile, keeps the tablet out of rotation until replication
-// runs from the shard primary. Without the flag, it does not.
 func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 	flags := servenv.GetFlagSetFor("vttablet")
 	require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true"))
@@ -267,13 +266,6 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		prepare        prepareFunc
 		restoresNewest bool
 		fallsBack      bool
-		// flagOff runs the restore without --restore-fallback-to-older-backup.
-		flagOff bool
-		// primaryStops makes the primary's tablet record lose its MySQL hostname while the data is restored,
-		// as it does when the primary shuts down cleanly.
-		primaryStops bool
-		// deferred means that the tablet stays out of rotation until replication runs.
-		deferred bool
 	}{
 		{name: "normal keyspace", fallsBack: true},
 		{name: "snapshot keyspace", snapshot: true},
@@ -286,9 +278,6 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		{name: "active reparents disabled, newest backup restores", prepare: activeReparentsDisabled, restoresNewest: true},
 		{name: "shard record names this tablet as the primary, newest backup restores", prepare: shardRecordNamesThisTablet, restoresNewest: true},
 		{name: "primary without a MySQL hostname, newest backup restores", prepare: primaryWithoutMysqlHostname, restoresNewest: true},
-		{name: "primary shuts down during the restore of the newest backup", restoresNewest: true, primaryStops: true, deferred: true},
-		{name: "primary shuts down during the restore of an older backup", fallsBack: true, primaryStops: true, deferred: true},
-		{name: "primary shuts down during the restore, flag off", restoresNewest: true, primaryStops: true, flagOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -301,10 +290,6 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			setupHookDir(t)
 			if tc.prepare != nil {
 				tc.prepare(t, tm, ts)
-			}
-			if tc.flagOff {
-				require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false"))
-				t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "true")) })
 			}
 
 			snapshotTime := time.Now().UTC().Truncate(time.Second)
@@ -359,15 +344,6 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 
 			engine := &mysqlctl.FakeBackupEngine{
 				ExecuteRestoreReturnF: func(bh backupstorage.BackupHandle) mysqlctl.FakeBackupEngineExecuteRestoreReturn {
-					if tc.primaryStops {
-						si, err := ts.GetShard(ctx, "ks", "0")
-						require.NoError(t, err)
-						_, err = ts.UpdateTabletFields(ctx, si.PrimaryAlias, func(primary *topodatapb.Tablet) error {
-							primary.MysqlHostname = ""
-							return nil
-						})
-						require.NoError(t, err)
-					}
 					if bh.Name() == newestName && !tc.restoresNewest {
 						return mysqlctl.FakeBackupEngineExecuteRestoreReturn{Err: errors.New("read tcp: connection reset by peer")}
 					}
@@ -386,26 +362,18 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			}
 			md.SetReplicationPositionPos = manifests[restoredName].Position
 			md.ExpectedExecuteSuperQueryList = []string{"FAKE RESET BINARY LOGS AND GTIDS", "FAKE SET GLOBAL gtid_purged"}
-			if tc.fallsBack || tc.restoresNewest {
-				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL")
+			if tc.fallsBack {
+				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL", "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
 			}
-			if tc.fallsBack && !tc.primaryStops {
-				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE SET SOURCE", "START REPLICA")
+			if tc.restoresNewest {
+				md.ExpectedExecuteSuperQueryList = append(md.ExpectedExecuteSuperQueryList, "STOP REPLICA", "FAKE RESET REPLICA ALL")
 			}
 
 			err := tm.RestoreFromBackup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.RestoreFromBackupRequest{})
-			assertDeferred := func() {
-				assert.Equal(t, tc.deferred, tm.tmState.replicationInitPending())
-				if tc.deferred {
-					assert.False(t, qsc.IsServing())
-					assert.Contains(t, tm.tmState.replicationInitError, "no replication source")
-				}
-			}
 			if tc.restoresNewest {
 				require.NoError(t, err)
 				assert.Len(t, engine.ExecuteRestoreCalls, 1)
 				require.NoError(t, md.CheckSuperQueryList())
-				assertDeferred()
 				return
 			}
 			if !tc.fallsBack {
@@ -416,7 +384,110 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 			assert.Len(t, engine.ExecuteRestoreCalls, 2)
 			require.NoError(t, err)
 			require.NoError(t, md.CheckSuperQueryList())
-			assertDeferred()
 		})
+	}
+}
+
+// shardReadingFactory wraps a topology factory to count the reads of shard records, and to leave
+// them unanswered until their context ends while hang is set.
+type shardReadingFactory struct {
+	topo.Factory
+	reads *atomic.Int64
+	hang  *atomic.Bool
+}
+
+func (f shardReadingFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	if err != nil {
+		return nil, err
+	}
+	return shardReadingConn{Conn: conn, factory: f}, nil
+}
+
+type shardReadingConn struct {
+	topo.Conn
+	factory shardReadingFactory
+}
+
+func (c shardReadingConn) Get(ctx context.Context, filePath string) ([]byte, topo.Version, error) {
+	if strings.HasSuffix(filePath, topo.ShardFile) {
+		c.factory.reads.Add(1)
+		if c.factory.hang.Load() {
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return c.Conn.Get(ctx, filePath)
+}
+
+// newTMWithShardReads returns a tablet manager in a shard with a primary, whose topology server counts
+// the reads of shard records and leaves them unanswered while hang is set.
+func newTMWithShardReads(t *testing.T) (tm *TabletManager, reads *atomic.Int64, hang *atomic.Bool) {
+	t.Helper()
+	ts, factory := memorytopo.NewServerAndFactory(t.Context(), "cell1")
+	t.Cleanup(ts.Close)
+	reads, hang = &atomic.Int64{}, &atomic.Bool{}
+	counting, err := topo.NewWithFactory(shardReadingFactory{Factory: factory, reads: reads, hang: hang}, "", "")
+	require.NoError(t, err)
+	t.Cleanup(counting.Close)
+	tm, _ = newReplicationInitializationTMWithServer(t, counting, 1)
+	return tm, reads, hang
+}
+
+// TestExpectCatchUpAfterRestoreReadsTopologyOnlyForAFallbackRestore checks that the shard and the
+// primary are read only when the restore can fall back: with --restore-fallback-to-older-backup set,
+// and not for a point-in-time restore, which never falls back.
+func TestExpectCatchUpAfterRestoreReadsTopologyOnlyForAFallbackRestore(t *testing.T) {
+	pos, err := replication.ParsePosition(gtidFlavor, serverUUID+":1-10")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name         string
+		flag         bool
+		params       mysqlctl.RestoreParams
+		wantCatchUp  bool
+		wantReadsAny bool
+	}{
+		{name: "full backup restore", flag: true, wantCatchUp: true, wantReadsAny: true},
+		{name: "flag not set", flag: false},
+		{name: "restore to a position", flag: true, params: mysqlctl.RestoreParams{RestoreToPos: pos}},
+		{name: "restore to a timestamp", flag: true, params: mysqlctl.RestoreParams{RestoreToTimestamp: time.Now()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := servenv.GetFlagSetFor("vttablet")
+			require.NoError(t, flags.Set("restore-fallback-to-older-backup", strconv.FormatBool(tc.flag)))
+			t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false")) })
+			tm, reads, _ := newTMWithShardReads(t)
+			keyspaceInfo, err := tm.TopoServer.GetKeyspace(t.Context(), "ks")
+			require.NoError(t, err)
+			reads.Store(0)
+
+			catchesUp := tm.expectCatchUpAfterRestore(t.Context(), logutil.NewMemoryLogger(), keyspaceInfo, &tc.params)
+
+			assert.Equal(t, tc.wantCatchUp, catchesUp)
+			assert.Equal(t, tc.wantReadsAny, reads.Load() > 0, "reads of the shard record: %d", reads.Load())
+		})
+	}
+}
+
+// TestReplicationCatchesUpAfterRestoreBoundsTheShardRead checks that a topology server that does not
+// answer cannot stall a restore: the read times out and counts as no catch-up.
+func TestReplicationCatchesUpAfterRestoreBoundsTheShardRead(t *testing.T) {
+	previous := topo.RemoteOperationTimeout
+	topo.RemoteOperationTimeout = time.Second
+	t.Cleanup(func() { topo.RemoteOperationTimeout = previous })
+	tm, _, hang := newTMWithShardReads(t)
+	keyspaceInfo, err := tm.TopoServer.GetKeyspace(t.Context(), "ks")
+	require.NoError(t, err)
+	hang.Store(true)
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- tm.replicationCatchesUpAfterRestore(t.Context(), logutil.NewMemoryLogger(), keyspaceInfo)
+	}()
+	select {
+	case catchesUp := <-done:
+		assert.False(t, catchesUp)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "replicationCatchesUpAfterRestore did not bound the shard read")
 	}
 }

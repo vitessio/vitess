@@ -937,6 +937,11 @@ func (c *TabletConfig) Verify() error {
 	if err := c.verifyTxThrottlerConfig(); err != nil {
 		return err
 	}
+	// A restore that falls back to an older backup can leave data that nothing catches up. Replication
+	// tracking is what keeps such a tablet from serving it.
+	if mysqlctl.RestoreFallbackEnabled() && c.ReplicationTracker.Mode == Disable {
+		return errors.New("--restore-fallback-to-older-backup requires --enable-replication-reporter or --heartbeat-enable")
+	}
 	if v := c.HotRowProtection.MaxQueueSize; v <= 0 {
 		return fmt.Errorf("--hot-row-protection-max-queue-size must be > 0 (specified value: %v)", v)
 	}
