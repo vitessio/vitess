@@ -604,14 +604,20 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 		secondTableStarted bool
 		// Whether the client reconnects with its last VGTID, or VTGate retries after an error from the tablet.
 		vtgateRetries bool
+		// Whether that error is a timeout of the lock on the second table, or a lost MySQL connection.
+		lockTimeout bool
+		// The tables to copy when the client reconnects.
+		tablesToCopy []string
 	}{
 		{name: "client resumes before the second table is complete", secondTableStarted: true},
 		{name: "client resumes between the tables"},
+		{name: "client resumes between the tables and only copies the second one", tablesToCopy: []string{secondTable}},
 		{name: "vtgate retries between the tables", vtgateRetries: true},
+		{name: "vtgate retries after a lock timeout between the tables", vtgateRetries: true, lockTimeout: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 			defer cancel()
 			gconn, conn, mconn, closeConnections := initialize(ctx, t)
 			defer closeConnections()
@@ -637,12 +643,12 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 			firstTableCopies := 0 // how often we got the row with id1 = 9, which never changes
 			// The rows that a client has if it applies every event.
 			clientRows := map[string]map[string]string{firstTable: {}, secondTable: {}}
-			startStream := func(ctx context.Context, vgtid *binlogdatapb.VGtid) (recv func()) {
+			startStream := func(ctx context.Context, vgtid *binlogdatapb.VGtid, tablesToCopy []string) (recv func()) {
 				filter := &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{
 					{Match: firstTable, Filter: "select * from " + firstTable},
 					{Match: secondTable, Filter: "select * from " + secondTable},
 				}}
-				reader, err := gconn.VStream(ctx, topodatapb.TabletType_PRIMARY, vgtid, filter, &vtgatepb.VStreamFlags{ExcludeKeyspaceFromTableName: true})
+				reader, err := gconn.VStream(ctx, topodatapb.TabletType_PRIMARY, vgtid, filter, &vtgatepb.VStreamFlags{ExcludeKeyspaceFromTableName: true, TablesToCopy: tablesToCopy})
 				require.NoError(t, err)
 				return func() {
 					evs, err := reader.Recv()
@@ -686,7 +692,7 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 
 			firstCtx, cancelFirst := context.WithCancel(ctx)
 			defer cancelFirst()
-			recv := startStream(firstCtx, &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{{Keyspace: "ks", Shard: "-80"}}})
+			recv := startStream(firstCtx, &binlogdatapb.VGtid{ShardGtids: []*binlogdatapb.ShardGtid{{Keyspace: "ks", Shard: "-80"}}}, nil)
 			reachedInterruption := func() bool {
 				if lastVGtid == nil || len(clientRows[firstTable]) == 0 {
 					return false
@@ -705,7 +711,7 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 			}
 
 			if tc.vtgateRetries {
-				// The tablet waits for the lock on the second table. Break that connection.
+				// The tablet waits for the lock on the second table. Break that connection, or let the wait time out.
 				var waiting [][]sqltypes.Value
 				require.Eventually(t, func() bool {
 					qr, err := mconn.ExecuteFetch("select id from information_schema.processlist where state like 'Waiting for table%' and info like 'lock tables%"+secondTable+"%'", 100, false)
@@ -716,8 +722,16 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 					return len(waiting) > 0
 				}, 30*time.Second, 10*time.Millisecond)
 				require.Len(t, waiting, 1)
-				_, err := mconn.ExecuteFetch("kill "+waiting[0][0].ToString(), 1, false)
-				require.NoError(t, err)
+				id := waiting[0][0].ToString()
+				if !tc.lockTimeout {
+					_, err := mconn.ExecuteFetch("kill "+id, 1, false)
+					require.NoError(t, err)
+				}
+				// The tablet waits for the lock for up to 30 seconds.
+				require.Eventually(t, func() bool {
+					qr, err := mconn.ExecuteFetch("select id from information_schema.processlist where id = "+id, 1, false)
+					return err == nil && len(qr.Rows) == 0
+				}, 60*time.Second, 10*time.Millisecond)
 			} else {
 				cancelFirst()
 			}
@@ -727,14 +741,18 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 				_, err := mconn.ExecuteFetch("rollback", 1, false)
 				require.NoError(t, err)
 			} else {
-				recv = startStream(ctx, lastVGtid)
+				recv = startStream(ctx, lastVGtid, tc.tablesToCopy)
 			}
 
 			for !copyCompleted {
 				recv()
 			}
-			// A resumed copy starts again with the first table. This also proves that vtgate retried.
-			assert.GreaterOrEqual(t, firstTableCopies, 2)
+			if len(tc.tablesToCopy) > 0 {
+				assert.Equal(t, 1, firstTableCopies)
+			} else {
+				// A resumed copy starts again with the first table. This also proves that vtgate retried.
+				assert.GreaterOrEqual(t, firstTableCopies, 2)
+			}
 			_, err = conn.ExecuteFetch("update "+firstTable+" set id2 = 777 where id1 = 2", 1, false)
 			require.NoError(t, err)
 			for !sawLastUpdate {
