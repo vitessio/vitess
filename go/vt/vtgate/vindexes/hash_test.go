@@ -17,6 +17,8 @@ limitations under the License.
 package vindexes
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -200,6 +202,11 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 		{sqltypes.NewVarChar("1.00"), sqltypes.NewInt64(1), false},
 		{sqltypes.NewVarChar("1.00e2"), sqltypes.NewInt64(100), false},
 		{sqltypes.NewVarChar("100e-2"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewVarChar("1e3"), sqltypes.NewInt64(1000), false},
+		{sqltypes.NewDecimal("0.00"), sqltypes.NewInt64(0), false},
+		// 1<<60 prints in exponent form as text; the float value itself
+		// is the integer 1152921504606846976.
+		{sqltypes.NewFloat64(1 << 60), sqltypes.NewInt64(1152921504606846976), false},
 		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13), true},
 		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000), false},
 		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615), false},
@@ -230,6 +237,8 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 			sqltypes.NewDecimal("1.5"),
 			sqltypes.NewVarChar("-13.5"),
 			sqltypes.NewFloat64(1.5),
+			sqltypes.NewFloat64(1 << 64),
+			sqltypes.NewFloat64(-1e19),
 			sqltypes.NewDecimal("18446744073709551616.00"),
 			sqltypes.NewDecimal("-9223372036854775809.00"),
 			// Extreme exponents must be rejected, not overflow the
@@ -254,9 +263,38 @@ func TestNumericVindexesIntegralKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, want[0].String(), got[0].String())
 
+	// The second column accepts the same equivalent forms.
+	got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(1), sqltypes.NewVarChar("13.00")}})
+	require.NoError(t, err)
+	assert.Equal(t, want[0].String(), got[0].String())
+
 	// The region vindexes refuse negative keys like the other non-hash
-	// vindexes.
-	got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("-13")}})
+	// vindexes, in the region column as well as the hashed column.
+	for _, row := range [][]sqltypes.Value{
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("-13")},
+		{sqltypes.NewInt64(-1), sqltypes.NewInt64(13)},
+	} {
+		got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{row})
+		require.NoError(t, err)
+		assert.Equal(t, key.DestinationNone{}.String(), got[0].String())
+	}
+
+	// region_json hashes its first column the same way and refuses
+	// negative keys there.
+	regionMap := filepath.Join(t.TempDir(), "region_map.json")
+	require.NoError(t, os.WriteFile(regionMap, []byte(`{"us": 1}`), 0o644))
+	regionJSON, err := CreateVindex("region_json", "region_json", map[string]string{
+		"region_bytes": "1",
+		"region_map":   regionMap,
+	})
+	require.NoError(t, err)
+	multiJSON := regionJSON.(MultiColumn)
+	got, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("13.00"), sqltypes.NewVarChar("us")}})
+	require.NoError(t, err)
+	want, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(13), sqltypes.NewVarChar("us")}})
+	require.NoError(t, err)
+	assert.Equal(t, want[0].String(), got[0].String())
+	got, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(-13), sqltypes.NewVarChar("us")}})
 	require.NoError(t, err)
 	assert.Equal(t, key.DestinationNone{}.String(), got[0].String())
 }

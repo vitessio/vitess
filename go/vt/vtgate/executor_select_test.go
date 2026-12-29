@@ -1455,7 +1455,6 @@ func TestSelectEqual(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbclookup.Queries)
 }
 
-
 // An integer hash vindex key given as a DECIMAL or as negative text routes
 // to the same shard as the integer, instead of to no shard (where 1 != 1).
 func TestSelectEqualDecimalAndTextKey(t *testing.T) {

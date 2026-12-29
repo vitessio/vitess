@@ -333,6 +333,30 @@ func TestNumericStaticMapFallbackEquivalentKeys(t *testing.T) {
 			assert.Equalf(t, []bool{true}, verified, "%s fallback Verify(%v)", fallback, tc.key)
 		}
 
+		// Text keys the legacy conversion already accepted keep the
+		// keyspace ID they have always had ("02" hashes as "02", not
+		// as 2), so existing rows stay reachable and resharding
+		// filters using this mapping still copy them.
+		for _, legacy := range []sqltypes.Value{
+			sqltypes.NewVarChar("02"),
+			sqltypes.NewVarChar(" 2"),
+		} {
+			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{legacy})
+			require.NoError(t, err, fallback)
+			var wantKsid []byte
+			switch fallback {
+			case "binary":
+				wantKsid = []byte(legacy.ToString())
+			case "xxhash":
+				xxhash, err := CreateVindex("xxhash", t.Name(), nil)
+				require.NoError(t, err)
+				dest, err := xxhash.(SingleColumn).Map(t.Context(), nil, []sqltypes.Value{legacy})
+				require.NoError(t, err)
+				wantKsid = []byte(dest[0].(key.DestinationKeyspaceID))
+			}
+			assert.Equalf(t, key.DestinationKeyspaceID(wantKsid).String(), got[0].String(), "%s fallback Map(%v)", fallback, legacy)
+		}
+
 		// Negative keys are refused, as before, in every form.
 		for _, negative := range []sqltypes.Value{
 			sqltypes.NewInt64(-13),

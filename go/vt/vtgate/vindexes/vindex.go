@@ -256,7 +256,10 @@ func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 // shard as the integer itself instead of to no shard.
 //
 // Only hash accepts a negative key, keeping the bit pattern of the signed
-// value as it has always done; the other vindexes refuse negative keys
+// value as it has always done, with the same caveat as below: a newly
+// accepted form such as -13.0 or '-13' routes by -13 while MySQL stores 0
+// in a BIGINT UNSIGNED column, and the vindex does not know the column
+// type. The other vindexes refuse negative keys
 // (allowNegative false), as they did before this conversion existed. A
 // table whose primary vindex is one of those cannot have received a
 // negative key through vtgate, and accepting one would route it by its
@@ -374,14 +377,17 @@ func parseIntegralDecimal(s string, allowNegative bool) (uint64, error) {
 	return num, nil
 }
 
-// canonicalNumericKey returns the integer form of a key that
-// numericKeyToUint64 converted to num, for byte-based hashing of the key.
-// Equivalent forms of the same integer (2, 2.00, "2.00", 2e0) must hash
-// identically, so DECIMAL, FLOAT and text keys are rewritten as the
-// integer they represent. Signed and unsigned integer keys are returned
-// unchanged, preserving the byte encoding they have always hashed with.
+// canonicalNumericKey returns the form of a key that numericKeyToUint64
+// converted to num, for byte-based hashing of the key. A key the legacy
+// ToCastUint64 conversion already accepted (integers, and text such as
+// "02" or " 2") is returned unchanged, preserving the byte encoding it
+// has always hashed with: rewriting it would move existing rows to a
+// different keyspace ID, and resharding filters using the same mapping
+// would then skip them. Only newly accepted forms (2.00, "2.00", 2e0)
+// are rewritten as the integer they represent, so equivalent forms of
+// the same integer hash identically.
 func canonicalNumericKey(id sqltypes.Value, num uint64) sqltypes.Value {
-	if id.IsSigned() || id.IsUnsigned() {
+	if _, err := id.ToCastUint64(); err == nil {
 		return id
 	}
 	return sqltypes.NewUint64(num)
