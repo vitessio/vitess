@@ -862,6 +862,28 @@ func (session *SafeSession) InTransactionOn(targets []*querypb.Target) bool {
 	return false
 }
 
+// SysVarVersioned reports whether the session stores name with a version.
+func (session *SafeSession) SysVarVersioned(name string) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	_, ok := session.SystemVariableVersions[name]
+	return ok
+}
+
+// HoldsSettings reports whether the connection the session has on target
+// holds the session's settings: a reserved connection at the session's
+// settings version with no marks, or none, as the tablet applies the
+// settings to a query with no reserved connection.
+func (session *SafeSession) HoldsSettings(target *querypb.Target) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+	if ss == nil || ss.ReservedId == 0 {
+		return true
+	}
+	return ss.SettingsVersion == session.SettingsVersion && len(ss.UncertainSettings) == 0
+}
+
 // LockSessionTarget returns the lock session's target, or nil when the
 // session holds no lock connection.
 func (session *SafeSession) LockSessionTarget() *querypb.Target {
@@ -1126,10 +1148,8 @@ func (session *SafeSession) SetSystemVariableToSend(name string, expr string, ta
 }
 
 // setSystemVariableLocked stores the variable, and reports whether its value
-// changed. Outside a transaction, a stored value with no version counts as
-// changed: a vtgate that keeps no versions stored it, so a connection may
-// not hold it. In a transaction it doesn't, since MySQL refuses a set of
-// some variables there whatever the value.
+// changed. A stored value with no version counts as changed: a vtgate that
+// keeps no versions stored it, so a connection may not hold it.
 func (session *SafeSession) setSystemVariableLocked(name string, expr string) bool {
 	if old, ok := session.SystemVariables[name]; ok {
 		// A session that isn't reserved carries a list of flags only in a
@@ -1142,7 +1162,7 @@ func (session *SafeSession) setSystemVariableLocked(name string, expr string) bo
 			expr = merged
 		}
 		_, versioned := session.SystemVariableVersions[name]
-		if old == expr && (versioned || sysvars.IsVitessAware(name) || session.Session.InTransaction) {
+		if old == expr && (versioned || sysvars.IsVitessAware(name)) {
 			return false
 		}
 		if merged != expr && session.LockSession != nil {

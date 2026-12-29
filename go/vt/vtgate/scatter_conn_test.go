@@ -2334,22 +2334,62 @@ func TestCatchUpLockSessionMark(t *testing.T) {
 
 // TestSetOfUnversionedValueSends: an older vtgate keeps no versions, and a
 // SET that failed on one shard there leaves the value stored with none, so a
-// reserved connection may not hold it. A SET of the same value here sends it
-// to every reserved connection, rather than returning OK with no send.
+// reserved connection may not hold it. Outside a transaction, a SET of the
+// same value here sends it to every reserved connection, rather than
+// returning OK with no send, whether the value is a literal or an
+// expression. The probe's connection holds the value, so the probe returns
+// no row, and the value is selected alone.
 func TestSetOfUnversionedValueSends(t *testing.T) {
+	for _, expr := range []string{"'+01:00'", "concat('+01', ':00')"} {
+		t.Run(expr, func(t *testing.T) {
+			env := newSettingsEnv(t)
+			session, first, other := twoShardSession(t, env, false)
+			firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+			session.SystemVariables = map[string]string{"time_zone": "'+01:00'"}
+
+			firstSbc.SetResults([]*sqltypes.Result{{}, evalResult("+01:00")})
+			env.exec(t, session, "set time_zone = "+expr)
+			assertSent(t, firstSbc,
+				sentQuery{sql: "select " + expr + " from dual where @@time_zone != " + expr, reservedID: first.ReservedId},
+				sentQuery{sql: "select " + expr + " from dual", reservedID: first.ReservedId},
+				sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+			)
+			assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
+			assert.Contains(t, session.SystemVariableVersions, "time_zone")
+
+			env.exec(t, session, "set time_zone = '+01:00'")
+			assert.Empty(t, sent(firstSbc), "a versioned value the session holds sends nothing")
+			assert.Empty(t, sent(otherSbc))
+		})
+	}
+}
+
+// TestSetOfUnversionedValueInTransaction: in a transaction, a SET of a stored
+// value with no version is judged by the probe against its connection, as on
+// main. MySQL refuses a set of explicit_defaults_for_timestamp in a
+// transaction whatever the value, so the one the connection holds isn't
+// sent, and one it doesn't hold is.
+func TestSetOfUnversionedValueInTransaction(t *testing.T) {
 	env := newSettingsEnv(t)
-	session, first, other := twoShardSession(t, env, false)
+	session, first, other := twoShardSession(t, env, true)
 	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
-	session.SystemVariables = map[string]string{"time_zone": "'+01:00'"}
+	session.SystemVariables = map[string]string{"explicit_defaults_for_timestamp": "0", "time_zone": "'+01:00'"}
 
+	// the connection holds 0, so the probe returns no row
+	firstSbc.SetResults([]*sqltypes.Result{{}})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = 0")
+	assertSent(t, firstSbc, sentQuery{sql: "select 0 from dual where @@explicit_defaults_for_timestamp != 0", reservedID: first.ReservedId})
+	assertSent(t, otherSbc)
+
+	// -20 holds another time_zone, so the probe returns the value
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
 	env.exec(t, session, "set time_zone = '+01:00'")
-	assertSent(t, firstSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId})
+	assertSent(t, firstSbc,
+		sentQuery{sql: "select '+01:00' from dual where @@time_zone != '+01:00'", reservedID: first.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+	)
 	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
-	assert.Contains(t, session.SystemVariableVersions, "time_zone")
-
-	env.exec(t, session, "set time_zone = '+01:00'")
-	assert.Empty(t, sent(firstSbc), "a versioned value the session holds sends nothing")
-	assert.Empty(t, sent(otherSbc))
+	env.exec(t, session, "rollback")
 }
 
 // TestCorrectEachValueShardsDisagreeAbout: with -20 targeted, the client sets
@@ -2448,7 +2488,7 @@ func TestCorrectiveSetOfExpressionOnRefusingProbeShard(t *testing.T) {
 	assert.Equal(t, "'+00:00'", session.SystemVariables["time_zone"])
 	assertSent(t, firstSbc,
 		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: first.ReservedId},
-		sentQuery{sql: "select concat('+00', ':00') from dual", reservedID: first.ReservedId},
+		sentQuery{sql: "select concat('+00', ':00') from dual where @@time_zone != concat('+00', ':00')", reservedID: first.ReservedId},
 		sentQuery{sql: "set time_zone = '+00:00'", reservedID: first.ReservedId},
 		sentQuery{sql: "set time_zone = '+00:00'", reservedID: first.ReservedId},
 	)
@@ -2457,4 +2497,46 @@ func TestCorrectiveSetOfExpressionOnRefusingProbeShard(t *testing.T) {
 	env.exec(t, session, bothShards)
 	assertSent(t, firstSbc, sentQuery{sql: bothSelect, reservedID: first.ReservedId})
 	assertSent(t, otherSbc, sentQuery{sql: bothSelect, reservedID: other.ReservedId})
+}
+
+// TestSetOfEqualValueIsNoChange: the probe compares a value vtgate can't
+// evaluate with the connection's, as the variable's type, so a value MySQL
+// counts as equal to the stored one isn't sent. In a transaction MySQL
+// refuses a set of explicit_defaults_for_timestamp whatever the value, so
+// sending 'off' over 0 would fail the SET.
+func TestSetOfEqualValueIsNoChange(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, _ := twoShardSession(t, env, false)
+	firstSbc := env.primaries["-20"]
+	firstSbc.SetResults([]*sqltypes.Result{intResult("0")})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = 0")
+	require.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	env.exec(t, session, "begin")
+	env.exec(t, session, firstShard)
+	sent(firstSbc)
+
+	failSQL(firstSbc, "set explicit_defaults_for_timestamp = 'off'", notSettableInTx)
+	// MySQL counts 'off' as 0, so the probe returns no row
+	firstSbc.SetResults([]*sqltypes.Result{{}})
+	env.exec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
+	assertSent(t, firstSbc, sentQuery{sql: "select concat('of', 'f') from dual where @@explicit_defaults_for_timestamp != concat('of', 'f')", reservedID: first.ReservedId})
+	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
+	env.exec(t, session, "rollback")
+}
+
+// TestUncheckedFlagsReplacedWithoutReservedConn: a session with no reserved
+// connection carries a list of flags in a SET_VAR hint, which MySQL ignores
+// whole when one flag is bad, so a SET replaces the stored list rather than
+// merging into it, and a bad flag doesn't stay.
+func TestUncheckedFlagsReplacedWithoutReservedConn(t *testing.T) {
+	env := newSettingsEnv(t)
+	first := env.primaries["-20"]
+	session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded, EnableSystemSettings: true})
+	session.SetSystemVariable("optimizer_switch", "'bogus=on,index_merge=off'")
+	require.False(t, session.InReservedConn())
+
+	// the connection's list isn't the assigned one, so the probe returns it
+	first.SetResults([]*sqltypes.Result{evalResult("index_merge=off")})
+	env.exec(t, session, "set optimizer_switch = 'index_merge=off'")
+	assert.Equal(t, "'index_merge=off'", session.SystemVariables["optimizer_switch"])
 }

@@ -645,18 +645,6 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 		vcursor.Session().SetExecReadQuery(true)
 		defer vcursor.Session().SetExecReadQuery(false)
 	}
-	// A connection whose catch-up MySQL refused holds its old value, so a
-	// value the session stores is judged against the stored one, as for a
-	// literal, not against the connection's.
-	if _, stored := vcursor.Session().GetSysVar(svs.Name); stored {
-		value, err := svs.evaluateOnShard(ctx, vcursor, res, rss[0])
-		if err != nil || value.IsNull() {
-			return false, "", err
-		}
-		var buf strings.Builder
-		value.EncodeSQL(&buf)
-		return svs.changesStored(vcursor, buf.String()), buf.String(), nil
-	}
 	qr, err := execShard(ctx, nil /*primitive*/, vcursor, sysVarExprValidationQuery, res.BindVars, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 	if err != nil {
 		return false, "", err
@@ -675,12 +663,36 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 			value = qr.Rows[0][0]
 		}
 	}
-	if !changed {
+	// The probe compares the value with the connection's, which MySQL
+	// judges as the variable's type, so a connection that holds the
+	// session's settings decides the change, as on main. One whose catch-up
+	// MySQL refused holds its old value, so a value the session stores is
+	// judged against the stored one. A stored value with no version may be
+	// missing on another connection, so outside a transaction it is sent.
+	_, stored := vcursor.Session().GetSysVar(svs.Name)
+	behind := stored && !vcursor.Session().HoldsSettings(rss[0])
+	resend := stored && !vcursor.Session().SysVarVersioned(svs.Name) && !vcursor.Session().InTransaction()
+	if !behind && !resend {
+		if !changed {
+			return false, "", nil
+		}
+		var buf strings.Builder
+		value.EncodeSQL(&buf)
+		return true, buf.String(), nil
+	}
+	if !changed && svs.Name != "sql_mode" {
+		// the probe returns no row when the connection holds the value
+		value, err = svs.evaluateOnShard(ctx, vcursor, res, rss[0])
+		if err != nil {
+			return false, "", err
+		}
+	}
+	if value.IsNull() {
 		return false, "", nil
 	}
 	var buf strings.Builder
 	value.EncodeSQL(&buf)
-	return true, buf.String(), nil
+	return resend || svs.changesStored(vcursor, buf.String()), buf.String(), nil
 }
 
 // evaluateLocally evaluates Value in vtgate when the session already stores
@@ -690,7 +702,9 @@ func (svs *SysVarReservedConn) evaluateLocally(vcursor VCursor, env *evalengine.
 	if svs.Value == nil {
 		return "", false, nil
 	}
-	if _, stored := vcursor.Session().GetSysVar(svs.Name); !stored {
+	// A stored value with no version may be missing on a connection, so the
+	// probe judges the value against one, as on main.
+	if _, stored := vcursor.Session().GetSysVar(svs.Name); !stored || !vcursor.Session().SysVarVersioned(svs.Name) {
 		return "", false, nil
 	}
 	res, err := env.Evaluate(svs.Value)

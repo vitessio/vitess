@@ -702,17 +702,3 @@ func TestAppendOrUpdateKeepsVersionOnSameConnection(t *testing.T) {
 	require.NoError(t, session.AppendOrUpdate(ss.Target, &fakeInfo{reservedID: 8, alias: alias}, ss, vtgatepb.TransactionMode_MULTI))
 	assert.Equal(t, session.SettingsVersion, ss.SettingsVersion, "a new reservation is current")
 }
-
-// TestUnversionedValueUnchangedInTransaction: outside a transaction, a SET of
-// a stored value with no version counts as a change. In a transaction it
-// doesn't, as MySQL refuses a set of explicit_defaults_for_timestamp there
-// even when the value is the connection's.
-func TestUnversionedValueUnchangedInTransaction(t *testing.T) {
-	session := NewSafeSession(&vtgatepb.Session{InReservedConn: true, InTransaction: true, SystemVariables: map[string]string{"explicit_defaults_for_timestamp": "0"}})
-	assert.Nil(t, session.SetSystemVariableToSend("explicit_defaults_for_timestamp", "0", nil))
-	assert.NotContains(t, session.SystemVariableVersions, "explicit_defaults_for_timestamp")
-
-	session.Session.InTransaction = false
-	assert.NotNil(t, session.SetSystemVariableToSend("explicit_defaults_for_timestamp", "0", nil))
-	assert.Contains(t, session.SystemVariableVersions, "explicit_defaults_for_timestamp")
-}

@@ -352,6 +352,14 @@ func (t *noopVCursor) SetExecReadQuery(bool) {
 func (t *noopVCursor) SetRunsAfterRefusedCatchUp(bool) {
 }
 
+func (t *noopVCursor) SysVarVersioned(string) bool {
+	return true
+}
+
+func (t *noopVCursor) HoldsSettings(*srvtopo.ResolvedShard) bool {
+	return true
+}
+
 func (t *noopVCursor) LockSession() *srvtopo.ResolvedShard {
 	return nil
 }

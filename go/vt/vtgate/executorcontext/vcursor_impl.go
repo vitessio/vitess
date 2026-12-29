@@ -1229,6 +1229,16 @@ func (vc *VCursorImpl) SetExecReadQuery(value bool) {
 	vc.SafeSession.SetExecReadQuery(value)
 }
 
+// SysVarVersioned implements the SessionActions interface
+func (vc *VCursorImpl) SysVarVersioned(name string) bool {
+	return vc.SafeSession.SysVarVersioned(name)
+}
+
+// HoldsSettings implements the SessionActions interface
+func (vc *VCursorImpl) HoldsSettings(rs *srvtopo.ResolvedShard) bool {
+	return vc.SafeSession.HoldsSettings(rs.Target)
+}
+
 // SetRunsAfterRefusedCatchUp implements the SessionActions interface
 func (vc *VCursorImpl) SetRunsAfterRefusedCatchUp(value bool) {
 	vc.SafeSession.SetRunsAfterRefusedCatchUp(value)

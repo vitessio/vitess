@@ -202,6 +202,16 @@ type (
 		// GetSysVar returns the session's value of the system variable name.
 		GetSysVar(name string) (string, bool)
 
+		// SysVarVersioned reports whether the session stores name with a
+		// version. A vtgate that keeps no versions stores a value without
+		// one, so a connection may not hold it.
+		SysVarVersioned(name string) bool
+
+		// HoldsSettings reports whether the connection the session has on
+		// rs holds the session's settings: it is at the session's version
+		// with no marks, or the tablet applies the settings to each query.
+		HoldsSettings(rs *srvtopo.ResolvedShard) bool
+
 		// SetSysVarToSend stores the system variable ahead of a set sent to
 		// the shard sessions on rss. It returns a func that restores the
 		// previous value for a send that failed, or nil when nothing changed.

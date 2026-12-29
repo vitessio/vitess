@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/test/endtoend/utils"
+	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
 	"github.com/stretchr/testify/assert"
@@ -1618,4 +1619,28 @@ func TestCorrectiveSetOfExpression(t *testing.T) {
 	grpcExec(t, session, "select id from expr_temp")
 	value, _ := grpcConnValue(t, session, "time_zone")
 	assert.Equal(t, "+00:00", value)
+}
+
+// TestSetOfEqualValueInSingleTransaction: a SINGLE transaction that wrote to
+// one shard and read another sets sql_mode to the stored modes in another
+// order, and time_zone to an expression of the stored value. The probe
+// counts each as no change, as on main, so nothing is sent, and the SET
+// doesn't make the transaction write to the second shard.
+func TestSetOfEqualValueInSingleTransaction(t *testing.T) {
+	// 701 and 705 are on different shards, as are 703 and 707
+	for name, sets := range map[string][4]string{
+		"sql_mode":  {"set sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'", "set sql_mode = 'NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES'", "701", "705"},
+		"time_zone": {"set time_zone = '+1:00'", "set time_zone = concat('+01', ':00')", "703", "707"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := grpcSession(t, keyspaceName)
+			session.SessionPb().TransactionMode = vtgatepb.TransactionMode_SINGLE
+			grpcExec(t, session, sets[0])
+			grpcExec(t, session, "begin")
+			grpcExec(t, session, "insert into test(id) values ("+sets[2]+")")
+			grpcExec(t, session, "select id from test where id = "+sets[3])
+			grpcExec(t, session, sets[1])
+			grpcExec(t, session, "rollback")
+		})
+	}
 }
