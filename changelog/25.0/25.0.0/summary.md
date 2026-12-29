@@ -809,13 +809,9 @@ During a traffic switch, such as `MoveTables SwitchTraffic`, a shard can reject 
 
 VTGate now returns the denied-tables error if a shard may have kept the effects of the statement, if part of the result went to the client, or if the client's open transaction was rolled back. This also applies to DDL, and to a DML that may have committed rows of a lookup vindex on their own. Outside an open transaction, other statements still run again. That includes a `SELECT` with side effects, such as `INTO OUTFILE S3`, and a DML whose committed lookup rows were upserted, or were written by a lookup vindex that a lookup table owns.
 
-**Impact**: During a traffic switch, clients can get a denied-tables error for statements that VTGate used to run again. If the error of a DML says that the statement, or its write to the lookup vindex table, may have been committed on some shards, check the data before retrying it. The error doesn't say this in every case:
+**Impact**: During a traffic switch, clients can get a denied-tables error for statements that VTGate used to run again. If the error of a DML says that the statement, or its write to the lookup vindex table, may have been committed on some shards, check the data before retrying it. An error can leave this out, for example for a DDL or a `CALL`, in an open client transaction, or if other shards timed out. So if you can't tell whether a write was applied, check the data, or the schema for a DDL, before retrying it.
 
-- For a DDL or a `CALL`, it doesn't say that some shards may have run it. Check the schema or the data on each shard.
-- In an open client transaction, it may not mention lookup vindex rows that were committed, even if it says that the DML was reverted.
-- If the other shards of a `MULTI_SHARD_AUTOCOMMIT` DML all failed without a known outcome, such as with a timeout, it contains only the errors of the shards.
-
-The error of a `MULTI_SHARD_AUTOCOMMIT` DML that fails on only some shards for another reason now says that the statement may have been committed on some shards, and no longer says that the transaction was rolled back.
+If a DML that each shard commits on its own, such as with `MULTI_SHARD_AUTOCOMMIT`, fails on only some shards for another reason, its error can now say that the statement may have been committed on some shards, and no longer says that the transaction was rolled back.
 
 See [#22756](https://github.com/vitessio/vitess/pull/22756) for details.
 
