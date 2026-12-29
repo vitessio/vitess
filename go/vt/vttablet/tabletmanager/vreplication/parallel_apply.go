@@ -602,7 +602,7 @@ func shouldPublishExecIgnoreDDLBarrier(ctx context.Context, vp *vplayer, stateme
 //     any of them;
 //   - a dropped table, and one recreated after a drop: its name counts as
 //     dropped until its FIELD event, so a later DDL on it is not tracked, and
-//     only this barrier makes that FIELD event redo the unique-key analysis;
+//     a plan rebuilt here would keep the keys from before that DDL until then;
 //   - a table whose target schema cannot be read.
 //
 // Callers hold serialMu.
@@ -634,6 +634,7 @@ func (vp *vplayer) rebuildPostDDLTablePlans(ctx context.Context) {
 		rebuilt.UniqueKeyColumns = uniqueKeys
 		rebuilt.HasExtraUniqueSecondary = serializeReason != ""
 		rebuilt.ExtraUniqueSecondaryReason = serializeReason
+		rebuilt.targetSchemaVersion = vp.targetSchemaVersion
 		vp.tablePlansMu.Lock()
 		replaced := vp.tablePlans[name] == plan
 		if replaced {
@@ -749,24 +750,6 @@ func txnTouchesPostDDLBarrier(events []*binlogdatapb.VEvent, stalePlans map[stri
 				if postDDLTableKeyMatches(tableName, refreshedName) {
 					return true
 				}
-			}
-		}
-	}
-	return false
-}
-
-// postDDLRefreshTargetMatchesCachedPlan reports whether the currently-cached
-// plan for refreshedName is still the stale one tracked by a barrier entry.
-// Callers use this to distinguish a genuine replacement (progress) from a
-// no-op refresh that would not advance the barrier.
-func postDDLRefreshTargetMatchesCachedPlan(stalePlans map[string]postDDLStalePlan, refreshedName string, cachedPlan *TablePlan) bool {
-	for _, stale := range stalePlans {
-		for trackedName, priorPlan := range stale.refreshedPlans {
-			if !postDDLTableKeyMatches(trackedName, refreshedName) {
-				continue
-			}
-			if priorPlan == cachedPlan {
-				return true
 			}
 		}
 	}
@@ -2491,7 +2474,7 @@ func (vp *vplayer) enqueueCommitOnly(ctx context.Context, scheduler *applySchedu
 // starts the next transaction, overlapping apply with the commitLoop's commit.
 func (vp *vplayer) workerLoop(ctx context.Context, scheduler *applyScheduler, commitCh chan<- *applyTxn, worker *applyWorker) error {
 	// Workers only apply ROW/FIELD/ROWS_QUERY events. Build a narrow local
-	// vplayer view once and refresh the DDL barrier snapshots per transaction
+	// vplayer view once and refresh its targetSchemaVersion per transaction
 	// under serialMu, instead of racing on a whole-struct shallow copy.
 	workerVP := workerLocalVPlayer(vp)
 
@@ -2532,8 +2515,8 @@ func (vp *vplayer) workerLoop(ctx context.Context, scheduler *applyScheduler, co
 	// Hoist the OnDdl check: the source's OnDdl action is fixed for the
 	// lifetime of the workflow, so we compute once rather than per-txn.
 	// When DDL execution is disabled, the worker can skip the per-txn
-	// serialMu acquisition that clones postDDL bookkeeping (since those
-	// maps stay empty in that mode).
+	// serialMu acquisition that copies targetSchemaVersion (since it stays
+	// zero in that mode).
 	ddlExecEnabled := vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC ||
 		vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE
 
@@ -2553,16 +2536,14 @@ func (vp *vplayer) workerLoop(ctx context.Context, scheduler *applyScheduler, co
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// DDL bookkeeping (postDDLStalePlans, postDDLDroppedTables) is only
-		// populated when OnDdl is EXEC or EXEC_IGNORE. In the default IGNORE
-		// mode, these maps stay empty for the workflow's lifetime, so we can
-		// skip the serialMu acquisition and per-txn clone entirely. Taking
+		// targetSchemaVersion only changes when OnDdl is EXEC or EXEC_IGNORE.
+		// In the default IGNORE mode, it stays zero for the workflow's
+		// lifetime, so we can skip the serialMu acquisition entirely. Taking
 		// serialMu here on every worker txn was the dominant contention point
 		// under parallel apply on OnDdl=IGNORE workflows.
 		if ddlExecEnabled {
 			vp.serialMu.Lock()
-			workerVP.postDDLStalePlans = clonePostDDLStalePlans(vp.postDDLStalePlans)
-			workerVP.postDDLDroppedTables = cloneDroppedTables(vp.postDDLDroppedTables)
+			workerVP.targetSchemaVersion = vp.targetSchemaVersion
 			vp.serialMu.Unlock()
 		}
 		for _, event := range payload.events {
@@ -3107,6 +3088,7 @@ func (vp *vplayer) commitLoop(ctx context.Context, scheduler *applyScheduler, co
 		// Fail fast on refresh errors: stale metadata after a schema change
 		// would silently compromise conflict detection.
 		if event.Type == binlogdatapb.VEventType_DDL && (ddlExecuted || vp.vr.source.OnDdl == binlogdatapb.OnDDLAction_EXEC_IGNORE) {
+			vp.targetSchemaVersion++
 			if err := vp.loadCrossTableDependencies(ctx); err != nil {
 				if ctx.Err() != nil {
 					// The applier stopped after it saved the DDL's position.

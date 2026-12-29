@@ -174,6 +174,16 @@ type vplayer struct {
 	// postDDLConservative keeps unknown DDL barriers fail-closed until every
 	// currently tracked plan refreshes.
 	postDDLConservative bool
+	// targetSchemaVersion counts the DDLs that the parallel applier ran on the
+	// target, including those that EXEC_IGNORE skipped after an error. A DDL
+	// can change the unique keys behind a table's name without a barrier entry
+	// for its plan, as when a new table is renamed onto a dropped table's name,
+	// and a skipped one can mean that the target had already changed. So a
+	// FIELD event only reuses the unique-key analysis of the table's last plan
+	// if no DDL ran since (see TablePlan.targetSchemaVersion). serialMu guards
+	// it, and each worker's view gets a copy per transaction. That copy stays
+	// current, because a DDL runs alone.
+	targetSchemaVersion int64
 	// pendingFieldRefreshTables tracks tables whose FIELD refresh was scheduled
 	// but has not committed yet, so later row transactions do not hash against a
 	// still-cold table-plan cache.
@@ -1086,15 +1096,15 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 			cachedPlan := vp.tablePlans[event.FieldEvent.TableName]
 			vp.tablePlansMu.RUnlock()
 			vp.serialMu.Lock()
-			staleEntry, hasStaleEntry := vp.postDDLStalePlans[event.FieldEvent.TableName]
-			cacheInvalidatedByRefreshTarget := !hasStaleEntry && postDDLRefreshTargetMatchesCachedPlan(vp.postDDLStalePlans, event.FieldEvent.TableName, cachedPlan)
+			tplan.targetSchemaVersion = vp.targetSchemaVersion
 			vp.serialMu.Unlock()
-			cacheInvalidatedByDDL := (hasStaleEntry && staleEntry.stalePlan == cachedPlan) || cacheInvalidatedByRefreshTarget
-			// Reuse the cached analysis only while the streamed fields are
-			// unchanged: a changed field type, column type or collation (e.g.
-			// after a source DDL under on-ddl=IGNORE) changes how the unique
-			// key columns hash.
-			if cachedPlan != nil && cachedPlan.TargetName == tplan.TargetName && !cacheInvalidatedByDDL && writesetFieldsMatch(cachedPlan.Fields, tplan.Fields) {
+			// Reuse the cached analysis only while the stream has run no DDL on
+			// the target since, and the streamed fields are unchanged: a
+			// changed field type, column type or collation (e.g. after a source
+			// DDL under on-ddl=IGNORE) changes how the unique key columns hash.
+			if cachedPlan != nil && cachedPlan.TargetName == tplan.TargetName &&
+				cachedPlan.targetSchemaVersion == tplan.targetSchemaVersion &&
+				writesetFieldsMatch(cachedPlan.Fields, tplan.Fields) {
 				tplan.HasExtraUniqueSecondary = cachedPlan.HasExtraUniqueSecondary
 				tplan.ExtraUniqueSecondaryReason = cachedPlan.ExtraUniqueSecondaryReason
 				tplan.UniqueKeyColumns = cachedPlan.UniqueKeyColumns

@@ -416,6 +416,9 @@ type TablePlan struct {
 	// column names whose values get extra writeset keys (MySQL-WRITESET-style)
 	// so cross-row unique-value conflicts serialize against each other.
 	UniqueKeyColumns [][]string
+	// targetSchemaVersion is the vplayer's targetSchemaVersion when the target
+	// schema behind HasExtraUniqueSecondary and UniqueKeyColumns was read.
+	targetSchemaVersion int64
 	// HasUnsupportedWritesetMapping means the streamed FIELD layout cannot be
 	// mapped positionally back to target PK/FK columns for safe writeset hashing.
 	HasUnsupportedWritesetMapping bool

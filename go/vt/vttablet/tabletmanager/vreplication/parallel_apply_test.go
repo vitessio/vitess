@@ -576,22 +576,6 @@ func TestTxnTouchesPostDDLBarrier_MixedCaseRefreshTargetMatchesLowercaseRow(t *t
 	assert.True(t, touches)
 }
 
-func TestPostDDLRefreshTargetMatchesCachedPlan_MixedCaseRefreshNameMatches(t *testing.T) {
-	cachedPlan := &TablePlan{TargetName: "t1_new"}
-	matches := postDDLRefreshTargetMatchesCachedPlan(
-		map[string]postDDLStalePlan{
-			"t1": {
-				stalePlan:      &TablePlan{TargetName: "t1"},
-				refreshedPlans: map[string]*TablePlan{"T1_NEW": cachedPlan},
-			},
-		},
-		"t1_new",
-		cachedPlan,
-	)
-
-	assert.True(t, matches)
-}
-
 func TestApplyEvent_FieldClearsMixedCaseDroppedTableEntry(t *testing.T) {
 	vp, mockDB := testVPlayer(t)
 	ctx := testCtx(t)
@@ -628,6 +612,7 @@ func publishExecutedDDLBarrier(t *testing.T, vp *vplayer, statement string) {
 	t.Helper()
 	vp.serialMu.Lock()
 	defer vp.serialMu.Unlock()
+	vp.targetSchemaVersion++
 	vp.tablePlansMu.RLock()
 	ddlStalePlans, conservative := extractDDLAffectedTables(statement, vp.vr.vre.env.Parser(), vp.tablePlans, vp.postDDLDroppedTables)
 	for name := range resolvedPostDDLStalePlans(vp.tablePlans, vp.postDDLDroppedTables, vp.postDDLStalePlans) {
@@ -5598,152 +5583,6 @@ func TestWorkerLoop_FIELDRefreshClearsPublishedDroppedTablesAfterCommit(t *testi
 	assert.NotContains(t, vp.postDDLDroppedTables, tableName)
 }
 
-func TestApplyEvent_FIELDRefreshTargetInvalidatesUniqueSecondaryCache(t *testing.T) {
-	ctx := testCtx(t)
-	vp, _ := testVPlayer(t)
-	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
-
-	tableName := "parallel_apply_field_refresh_target_unique_secondary_idx"
-	qualifiedTableName := vrepldb + "." + tableName
-	execStatements(t, []string{
-		"create table " + qualifiedTableName + " (id int not null, email varchar(128) not null, primary key(id), unique key uk_email(email))",
-	})
-	t.Cleanup(func() {
-		execStatements(t, []string{"drop table if exists " + qualifiedTableName})
-	})
-
-	realDB := &realDBClient{nolog: true}
-	require.NoError(t, realDB.Connect())
-	t.Cleanup(realDB.Close)
-
-	vp.vr.dbClient = newVDBClient(realDB, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
-	vp.dbClient = vp.vr.dbClient
-	vp.vr.mysqld = &infoSchemaMysqld{MysqlDaemon: env.Mysqld}
-	vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
-	vp.vr.source.Filter = &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}}
-
-	colInfoMap, err := vp.vr.buildColInfoMap(ctx)
-	require.NoError(t, err)
-	vp.vr.colInfoMap = colInfoMap
-
-	vp.replicatorPlan, err = vp.vr.buildReplicatorPlan(
-		vp.vr.source,
-		vp.vr.colInfoMap,
-		nil,
-		vp.vr.stats,
-		vp.vr.vre.env.CollationEnv(),
-		vp.vr.vre.env.Parser(),
-	)
-	require.NoError(t, err)
-
-	cachedPlan := &TablePlan{
-		TargetName:              tableName,
-		Fields:                  []*querypb.Field{{Name: "id", Type: querypb.Type_INT32}, {Name: "email", Type: querypb.Type_VARCHAR}},
-		PKIndices:               []bool{true, false},
-		HasExtraUniqueSecondary: false,
-	}
-	vp.tablePlans[tableName] = cachedPlan
-	vp.postDDLStalePlans = map[string]postDDLStalePlan{
-		"old_" + tableName: {
-			stalePlan:      &TablePlan{TargetName: "old_" + tableName},
-			refreshedPlans: map[string]*TablePlan{tableName: cachedPlan},
-		},
-	}
-
-	require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
-		Type: binlogdatapb.VEventType_FIELD,
-		FieldEvent: &binlogdatapb.FieldEvent{
-			TableName: tableName,
-			Fields: []*querypb.Field{
-				{Name: "id", Type: querypb.Type_INT32},
-				targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
-			},
-		},
-	}, false))
-	require.NoError(t, vp.dbClient.Rollback())
-
-	// The refresh-target barrier invalidated the cached plan, so the FIELD
-	// handler re-ran the unique-key analysis: the plain unique secondary
-	// emits a writeset unique key rather than force-serializing.
-	require.False(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
-	require.Equal(t, [][]string{{"email"}}, vp.tablePlans[tableName].UniqueKeyColumns)
-}
-
-func TestApplyEvent_FIELDRefreshTargetInvalidatesUniqueSecondaryCacheAcrossMultipleBarriers(t *testing.T) {
-	ctx := testCtx(t)
-	vp, _ := testVPlayer(t)
-	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
-
-	tableName := "pa_field_refresh_multi_barrier_uniq_idx"
-	qualifiedTableName := vrepldb + "." + tableName
-	execStatements(t, []string{
-		"create table " + qualifiedTableName + " (id int not null, email varchar(128) not null, primary key(id), unique key uk_email(email))",
-	})
-	t.Cleanup(func() {
-		execStatements(t, []string{"drop table if exists " + qualifiedTableName})
-	})
-
-	realDB := &realDBClient{nolog: true}
-	require.NoError(t, realDB.Connect())
-	t.Cleanup(realDB.Close)
-
-	vp.vr.dbClient = newVDBClient(realDB, vp.vr.stats, vp.vr.workflowConfig.RelayLogMaxItems)
-	vp.dbClient = vp.vr.dbClient
-	vp.vr.mysqld = &infoSchemaMysqld{MysqlDaemon: env.Mysqld}
-	vp.vr.vre = &Engine{env: vtenv.NewTestEnv()}
-	vp.vr.source.Filter = &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}}
-
-	colInfoMap, err := vp.vr.buildColInfoMap(ctx)
-	require.NoError(t, err)
-	vp.vr.colInfoMap = colInfoMap
-
-	vp.replicatorPlan, err = vp.vr.buildReplicatorPlan(
-		vp.vr.source,
-		vp.vr.colInfoMap,
-		nil,
-		vp.vr.stats,
-		vp.vr.vre.env.CollationEnv(),
-		vp.vr.vre.env.Parser(),
-	)
-	require.NoError(t, err)
-
-	cachedPlan := &TablePlan{
-		TargetName:              tableName,
-		Fields:                  []*querypb.Field{{Name: "id", Type: querypb.Type_INT32}, {Name: "email", Type: querypb.Type_VARCHAR}},
-		PKIndices:               []bool{true, false},
-		HasExtraUniqueSecondary: false,
-	}
-	vp.tablePlans[tableName] = cachedPlan
-	vp.postDDLStalePlans = map[string]postDDLStalePlan{
-		"old_" + tableName: {
-			stalePlan:      &TablePlan{TargetName: "old_" + tableName},
-			refreshedPlans: map[string]*TablePlan{tableName: {TargetName: tableName}},
-		},
-		"other_old_" + tableName: {
-			stalePlan:      cachedPlan,
-			refreshedPlans: map[string]*TablePlan{tableName: cachedPlan},
-		},
-	}
-
-	require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
-		Type: binlogdatapb.VEventType_FIELD,
-		FieldEvent: &binlogdatapb.FieldEvent{
-			TableName: tableName,
-			Fields: []*querypb.Field{
-				{Name: "id", Type: querypb.Type_INT32},
-				targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
-			},
-		},
-	}, false))
-	require.NoError(t, vp.dbClient.Rollback())
-
-	// Across multiple barriers the cache was invalidated and the FIELD handler
-	// re-ran the unique-key analysis: the plain unique secondary emits a
-	// writeset unique key rather than force-serializing.
-	require.False(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
-	require.Equal(t, [][]string{{"email"}}, vp.tablePlans[tableName].UniqueKeyColumns)
-}
-
 func TestApplyEvent_FIELDWithoutParallelApplySkipsUniqueSecondaryLookup(t *testing.T) {
 	vp, mockDB := testVPlayer(t)
 	ctx := testCtx(t)
@@ -8313,8 +8152,9 @@ func TestCommitLoop_EXECIGNOREIdempotentAddUniqueIndexInvalidatesUniqueSecondary
 // the commit rebuilds the table's plan, so the barrier clears though the table
 // gets no further FIELD or row event. The DDLs whose plans need the source's
 // FIELD event keep the barrier, including a later DDL on a table whose earlier
-// barrier has resolved but is still recorded. Either way, the table's next
-// FIELD event leaves its plan with the target's unique-key analysis.
+// barrier has resolved but is still recorded. Some DDLs leave the table with
+// neither. In every case, the table's next FIELD event leaves its plan with the
+// target's unique-key analysis.
 func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 	tableName := "parallel_apply_post_ddl_rebuild"
 	otherTableName := "parallel_apply_post_ddl_rebuild_other"
@@ -8323,18 +8163,27 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 	addUniqueKey := "alter table " + tableName + " add unique key uk_email(email)"
 	unparsedDDL := "this is not valid ddl"
 
+	createUniqueTable := func(table string) string {
+		return "create table " + table + " (id int not null, email varchar(128) not null, primary key(id), unique key uk_email(email))"
+	}
+
 	// A step is one fetch: its DDLs, which the commitLoop commits, or, when
-	// field is set, that table's FIELD event with its fields unchanged.
+	// field is set, that table's FIELD event with its fields unchanged. When
+	// outside is set, it is statements that something else runs on the target.
 	type step struct {
-		ddls  []string
-		field string
+		ddls    []string
+		field   string
+		outside []string
 	}
 	ddls := func(statements ...string) step { return step{ddls: statements} }
 	field := func(table string) step { return step{field: table} }
+	outside := func(statements ...string) step { return step{outside: statements} }
 
 	testCases := []struct {
 		name  string
 		steps []step
+		// execIgnore sets on-ddl to EXEC_IGNORE instead of EXEC.
+		execIgnore bool
 		// noMysqld makes the target schema unreadable when the DDLs commit.
 		noMysqld bool
 		// rebuilt is whether the last DDL's commit rebuilds the plan of
@@ -8343,6 +8192,9 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 		// dropped is whether tableName ends dropped, so that its barrier
 		// clears with no rebuild or FIELD event.
 		dropped bool
+		// fieldOnly is whether tableName ends with neither a barrier nor a
+		// rebuilt plan, so that only its FIELD event reads its new keys.
+		fieldOnly bool
 		// otherPending is whether the other table's barrier is still up after
 		// the plan of tableName is rebuilt.
 		otherPending bool
@@ -8446,6 +8298,38 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 		name:    "table dropped, recreated and dropped in separate fetches",
 		steps:   []step{ddls("drop table " + tableName), ddls(createTable), ddls("drop table " + tableName)},
 		dropped: true,
+	}, {
+		// Neither name has an entry when the rename commits: the new table never
+		// had a plan, and the drop's barrier has resolved.
+		name: "new table renamed onto the dropped table's name",
+		steps: []step{
+			ddls(createUniqueTable(oldTableName)),
+			ddls("drop table " + tableName),
+			ddls("rename table " + oldTableName + " to " + tableName),
+		},
+		fieldOnly: true,
+	}, {
+		name: "table replaced outside the stream before a rename that EXEC_IGNORE skips",
+		steps: []step{
+			outside("drop table "+vrepldb+"."+tableName, createUniqueTable(vrepldb+"."+tableName)),
+			ddls("rename table " + oldTableName + " to " + tableName),
+		},
+		execIgnore: true,
+		fieldOnly:  true,
+	}, {
+		// When the alter commits, the rename's barrier still waits for the other
+		// name and keeps the entry with the table's plan from before its first
+		// FIELD event. The other name's FIELD event then clears it.
+		name: "second DDL on a recreated table while its rename's barrier is pending",
+		steps: []step{
+			ddls("drop table " + otherTableName),
+			ddls("rename table " + tableName + " to " + otherTableName),
+			ddls(createTable),
+			field(tableName),
+			ddls(addUniqueKey),
+			field(otherTableName),
+		},
+		fieldOnly: true,
 	}}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -8455,6 +8339,9 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			vp, _ := testVPlayer(t)
 			vp.vr.workflowConfig.ParallelReplicationWorkers = 2
 			vp.vr.source.OnDdl = binlogdatapb.OnDDLAction_EXEC
+			if tc.execIgnore {
+				vp.vr.source.OnDdl = binlogdatapb.OnDDLAction_EXEC_IGNORE
+			}
 
 			execStatements(t, []string{
 				strings.Replace(createTable, "create table ", "create table "+vrepldb+".", 1),
@@ -8537,6 +8424,10 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 					applyField(next.field)
 					continue
 				}
+				if len(next.outside) != 0 {
+					execStatements(t, next.outside)
+					continue
+				}
 				planBeforeLastDDL = vp.tablePlans[tableName]
 				var items []*binlogdatapb.VEvent
 				for _, ddl := range next.ddls {
@@ -8571,8 +8462,7 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			// and anything scheduled before it. With a trigger on the target,
 			// a transaction that is forced global runs on the main connection
 			// and is not scheduled.
-			scheduleRow := func(table string, values string, lengths ...int64) bool {
-				ordered := vp.parallelOrder.Load()
+			fetchRow := func(table string, values string, lengths ...int64) {
 				require.NoError(t, vp.scheduleItems(ctx, scheduler, state, [][]*binlogdatapb.VEvent{{
 					{Type: binlogdatapb.VEventType_GTID, Gtid: nextGTID()},
 					{Type: binlogdatapb.VEventType_ROW, RowEvent: &binlogdatapb.RowEvent{
@@ -8581,6 +8471,10 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 					}, Timestamp: 200},
 					{Type: binlogdatapb.VEventType_COMMIT},
 				}}))
+			}
+			scheduleRow := func(table string, values string, lengths ...int64) bool {
+				ordered := vp.parallelOrder.Load()
+				fetchRow(table, values, lengths...)
 				if vp.parallelOrder.Load() == ordered {
 					require.True(t, vp.targetHasTriggers)
 					return true
@@ -8604,8 +8498,11 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 				assert.Nil(t, state.postDDLStalePlans)
 				return
 			}
-			tableForceGlobal := scheduleRow(tableName, "1a", 1, 1)
-			if tc.rebuilt {
+			if tc.fieldOnly {
+				scheduleRow(otherTableName, "2", 1)
+				assert.Nil(t, state.postDDLStalePlans)
+				assert.Same(t, planBeforeLastDDL, vp.tablePlans[tableName])
+			} else if tableForceGlobal := scheduleRow(tableName, "1a", 1, 1); tc.rebuilt {
 				otherForceGlobal := scheduleRow(otherTableName, "2", 1)
 				// The table has no barrier left, so its row transaction is not
 				// forced global. The other table's is only if a rename's
@@ -8626,14 +8523,39 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			}
 
 			// The table's next FIELD event, with its fields unchanged, leaves
-			// the plan with the target's unique-key analysis.
+			// the plan with the target's unique-key analysis. It doesn't read
+			// the target again when the last DDL's commit already did.
+			if tc.rebuilt {
+				vp.vr.mysqld = &stubMysqld{}
+			}
 			applyField(tableName)
+			vp.vr.mysqld = mysqld
 			plan := vp.tablePlans[tableName]
 			uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(ctx, tableName, plan)
 			require.NoError(t, err)
 			assert.Equal(t, uniqueKeys, plan.UniqueKeyColumns)
 			assert.Equal(t, serializeReason != "", plan.HasExtraUniqueSecondary)
 			assert.Equal(t, serializeReason, plan.ExtraUniqueSecondaryReason)
+
+			// While a transaction that inserts a value into the unique key is
+			// not committed, one that inserts the same value for another row
+			// must wait. A barrier that is still up makes it wait anyway.
+			if tc.rebuilt || tc.fieldOnly {
+				require.NotEmpty(t, uniqueKeys)
+			}
+			if len(uniqueKeys) == 0 {
+				return
+			}
+			fetchRow(tableName, "3b", 1, 1)
+			fetchRow(tableName, "4b", 1, 1)
+			first, err := scheduler.nextReady(ctx)
+			require.NoError(t, err)
+			if tc.rebuilt || tc.fieldOnly {
+				assert.False(t, first.forceGlobal)
+			}
+			scheduler.mu.Lock()
+			defer scheduler.mu.Unlock()
+			assert.Nil(t, scheduler.popReadyLocked())
 		})
 	}
 }
