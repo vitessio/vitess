@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -92,7 +93,7 @@ func TestFunctionChecker(t *testing.T) {
 		}
 	})
 
-	t.Run("a stored function is not remembered", func(t *testing.T) {
+	t.Run("a stored function is remembered until it is forgotten", func(t *testing.T) {
 		db := fakesqldb.New(t)
 		t.Cleanup(db.Close)
 		fc := newTestFunctionChecker(db, true, false)
@@ -100,12 +101,66 @@ func TestFunctionChecker(t *testing.T) {
 		for _, code := range []sqlerror.ErrorCode{1044, 1305, 1630} {
 			name := fmt.Sprintf("f%d", code)
 			reject(db, name, code)
-			for range 2 {
-				stored, err := fc.firstStored(t.Context(), functionCalls(name))
-				require.NoError(t, err)
-				assert.Equal(t, name, stored)
+			setups := db.GetQueryCalledNum(functionCheckSetupQuery)
+			for round := range 2 {
+				for _, spelled := range []string{name, strings.ToUpper(name)} {
+					stored, err := fc.firstStored(t.Context(), functionCalls(spelled))
+					require.NoError(t, err)
+					assert.Equal(t, spelled, stored)
+				}
+				assert.Equal(t, round+1, db.GetQueryCalledNum(functionCheckQuery(name)))
+				assert.Equal(t, setups+round+1, db.GetQueryCalledNum(functionCheckSetupQuery))
+				assert.True(t, fc.forgetStored())
 			}
-			assert.Equal(t, 2, db.GetQueryCalledNum(functionCheckQuery(name)))
+		}
+
+		// The known name is found behind one that MySQL still has to be asked about, and
+		// behind one that is built in.
+		reject(db, "f", sqlerror.ERSPDoesNotExist)
+		db.AddQuery(functionCheckQuery("upper"), &sqltypes.Result{})
+		_, err := fc.firstStored(t.Context(), functionCalls("f"))
+		require.NoError(t, err)
+		for range 2 {
+			stored, err := fc.firstStored(t.Context(), functionCalls("upper", "f"))
+			require.NoError(t, err)
+			assert.Equal(t, "f", stored)
+		}
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("f")))
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
+
+		// An answer that the name is built in wins.
+		fc.builtIn["f"] = struct{}{}
+		stored, err := fc.firstStored(t.Context(), functionCalls("f"))
+		require.NoError(t, err)
+		assert.Empty(t, stored)
+	})
+
+	t.Run("a bounded number of stored functions is remembered", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		for i := range maxStoredNames {
+			fc.remember(fmt.Sprintf("f%d", i), true)
+		}
+		assert.Len(t, fc.stored, maxStoredNames)
+		fc.remember("g", true)
+		assert.Equal(t, map[string]struct{}{"g": {}}, fc.stored)
+		assert.True(t, fc.forgetStored())
+		assert.Empty(t, fc.stored)
+
+		// A name is a part of the client's query, which must not stay in memory with it.
+		query := "select f()"
+		name := query[7:8]
+		for _, stored := range []bool{true, false} {
+			fc.remember(name, stored)
+		}
+		for _, names := range []map[string]struct{}{fc.stored, fc.builtIn} {
+			require.Len(t, names, 1)
+			for key := range names {
+				assert.Equal(t, name, key)
+				assert.NotSame(t, unsafe.StringData(name), unsafe.StringData(key))
+			}
 		}
 	})
 
@@ -186,7 +241,7 @@ func TestFunctionChecker(t *testing.T) {
 		assert.True(t, canBeBuiltIn("json_extract"))
 		assert.True(t, canBeBuiltIn(strings.Repeat("a", 64)))
 		assert.Empty(t, db.QueryLog())
-		assert.False(t, fc.takeStoredSeen(), "such a denial can't be out of date")
+		assert.False(t, fc.forgetStored(), "such a denial can't be out of date")
 	})
 
 	// MySQL takes a name of its grammar for a stored function when it is quoted, or when
@@ -251,7 +306,7 @@ func TestFunctionChecker(t *testing.T) {
 		stored, err := fc.firstStored(t.Context(), calls)
 		require.NoError(t, err)
 		assert.Empty(t, stored)
-		assert.False(t, fc.takeStoredSeen())
+		assert.False(t, fc.forgetStored())
 		assert.Empty(t, db.QueryLog())
 	})
 
@@ -275,13 +330,13 @@ func TestFunctionChecker(t *testing.T) {
 		reject(db, "f", sqlerror.ERSPDoesNotExist)
 		_, err := fc.firstStored(t.Context(), functionCalls("upper"))
 		require.NoError(t, err)
-		assert.False(t, fc.takeStoredSeen(), "a built-in function's plan can't be out of date")
+		assert.False(t, fc.forgetStored(), "a built-in function's plan can't be out of date")
 
 		_, err = fc.firstStored(t.Context(), functionCalls("upper", "f"))
 		require.NoError(t, err)
 		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
-		assert.True(t, fc.takeStoredSeen())
-		assert.False(t, fc.takeStoredSeen())
+		assert.True(t, fc.forgetStored())
+		assert.False(t, fc.forgetStored())
 	})
 
 	t.Run("a canceled caller still gets the answer", func(t *testing.T) {
@@ -344,7 +399,7 @@ func TestFunctionCheckerRefresh(t *testing.T) {
 		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckSetupQuery))
 		db.EnableConnFail()
 		requireBuiltIn(t, fc, commonFunctions...)
-		assert.False(t, fc.takeStoredSeen())
+		assert.False(t, fc.forgetStored())
 		assert.True(t, fc.refreshed)
 	})
 
@@ -356,7 +411,7 @@ func TestFunctionCheckerRefresh(t *testing.T) {
 		db.AddQueryPattern(anyCheck, &sqltypes.Result{})
 		db.AddRejectedQuery(functionCheckQuery("upper"), notFound)
 		assert.Zero(t, refresh(t, fc), "no plan was built on it")
-		assert.False(t, fc.takeStoredSeen())
+		assert.False(t, fc.forgetStored())
 		stored, err := fc.firstStored(t.Context(), functionCalls("upper"))
 		require.NoError(t, err)
 		assert.Equal(t, "upper", stored)
@@ -584,28 +639,37 @@ func TestFunctionCheckerConnections(t *testing.T) {
 	fc := newTestFunctionChecker(db, true, false)
 	fc.timeout = 30 * time.Second
 
-	// Every caller needs the same two functions, so the first one to get a slot
-	// answers for all that waited.
+	// Every caller needs the same three functions, so the first one to get a slot
+	// answers for all that waited, and all of them hear that f is a stored one.
 	for range maxFunctionCheckConnections {
 		fc.connections <- struct{}{}
 	}
 	const callers = 10
-	errs := make(chan error, callers)
+	type answer struct {
+		stored string
+		err    error
+	}
+	answers := make(chan answer, callers)
 	for range callers {
 		go func() {
-			_, err := fc.firstStored(t.Context(), functionCalls("lower", "upper"))
-			errs <- err
+			stored, err := fc.firstStored(t.Context(), functionCalls("lower", "upper", "f"))
+			answers <- answer{stored, err}
 		}()
 	}
 	db.AddQuery(functionCheckQuery("lower"), &sqltypes.Result{})
 	db.AddQuery(functionCheckQuery("upper"), &sqltypes.Result{})
+	notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "")
+	db.AddRejectedQuery(functionCheckQuery("f"), notFound)
 	// With one slot free, the callers go one at a time.
 	<-fc.connections
 	for range callers {
-		require.NoError(t, <-errs)
+		got := <-answers
+		require.NoError(t, got.err)
+		assert.Equal(t, "f", got.stored)
 	}
 	assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("lower")))
 	assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("upper")))
+	assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckQuery("f")))
 	connIDs := db.QueryConnIDs(functionCheckQuery("lower"))
 	assert.Equal(t, connIDs, db.QueryConnIDs(functionCheckQuery("upper")))
 	require.Len(t, connIDs, 1)

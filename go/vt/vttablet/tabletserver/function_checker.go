@@ -48,6 +48,10 @@ const (
 	// bounds a client's function name in an error or a log.
 	maxFunctionNameLength = 64
 
+	// maxStoredNames bounds the names of stored functions that are remembered, since
+	// clients can make up any number of them.
+	maxStoredNames = 1000
+
 	// functionCheckSetupQuery runs before a check. Nobody can create a function in
 	// information_schema, so with it as the default database MySQL finds no stored
 	// function. In another database MySQL could find one, and the check would take it
@@ -76,9 +80,11 @@ type functionChecker struct {
 	// has three spellings at most, which bounds the map. A name stays until MySQL says
 	// that it is a stored function's, so that queries don't depend on a new connection.
 	builtIn map[string]struct{}
-	// storedSeen is whether MySQL reported a stored function to a caller since the last
-	// takeStoredSeen.
-	storedSeen bool
+	// stored holds the lowercase spellings of the names that MySQL reported to a caller as
+	// a stored function's since the last forgetStored. A statement whose plan isn't cached
+	// would ask again each time without it. An old entry can only deny, and a name that is
+	// in builtIn too counts as built in.
+	stored map[string]struct{}
 	// refreshing is closed when the refresh that runs ends. It is nil when none runs.
 	refreshing chan struct{}
 	// refreshAgain is whether a refresh was asked for while one ran.
@@ -96,6 +102,7 @@ func newFunctionChecker(env tabletenv.Env) *functionChecker {
 		connections: make(chan struct{}, maxFunctionCheckConnections),
 		logger:      logutil.NewThrottledLogger("functionChecker", time.Second),
 		builtIn:     make(map[string]struct{}),
+		stored:      make(map[string]struct{}),
 	}
 }
 
@@ -117,9 +124,9 @@ func (fc *functionChecker) firstStored(
 			return truncateFunctionName(call.Name), nil
 		}
 	}
-	calls = fc.skipBuiltIn(calls)
+	calls, stored := fc.skipKnown(calls)
 	if len(calls) == 0 {
-		return "", nil
+		return stored, nil
 	}
 
 	// Others can be waiting for the plan that this caller builds, so its cancellation
@@ -132,9 +139,9 @@ func (fc *functionChecker) firstStored(
 	defer fc.returnSlot()
 
 	// An earlier check can have answered during the wait.
-	calls = fc.skipBuiltIn(calls)
+	calls, stored = fc.skipKnown(calls)
 	if len(calls) == 0 {
-		return "", nil
+		return stored, nil
 	}
 	return fc.askMySQL(ctx, calls)
 }
@@ -178,7 +185,8 @@ func (fc *functionChecker) askMySQL(
 	defer context.AfterFunc(ctx, conn.Close)()
 
 	// Skipping on each pass keeps a statement that repeats a name to one query for it.
-	for ; len(calls) > 0; calls = fc.skipBuiltIn(calls[1:]) {
+	known := ""
+	for ; len(calls) > 0; calls, known = fc.skipKnown(calls[1:]) {
 		name, spelled := calls[0].Name, spelling(calls[0])
 		stored, err := askWhetherStored(conn, spelled)
 		if err != nil {
@@ -189,7 +197,7 @@ func (fc *functionChecker) askMySQL(
 			return name, nil
 		}
 	}
-	return "", nil
+	return known, nil
 }
 
 // takeSlot waits until a check may connect. returnSlot must follow when it returns nil.
@@ -343,7 +351,7 @@ func (fc *functionChecker) spellingsToRefresh() []string {
 }
 
 // rememberRefreshed records MySQL's answer to a refresh, and returns whether it takes
-// away a name that was built in. It leaves storedSeen alone: nobody has a plan that was
+// away a name that was built in. It leaves fc.stored alone: nobody has a plan that was
 // denied for the answer.
 func (fc *functionChecker) rememberRefreshed(spelled string, stored bool) bool {
 	fc.mu.Lock()
@@ -415,41 +423,54 @@ func (fc *functionChecker) noAnswer(cause error, name string) error {
 		"cannot tell whether function '%s' is built into MySQL", name)
 }
 
-// skipBuiltIn returns the calls from the first one that isn't known to be built in.
-func (fc *functionChecker) skipBuiltIn(
+// skipKnown returns the calls from the first one that MySQL has to be asked about. When it
+// finds a call to a known stored function before that, it returns that name and no calls.
+func (fc *functionChecker) skipKnown(
 	calls []planbuilder.FunctionCall,
-) []planbuilder.FunctionCall {
+) ([]planbuilder.FunctionCall, string) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	for i, call := range calls {
-		if _, ok := fc.builtIn[strings.ToLower(spelling(call))]; !ok {
-			return calls[i:]
+		key := strings.ToLower(spelling(call))
+		if _, ok := fc.builtIn[key]; ok {
+			continue
 		}
+		if _, ok := fc.stored[key]; ok {
+			return nil, call.Name
+		}
+		return calls[i:], ""
 	}
-	return nil
+	return nil, ""
 }
 
-// remember records MySQL's answer. It doesn't keep the name of a stored function, since
-// clients can make up any number of those.
+// remember records MySQL's answer to a caller. When there is no room for the name of
+// another stored function, it forgets the others, so that made-up names can't keep out the
+// ones in use.
 func (fc *functionChecker) remember(spelled string, stored bool) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	if stored {
-		fc.storedSeen = true
+	// Without the clone, the key can be a part of the client's query, and keep all of it in
+	// memory.
+	key := strings.Clone(strings.ToLower(spelled))
+	if !stored {
+		fc.builtIn[key] = struct{}{}
 		return
 	}
-	fc.builtIn[strings.ToLower(spelled)] = struct{}{}
+	if len(fc.stored) >= maxStoredNames {
+		clear(fc.stored)
+	}
+	fc.stored[key] = struct{}{}
 }
 
-// takeStoredSeen returns whether MySQL reported a stored function to a caller since the
-// last call. A plan that was built on that can be out of date after a schema reload, since
-// a loadable function can have been created.
-func (fc *functionChecker) takeStoredSeen() bool {
+// forgetStored forgets the names of stored functions, and returns whether there were any.
+// A plan that was built on one can be out of date after a schema reload, since a loadable
+// function can have been created.
+func (fc *functionChecker) forgetStored() bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	storedSeen := fc.storedSeen
-	fc.storedSeen = false
-	return storedSeen
+	found := len(fc.stored) > 0
+	clear(fc.stored)
+	return found
 }
 
 // canBeBuiltIn returns whether MySQL can have a function with this name built in or

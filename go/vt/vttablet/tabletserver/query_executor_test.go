@@ -1831,6 +1831,14 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		for range 2 { // The cache doesn't keep a plan the first time it sees the query.
 			require.ErrorContains(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions(), "it calls function 'udf'")
 		}
+		// A plan that skips the cache doesn't ask MySQL each time.
+		checks := db.GetQueryCalledNum(check)
+		for range 2 {
+			plan, err := tsv.qe.GetPlan(ctx, tabletenv.NewLogStats(ctx, "test", streamlog.QueryLogConfig{}), query, true, false)
+			require.NoError(t, err)
+			assert.Equal(t, "udf", plan.StoredFunction)
+		}
+		assert.Equal(t, checks, db.GetQueryCalledNum(check))
 
 		db.DeleteRejectedQuery(check)
 		db.AddQuery(check, &sqltypes.Result{})
@@ -3441,6 +3449,7 @@ func TestSettingsUnderStrictTableACL(t *testing.T) {
 			require.ErrorContains(t, err, "must not call function 'endpoint'", path)
 		}
 		db.AddRejectedQuery(functionCheckQuery("f"), shutdown)
+		tsv.qe.functions.forgetStored()
 		for path, err := range applySettings(t, tsv, functionSetting) {
 			require.EqualError(t, err, "cannot tell whether function 'f' is built into MySQL", path)
 		}
@@ -3463,6 +3472,7 @@ func TestSettingsUnderStrictTableACL(t *testing.T) {
 			defer tsv.StopService()
 			for _, reply := range []error{notFound, shutdown} {
 				db.AddRejectedQuery(functionCheckQuery("f"), reply)
+				tsv.qe.functions.forgetStored()
 				before := db.GetQueryCalledNum(functionSetting)
 				resetLog := func() {
 					logSettingFunctionDryRun = logutil.NewThrottledLogger("SettingFunctionDryRun", time.Minute)

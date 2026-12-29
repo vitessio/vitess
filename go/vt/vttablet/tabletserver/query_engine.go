@@ -724,7 +724,7 @@ func (qe *QueryEngine) IsMySQLReachable() error {
 func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, _ bool) {
 	// A loadable function can have been created, and a cached plan can deny a statement
 	// that calls it, from before MySQL knew it.
-	functionsStale := qe.functions.takeStoredSeen()
+	functionsStale := qe.functions.forgetStored()
 
 	qe.schemaMu.Lock()
 
