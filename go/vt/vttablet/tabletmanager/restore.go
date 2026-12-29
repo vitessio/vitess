@@ -141,10 +141,11 @@ func (tm *TabletManager) RestoreBackup(
 }
 
 // replicationCatchesUpAfterRestore reports whether replication will catch the restored data up with
-// the shard's primary once the restore finishes. That holds for a "NORMAL" keyspace whose shard
-// record names another tablet as the primary, while active reparents are enabled. Without those,
-// initializeReplication starts no replication, so the data of an older backup would stay as old as
-// that backup. A shard record that cannot be read counts as not catching up.
+// the shard's primary once the restore finishes. That holds for a "NORMAL" keyspace while active
+// reparents are enabled and the shard record names another tablet as the primary, whose tablet record
+// has a MySQL hostname to replicate from. Without those, initializeReplication starts no replication,
+// so the data of an older backup would stay as old as that backup. A shard or primary tablet record
+// that cannot be read counts as not catching up.
 func (tm *TabletManager) replicationCatchesUpAfterRestore(ctx context.Context, logger logutil.Logger, keyspaceInfo *topo.KeyspaceInfo) bool {
 	if keyspaceInfo.KeyspaceType != topodatapb.KeyspaceType_NORMAL || mysqlctl.DisableActiveReparents {
 		return false
@@ -156,7 +157,16 @@ func (tm *TabletManager) replicationCatchesUpAfterRestore(ctx context.Context, l
 			slog.String("keyspace", tablet.Keyspace), slog.String("shard", tablet.Shard), slog.Any("error", err))
 		return false
 	}
-	return si.PrimaryAlias != nil && !topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias)
+	if si.PrimaryAlias == nil || topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) {
+		return false
+	}
+	primary, err := tm.TopoServer.GetTablet(ctx, si.PrimaryAlias)
+	if err != nil {
+		logger.Warn("Restore: cannot read the primary tablet record, so replication is not expected to catch the restored data up",
+			slog.String("primary", topoproto.TabletAliasString(si.PrimaryAlias)), slog.Any("error", err))
+		return false
+	}
+	return primary.MysqlHostname != ""
 }
 
 func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil.Logger, waitForBackupInterval time.Duration, deleteBeforeRestore bool, request *tabletmanagerdatapb.RestoreFromBackupRequest, mysqlShutdownTimeout time.Duration) (string, error) {

@@ -206,8 +206,9 @@ func TestRestoreManifestAttrs(t *testing.T) {
 // --restore-fallback-to-older-backup, a restore falls back to the next-older backup when the newest
 // fails to restore only where replication catches the restored data up: in a normal keyspace whose
 // shard record names another tablet as the primary, with active reparents enabled. A restore in a
-// snapshot keyspace, in a shard without a primary, with active reparents disabled, or in a shard whose
-// record still names this tablet as the primary starts no replication, so it returns the restore error.
+// snapshot keyspace, in a shard without a primary, with active reparents disabled, in a shard whose
+// record still names this tablet as the primary, or in a shard whose primary tablet record has no MySQL
+// hostname or cannot be read starts no replication, so it returns the restore error.
 // Where a normal keyspace has nothing to catch up to, a restore of the newest backup still stops and
 // resets the replication configuration that came back with the data.
 func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
@@ -235,6 +236,20 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 	shardRecordNamesThisTablet := prepareFunc(func(t *testing.T, tm *TabletManager, ts *topo.Server) {
 		setShardPrimary(t, ts, tm.Tablet().Alias)
 	})
+	primaryRecordMissing := prepareFunc(func(t *testing.T, _ *TabletManager, ts *topo.Server) {
+		si, err := ts.GetShard(t.Context(), "ks", "0")
+		require.NoError(t, err)
+		require.NoError(t, ts.DeleteTablet(t.Context(), si.PrimaryAlias))
+	})
+	primaryWithoutMysqlHostname := prepareFunc(func(t *testing.T, _ *TabletManager, ts *topo.Server) {
+		si, err := ts.GetShard(t.Context(), "ks", "0")
+		require.NoError(t, err)
+		_, err = ts.UpdateTabletFields(t.Context(), si.PrimaryAlias, func(primary *topodatapb.Tablet) error {
+			primary.MysqlHostname = ""
+			return nil
+		})
+		require.NoError(t, err)
+	})
 
 	for _, tc := range []struct {
 		name           string
@@ -248,9 +263,12 @@ func TestRestoreFromBackupFallsBackOnlyWhereReplicationCatchesUp(t *testing.T) {
 		{name: "shard without a primary", prepare: shardWithoutPrimary},
 		{name: "active reparents disabled", prepare: activeReparentsDisabled},
 		{name: "shard record names this tablet as the primary", prepare: shardRecordNamesThisTablet},
+		{name: "primary without a MySQL hostname", prepare: primaryWithoutMysqlHostname},
+		{name: "primary tablet record cannot be read", prepare: primaryRecordMissing},
 		{name: "shard without a primary, newest backup restores", prepare: shardWithoutPrimary, restoresNewest: true},
 		{name: "active reparents disabled, newest backup restores", prepare: activeReparentsDisabled, restoresNewest: true},
 		{name: "shard record names this tablet as the primary, newest backup restores", prepare: shardRecordNamesThisTablet, restoresNewest: true},
+		{name: "primary without a MySQL hostname, newest backup restores", prepare: primaryWithoutMysqlHostname, restoresNewest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
