@@ -42,6 +42,8 @@ func TestMergeFlags(t *testing.T) {
 		{"a prefix of a value stays last", "optimizer_switch", "'index_merge=off'", "'mrr=of'", "'index_merge=off,mrr=of'"},
 		{"a stored prefix of a value is written in full", "optimizer_trace", "'enabled=of'", "'one_line=on'", "'enabled=off,one_line=on'"},
 		{"a stored prefix of default as a value", "optimizer_switch", "'index_merge=de'", "'mrr=off'", "'index_merge=default,mrr=off'"},
+		{"a stored prefix of both off and on reads as default", "optimizer_trace", "'enabled=o'", "'one_line=on'", "'enabled=default,one_line=on'"},
+		{"a stored prefix of both off and on ignores case", "optimizer_switch", "'index_merge=O'", "'mrr=off'", "'index_merge=default,mrr=off'"},
 		{"a stored full value keeps its case", "optimizer_switch", "'index_merge=OFF'", "'mrr=off'", "'index_merge=OFF,mrr=off'"},
 		{"a stored default stays first", "optimizer_switch", "'default,mrr=off'", "'index_merge=off'", "'default,mrr=off,index_merge=off'"},
 		{"optimizer_trace", "optimizer_trace", "'enabled=on'", "'one_line=on'", "'enabled=on,one_line=on'"},

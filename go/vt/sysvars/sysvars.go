@@ -424,9 +424,10 @@ func flagList(literal string) ([]string, bool) {
 	return strings.Split(inner, ","), true
 }
 
-// fullFlagValue writes a flag whose value is a prefix of exactly one of off,
-// on and default, ignoring case, with that value in full. MySQL reads it as
-// that value.
+// fullFlagValue writes a flag whose value is a prefix of off, on or default,
+// ignoring case, with the value MySQL reads it as in full. MySQL reads a
+// prefix of exactly one as that one, and o, a prefix of both off and on, as
+// default.
 func fullFlagValue(flag string) string {
 	name, value, _ := strings.Cut(flag, "=")
 	var starts []string
@@ -435,7 +436,10 @@ func fullFlagValue(flag string) string {
 			starts = append(starts, full)
 		}
 	}
-	if len(starts) != 1 || len(value) == len(starts[0]) {
+	switch {
+	case len(starts) > 1:
+		return name + "=default"
+	case len(starts) == 0 || len(value) == len(starts[0]):
 		return flag
 	}
 	return name + "=" + starts[0]
