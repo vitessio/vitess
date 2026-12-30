@@ -779,6 +779,54 @@ func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
 	require.Equal(t, txns, commits, "queued transactions dropped at the reader error")
 }
 
+// TestVStreamerGroupDrainBeforeReaderErrorAtVSchemaChange checks the same
+// for a reader error that the stream picks up as it takes a vschema change.
+// Which of the two ready channels the stream reads first is random, so this
+// runs several streams: each one that takes the vschema change first takes
+// the error there.
+func TestVStreamerGroupDrainBeforeReaderErrorAtVSchemaChange(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns, streams = 20, 30
+	execStatements(t, inserts("group_t1", 0, txns))
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == txns })
+	start, err := replication.DecodePosition(pos)
+	require.NoError(t, err)
+
+	for i := range streams {
+		ctx, cancel := context.WithCancel(t.Context())
+		gs := newGroupTestStream(ctx, t, pos, map[string]string{"vstream-catchup-batching": "true"}, nil)
+		gs.vs.pos = start
+		gs.vs.SetVSchema(gs.vs.vschema)
+		events := make(chan mysql.BinlogEvent, len(evs))
+		for _, ev := range evs {
+			events <- ev
+		}
+		close(events)
+		errs := make(chan error, 1)
+		errs <- errors.New("binlog read failed")
+		close(errs)
+		result := make(chan error, 1)
+		go func() { result <- gs.vs.parseEvents(ctx, events, errs, func(mysql.BinlogEvent) {}) }()
+		select {
+		case err := <-result:
+			require.ErrorContains(t, err, "binlog read failed")
+		case <-time.After(groupTestWait):
+			require.FailNow(t, "stream did not end at the reader error", "stream %d", i)
+		}
+		cancel()
+		commits := 0
+		for len(gs.msgs) > 0 {
+			commits += countType((<-gs.msgs).evs, binlogdatapb.VEventType_COMMIT)
+		}
+		require.Equal(t, txns, commits, "stream %d: queued transactions dropped at the reader error", i)
+	}
+}
+
 // TestVStreamerGroupFlushBeforeDDLReload checks that commits held because a
 // DDL is queued are sent before the stream reloads the schema at that DDL,
 // which waits for MySQL to commit the DDL and can take a while.
