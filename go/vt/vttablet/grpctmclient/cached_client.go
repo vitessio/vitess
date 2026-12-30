@@ -194,7 +194,9 @@ func (dialer *cachedConnDialer) tryFromCache(addr string, locker sync.Locker) (c
 //   - attempts to get a connection from the cache. If found, redial() it and exit.
 //   - peeks at the head of the eviction queue. if the peeked conn has no refs, it
 //     is unused, and can be evicted to make room for the new connection to addr.
-//     If the peeked conn has refs, exit.
+//     If the peeked conn has refs, or the queue is empty because every slot is
+//     held by a dial in progress, attempt a newdial if a slot is free, and exit
+//     otherwise.
 //   - pops the conn we just peeked from the queue, deletes it from the cache, and
 //     close the underlying ClientConn for that conn.
 //   - attempt a newdial. if the newdial fails, it will release a slot on the
@@ -215,12 +217,16 @@ func (dialer *cachedConnDialer) pollOnce(ctx context.Context, addr string) (clie
 
 	dialer.sortEvictionsLocked()
 
-	conn := dialer.evict[0]
-	if conn.refs != 0 {
+	if len(dialer.evict) == 0 || dialer.evict[0].refs != 0 {
 		dialer.m.Unlock()
-		return nil, nil, false, nil
+		if !dialer.connWaitSema.TryAcquire(1) {
+			return nil, nil, false, nil
+		}
+		client, closer, err = dialer.newdial(ctx, addr)
+		return client, closer, true, err
 	}
 
+	conn := dialer.evict[0]
 	dialer.evict = dialer.evict[1:]
 	delete(dialer.conns, conn.addr)
 	conn.cc.Close()

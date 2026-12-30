@@ -421,3 +421,56 @@ func TestCachedConnClient_evictions(t *testing.T) {
 	err = client.Ping(dialCtx, tablets[4]) // this will enter the poll loop and evict a connection
 	assert.NoError(t, err, "should have evicted a conn and succeeded to dial")
 }
+
+// TestCachedConnClient_noEvictableConn verifies that when the pool is full and
+// no cached connection can be evicted, a dial waits, and that it uses a slot
+// that a failed dial frees.
+func TestCachedConnClient_noEvictableConn(t *testing.T) {
+	testCases := []struct {
+		name  string
+		inUse int
+	}{
+		{name: "no cached connections", inUse: 0},
+		{name: "cached connection in use", inUse: 1},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tablets := make([]*topodatapb.Tablet, tc.inUse+1)
+			for i := range tablets {
+				addr, shutdown := grpcTestServer(t, tmrpctest.NewFakeRPCTM(t))
+				t.Cleanup(shutdown)
+				tablets[i] = &topodatapb.Tablet{
+					Hostname: addr.IP.String(),
+					PortMap:  map[string]int32{"grpc": int32(addr.Port)},
+				}
+			}
+
+			client := NewCachedConnClient(len(tablets))
+			t.Cleanup(client.Close)
+			dialer := client.dialer.(*cachedConnDialer)
+			for _, tablet := range tablets[:tc.inUse] {
+				_, closer, err := dialer.dial(t.Context(), tablet)
+				require.NoError(t, err)
+				t.Cleanup(func() { closer.Close() })
+			}
+			require.True(t, dialer.connWaitSema.TryAcquire(1))
+
+			tablet := tablets[tc.inUse]
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			t.Cleanup(cancel)
+			_, _, err := dialer.dial(ctx, tablet)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			_, _, found, err := dialer.pollOnce(t.Context(), getTabletAddr(tablet))
+			require.NoError(t, err)
+			require.False(t, found)
+
+			dialer.connWaitSema.Release(1)
+			_, closer, found, err := dialer.pollOnce(t.Context(), getTabletAddr(tablet))
+			require.NoError(t, err)
+			require.True(t, found)
+			require.NoError(t, closer.Close())
+		})
+	}
+}
