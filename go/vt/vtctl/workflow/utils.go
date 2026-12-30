@@ -459,6 +459,11 @@ func readShardWorkflows(
 	for i, shardName := range shardNames {
 		shard := shards[shardName]
 		eg.Go(func() error {
+			// Once a shard fails, the ones still queued behind the limit run
+			// with a canceled context. GetTablet would log an error for each.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if shard.PrimaryAlias == nil {
 				// This can happen if bad inputs are given.
 				return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
