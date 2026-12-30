@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql"
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/netutil"
 	"vitess.io/vitess/go/protoutil"
@@ -1130,6 +1131,52 @@ func TestBackupOfReplacedPrimaryReportsWhatItCannotDo(t *testing.T) {
 	assert.Regexp(t, `does not become PRIMARY again.*primary_tablet.*cell1-0000000002`, log)
 	assert.Contains(t, log, "stays writable")
 	assert.Contains(t, log, "Not setting the replication source")
+}
+
+// TestBackupReportsReplacedPrimaryThatDoesNotReplicate checks that Backup returns
+// an error if a replaced primary can't replicate from the new one because it has
+// an errant GTID. For a replica, it only logs the error.
+func TestBackupReportsReplacedPrimaryThatDoesNotReplicate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		tabletType topodatapb.TabletType
+		wantErr    bool
+	}{
+		{name: "replaced primary", tabletType: topodatapb.TabletType_PRIMARY, wantErr: true},
+		{name: "replica", tabletType: topodatapb.TabletType_REPLICA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tm, fake, _, _ := newBackupTest(t, tc.tabletType)
+			tm.tmc = newFakeTMClient()
+			errant, err := replication.ParsePosition(gtidFlavor, gtidPosition+",8bc65c84-3fe4-11ed-a912-257f0fcdd6c9:1")
+			require.NoError(t, err)
+			fake.CurrentRelayLogPosition = errant
+			handle := useFakeBackupStorage(t)
+			mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
+				FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
+				during: func() {
+					newPrimary := tm.Tablet()
+					newPrimary.Alias = &topodatapb.TabletAlias{Cell: "cell1", Uid: 2}
+					newPrimary.Type = topodatapb.TabletType_PRIMARY
+					require.NoError(t, tm.TopoServer.CreateTablet(ctx, newPrimary))
+					updatePrimaryInfoInShardRecord(ctx, t, tm, newPrimary.Alias, time.Now())
+				},
+			}
+
+			logger := logutil.NewMemoryLogger()
+			err = tm.Backup(ctx, logger, &tabletmanagerdatapb.BackupRequest{AllowPrimary: true, BackupEngine: new(primaryDrainEngine)})
+			if tc.wantErr {
+				require.ErrorContains(t, err, "backup completed, but")
+				require.ErrorContains(t, err, "Errant GTID detected")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Contains(t, logger.String(), "Errant GTID detected")
+			assert.Len(t, handle.EndBackupCalls, 1)
+			assert.Equal(t, topodatapb.TabletType_REPLICA, tm.Tablet().Type)
+			assert.Empty(t, fake.CurrentSourceHost)
+		})
+	}
 }
 
 // TestBackupOfReplicaRestoresReplication checks that a backup keeps the type of

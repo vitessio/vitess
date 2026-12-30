@@ -309,6 +309,10 @@ func (tm *TabletManager) Backup(ctx context.Context, logger logutil.Logger, req 
 				return
 			}
 			if err := tm.setReplicationSourceLocked(replCtx, shardPrimary.Alias, 0, "", replaced, semiSyncAction, 0); err != nil {
+				if replaced {
+					fail(vterrors.Wrap(err, "failed to make the replaced primary replicate from the new one"))
+					return
+				}
 				l.Error("Failed to set replication source", slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))
 			}
 		}()
