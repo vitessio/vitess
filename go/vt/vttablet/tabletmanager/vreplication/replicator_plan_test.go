@@ -2352,6 +2352,18 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 	}{
 		{name: "renamed", tpb: swapped, field: "b", want: "a"},
 		{name: "renamed, field in another case", tpb: swapped, field: "B", want: "a"},
+		{name: "copied twice, the copy assigned last", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+		}}, field: "a", want: "c"},
+		{name: "copied twice, the source's name last", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+		}}, field: "a", want: "a"},
+		{name: "a copy the UPDATE doesn't assign", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("g"), expr: sqlparser.NewColName("a"), isGenerated: true},
+		}}, field: "a", want: "c"},
 		{name: "not copied as is", tpb: &tablePlanBuilder{colExprs: []*colExpr{
 			{colName: sqlparser.NewIdentifierCI("c"), expr: extract},
 		}}, field: "b", want: "b"},

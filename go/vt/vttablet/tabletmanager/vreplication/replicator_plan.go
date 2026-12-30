@@ -623,21 +623,34 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 
 // partialJSONBaseColumn returns the name of the target column whose document
 // a partial JSON diff in the streamed field applies to. The UPDATE sets the
-// target column that the filter maps the field to, so the diff has to start
-// from that column's document too. Its name can differ from the field's,
-// which is the source column's name, when the filter renames columns, as in
+// target columns that the filter maps the field to, so the diff has to start
+// from one of their documents. Their names can differ from the field's, which
+// is the source column's name, when the filter renames columns, as in
 // "select id, b as a, a as b". If no target column copies the field as is,
 // the field's name is used, as before.
+//
+// When more than one target column copies the field, as in
+// "select id, a, a as c", they share the diff, and MySQL applies an UPDATE's
+// assignments from left to right, each one seeing the ones before it. The
+// partial UPDATE assigns the columns in the order of colExprs, so the last
+// assigned copy is the only one that still holds the old document when every
+// assignment that uses it runs.
 func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) string {
-	if tp.TablePlanBuilder != nil {
-		for _, cexpr := range tp.TablePlanBuilder.colExprs {
-			col, ok := cexpr.expr.(*sqlparser.ColName)
-			if ok && cexpr.operation == opExpr && col.Name.EqualString(field.Name) {
-				return cexpr.colName.String()
-			}
+	base := field.Name
+	if tp.TablePlanBuilder == nil {
+		return base
+	}
+	for _, cexpr := range tp.TablePlanBuilder.colExprs {
+		// The partial UPDATE doesn't assign these columns (see
+		// createPartialUpdateQuery).
+		if cexpr.operation != opExpr || cexpr.isPK || cexpr.isGrouped || cexpr.isGenerated {
+			continue
+		}
+		if col, ok := cexpr.expr.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+			base = cexpr.colName.String()
 		}
 	}
-	return field.Name
+	return base
 }
 
 func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable) error {
