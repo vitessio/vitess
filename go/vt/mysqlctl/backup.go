@@ -60,7 +60,7 @@ const (
 	backupData           = "Data"
 
 	// backupManifestFileName is the MANIFEST file name within a backup.
-	backupManifestFileName = "MANIFEST"
+	backupManifestFileName = backupstorage.ManifestFileName
 	// RestoreState is the name of the sentinel file used to detect whether a previous restore
 	// terminated abnormally
 	RestoreState = "restore_in_progress"
