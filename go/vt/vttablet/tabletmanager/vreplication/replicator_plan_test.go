@@ -2358,6 +2358,10 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 		{name: "renamed by Online DDL", tpb: &tablePlanBuilder{colExprs: []*colExpr{
 			{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using utf8mb4)")},
 		}}, field: "a", want: "c"},
+		{name: "converted to another character set", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using ascii)")},
+		}}, field: "a", want: "a"},
 		{name: "copied twice, the copy assigned last", tpb: &tablePlanBuilder{colExprs: []*colExpr{
 			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
 			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
@@ -2396,6 +2400,14 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 	}}}
 	_, err := tp.partialJSONBaseColumn(&querypb.Field{Name: "b", Type: querypb.Type_JSON})
 	require.ErrorContains(t, err, "cannot apply the partial JSON value of column b to table t: no target column copies it")
+
+	// A conversion to another character set can change the document, so it
+	// isn't a copy.
+	tp = &TablePlan{TargetName: "t", TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using ascii)")},
+	}}}
+	_, err = tp.partialJSONBaseColumn(&querypb.Field{Name: "a", Type: querypb.Type_JSON})
+	require.ErrorContains(t, err, "cannot apply the partial JSON value of column a to table t: no target column copies it")
 }
 
 // TestApplyChangePartialJSONWithoutPrimaryKey tests a partial JSON update to a

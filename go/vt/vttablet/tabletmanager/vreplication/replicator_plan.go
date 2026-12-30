@@ -627,7 +627,9 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 // from the document of a target column that copies the field. Its name can
 // differ from the field's, which is the source column's name, when the filter
 // renames columns, as in "select id, b as a, a as b". Online DDL copies JSON
-// columns as convert(a using utf8mb4), which counts as a copy too.
+// columns as convert(a using utf8mb4), which counts as a copy too. A
+// conversion to another character set doesn't, because it can change the
+// document, for example by replacing characters that ASCII lacks with '?'.
 //
 // If no target column copies the field, the target has no copy of the old
 // document, and a target column with the field's name, if there is one, holds
@@ -666,7 +668,7 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 		expr := cexpr.expr
 		for {
 			convert, ok := expr.(*sqlparser.ConvertUsingExpr)
-			if !ok {
+			if !ok || !strings.EqualFold(convert.Type, "utf8mb4") {
 				break
 			}
 			expr = convert.Expr
