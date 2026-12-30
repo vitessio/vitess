@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -34,6 +35,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -355,6 +357,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	}
 	var tabletLastUsed *topodatapb.Tablet
 	var err error
+	// The tablets to skip after a failed attempt. The value is true if the tablet did not run the query.
 	invalidTablets := make(map[string]bool)
 
 	if len(discovery.AllowedTabletTypes) > 0 {
@@ -383,6 +386,8 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 				// Notify the buffer after we retried.
 				defer retryDone()
 				bufferedOnce = true
+				// A failed reparent can return the previous primary to service.
+				maps.DeleteFunc(invalidTablets, func(_ string, refused bool) bool { return refused })
 			}
 
 			if bufferErr != nil {
@@ -445,15 +450,79 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		startTime := time.Now()
 		var canRetry bool
-		canRetry, err = inner(ctx, target, th.Conn)
+		conn := &openStateConn{QueryService: th.Conn}
+		canRetry, err = inner(ctx, target, conn)
 		gw.updateStats(target, startTime, err)
 		if canRetry {
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
+			// After any other error, the tablet may have run the query or opened a transaction for it.
+			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = !conn.open && isRefusal(err)
 			continue
 		}
 		break
 	}
 	return NewShardError(err, target)
+}
+
+// isRefusal returns true if the tablet refused a request because it was not serving. The refusal must end the message,
+// because a MySQL error with the same code quotes the query and its bind variables, which can contain the same text.
+// A refusal from the query list after the shutdown grace period normally ends with the caller ID, so it does not match
+// and the primary stays excluded.
+func isRefusal(err error) bool {
+	msg := err.Error()
+	return vterrors.Code(err) == vtrpcpb.Code_CLUSTER_EVENT &&
+		(strings.HasSuffix(msg, vterrors.NotServing) || strings.HasSuffix(msg, vterrors.ShuttingDown))
+}
+
+// openStateConn records if a call opened a transaction or a reserved connection on the tablet. The tablet can open
+// one and then refuse the query of the same call. It sends the IDs of a stream after the results, so a stream that
+// delivered a result counts as open even if it fails without an ID.
+type openStateConn struct {
+	queryservice.QueryService
+	open bool
+}
+
+// recordResult returns a callback that records the first result of a stream before it calls the given callback.
+func (c *openStateConn) recordResult(callback func(*sqltypes.Result) error) func(*sqltypes.Result) error {
+	return func(qr *sqltypes.Result) error {
+		c.open = true
+		return callback(qr)
+	}
+}
+
+func (c *openStateConn) BeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions) (queryservice.TransactionState, *sqltypes.Result, error) {
+	state, qr, err := c.QueryService.BeginExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options)
+	c.open = state.TransactionID != 0
+	return state, qr, err
+}
+
+func (c *openStateConn) BeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, query string, bindVars map[string]*querypb.BindVariable, reservedID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.TransactionState, error) {
+	state, err := c.QueryService.BeginStreamExecute(ctx, session, target, preQueries, query, bindVars, reservedID, options, c.recordResult(callback))
+	c.open = c.open || state.TransactionID != 0
+	return state, err
+}
+
+func (c *openStateConn) ReserveExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (queryservice.ReservedState, *sqltypes.Result, error) {
+	state, qr, err := c.QueryService.ReserveExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options)
+	c.open = state.ReservedID != 0
+	return state, qr, err
+}
+
+func (c *openStateConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
+	state, err := c.QueryService.ReserveStreamExecute(ctx, session, target, preQueries, sql, bindVariables, transactionID, options, c.recordResult(callback))
+	c.open = c.open || state.ReservedID != 0
+	return state, err
+}
+
+func (c *openStateConn) ReserveBeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions) (queryservice.ReservedTransactionState, *sqltypes.Result, error) {
+	state, qr, err := c.QueryService.ReserveBeginExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options)
+	c.open = state.ReservedID != 0 || state.TransactionID != 0
+	return state, qr, err
+}
+
+func (c *openStateConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
+	state, err := c.QueryService.ReserveBeginStreamExecute(ctx, session, target, preQueries, postBeginQueries, sql, bindVariables, options, c.recordResult(callback))
+	c.open = c.open || state.ReservedID != 0 || state.TransactionID != 0
+	return state, err
 }
 
 // getBalancerTablet selects a tablet for the given query target, using the configured balancer if enabled. Otherwise, it will
