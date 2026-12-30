@@ -40,7 +40,7 @@ func TestSubcommandsAcceptConnectionFlags(t *testing.T) {
 			saved := map[string]string{}
 			for _, name := range []string{
 				"topo-zk-tls-cert", "topo-zk-tls-key", "topo-zk-tls-ca", "topo-zk-auth-file",
-				"log-level", "log-format",
+				"log-level", "log-format", "security-policy",
 			} {
 				if f := flags.Lookup(name); f != nil {
 					saved[name] = f.Value.String()
@@ -57,6 +57,7 @@ func TestSubcommandsAcceptConnectionFlags(t *testing.T) {
 				"--server", "zk1:2181,zk2:2181",
 				"--log-level", "debug",
 				"--log-format", "text",
+				"--security-policy", "read-only",
 				"--topo-zk-tls-cert", "/tmp/cert.pem",
 				"--topo-zk-tls-key", "/tmp/key.pem",
 				"--topo-zk-tls-ca", "/tmp/ca.pem",
@@ -76,6 +77,7 @@ func TestSubcommandsAcceptConnectionFlags(t *testing.T) {
 				"topo-zk-auth-file": "/tmp/auth",
 				"log-level":         "debug",
 				"log-format":        "text",
+				"security-policy":   "read-only",
 			} {
 				f := cmd.Flags().Lookup(name)
 				require.NotNil(t, f, name)
