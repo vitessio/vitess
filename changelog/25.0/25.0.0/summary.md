@@ -100,6 +100,7 @@
         - [`vtbackup` can refuse backups with errant GTIDs](#vtbackup-errant-gtid-checks)
         - [`vtbackup` stops catching up at the primary's committed position](#vtbackup-stop-at-committed-position)
         - [`BackupShard` can choose the tablet type to back up from](#backup-shard-tablet-types)
+        - [Restore can fall back to an older backup](#restore-fallback-to-older-backup)
     - **[VTAdmin](#minor-changes-vtadmin)**
         - [vtadmin-web updated to node v24.21.0 (LTS)](#vtadmin-updated-node)
     - **[General](#minor-changes-general)**
@@ -1271,6 +1272,20 @@ Passing `--tablet-types=rdonly,replica` prioritises backups from an `RDONLY` tab
 | unset | unchanged, including the existing fallback to the primary under `--allow-primary` |
 
 `--tablet-types` needs a v25 `vtctld`. An older `vtctld` ignores the field and uses the lowest-lag tablet of any of those types, so `--tablet-types=rdonly` against it can back up from a `REPLICA`. Upgrade `vtctld` before relying on the flag.
+
+#### <a id="restore-fallback-to-older-backup"/>Restore can fall back to an older backup</a>
+
+A restore fails when the selected backup cannot be restored, for example because a data file is corrupt or unreadable and survives the per-file retry. A new `--restore-fallback-to-older-backup` flag, available on `vttablet` and `vtbackup`, the two binaries that restore backups, makes the restore exclude that backup and try the next-older complete backup instead, for at most 3 attempts in total.
+
+The flag is off by default, so restores behave as before. Only a normal full-backup restore falls back. A point-in-time or incremental restore always uses the backups resolved for the requested position and never falls back.
+
+A restore falls back only where replication then catches the older backup's data up. `vttablet` starts no replication after a restore in a `SNAPSHOT` keyspace, in a shard without a primary, in a shard whose record still names this tablet as the primary, in a shard whose primary tablet record has no MySQL hostname (as after that tablet shut down cleanly), or with `--disable-active-reparents`. A restore in any of those returns the error of the backup that failed instead of falling back. A restore also does not fall back when the backup engine refused it before changing any data, for example when `--builtinbackup-restore-write-mode=direct` rejects the backup's chunks. The existing data stays in place then, as it does without the flag.
+
+`vttablet` refuses to start with `--restore-fallback-to-older-backup` unless `--enable-replication-reporter` or `--heartbeat-enable` is set. Without replication tracking a replica reports no lag, so a restored tablet whose replication cannot catch up, as after the restore above, would serve the older data.
+
+The fallback covers a failure while restoring the backup's files. A failure in a later step, such as starting `mysqld` or validating the restored data, still fails the restore. A restore that stopped `mysqld` does not fall back to a backup whose engine needs a running `mysqld`, such as `mysqlshell`.
+
+An older backup means more binary log to apply after the restore. The restored tablet can only catch up if the source it replicates from still retains the binary logs from the older backup's position, so enable the flag only when your binary log retention covers that. The restore can go back to the third newest backup, which is about three backup intervals old just before the next backup completes, plus the time to take that backup and to restore it. Backups that the restore skips, such as incomplete ones, or ones that need a running `mysqld` after a physical restore failed, can push it back further. If the source no longer retains them, the older backup's data cannot catch up. The restore has succeeded by then, so the tablet does not restore again on its own when it restarts. Restart `vttablet` before you run `RestoreFromBackup` by hand, because the restore at startup keeps waiting for the catch-up while it holds the action lock that `RestoreFromBackup` needs. That restore tries the newest backup first again, so it only helps once a newer good backup exists.
 
 ### <a id="minor-changes-vtadmin"/>VTAdmin</a>
 

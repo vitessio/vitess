@@ -358,6 +358,7 @@ func (be *MySQLShellBackupEngine) ExecuteRestore(ctx context.Context, params Res
 	}
 
 	// we need to get rid of all the current replication information on the host.
+	params.markExistingDataRemovalStarted()
 	err = params.Mysqld.ResetReplication(ctx)
 	if err != nil {
 		return nil, vterrors.Wrap(err, "unable to reset replication")
@@ -656,6 +657,7 @@ func cleanupMySQL(ctx context.Context, params RestoreParams, shouldDeleteUsers b
 		}
 
 		params.Logger.Info("Dropping DB", slog.String("db_name", dbName))
+		params.markExistingDataRemovalStarted()
 		err = params.Mysqld.ExecuteSuperQuery(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", row[0].ToString()))
 		if err != nil {
 			return fmt.Errorf("error droppping database %q: %w", row[0].ToString(), err)
@@ -691,6 +693,7 @@ func cleanupMySQL(ctx context.Context, params RestoreParams, shouldDeleteUsers b
 			}
 
 			params.Logger.Info("Dropping User", slog.String("mysql_user", user))
+			params.markExistingDataRemovalStarted()
 			err = params.Mysqld.ExecuteSuperQuery(ctx, fmt.Sprintf("DROP USER '%s'@'%s'", row[0].ToString(), row[1].ToString()))
 			if err != nil {
 				return fmt.Errorf("error droppping user %q: %w", user, err)

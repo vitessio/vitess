@@ -19,6 +19,7 @@ package tabletenv
 import (
 	"encoding/json"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"vitess.io/vitess/go/vt/mysqlctl"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/throttler"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -548,4 +550,37 @@ func TestOltpConfigUnmarshalJSON(t *testing.T) {
 	assert.Equal(t, 100, full.Oltp.MaxRows)
 	assert.Equal(t, defaultConfig.Oltp.TxTimeout, full.Oltp.TxTimeout)
 	assert.Equal(t, defaultConfig.Oltp.WarnRows, full.Oltp.WarnRows)
+}
+
+// TestVerifyRestoreFallbackNeedsReplicationTracking checks that a vttablet whose restore can fall back
+// to an older backup also tracks replication, because that is what keeps it from serving the older
+// data when nothing catches it up.
+func TestVerifyRestoreFallbackNeedsReplicationTracking(t *testing.T) {
+	flags := servenv.GetFlagSetFor("vttablet")
+	for _, tc := range []struct {
+		name     string
+		fallback bool
+		mode     string
+		wantErr  string
+	}{
+		{name: "fallback without tracking", fallback: true, mode: Disable, wantErr: "--restore-fallback-to-older-backup requires --enable-replication-reporter or --heartbeat-enable"},
+		{name: "fallback with the replication reporter", fallback: true, mode: Polling},
+		{name: "fallback with heartbeat", fallback: true, mode: Heartbeat},
+		{name: "no fallback without tracking", mode: Disable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, flags.Set("restore-fallback-to-older-backup", strconv.FormatBool(tc.fallback)))
+			t.Cleanup(func() { require.NoError(t, flags.Set("restore-fallback-to-older-backup", "false")) })
+			config := NewDefaultConfig()
+			config.ReplicationTracker.Mode = tc.mode
+
+			err := config.Verify()
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

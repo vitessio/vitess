@@ -561,6 +561,63 @@ func TestVtBackupWithChunking(t *testing.T) {
 	tearDown(t, true)
 }
 
+// corruptBackup overwrites one data file of the named backup with garbage, so that restoring the
+// backup fails.
+func corruptBackup(t *testing.T, backupName string) {
+	backupDir := path.Join(localCluster.VtbackupProcess.FileBackupStorageRoot, keyspaceName, shardName, backupName)
+	entries, err := os.ReadDir(backupDir)
+	require.NoError(t, err)
+
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == "MANIFEST" {
+			continue
+		}
+		require.NoError(t, os.WriteFile(path.Join(backupDir, entry.Name()), []byte("CORRUPTED_FOR_TEST_DO_NOT_USE"), 0o644))
+		return
+	}
+	require.FailNow(t, "expected at least one data file to corrupt in the backup")
+}
+
+// TestVtBackupRestoreFallbackToOlderBackup verifies that with --restore-fallback-to-older-backup
+// vtbackup restores the previous backup when the newest one is corrupt, catches up from the
+// primary and takes a new backup. replica2 then restores that new backup and has the rows written
+// after both older backups.
+func TestVtBackupRestoreFallbackToOlderBackup(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtbackup")
+	prepareCluster(t)
+
+	_, err := primary.VttabletProcess.QueryTablet(vtInsertTest, keyspaceName, true)
+	require.NoError(t, err)
+	_, err = primary.VttabletProcess.QueryTablet("insert into vt_insert_test (msg) values ('test1')", keyspaceName, true)
+	require.NoError(t, err)
+	cluster.VerifyRowsInTablet(t, replica1, keyspaceName, 1)
+
+	// The shard has the initial backup and this one, which is the newest.
+	_, err = startVtBackup(t, false, true, false)
+	require.NoError(t, err)
+	backups := verifyBackupCount(t, shardKsName, 2)
+	corruptBackup(t, backups[len(backups)-1])
+
+	// The primary is ahead of both backups.
+	_, err = primary.VttabletProcess.QueryTablet("insert into vt_insert_test (msg) values ('test2')", keyspaceName, true)
+	require.NoError(t, err)
+	cluster.VerifyRowsInTablet(t, replica1, keyspaceName, 2)
+
+	_, err = startVtBackup(t, false, true, false, "--restore-fallback-to-older-backup")
+	require.NoError(t, err, "expected vtbackup to restore the older backup and take a new one")
+	verifyBackupCount(t, shardKsName, 3)
+
+	err = localCluster.InitTablet(replica2, keyspaceName, shardName)
+	require.NoError(t, err)
+	restore(t, replica2, "replica", "SERVING")
+	waitForRestoreComplete(t, replica2.VttabletProcess, 180*time.Second)
+	waitForReplicationToCatchup([]cluster.Vttablet{*replica2})
+	cluster.VerifyRowsInTablet(t, replica2, keyspaceName, 2)
+
+	removeBackups(t)
+	tearDown(t, true)
+}
+
 // assertMysqldIsSuperReadOnly verifies that writes against the tablet's
 // mysqld fail because it runs in super-read-only mode. It uses a
 // direct connection with a single attempt: the QueryTablet helper retries

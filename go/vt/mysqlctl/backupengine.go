@@ -180,6 +180,33 @@ type RestoreParams struct {
 	MysqlShutdownTimeout time.Duration
 	// AllowedBackupEngines if present will filter out any backups taken with engines not included in the list
 	AllowedBackupEngines []string
+	// CatchesUpAfterRestore tells that the caller connects the restored data to a source that catches it
+	// up, as replication does for a tablet that has a primary to replicate from. A restore only falls
+	// back to an older backup when it is set, since nothing would catch up the data of an older backup
+	// otherwise.
+	CatchesUpAfterRestore bool
+
+	// excludeBackupNames lists the backups that must be skipped when selecting a full backup to restore.
+	// Restore adds each backup it fails to restore, so that FindBackupToRestore selects the next-older
+	// complete backup instead of retrying one that is corrupt or unreadable.
+	excludeBackupNames map[string]bool
+	// skipBackupsNeedingRunningMysqld makes FindBackupToRestore skip backups whose engine restores into a
+	// running mysqld. Restore sets it once a restore failed with an engine that stops mysqld, which may
+	// have left it stopped.
+	skipBackupsNeedingRunningMysqld bool
+	// existingDataRemovalStarted is set by Restore, and the engine sets what it points to when it is
+	// about to remove the tablet's existing data. Restore reads it to know whether a failed attempt
+	// left the tablet without that data.
+	existingDataRemovalStarted *bool
+}
+
+// markExistingDataRemovalStarted tells Restore that the engine is about to remove the tablet's existing
+// data. An engine calls it before its first removal, and not earlier, since a restore that fails before
+// it leaves the existing data in place.
+func (p *RestoreParams) markExistingDataRemovalStarted() {
+	if p.existingDataRemovalStarted != nil {
+		*p.existingDataRemovalStarted = true
+	}
 }
 
 func (p *RestoreParams) Copy() RestoreParams {
@@ -210,6 +237,15 @@ func (p *RestoreParams) IsIncrementalRecovery() bool {
 		return true
 	}
 	return false
+}
+
+// canFallBackToOlderBackup reports whether a failed restore may fall back to an older backup.
+// Fallback must be enabled with --restore-fallback-to-older-backup, and only a normal full-backup
+// restore falls back. Point-in-time and incremental restores must use the exact backup(s)
+// resolved for the requested position, so they never fall back. Neither does a restore whose data
+// nothing catches up, since the data of an older backup would stay behind.
+func (p *RestoreParams) canFallBackToOlderBackup() bool {
+	return restoreFallbackToOlderBackup && p.CatchesUpAfterRestore && !p.IsIncrementalRecovery()
 }
 
 // RestoreEngine is the interface to restore a backup with a given engine.
@@ -614,13 +650,33 @@ func FindBackupToRestore(ctx context.Context, params RestoreParams, bhs []backup
 				}
 				bh := manifestHandleMap.Handle(bm)
 
-				// check if the backup can be used with this MySQL version, unless
-				// the engine that created the backup opts out of the version check.
+				// Skip backups that a previous restore attempt already failed on, so we fall back
+				// to the next-older complete backup instead of retrying one that is corrupt.
+				if params.excludeBackupNames[bh.Name()] {
+					params.Logger.Info("Skipping backup excluded after a failed restore attempt",
+						slog.String("dir", backupDir),
+						slog.String("backup_name", bh.Name()))
+					continue
+				}
+
 				engineName := bm.BackupMethod
 				if engineName == "" {
 					// The builtin engine is the only one that ever left BackupMethod unset.
 					engineName = builtinBackupEngineName
 				}
+
+				// A failed restore with an engine that stops mysqld may have left it stopped, and
+				// an engine that restores into a running mysqld cannot restore then.
+				if engine, ok := BackupRestoreEngineMap[engineName]; ok && params.skipBackupsNeedingRunningMysqld && !engine.ShouldStartMySQLAfterRestore() {
+					params.Logger.Info("Skipping backup whose engine needs a running mysqld after a failed restore",
+						slog.String("dir", backupDir),
+						slog.String("backup_name", bh.Name()),
+						slog.String("backup_engine", engineName))
+					continue
+				}
+
+				// check if the backup can be used with this MySQL version, unless
+				// the engine that created the backup opts out of the version check.
 				skipVersionCheck := false
 				if skipper, ok := BackupRestoreEngineMap[engineName].(versionCheckSkipper); ok {
 					skipVersionCheck = skipper.ShouldSkipVersionCheck()
@@ -781,20 +837,21 @@ func validateMySQLVersionUpgradeCompatible(to string, from string, upgradeSafe b
 	return fmt.Errorf("running MySQL version %q is newer than backup MySQL version %q which is not safe to upgrade", to, from)
 }
 
-func prepareToRestore(ctx context.Context, cnf *Mycnf, mysqld MysqlDaemon, logger logutil.Logger, mysqlShutdownTimeout time.Duration) error {
+func prepareToRestore(ctx context.Context, params RestoreParams) error {
 	// shutdown mysqld if it is running
-	logger.Info("Restore: shutdown mysqld")
-	if err := mysqld.Shutdown(ctx, cnf, true, mysqlShutdownTimeout); err != nil {
+	params.Logger.Info("Restore: shutdown mysqld")
+	if err := params.Mysqld.Shutdown(ctx, params.Cnf, true, params.MysqlShutdownTimeout); err != nil {
 		return err
 	}
 
-	logger.Info("Restore: deleting existing files")
-	if err := removeExistingFiles(cnf); err != nil {
+	params.markExistingDataRemovalStarted()
+	params.Logger.Info("Restore: deleting existing files")
+	if err := removeExistingFiles(params.Cnf); err != nil {
 		return err
 	}
 
-	logger.Info("Restore: reinit config file")
-	if err := mysqld.ReinitConfig(ctx, cnf); err != nil {
+	params.Logger.Info("Restore: reinit config file")
+	if err := params.Mysqld.ReinitConfig(ctx, params.Cnf); err != nil {
 		return err
 	}
 	return nil

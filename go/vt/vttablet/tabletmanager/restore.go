@@ -38,6 +38,7 @@ import (
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/utils"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -139,6 +140,47 @@ func (tm *TabletManager) RestoreBackup(
 	return nil
 }
 
+// expectCatchUpAfterRestore returns the CatchesUpAfterRestore value of params. Only a restore that can
+// fall back to an older backup needs it: --restore-fallback-to-older-backup must be set and the restore
+// must not be a point-in-time one. Any other restore leaves the topology unread.
+func (tm *TabletManager) expectCatchUpAfterRestore(ctx context.Context, logger logutil.Logger, keyspaceInfo *topo.KeyspaceInfo, params *mysqlctl.RestoreParams) bool {
+	if !mysqlctl.RestoreFallbackEnabled() || params.IsIncrementalRecovery() {
+		return false
+	}
+	return tm.replicationCatchesUpAfterRestore(ctx, logger, keyspaceInfo)
+}
+
+// replicationCatchesUpAfterRestore reports whether replication will catch the restored data up with
+// the shard's primary once the restore finishes. That holds for a "NORMAL" keyspace while active
+// reparents are enabled and the shard record names another tablet as the primary, whose tablet record
+// has a MySQL hostname to replicate from. Without those, initializeReplication starts no replication,
+// so the data of an older backup would stay as old as that backup. A shard or primary tablet record
+// that cannot be read, within topo.RemoteOperationTimeout, counts as not catching up.
+func (tm *TabletManager) replicationCatchesUpAfterRestore(ctx context.Context, logger logutil.Logger, keyspaceInfo *topo.KeyspaceInfo) bool {
+	if keyspaceInfo.KeyspaceType != topodatapb.KeyspaceType_NORMAL || mysqlctl.DisableActiveReparents {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	tablet := tm.Tablet()
+	si, err := tm.TopoServer.GetShard(ctx, tablet.Keyspace, tablet.Shard)
+	if err != nil {
+		logger.Warn("Restore: cannot read the shard record, so replication is not expected to catch the restored data up",
+			slog.String("keyspace", tablet.Keyspace), slog.String("shard", tablet.Shard), slog.Any("error", err))
+		return false
+	}
+	if si.PrimaryAlias == nil || topoproto.TabletAliasEqual(si.PrimaryAlias, tablet.Alias) {
+		return false
+	}
+	primary, err := tm.TopoServer.GetTablet(ctx, si.PrimaryAlias)
+	if err != nil {
+		logger.Warn("Restore: cannot read the primary tablet record, so replication is not expected to catch the restored data up",
+			slog.String("primary", topoproto.TabletAliasString(si.PrimaryAlias)), slog.Any("error", err))
+		return false
+	}
+	return primary.MysqlHostname != ""
+}
+
 func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil.Logger, waitForBackupInterval time.Duration, deleteBeforeRestore bool, request *tabletmanagerdatapb.RestoreFromBackupRequest, mysqlShutdownTimeout time.Duration) (string, error) {
 	tablet := tm.Tablet()
 	// Try to restore. Depending on the reason for failure, we may be ok.
@@ -200,6 +242,7 @@ func (tm *TabletManager) restoreBackupLocked(ctx context.Context, logger logutil
 		// Restore to given timestamp
 		params.RestoreToTimestamp = restoreToTimestamp
 	}
+	params.CatchesUpAfterRestore = tm.expectCatchUpAfterRestore(ctx, logger, keyspaceInfo, &params)
 
 	rsm := tm.newRestoreStateManager(logger, deleteBeforeRestore)
 	rsm.dryRun = params.DryRun

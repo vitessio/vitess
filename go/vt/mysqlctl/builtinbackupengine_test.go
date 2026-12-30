@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
+	"vitess.io/vitess/go/vt/mysqlctl/backupstorage"
 	"vitess.io/vitess/go/vt/mysqlctl/filebackupstorage"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	"vitess.io/vitess/go/vt/proto/topodata"
@@ -1457,4 +1458,251 @@ func setRestoreWriteMode(t *testing.T, mode string) {
 	old := builtinBackupRestoreWriteMode.String()
 	t.Cleanup(func() { require.NoError(t, builtinBackupRestoreWriteMode.Set(old)) })
 	require.NoError(t, builtinBackupRestoreWriteMode.Set(mode))
+}
+
+// realRestoreEnv is a tablet whose data is one file in a temporary directory, with file backup
+// storage for its backups. Restoring it runs the builtin engine's own restore code.
+type realRestoreEnv struct {
+	t           *testing.T
+	cnf         *Mycnf
+	ts          *topo.Server
+	storage     backupstorage.BackupStorage
+	storageRoot string
+	keyspace    string
+	shard       string
+	dataFile    string
+}
+
+func newRealRestoreEnv(t *testing.T) *realRestoreEnv {
+	t.Helper()
+	storageRoot, dataRoot := t.TempDir(), t.TempDir()
+	previousRoot := filebackupstorage.FileBackupStorageRoot
+	filebackupstorage.FileBackupStorageRoot = storageRoot
+	previousStorage := backupstorage.BackupStorageImplementation
+	backupstorage.BackupStorageImplementation = "file"
+	t.Cleanup(func() {
+		filebackupstorage.FileBackupStorageRoot = previousRoot
+		backupstorage.BackupStorageImplementation = previousStorage
+	})
+
+	cnf := &Mycnf{
+		InnodbDataHomeDir:     path.Join(dataRoot, "innodb"),
+		InnodbLogGroupHomeDir: path.Join(dataRoot, "log"),
+		DataDir:               path.Join(dataRoot, "datadir"),
+		BinLogPath:            path.Join(dataRoot, "binlog"),
+		RelayLogPath:          path.Join(dataRoot, "relaylog"),
+		RelayLogIndexPath:     path.Join(dataRoot, "relaylogindex"),
+		RelayLogInfoPath:      path.Join(dataRoot, "relayloginfo"),
+	}
+	require.NoError(t, os.MkdirAll(cnf.InnodbDataHomeDir, 0o755))
+	require.NoError(t, os.MkdirAll(cnf.InnodbLogGroupHomeDir, 0o755))
+	dataFile := path.Join(cnf.DataDir, "test1", "0.ibd")
+	require.NoError(t, os.MkdirAll(path.Dir(dataFile), 0o755))
+
+	ts, keyspace, shard := newBackupTestTopo(t)
+	return &realRestoreEnv{
+		t:           t,
+		cnf:         cnf,
+		ts:          ts,
+		storage:     (&filebackupstorage.FileBackupStorage{}).WithParams(backupstorage.Params{Logger: logutil.NewMemoryLogger(), Stats: backupstats.NoStats()}),
+		storageRoot: storageRoot,
+		keyspace:    keyspace,
+		shard:       shard,
+		dataFile:    dataFile,
+	}
+}
+
+// writeData replaces the tablet's data file with size random bytes and returns their checksum.
+func (e *realRestoreEnv) writeData(size int64) uint32 {
+	e.t.Helper()
+	f, err := os.Create(e.dataFile)
+	require.NoError(e.t, err)
+	_, err = io.CopyN(f, rand.Reader, size)
+	require.NoError(e.t, err)
+	require.NoError(e.t, f.Close())
+	return e.dataChecksum()
+}
+
+// dataChecksum returns the checksum of the tablet's data file, which must exist.
+func (e *realRestoreEnv) dataChecksum() uint32 {
+	e.t.Helper()
+	data, err := os.ReadFile(e.dataFile)
+	require.NoError(e.t, err, "the data file must exist")
+	return crc32.ChecksumIEEE(data)
+}
+
+// takeBackup backs up the tablet's data as a backup taken at backupTime.
+func (e *realRestoreEnv) takeBackup(name string, backupTime time.Time) {
+	e.t.Helper()
+	bh, err := e.storage.StartBackup(e.t.Context(), GetBackupDir(e.keyspace, e.shard), name)
+	require.NoError(e.t, err)
+	result, err := (&BuiltinBackupEngine{}).ExecuteBackup(e.t.Context(), BackupParams{
+		Logger:               logutil.NewMemoryLogger(),
+		Mysqld:               newBackupTestMysqld(e.t),
+		Cnf:                  e.cnf,
+		Stats:                backupstats.NoStats(),
+		Concurrency:          4,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           e.ts,
+		Keyspace:             e.keyspace,
+		Shard:                e.shard,
+		BackupTime:           backupTime,
+		MysqlShutdownTimeout: time.Minute,
+	}, bh)
+	require.NoError(e.t, err)
+	require.Equal(e.t, BackupUsable, result)
+}
+
+// removeBackupFiles deletes the files of a backup, but not its manifest, so that the backup is
+// still selected for a restore and then fails while it restores its files.
+func (e *realRestoreEnv) removeBackupFiles(name string) {
+	e.t.Helper()
+	dir := path.Join(e.storageRoot, GetBackupDir(e.keyspace, e.shard), name)
+	entries, err := os.ReadDir(dir)
+	require.NoError(e.t, err)
+	removed := 0
+	for _, entry := range entries {
+		if entry.Name() == backupManifestFileName {
+			continue
+		}
+		require.NoError(e.t, os.RemoveAll(path.Join(dir, entry.Name())))
+		removed++
+	}
+	require.NotZero(e.t, removed, "the backup has files to remove")
+}
+
+// restore restores the newest backup that can be restored, as a tablet whose data a replication
+// source catches up afterwards does.
+func (e *realRestoreEnv) restore(mysqld MysqlDaemon) error {
+	e.t.Helper()
+	_, err := Restore(e.t.Context(), RestoreParams{
+		Cnf:                   e.cnf,
+		Logger:                logutil.NewMemoryLogger(),
+		Mysqld:                mysqld,
+		Concurrency:           4,
+		HookExtraEnv:          map[string]string{},
+		DeleteBeforeRestore:   true,
+		DbName:                "test",
+		Keyspace:              e.keyspace,
+		Shard:                 e.shard,
+		Stats:                 backupstats.NoStats(),
+		MysqlShutdownTimeout:  time.Minute,
+		CatchesUpAfterRestore: true,
+	})
+	return err
+}
+
+// TestRestoreKeepsDataWhenDirectWriteModeRefusesTheNewestBackup verifies that, with fallback
+// enabled, a restore in direct write mode that refuses the newest backup, here because its chunks
+// are not aligned, fails and leaves the existing data in place. It does not fall back to an older
+// backup, which would replace the data, whether or not an earlier restore left its state file.
+func TestRestoreKeepsDataWhenDirectWriteModeRefusesTheNewestBackup(t *testing.T) {
+	enableRestoreFallback(t)
+	setRestoreWriteMode(t, restoreWriteModeDirect)
+	env := newRealRestoreEnv(t)
+
+	// The older backup has one file that is not chunked, so direct write mode accepts it.
+	env.writeData(1024 * 1024)
+	env.takeBackup("2026-12-26.000000.cell1-0000000009", time.Now().Add(-48*time.Hour))
+
+	// The newer backup has a file in 64KiB chunks, which direct write mode refuses since it
+	// requires chunks aligned to the default multiple of 1MiB.
+	const chunkSize = 64 * 1024
+	oldThreshold, oldSize, oldMin, oldMultiple := backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple
+	restoreChunkSettings := func() {
+		backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple = oldThreshold, oldSize, oldMin, oldMultiple
+	}
+	t.Cleanup(restoreChunkSettings)
+	backupFileChunkThreshold, backupFileChunkSize, minBackupFileChunkSize, backupFileChunkSizeMultiple = chunkSize, chunkSize, chunkSize, chunkSize
+	env.writeData(16 * 1024 * 1024)
+	env.takeBackup("2026-12-27.000000.cell1-0000000009", time.Now().Add(-24*time.Hour))
+	restoreChunkSettings()
+
+	// The data that a restore on a running tablet would replace.
+	existingChecksum := env.writeData(2 * 1024 * 1024)
+
+	for _, tt := range []struct {
+		name           string
+		staleStateFile bool
+	}{
+		{name: "without a restore state file"},
+		{name: "with the restore state file of an earlier restore", staleStateFile: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.staleStateFile {
+				require.NoError(t, createStateFile(env.cnf))
+			}
+			err := env.restore(newBackupTestMysqld(t))
+			require.ErrorContains(t, err, "--builtinbackup-restore-write-mode=direct")
+			assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
+			assert.Equal(t, existingChecksum, env.dataChecksum(), "the existing data must not be replaced")
+			assert.Equal(t, tt.staleStateFile, RestoreWasInterrupted(env.cnf))
+		})
+	}
+}
+
+// shutdownFailsOnceMysqld is a mysqld that does not shut down the first time it is asked to.
+type shutdownFailsOnceMysqld struct {
+	*FakeMysqlDaemon
+	shutdowns int
+}
+
+func (m *shutdownFailsOnceMysqld) Shutdown(ctx context.Context, cnf *Mycnf, waitForMysqld bool, timeout time.Duration) error {
+	m.shutdowns++
+	if m.shutdowns == 1 {
+		return errors.New("mysqld did not shut down")
+	}
+	return m.FakeMysqlDaemon.Shutdown(ctx, cnf, waitForMysqld, timeout)
+}
+
+// TestRestoreKeepsDataWhenMysqldDoesNotShutDown verifies that, with fallback enabled, a restore
+// that fails because mysqld does not shut down fails and leaves the existing data in place. The
+// engine has written its restore state file by then, but it has not removed any data, and an older
+// backup would remove it.
+func TestRestoreKeepsDataWhenMysqldDoesNotShutDown(t *testing.T) {
+	enableRestoreFallback(t)
+	env := newRealRestoreEnv(t)
+
+	env.writeData(1024 * 1024)
+	env.takeBackup("2026-12-26.000000.cell1-0000000009", time.Now().Add(-48*time.Hour))
+	env.writeData(2 * 1024 * 1024)
+	env.takeBackup("2026-12-27.000000.cell1-0000000009", time.Now().Add(-24*time.Hour))
+	existingChecksum := env.writeData(3 * 1024 * 1024)
+
+	mysqld := &shutdownFailsOnceMysqld{FakeMysqlDaemon: newBackupTestMysqld(t)}
+	err := env.restore(mysqld)
+	require.ErrorContains(t, err, "mysqld did not shut down")
+	assert.Equal(t, 1, mysqld.shutdowns, "the restore must not try another backup")
+	assert.Equal(t, existingChecksum, env.dataChecksum(), "the existing data must not be replaced")
+}
+
+// stoppedShutdownMysqld is a mysqld that, as Mysqld does, has nothing to do when it is asked to
+// shut down while it is already stopped.
+type stoppedShutdownMysqld struct {
+	*FakeMysqlDaemon
+}
+
+func (m stoppedShutdownMysqld) Shutdown(ctx context.Context, cnf *Mycnf, waitForMysqld bool, timeout time.Duration) error {
+	if !m.Running {
+		return nil
+	}
+	return m.FakeMysqlDaemon.Shutdown(ctx, cnf, waitForMysqld, timeout)
+}
+
+// TestRestoreFallsBackWhenTheNewestBackupFailsAfterRemovingTheData verifies that, with fallback
+// enabled, a restore that fails after the engine removed the existing data restores the older
+// backup instead of leaving the tablet without data.
+func TestRestoreFallsBackWhenTheNewestBackupFailsAfterRemovingTheData(t *testing.T) {
+	enableRestoreFallback(t)
+	env := newRealRestoreEnv(t)
+
+	olderChecksum := env.writeData(1024 * 1024)
+	env.takeBackup("2026-12-26.000000.cell1-0000000009", time.Now().Add(-48*time.Hour))
+	env.writeData(2 * 1024 * 1024)
+	env.takeBackup("2026-12-27.000000.cell1-0000000009", time.Now().Add(-24*time.Hour))
+	env.removeBackupFiles("2026-12-27.000000.cell1-0000000009")
+	env.writeData(3 * 1024 * 1024)
+
+	require.NoError(t, env.restore(stoppedShutdownMysqld{newBackupTestMysqld(t)}))
+	assert.Equal(t, olderChecksum, env.dataChecksum(), "the older backup must be restored")
 }

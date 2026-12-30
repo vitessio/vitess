@@ -568,6 +568,8 @@ func restoreForBackup(ctx context.Context, mysqlTermHandler *mySQLTermHandler, t
 		Shard:                initShard,
 		Stats:                backupstats.RestoreStats(),
 		MysqlShutdownTimeout: mysqlShutdownTimeout,
+		// runBackup catches the restored data up from the primary.
+		CatchesUpAfterRestore: true,
 	}
 
 	backupManifest, err := mysqlctl.Restore(ctx, params)

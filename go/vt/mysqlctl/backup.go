@@ -76,6 +76,11 @@ const (
 const (
 	// replicationStartDeadline is the deadline for starting replication
 	replicationStartDeadline = 30
+
+	// maxRestoreAttempts bounds the total number of restore attempts (the initial attempt plus
+	// fallbacks to successively older backups). It prevents an unbounded walk back through
+	// history when many recent backups are unusable.
+	maxRestoreAttempts = 3
 )
 
 var (
@@ -97,7 +102,16 @@ var (
 	// backupCompressBlocks is the number of blocks that are processed
 	// once before the writer blocks
 	backupCompressBlocks = 2
+
+	// restoreFallbackToOlderBackup makes a failed restore fall back to the next-older
+	// complete backup instead of failing.
+	restoreFallbackToOlderBackup = false
 )
+
+// RestoreFallbackEnabled reports whether --restore-fallback-to-older-backup is set.
+func RestoreFallbackEnabled() bool {
+	return restoreFallbackToOlderBackup
+}
 
 // EmptyBackupMessage is logged when a backup has no new data to back up.
 const EmptyBackupMessage = "no new data to backup, skipping it"
@@ -105,6 +119,10 @@ const EmptyBackupMessage = "no new data to backup, skipping it"
 func init() {
 	for _, cmd := range []string{"vtcombo", "vttablet", "vttestserver", "vtbackup", "vtctld"} {
 		servenv.OnParseFor(cmd, registerBackupFlags)
+	}
+	// Only these binaries restore backups.
+	for _, cmd := range []string{"vttablet", "vtbackup"} {
+		servenv.OnParseFor(cmd, registerRestoreFlags)
 	}
 }
 
@@ -124,6 +142,10 @@ func registerBackupFlags(fs *pflag.FlagSet) {
 	utils.SetFlagBoolVar(fs, &backupStorageCompress, "backup-storage-compress", backupStorageCompress, "if set, the backup files will be compressed.")
 	utils.SetFlagIntVar(fs, &backupCompressBlockSize, "backup-storage-block-size", backupCompressBlockSize, "if backup-storage-compress is true, backup-storage-block-size sets the byte size for each block while compressing (default is 250000).")
 	utils.SetFlagIntVar(fs, &backupCompressBlocks, "backup-storage-number-blocks", backupCompressBlocks, "if backup-storage-compress is true, backup-storage-number-blocks sets the number of blocks that can be processed, in parallel, before the writer blocks, during compression (default is 2). It should be equal to the number of CPUs available for compression.")
+}
+
+func registerRestoreFlags(fs *pflag.FlagSet) {
+	utils.SetFlagBoolVar(fs, &restoreFallbackToOlderBackup, "restore-fallback-to-older-backup", restoreFallbackToOlderBackup, fmt.Sprintf("if set, a restore whose selected backup fails falls back to the next-older complete backup, for at most %d attempts in total. Only a full-backup restore falls back, and only if replication then catches the restored data up and the failed restore had already started changing data. Point-in-time and incremental restores never fall back. vttablet also requires --enable-replication-reporter or --heartbeat-enable.", maxRestoreAttempts))
 }
 
 // Backup is the main entry point for a backup:
@@ -442,40 +464,108 @@ func Restore(ctx context.Context, params RestoreParams) (*BackupManifest, error)
 		return nil, ErrNoBackup
 	}
 
-	restorePath, err := FindBackupToRestore(ctx, params, bhs)
-	if err != nil {
-		return nil, err
-	}
-	if restorePath.IsEmpty() {
-		// This condition should not happen; but we validate for sanity
-		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "empty restore path")
-	}
-	bh := restorePath.FullBackupHandle()
-	re, backupManifest, err := GetRestoreEngineAndManifest(ctx, bh)
-	if err != nil {
-		return nil, vterrors.Wrap(err, "Failed to find restore engine")
-	}
-	params.Logger.Info("Restore: found restore path", slog.String("restore_path", restorePath.String()))
-	if params.DryRun {
-		return nil, nil
-	}
-	// Incremental backups are always restored by the builtin engine, which
-	// rejects a zero concurrency. Other engines ignore Concurrency, so without
-	// this check a point-in-time restore would first replace the data with the
-	// full backup and only fail once it reached the first incremental backup.
-	if len(restorePath.IncrementalBackupHandles()) > 0 && params.Concurrency == 0 {
-		return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "restore concurrency must not be 0")
-	}
-	// Scope stats to selected backup engine.
-	reParams := params.Copy()
-	reParams.Stats = params.Stats.Scope(
-		backupstats.Component(backupstats.BackupEngine),
-		backupstats.Implementation(textutil.Title(backupEngineImplementation)),
-	)
+	// Restore the selected backup. When --restore-fallback-to-older-backup is set and restoring the
+	// latest suitable backup fails (for example a corrupt or unreadable data file that survives
+	// per-file retry), fall back to the next-older complete backup and try again, up to
+	// maxRestoreAttempts. This only applies to a normal full-backup restore whose data gets caught
+	// up afterwards, and only once the engine started changing data; point-in-time and incremental
+	// restores never fall back.
+	params.excludeBackupNames = make(map[string]bool)
 
-	manifest, err := re.ExecuteRestore(ctx, reParams, bh)
-	if err != nil {
-		return backupManifest, err
+	var (
+		restorePath    *RestorePath
+		re             RestoreEngine
+		backupManifest *BackupManifest
+		manifest       *BackupManifest
+		// lastRestoreErr is the error of the most recent failed restore attempt.
+		lastRestoreErr error
+		attempts       int
+		// existingDataRemovalStarted is set once any attempt in this call started removing the
+		// existing data. The engines set it through reParams.
+		existingDataRemovalStarted bool
+	)
+	for {
+		restorePath, err = FindBackupToRestore(ctx, params, bhs)
+		if err != nil {
+			if lastRestoreErr != nil && errors.Is(err, ErrNoCompleteBackup) {
+				// There is no older backup left to fall back to. Return why the last restore failed,
+				// since callers retry on ErrNoCompleteBackup without that context.
+				return backupManifest, lastRestoreErr
+			}
+			return nil, err
+		}
+		if restorePath.IsEmpty() {
+			// This condition should not happen; but we validate for sanity
+			return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "empty restore path")
+		}
+		bh := restorePath.FullBackupHandle()
+		var selectedManifest *BackupManifest
+		re, selectedManifest, err = GetRestoreEngineAndManifest(ctx, bh)
+		if err != nil {
+			// Once an attempt removed the data, a backup that cannot be restored for lack of an engine,
+			// or of a readable MANIFEST, is one more failed attempt: the next-older backup is the only
+			// way left to a tablet with data. Before that, nothing was removed, and the restore fails
+			// with the existing data in place.
+			if lastRestoreErr == nil {
+				return nil, vterrors.Wrap(err, "Failed to find restore engine")
+			}
+			attempts++
+			params.Logger.Warn("Restore: cannot find the restore engine of a backup, falling back to an older backup",
+				slog.String("backup_name", bh.Name()),
+				slog.Int("attempt", attempts),
+				slog.Int("max_attempts", maxRestoreAttempts),
+				slog.Any("error", err))
+			if attempts >= maxRestoreAttempts || ctx.Err() != nil {
+				return backupManifest, lastRestoreErr
+			}
+			params.excludeBackupNames[bh.Name()] = true
+			continue
+		}
+		backupManifest = selectedManifest
+		params.Logger.Info("Restore: found restore path", slog.String("restore_path", restorePath.String()))
+		if params.DryRun {
+			return nil, nil
+		}
+		// Incremental backups are always restored by the builtin engine, which
+		// rejects a zero concurrency. Other engines ignore Concurrency, so without
+		// this check a point-in-time restore would first replace the data with the
+		// full backup and only fail once it reached the first incremental backup.
+		if len(restorePath.IncrementalBackupHandles()) > 0 && params.Concurrency == 0 {
+			return nil, vterrors.Errorf(vtrpc.Code_INVALID_ARGUMENT, "restore concurrency must not be 0")
+		}
+		// Scope stats to selected backup engine.
+		reParams := params.Copy()
+		reParams.Stats = params.Stats.Scope(
+			backupstats.Component(backupstats.BackupEngine),
+			backupstats.Implementation(textutil.Title(backupEngineImplementation)),
+		)
+
+		attempts++
+		reParams.existingDataRemovalStarted = &existingDataRemovalStarted
+		manifest, err = re.ExecuteRestore(ctx, reParams, bh)
+		if err == nil {
+			break
+		}
+		// Once the context is done the next attempt could not run either, so it does not fall back.
+		// The next restore replaces the existing data, so an attempt must have started removing it.
+		// Otherwise the engine refused the restore with that data still in place, and it stays, as it
+		// does without fallback. Once an attempt removed the data, later attempts fall back whatever
+		// they refuse, since there is no data left to keep.
+		if !params.canFallBackToOlderBackup() || attempts >= maxRestoreAttempts || ctx.Err() != nil || !existingDataRemovalStarted {
+			return backupManifest, err
+		}
+		// The selected backup could not be restored. Exclude it and fall back to the next-older
+		// complete backup rather than failing to bring the tablet up.
+		params.Logger.Warn("Restore: error restoring from backup, falling back to an older backup",
+			slog.String("backup_name", bh.Name()),
+			slog.Int("attempt", attempts),
+			slog.Int("max_attempts", maxRestoreAttempts),
+			slog.Any("error", err))
+		params.excludeBackupNames[bh.Name()] = true
+		lastRestoreErr = err
+		if re.ShouldStartMySQLAfterRestore() {
+			params.skipBackupsNeedingRunningMysqld = true
+		}
 	}
 
 	if re.ShouldStartMySQLAfterRestore() { // all engines except mysqlshell since MySQL is always running there
