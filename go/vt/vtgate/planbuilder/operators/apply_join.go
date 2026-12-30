@@ -279,6 +279,9 @@ func (aj *ApplyJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, u
 
 	if i := aj.Columns[offset]; i < 0 {
 		out := aj.LHS.AddWSColumn(ctx, FromLeftOffset(i), underRoute)
+		// AddColumn can rewrite wsExpr to the columns of a derived table on the left. A UNION that asks for
+		// this weight string again then gets a new one, as it does from its other inputs.
+		out = max(out, aj.LHS.AddColumn(ctx, true, !ctx.ContainsAggr(wsExpr), aeWrap(wsExpr)))
 		aj.JoinColumns.addLeft(wsExpr)
 		aj.addOffset(ToLeftOffset(out))
 	} else {

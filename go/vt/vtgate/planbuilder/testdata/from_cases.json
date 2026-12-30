@@ -5068,6 +5068,186 @@
     }
   },
   {
+    "comment": "union with an order by over an apply join with a limit",
+    "query": "(select a.foo from user a left join music b on b.col = a.col limit 7) union select foo from user_extra union select bar from user_extra order by 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "(select a.foo from user a left join music b on b.col = a.col limit 7) union select foo from user_extra union select bar from user_extra order by 1",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|1) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "Distinct",
+            "Collations": [
+              "(0:2)",
+              "1"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Limit",
+                    "Count": "7",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Join",
+                        "Variant": "LeftJoin",
+                        "JoinColumnIndexes": "L:0,L:3,L:4",
+                        "JoinVars": {
+                          "a_col": 1
+                        },
+                        "Inputs": [
+                          {
+                            "OperatorType": "Limit",
+                            "Count": "7",
+                            "Inputs": [
+                              {
+                                "OperatorType": "Route",
+                                "Variant": "Scatter",
+                                "Keyspace": {
+                                  "Name": "user",
+                                  "Sharded": true
+                                },
+                                "FieldQuery": "select dt.c0 as foo, dt.c1 as col, weight_string(dt.c0), weight_string(dt.c0), weight_string(dt.c0) from (select a.foo, a.col from `user` as a where 1 != 1) as dt(c0, c1) where 1 != 1",
+                                "Query": "select dt.c0 as foo, dt.c1 as col, weight_string(dt.c0), weight_string(dt.c0), weight_string(dt.c0) from (select a.foo, a.col from `user` as a limit 7) as dt(c0, c1)"
+                              }
+                            ]
+                          },
+                          {
+                            "OperatorType": "Limit",
+                            "Count": "7",
+                            "Inputs": [
+                              {
+                                "OperatorType": "Route",
+                                "Variant": "Scatter",
+                                "Keyspace": {
+                                  "Name": "user",
+                                  "Sharded": true
+                                },
+                                "FieldQuery": "select 1 from music as b where 1 != 1",
+                                "Query": "select 1 from music as b where b.col = :a_col /* INT16 */ limit 7"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select foo, weight_string(foo), weight_string(foo) from user_extra where 1 != 1 union select bar, weight_string(bar), weight_string(bar) from user_extra where 1 != 1",
+                    "Query": "select foo, weight_string(foo), weight_string(foo) from user_extra union select bar, weight_string(bar), weight_string(bar) from user_extra"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "union with a repeated column over an apply join with a limit",
+    "query": "(select a.bar, a.bar from user a left join user b on b.col = a.col limit 7) union select foo, bar from user_extra",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "(select a.bar, a.bar from user a left join user b on b.col = a.col limit 7) union select foo, bar from user_extra",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Limit",
+                "Count": "7",
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "LeftJoin",
+                    "JoinColumnIndexes": "L:0,L:0,L:4,L:5",
+                    "JoinVars": {
+                      "a_col": 2
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "7",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select dt.c0 as bar, dt.c1 as bar, dt.c2 as col, weight_string(dt.c0), weight_string(dt.c0), weight_string(dt.c0) from (select a.bar, a.bar, a.col from `user` as a where 1 != 1) as dt(c0, c1, c2) where 1 != 1",
+                            "Query": "select dt.c0 as bar, dt.c1 as bar, dt.c2 as col, weight_string(dt.c0), weight_string(dt.c0), weight_string(dt.c0) from (select a.bar, a.bar, a.col from `user` as a limit 7) as dt(c0, c1, c2)"
+                          }
+                        ]
+                      },
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "7",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select 1 from `user` as b where 1 != 1",
+                            "Query": "select 1 from `user` as b where b.col = :a_col /* INT16 */ limit 7"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as foo, dt.c1 as bar, weight_string(dt.c0), weight_string(dt.c1) from (select foo, bar from user_extra where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as foo, dt.c1 as bar, weight_string(dt.c0), weight_string(dt.c1) from (select distinct foo, bar from user_extra) as dt(c0, c1)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "unexpanded columns are fine if we can push down into single route",
     "query": "select x from (select t.*, 1 as x from unsharded t union select t.*, 1 as x from unsharded t) as x",
     "plan": {
