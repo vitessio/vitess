@@ -3189,6 +3189,36 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			errShouldNotContain: "retry PlannedReparentShard",
 		},
 		{
+			// A received position that cannot be decoded shows nothing about whether the primary-elect holds what the
+			// tablet has received. The demoted positions are equal, so only this refusal keeps PRS from promoting the
+			// primary-elect, and retrying once it has applied its relay log would not help.
+			name: "refuses: the received position of a replica cannot be decoded",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: restoreTestDemoteResults("zone1-0000000100", "zone1-0000000101", "zone1-0000000102"),
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+					"zone1-0000000101": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: "MySQL56/invalid"}},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:           true,
+			errShouldContain:    "cannot decode replication position (MySQL56/invalid) for tablet zone1-0000000101",
+			errShouldNotContain: "retry PlannedReparentShard",
+		},
+		{
 			// MariaDB reports gtid_binlog_pos from DemotePrimary, which includes the transactions that the primary-elect
 			// wrote to its own binlog (it was a primary before). Its replication status reports gtid_slave_pos, which
 			// leaves those out, while the replicas that replicated from it include them. The primary-elect holds
