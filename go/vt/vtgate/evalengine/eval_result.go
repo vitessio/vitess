@@ -17,6 +17,7 @@ limitations under the License.
 package evalengine
 
 import (
+	"bytes"
 	"strings"
 
 	"vitess.io/vitess/go/mysql/collations"
@@ -38,7 +39,7 @@ type EvalResult struct {
 func (er EvalResult) Value(id collations.ID) sqltypes.Value {
 	str, ok := er.v.(*evalBytes)
 	if !ok || str.isBinary() || str.col.Collation == collations.Unknown || str.col.Collation == id {
-		return evalToSQLValue(er.v)
+		return resultToSQLValue(er.v)
 	}
 
 	lookup := colldata.Lookup(id)
@@ -72,12 +73,23 @@ func (er EvalResult) TupleValues() []sqltypes.Value {
 	case *evalTuple:
 		result := make([]sqltypes.Value, 0, len(v.t))
 		for _, val := range v.t {
-			result = append(result, evalToSQLValue(val))
+			result = append(result, resultToSQLValue(val))
 		}
 		return result
 	default:
 		return nil
 	}
+}
+
+// resultToSQLValue is evalToSQLValue, except that a bare bit literal or BITNUM
+// bind variable keeps the bytes it had before parseBitNum kept MySQL's leading
+// zero bytes: these results become vindex values, inserted values and IN
+// lists, so changing them would move rows to other shards.
+func resultToSQLValue(e eval) sqltypes.Value {
+	if b, ok := e.(*evalBytes); ok && b.isBitLiteral() {
+		return sqltypes.MakeTrusted(b.SQLType(), bytes.TrimLeft(b.bytes, "\x00"))
+	}
+	return evalToSQLValue(e)
 }
 
 func (er EvalResult) MustBoolean() bool {

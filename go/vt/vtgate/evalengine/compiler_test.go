@@ -319,6 +319,15 @@ func TestCompilerSingle(t *testing.T) {
 			result:     "INT64(2)",
 		},
 		{
+			// A bare bit literal is a vindex value: it keeps main's bytes.
+			expression: "b'0'",
+			result:     `VARBINARY("")`,
+		},
+		{
+			expression: "b'0000000000000001'",
+			result:     `VARBINARY("\x01")`,
+		},
+		{
 			// A NULL string operand must collapse both LOCATE operands before outer
 			// expressions consume the result.
 			expression: "null <=> locate('foo', column0)",
@@ -1176,6 +1185,40 @@ func TestBindVarLiteral(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBitLiteralResultBytes pins the bytes that a bare bit literal or BITNUM
+// bind variable hands to VTGate (vindex values, inserted values, IN lists):
+// they keep main's bytes, without MySQL's leading zero bytes, so that rows
+// written before this change still route to the same shard.
+func TestBitLiteralResultBytes(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	cfg := &evalengine.Config{Collation: collations.CollationUtf8mb4ID, Environment: venv, NoConstantFolding: true}
+	env := evalengine.EmptyExpressionEnv(venv)
+
+	expr, err := venv.Parser().ParseExpr(":vtg1 /* BITNUM */")
+	require.NoError(t, err)
+	expr.(*sqlparser.Argument).Type = sqltypes.BitNum
+	converted, err := evalengine.Translate(expr, cfg)
+	require.NoError(t, err)
+	for bv, want := range map[string]string{"0b0": "", "0b0000000000000001": "\x01", "0b000000010000000": "\x80"} {
+		env.BindVars = map[string]*querypb.BindVariable{"vtg1": sqltypes.BitNumBindVariable([]byte(bv))}
+		res, err := env.Evaluate(converted)
+		require.NoError(t, err)
+		assert.Equal(t, want, res.Value(collations.CollationUtf8mb4ID).ToString(), bv)
+	}
+
+	expr, err = venv.Parser().ParseExpr("(b'0', b'000000001', x'0001')")
+	require.NoError(t, err)
+	converted, err = evalengine.Translate(expr, cfg)
+	require.NoError(t, err)
+	res, err := env.Evaluate(converted)
+	require.NoError(t, err)
+	var got []string
+	for _, v := range res.TupleValues() {
+		got = append(got, v.ToString())
+	}
+	assert.Equal(t, []string{"", "\x01", "\x00\x01"}, got)
 }
 
 // TestBindVarLiteralMalformed pins that a malformed hex bind variable evaluated
