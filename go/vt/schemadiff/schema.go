@@ -779,6 +779,14 @@ func (s *Schema) copy() *Schema {
 // apply attempts to apply given list of diffs to this object.
 // These diffs are CREATE/DROP/ALTER TABLE/VIEW.
 func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
+	if err := s.applyDiffs(diffs); err != nil {
+		return err
+	}
+	return s.normalize(hints)
+}
+
+// applyDiffs applies the diffs without validating or normalizing the resulting schema.
+func (s *Schema) applyDiffs(diffs []EntityDiff) error {
 	for _, diff := range diffs {
 		switch diff := diff.(type) {
 		case *CreateTableEntityDiff:
@@ -887,9 +895,6 @@ func (s *Schema) apply(diffs []EntityDiff, hints *DiffHints) error {
 		default:
 			return &UnsupportedApplyOperationError{Statement: diff.CanonicalStatementString()}
 		}
-	}
-	if err := s.normalize(hints); err != nil {
-		return err
 	}
 	return nil
 }
@@ -1206,9 +1211,15 @@ func (s *Schema) ValidateViewReferences() error {
 			}
 			switch e := err.(type) {
 			case *semantics.AmbiguousColumnError:
+				column := e.Column
+				if expr, err := s.env.Parser().ParseExpr(column); err == nil {
+					if col, ok := expr.(*sqlparser.ColName); ok {
+						column = col.Name.String()
+					}
+				}
 				return &InvalidColumnReferencedInViewError{
 					View:      view.Name(),
-					Column:    e.Column,
+					Column:    column,
 					Ambiguous: true,
 				}
 			case semantics.ColumnNotFoundError:
@@ -1222,7 +1233,7 @@ func (s *Schema) ValidateViewReferences() error {
 				// we don't want to return errors for these.
 				return nil
 			}
-			return err
+			return &InvalidViewSemanticsError{View: view.Name(), err: err}
 		}
 		errs = errors.Join(errs, formalizeErr(err))
 	}

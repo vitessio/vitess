@@ -17,6 +17,7 @@ limitations under the License.
 package schemadiff
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sort"
@@ -1050,6 +1051,16 @@ func TestViewReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInvalidViewSemantics validates that an error in the query of a view has the name of the view and the original error.
+func TestInvalidViewSemantics(t *testing.T) {
+	_, err := NewSchemaFromSQL(NewTestEnv(), "create table t (id int primary key); create view v as select id from t group by 5;")
+	require.EqualError(t, err, "view `v` has invalid semantics: Unknown column '5' in 'group clause'")
+	var semanticsErr *InvalidViewSemanticsError
+	require.ErrorAs(t, err, &semanticsErr)
+	assert.Equal(t, "v", semanticsErr.View)
+	assert.EqualError(t, errors.Unwrap(semanticsErr), "Unknown column '5' in 'group clause'")
 }
 
 // TestMassiveSchema loads thousands of tables into one schema, and thousands of tables, some of which are different, into another schema.

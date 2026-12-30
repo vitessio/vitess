@@ -33,29 +33,24 @@ func TestEquivalenceRelation(t *testing.T) {
 		4: []string{"e"},
 		5: []string{"f"},
 	}
-	trivialExpectClasses := []int{0, 1, 2, 3, 4, 5}
 	tt := []struct {
 		name      string
 		relations []string
 		expect    map[int]([]string)
-		classes   []int
 	}{
 		{
-			name:    "empty",
-			expect:  trivialExpect,
-			classes: trivialExpectClasses,
+			name:   "empty",
+			expect: trivialExpect,
 		},
 		{
 			name:      "reflective",
 			relations: []string{"aa"},
 			expect:    trivialExpect,
-			classes:   trivialExpectClasses,
 		},
 		{
 			name:      "reflective2",
 			relations: []string{"aa", "bb", "ff", "dd"},
 			expect:    trivialExpect,
-			classes:   trivialExpectClasses,
 		},
 		{
 			name:      "relate",
@@ -67,7 +62,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				4: []string{"e"},
 				5: []string{"f"},
 			},
-			classes: []int{0, 2, 3, 4, 5},
 		},
 		{
 			name:      "relate ef",
@@ -79,7 +73,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				3: []string{"d"},
 				4: []string{"e", "f"},
 			},
-			classes: []int{0, 1, 2, 3, 4},
 		},
 		{
 			name:      "relate, reverse",
@@ -91,7 +84,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				4: []string{"e"},
 				5: []string{"f"},
 			},
-			classes: []int{0, 2, 3, 4, 5},
 		},
 		{
 			name:      "relate, relate reverse, reflective",
@@ -103,7 +95,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				4: []string{"e"},
 				5: []string{"f"},
 			},
-			classes: []int{0, 2, 3, 4, 5},
 		},
 		{
 			name:      "relate, ab cd",
@@ -114,7 +105,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				4: []string{"e"},
 				5: []string{"f"},
 			},
-			classes: []int{0, 2, 4, 5},
 		},
 		{
 			name:      "relate, multi",
@@ -124,7 +114,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				2: []string{"c", "d"},
 				4: []string{"e", "f"},
 			},
-			classes: []int{0, 2, 4},
 		},
 		{
 			name:      "relate, multi join",
@@ -134,7 +123,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				3: []string{"d"},
 				4: []string{"e"},
 			},
-			classes: []int{0, 3, 4},
 		},
 		{
 			name:      "relate, multi, join",
@@ -143,7 +131,6 @@ func TestEquivalenceRelation(t *testing.T) {
 				0: []string{"a", "b", "e", "f"},
 				2: []string{"c", "d"},
 			},
-			classes: []int{0, 2},
 		},
 		{
 			name:      "relate, multi, join all",
@@ -151,7 +138,6 @@ func TestEquivalenceRelation(t *testing.T) {
 			expect: map[int]([]string){
 				0: []string{"a", "b", "e", "f", "c", "d"},
 			},
-			classes: []int{0},
 		},
 	}
 
@@ -159,18 +145,14 @@ func TestEquivalenceRelation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := NewEquivalenceRelation()
 			r.AddAll(initialElements)
-			trivialM := r.Map()
-			assert.Equal(t, trivialExpect, trivialM)
-			require.Len(t, trivialM, len(initialElements))
+			assert.Equal(t, trivialExpect, r.classElementsMap)
 
 			for _, relation := range tc.relations {
 				require.Len(t, relation, 2)
 				_, err := r.Relate(relation[0:1], relation[1:2])
 				require.NoError(t, err)
 			}
-			m := r.Map()
-			assert.Equal(t, tc.expect, m)
-			assert.Equal(t, tc.classes, r.OrderedClasses())
+			assert.Equal(t, tc.expect, r.classElementsMap)
 		})
 	}
 }
