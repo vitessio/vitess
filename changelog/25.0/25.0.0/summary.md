@@ -59,7 +59,6 @@
         - [MySQL-faithful validation and rejection of unsupported `sql_mode` values](#vtgate-sql-mode-rejection)
         - [New `VEXPLAIN MYSQLPLAN` statement](#vtgate-vexplain-mysqlplan)
         - [VStream metrics report live streams and can include the caller](#vtgate-vstream-metrics)
-        - [Statements that may have taken effect are no longer run again after a denied-tables error](#vtgate-denied-tables-retry)
     - **[Reparent](#minor-changes-reparent)**
         - [`EmergencyReparentShard` no longer waits on replicas that cannot win the election](#ers-lagging-relay-log-wait)
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
@@ -802,18 +801,6 @@ Like a plain `EXPLAIN`, the per-shard `EXPLAIN FORMAT=JSON` queries `VEXPLAIN MY
 `VStreamsCount` now also drops streams that end without an error, such as a shard stream ended by a resharding journal event. Previously those streams were counted as active forever.
 
 The new `--vstream-metrics-include-caller` flag adds a `CallerID` label to `VStreamsCreated`, `VStreamsCount`, `VStreamsEventsStreamed`, `VStreamsEndedWithErrors`, `VStreamsLag`, and `VStreamsTransactionsChunked`, so each streaming application can be monitored separately. The label is set to the principal of the effective caller ID in the `VStreamRequest`, or to the MySQL user for SQL `VSTREAM`; streams without one get an empty `CallerID`. The `VStreamRequest` principal is set by the client and is not authenticated by VTGate. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts, so the number of series grows with the distinct principals seen over the process lifetime, not only those of open streams. For example, if each client instance sets its own principal, the number of series grows with every instance that has connected, so consider the cardinality before enabling the flag. The flag is off by default, and the metrics keep their existing labels when it is off.
-
-#### <a id="vtgate-denied-tables-retry"/>Statements that may have taken effect are no longer run again after a denied-tables error</a>
-
-During a traffic switch, such as `MoveTables SwitchTraffic`, a shard can reject a statement with a denied-tables error. VTGate used to run the statement again on all shards, even if other shards had already committed it or part of a streamed result had already gone to the client. A `MULTI_SHARD_AUTOCOMMIT` write could be applied more than once, and a client could get the same rows more than once, without an error.
-
-VTGate now returns the denied-tables error if a shard may have kept the effects of the statement, if part of the result went to the client, or if the client's open transaction was rolled back. This also applies to DDL, and can apply to a DML that may have committed rows of a lookup vindex on their own. Outside an open transaction, other statements can still run again. That includes a `SELECT` with side effects, such as `INTO OUTFILE S3`, and a DML whose committed lookup rows were upserted, or were written by a lookup vindex that a lookup table owns.
-
-**Impact**: During a traffic switch, clients can get a denied-tables error for statements that VTGate used to run again. If the error of a DML says that the statement, or its write to the lookup vindex table, may have been committed on some shards, check the data before retrying it. An error can leave this out, for example for a DDL or a `CALL`, in an open client transaction, or if other shards timed out. So if you can't tell whether a write was applied, check the data, or the schema for a DDL, before retrying it.
-
-If a DML that each shard commits on its own, such as with `MULTI_SHARD_AUTOCOMMIT`, fails on only some shards for another reason, its error can now say that the statement may have been committed on some shards, and no longer says that the transaction was rolled back.
-
-See [#22756](https://github.com/vitessio/vitess/pull/22756) for details.
 
 ### <a id="minor-changes-reparent"/>Reparent</a>
 
