@@ -208,6 +208,33 @@ func createSimpleProjection(ctx *plancontext.PlanningContext, selExprs []sqlpars
 	return p
 }
 
+// createSimpleProjectionAtOffsets returns a projection that reads its input by
+// position: the i-th select expression reads column i. It is used above a
+// UNION, where the output columns are defined by position rather than by
+// expression: the first SELECT names and orders them, and each input supplies
+// its own value at that offset. Resolving the expressions through FindCol and
+// AddColumn instead would let a literal match one of the constant padding slots
+// that Union.GetColumns adds (or push the literal as a new column on every
+// input), which the trim in transformUnionPlan then drops or reorders.
+func createSimpleProjectionAtOffsets(selExprs []sqlparser.SelectExpr, src Operator) *Projection {
+	p := newAliasedProjection(src)
+	for offset, e := range selExprs {
+		ae, isAe := e.(*sqlparser.AliasedExpr)
+		if !isAe {
+			panic(vterrors.VT09015())
+		}
+		if ae.As.IsEmpty() {
+			if col, ok := ae.Expr.(*sqlparser.ColName); ok {
+				ae.As = col.Name
+			}
+		}
+		expr := newProjExpr(ae)
+		expr.Info = Offset(offset)
+		p.addProjExpr(expr)
+	}
+	return p
+}
+
 // canPush returns false if the projection has subquery expressions in it and the subqueries have not yet
 // been settled. Once they have settled, we know where to push the projection, but if we push too early
 // the projection can end up in the wrong branch of joins
