@@ -19,6 +19,7 @@ package tabletmanager
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,6 +665,207 @@ func TestBackupPrimaryWithoutReplicationConfiguration(t *testing.T) {
 	assert.True(t, qsc.IsServing())
 	assert.True(t, fake.SemiSyncPrimaryEnabled)
 	assert.Len(t, handle.EndBackupCalls, 1)
+}
+
+// TestBackupInitSQLReadOnlyReset checks that init SQL cleanup restores replicas
+// but never makes a tablet promoted during the queries read-only again.
+func TestBackupInitSQLReadOnlyReset(t *testing.T) {
+	for _, engineMode := range []string{backupModeOnline, backupModeOffline} {
+		t.Run(engineMode, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				promote  bool
+				queryErr error
+				cancel   bool
+			}{
+				{name: "replica"},
+				{name: "promoted", promote: true},
+				{name: "replica query failure", queryErr: errors.New("injected init SQL failure")},
+				{name: "promoted query failure", promote: true, queryErr: errors.New("injected init SQL failure")},
+				{name: "replica canceled", queryErr: context.Canceled, cancel: true},
+				{name: "promoted canceled", promote: true, queryErr: context.Canceled, cancel: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx, tm, fake, _, _ := newBackupTest(t, topodatapb.TabletType_REPLICA)
+					useFakeBackupStorage(t)
+					engine := mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine)
+					engine.ShouldDrainForBackupReturn = engineMode == backupModeOffline
+					_, err := fake.SetSuperReadOnly(ctx, true)
+					require.NoError(t, err)
+					backupCtx, cancel := context.WithCancel(ctx)
+					t.Cleanup(cancel)
+					const query = "OPTIMIZE TABLE t"
+					fake.ExpectedExecuteSuperQueryList = []string{query}
+					if tc.queryErr != nil {
+						fake.ExecuteSuperQueryErrorMap = map[string]error{query: tc.queryErr}
+					}
+					ranQueries := false
+					fake.ExecuteSuperQueryListCallback = func() {
+						fake.ExecuteSuperQueryListCallback = nil
+						ranQueries = true
+						assert.False(t, fake.SuperReadOnly.Load())
+						if tc.promote {
+							_, err := tm.PromoteReplica(ctx, true)
+							require.NoError(t, err)
+							require.Equal(t, topodatapb.TabletType_PRIMARY, tm.Tablet().Type)
+						}
+						if tc.cancel {
+							cancel()
+						}
+					}
+
+					err = tm.Backup(backupCtx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+						// Allow the draining engine to back up a tablet promoted
+						// during initialization, independently of admission checks.
+						AllowPrimary: true,
+						BackupEngine: new(primaryDrainEngine),
+						InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+							Queries:     []string{query},
+							TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+							Timeout:     &vttime.Duration{Seconds: 30},
+							FailOnError: true,
+						},
+					})
+					if tc.queryErr != nil {
+						require.ErrorContains(t, err, tc.queryErr.Error())
+						assert.Empty(t, engine.ExecuteBackupCalls)
+					} else {
+						require.NoError(t, err)
+						assert.Len(t, engine.ExecuteBackupCalls, 1)
+					}
+					assert.True(t, ranQueries)
+					assert.Equal(t, !tc.promote, fake.SuperReadOnly.Load())
+					readOnly, err := fake.IsReadOnly(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, !tc.promote, readOnly)
+					require.NoError(t, tm.lock(ctx))
+					tm.unlock()
+				})
+			}
+		})
+	}
+}
+
+// runInitSQLBackup runs a backup with one init SQL query on the given tablet type.
+func runInitSQLBackup(ctx context.Context, t *testing.T, tm *TabletManager, fake *mysqlctl.FakeMysqlDaemon, tabletType topodatapb.TabletType) error {
+	const query = "OPTIMIZE TABLE t"
+	fake.ExpectedExecuteSuperQueryList = []string{query}
+	return tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{
+		AllowPrimary: true,
+		BackupEngine: new(primaryDrainEngine),
+		InitSql: &tabletmanagerdatapb.BackupRequest_InitSQL{
+			Queries:     []string{query},
+			TabletTypes: []topodatapb.TabletType{tabletType},
+			Timeout:     &vttime.Duration{Seconds: 30},
+			FailOnError: true,
+		},
+	})
+}
+
+// newInitSQLResetTest returns an online backup test with super_read_only on and
+// short reset timings.
+func newInitSQLResetTest(t *testing.T, tabletType topodatapb.TabletType) (context.Context, *TabletManager, *mysqlctl.FakeMysqlDaemon) {
+	ctx, tm, fake, _, _ := newBackupTest(t, tabletType)
+	useFakeBackupStorage(t)
+	mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine).ShouldDrainForBackupReturn = false
+	_, err := fake.SetSuperReadOnly(ctx, true)
+	require.NoError(t, err)
+	timeout, interval := initSQLResetTimeout, initSQLResetRetryInterval
+	initSQLResetTimeout, initSQLResetRetryInterval = 2*time.Second, 50*time.Millisecond
+	t.Cleanup(func() { initSQLResetTimeout, initSQLResetRetryInterval = timeout, interval })
+	return ctx, tm, fake
+}
+
+// TestBackupInitSQLResetWaitsForActionLock checks that the reset waits for a
+// promotion that holds the action lock when the queries end.
+func TestBackupInitSQLResetWaitsForActionLock(t *testing.T) {
+	ctx, tm, fake := newInitSQLResetTest(t, topodatapb.TabletType_REPLICA)
+	done := make(chan struct{})
+	fake.ExecuteSuperQueryListCallback = func() {
+		fake.ExecuteSuperQueryListCallback = nil
+		require.NoError(t, tm.lock(ctx))
+		go func() {
+			defer close(done)
+			defer tm.unlock()
+			assert.Never(t, fake.SuperReadOnly.Load, 500*time.Millisecond, 10*time.Millisecond)
+			assert.NoError(t, tm.changeTypeLocked(ctx, topodatapb.TabletType_PRIMARY, DBActionSetReadWrite, SemiSyncActionNone))
+		}()
+	}
+
+	require.NoError(t, runInitSQLBackup(ctx, t, tm, fake, topodatapb.TabletType_REPLICA))
+	<-done
+	assert.False(t, fake.SuperReadOnly.Load())
+}
+
+// TestBackupInitSQLResetFailsBackup checks that the backup fails if the action
+// lock is never free for the reset.
+func TestBackupInitSQLResetFailsBackup(t *testing.T) {
+	ctx, tm, fake := newInitSQLResetTest(t, topodatapb.TabletType_REPLICA)
+	fake.ExecuteSuperQueryListCallback = func() {
+		fake.ExecuteSuperQueryListCallback = nil
+		require.NoError(t, tm.lock(ctx))
+	}
+
+	err := runInitSQLBackup(ctx, t, tm, fake, topodatapb.TabletType_REPLICA)
+	tm.unlock()
+	require.ErrorContains(t, err, "failed to reset super_read_only")
+	assert.False(t, fake.SuperReadOnly.Load())
+}
+
+// blockedResetDaemon fails the first attempts to turn super_read_only on, after
+// a delay, like a SET waiting behind a long DDL.
+type blockedResetDaemon struct {
+	*mysqlctl.FakeMysqlDaemon
+	failures atomic.Int32
+	blocked  chan struct{}
+}
+
+func (d *blockedResetDaemon) SetSuperReadOnly(ctx context.Context, on bool, opts ...mysqlctl.SetSuperReadOnlyOption) (mysqlctl.ResetSuperReadOnlyFunc, error) {
+	if on && d.failures.Add(-1) >= 0 {
+		select {
+		case d.blocked <- struct{}{}:
+		default:
+		}
+		time.Sleep(200 * time.Millisecond)
+		return nil, errors.New("lock wait timeout exceeded")
+	}
+	return d.FakeMysqlDaemon.SetSuperReadOnly(ctx, on, opts...)
+}
+
+// TestBackupInitSQLResetReleasesActionLock checks that other actions get the
+// action lock between attempts, and that a later attempt succeeds.
+func TestBackupInitSQLResetReleasesActionLock(t *testing.T) {
+	ctx, tm, fake := newInitSQLResetTest(t, topodatapb.TabletType_REPLICA)
+	daemon := &blockedResetDaemon{FakeMysqlDaemon: fake, blocked: make(chan struct{}, 1)}
+	daemon.failures.Store(3)
+	tm.MysqlDaemon = daemon
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-daemon.blocked:
+		case <-ctx.Done():
+			return
+		}
+		if assert.NoError(t, tm.lock(ctx)) {
+			assert.False(t, fake.SuperReadOnly.Load(), "lock was not released until the reset succeeded")
+			tm.unlock()
+		}
+	}()
+
+	require.NoError(t, runInitSQLBackup(ctx, t, tm, fake, topodatapb.TabletType_REPLICA))
+	<-done
+	assert.True(t, fake.SuperReadOnly.Load())
+	assert.Equal(t, initSQLResetLockWait, fake.SetSuperReadOnlyLockWaitTimeout)
+}
+
+// TestBackupInitSQLResetDemotedPrimary checks that a primary which still has
+// read_only on gets super_read_only back.
+func TestBackupInitSQLResetDemotedPrimary(t *testing.T) {
+	ctx, tm, fake := newInitSQLResetTest(t, topodatapb.TabletType_PRIMARY)
+
+	require.NoError(t, runInitSQLBackup(ctx, t, tm, fake, topodatapb.TabletType_PRIMARY))
+	assert.True(t, fake.SuperReadOnly.Load())
 }
 
 // TestBackupBeginsBeforeInitSQL checks that a backup begins before its init SQL
