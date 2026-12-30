@@ -4708,9 +4708,9 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 	defer deleteTablet(addTablet(100))
 
 	type step struct {
-		input string
-		query string
-		data  []string
+		input   string
+		queries []string
+		data    []string
 	}
 	// MySQL logs a diff only when it is smaller than the whole document, so
 	// each document has a value that the diffs leave alone.
@@ -4726,19 +4726,19 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 		dst:    "id int, a json, b json, primary key(id)",
 		filter: "select id, b as a, a as b from src_pjr",
 		steps: []step{{
-			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}', '{"y": "bbbbbbbbbbbbbbbbbbbb", "k": 2}')`,
-			query: "/insert into dst_pjr",
-			data:  []string{"1", `{"k": 2, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+			input:   `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}', '{"y": "bbbbbbbbbbbbbbbbbbbb", "k": 2}')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", `{"k": 2, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
 		}, {
 			// A change to the source's b, which is the target's a.
-			input: `update src_pjr set b = json_replace(b, '$.k', 20) where id = 1`,
-			query: "/update dst_pjr set a=JSON_REPLACE\\(`a`, ",
-			data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+			input:   `update src_pjr set b = json_replace(b, '$.k', 20) where id = 1`,
+			queries: []string{"/update dst_pjr set a=JSON_REPLACE\\(`a`, "},
+			data:    []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
 		}, {
 			// A change to the source's a, which is the target's b.
-			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
-			query: "/update dst_pjr set b=JSON_REPLACE\\(`b`, ",
-			data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+			input:   `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			queries: []string{"/update dst_pjr set b=JSON_REPLACE\\(`b`, "},
+			data:    []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
 		}},
 	}, {
 		// The filter that Online DDL writes for "CHANGE a c JSON".
@@ -4747,13 +4747,13 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 		dst:    "id int, c json, primary key(id)",
 		filter: "select id, convert(a using utf8mb4) as c from src_pjr",
 		steps: []step{{
-			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
-			query: "/insert into dst_pjr",
-			data:  []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+			input:   `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
 		}, {
-			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
-			query: "/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, ",
-			data:  []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+			input:   `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			queries: []string{"/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, "},
+			data:    []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
 		}},
 	}, {
 		// The filter that Online DDL writes for "CHANGE a c JSON, ADD COLUMN a JSON".
@@ -4762,13 +4762,13 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 		dst:    "id int, c json, a json, primary key(id)",
 		filter: "select id, convert(a using utf8mb4) as c from src_pjr",
 		steps: []step{{
-			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
-			query: "/insert into dst_pjr",
-			data:  []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
+			input:   `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
 		}, {
-			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
-			query: "/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, ",
-			data:  []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
+			input:   `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			queries: []string{"/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, "},
+			data:    []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
 		}},
 	}, {
 		// Both copies share the diff, and the second copy reads the bit of
@@ -4779,13 +4779,30 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 		dst:    "id int, a json, c json, primary key(id)",
 		filter: "select id, a, a as c from src_pjr",
 		steps: []step{{
-			input: `insert into src_pjr values (1, '["aaaaaaaaaaaaaaaaaaaa", 2, 3]', '{"y": 1}')`,
-			query: "/insert into dst_pjr",
-			data:  []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`, `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`},
+			input:   `insert into src_pjr values (1, '["aaaaaaaaaaaaaaaaaaaa", 2, 3]', '{"y": 1}')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`, `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`},
 		}, {
-			input: `update src_pjr set a = json_remove(a, '$[1]') where id = 1`,
-			query: "/update dst_pjr set a=JSON_REMOVE\\(`c`, .*, c=JSON_REMOVE\\(`c`, ",
-			data:  []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 3]`, `["aaaaaaaaaaaaaaaaaaaa", 3]`},
+			input:   `update src_pjr set a = json_remove(a, '$[1]') where id = 1`,
+			queries: []string{"/update dst_pjr set a=JSON_REMOVE\\(`c`, .*, c=JSON_REMOVE\\(`c`, "},
+			data:    []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 3]`, `["aaaaaaaaaaaaaaaaaaaa", 3]`},
+		}},
+	}, {
+		// A change to the primary key in the same statement applies the
+		// diff to the BEFORE image in a DELETE and an INSERT, so no target
+		// column has to copy the field.
+		name:   "primary key changed, field not copied",
+		src:    "id int, a json, primary key(id)",
+		dst:    "id int, n int, primary key(id)",
+		filter: "select id, json_length(a) as n from src_pjr",
+		steps: []step{{
+			input:   `insert into src_pjr values (1, '["aaaaaaaaaaaaaaaaaaaa", 2, 3]')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", "3"},
+		}, {
+			input:   `update src_pjr set id = 2, a = json_remove(a, '$[1]') where id = 1`,
+			queries: []string{"/delete from dst_pjr", "/insert into dst_pjr"},
+			data:    []string{"2", "2"},
 		}},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4811,7 +4828,7 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 
 			for _, st := range tc.steps {
 				execStatements(t, []string{st.input})
-				expectDBClientQueries(t, qh.Expect("begin", st.query).Then(qh.Immediately(
+				expectDBClientQueries(t, qh.Expect("begin", st.queries...).Then(qh.Immediately(
 					"/update _vt.vreplication set pos=",
 					"commit",
 				)))

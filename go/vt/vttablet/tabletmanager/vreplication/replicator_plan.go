@@ -672,7 +672,12 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 	return base, nil
 }
 
-func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable) error {
+// bindAfterJSONFieldVals binds the AFTER values of the JSON columns. inPlace
+// says whether they are for an in-place UPDATE, the only statement that
+// applies a partial JSON diff to a target column's document. An INSERT that
+// follows a DELETE applies it to the BEFORE value instead, replacing the
+// bindvar set here.
+func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable, inPlace bool) error {
 	jsonIndex := 0
 	for i, field := range tp.Fields {
 		if field.Type != querypb.Type_JSON {
@@ -708,9 +713,11 @@ func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, a
 				tp.clearEmptyPartialJSONDataColumns(rowChange, afterVals)
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, nil))
 			} else {
-				var base string
-				if base, err = tp.partialJSONBaseColumn(field); err != nil {
-					return err
+				base := field.Name
+				if inPlace {
+					if base, err = tp.partialJSONBaseColumn(field); err != nil {
+						return err
+					}
 				}
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
 					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(base))))
@@ -826,7 +833,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 				return nil, err
 			}
 		}
-		if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+		if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, false); err != nil {
 			return nil, err
 		}
 		if tp.isPartial(rowChange) {
@@ -851,7 +858,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 					return nil, err
 				}
 			}
-			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, true); err != nil {
 				return nil, err
 			}
 			if tp.isPartial(rowChange) {
@@ -878,7 +885,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 			}
 		}
 		if !skipInsert {
-			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, false); err != nil {
 				return nil, err
 			}
 		}

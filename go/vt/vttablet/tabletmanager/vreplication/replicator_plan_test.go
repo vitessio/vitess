@@ -2390,6 +2390,63 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 	require.ErrorContains(t, err, "cannot apply the partial JSON value of column b to table t: no target column copies it")
 }
 
+// TestApplyChangePartialJSONWithoutPrimaryKey tests a partial JSON update to a
+// target without a primary key. Every column is then part of the key, so the
+// change is applied as a DELETE and an INSERT that applies the diff to the
+// BEFORE value, and no target column has to be looked up as the diff's base.
+func TestApplyChangePartialJSONWithoutPrimaryKey(t *testing.T) {
+	beforeJSON := []byte(`["x", 2, 3]`)
+	diff := []byte(`JSON_REMOVE(%s, _utf8mb4'$[1]')`)
+	tp := &TablePlan{
+		TargetName: "t",
+		TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id"), isPK: true},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a"), isPK: true},
+		}},
+		Insert: sqlparser.BuildParsedQuery("insert into t(id, c) values (%a, %a)",
+			":a_id", ":a_a",
+		),
+		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
+			":b_id",
+		),
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "a", Type: querypb.Type_JSON},
+		},
+		PKReferences:   []string{"id", "a"},
+		WorkflowConfig: &vttablet.VReplicationConfig{},
+	}
+	rowChange := &binlogdatapb.RowChange{
+		Before: &querypb.Row{
+			Lengths: []int64{1, int64(len(beforeJSON))},
+			Values:  append([]byte("1"), beforeJSON...),
+		},
+		After: &querypb.Row{
+			Lengths: []int64{1, int64(len(diff))},
+			Values:  append([]byte("1"), diff...),
+		},
+		DataColumns: &binlogdatapb.RowChange_Bitmap{
+			Count: 2,
+			Cols:  []byte{0x03},
+		},
+		JsonPartialValues: &binlogdatapb.RowChange_Bitmap{
+			Count: 1,
+			Cols:  []byte{0x01},
+		},
+	}
+
+	var executed []string
+	_, err := tp.applyChange(rowChange, func(sql string) (*sqltypes.Result, error) {
+		executed = append(executed, sql)
+		return &sqltypes.Result{RowsAffected: 1}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"delete from t where id=1",
+		`insert into t(id, c) values (1, JSON_REMOVE(_utf8mb4'["x", 2, 3]', _utf8mb4'$[1]'))`,
+	}, executed)
+}
+
 func TestApplyChangeChecksJSONSizeBeforeMarshalling(t *testing.T) {
 	raw := []byte(`{"big":"` + strings.Repeat("x", 64))
 	tp := &TablePlan{
