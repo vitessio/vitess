@@ -271,6 +271,7 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 		{name: "single-PUT 1MiB", declared: testMiB, actual: testMiB, waitClose: true},
 		{name: "multipart 6MiB", declared: 6 * testMiB, actual: 6 * testMiB, holdComplete: true, waitClose: true},
 		{name: "large estimate 64MiB writing 1MiB", declared: minUploadPartSize, actual: testMiB, waitClose: false},
+		{name: "unknown size writing 1MiB", declared: backupstorage.FileSizeUnknown, actual: testMiB, waitClose: false},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +378,40 @@ func TestAddFileCloseWaitsForSmallUpload(t *testing.T) {
 	}
 }
 
+// TestAddFileSinglePutErrorReportedByEndBackup checks that a gateway error on
+// a single-PUT upload is surfaced through EndBackup even though Close only
+// returns the pipe error.
+func TestAddFileSinglePutErrorReportedByEndBackup(t *testing.T) {
+	bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Has("location") {
+			writeLocationResponse(w)
+			return
+		}
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`))
+			return
+		}
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	})
+	bh := &CephBackupHandle{client: bs._client, bs: bs, dir: "keyspace/0", name: "backup1"}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	wc, err := bh.AddFile(ctx, "data", testMiB)
+	require.NoError(t, err)
+
+	_, err = wc.Write(make([]byte, testMiB))
+	require.NoError(t, err)
+	require.NoError(t, wc.Close())
+
+	err = bh.EndBackup(ctx)
+	require.ErrorContains(t, err, "Access Denied")
+}
+
 // TestAddFileCancelUnblocksPrefixRead checks that canceling ctx unblocks an idle prefix read.
 func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
 	bs := newTestCephStorage(t, func(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +422,14 @@ func TestAddFileCancelUnblocksPrefixRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	wc, err := bh.AddFile(ctx, "data", 10*testMiB)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = wc.Close() })
+	t.Cleanup(func() {
+		cancel()
+		if pw, ok := wc.(interface{ CloseWithError(error) error }); ok {
+			_ = pw.CloseWithError(context.Canceled)
+			return
+		}
+		_ = wc.Close()
+	})
 
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
