@@ -2062,15 +2062,11 @@ func testCopyInvisibleColumns(t *testing.T) {
 // retryable error until the test has seen three copy errors, then lets a retry
 // copy the rows, and reads the committed stream row on a separate connection
 // while the controller retries. The kept error must stay visible until a retry
-// has copied rows, and that retry must clear it before the copy phase ends. In
-// the regular copy, each retry's catch-up and fast-forward save a position
-// before the copy fails again, and neither may clear it. The atomic case
-// resumes an atomic copy that an earlier run started, as after a restart. The
-// controller fails an atomic copy on any copy error only in the run that
-// started it, the one whose in-memory state is Copying, so it retries the copy
-// errors of a run that resumes one. In the "one packet" cases, every row
-// arrives in the table's last packet, so the retry commits them only after its
-// last packet arrives.
+// has copied rows, and that retry must clear it before the copy phase ends. Each
+// retry's catch-up and fast-forward save a position before the copy fails again,
+// and neither may clear it. In the "one packet" case, every row arrives in the
+// table's last packet, so the retry commits them only after its last packet
+// arrives.
 func TestPlayerCopyRetryClearsKeptError(t *testing.T) {
 	// An atomic copy does not retry a copy-phase error (see runBlp), so only
 	// a regular copy is covered.
