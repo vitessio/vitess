@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
@@ -347,7 +348,7 @@ func (pr *PlannedReparenter) performInitialPromotion(
 	// the peer holds. This mirrors the dominance check performPotentialPromotion runs
 	// on the no-clear-primary path. Position.AtLeast also rejects incomparable GTID
 	// sets, so a divergent peer fails the check rather than being silently dropped.
-	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
+	if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, primaryElectExplicit); err != nil {
 		return "", err
 	}
 
@@ -392,12 +393,18 @@ func (pr *PlannedReparenter) performInitialPromotion(
 // explicitly requested primary on a file-position shard is exempt from that last check,
 // as it is from the comparison with the other tablets.
 //
+// demotedPositions holds the positions that DemotePrimary reported, and is nil when no tablet was demoted. A tablet
+// can report less when the check reads its position again, as one does while a restore that has reset its GTIDs is
+// still loading the backup, so the check also compares the primary-elect with what each tablet reported when it
+// was demoted.
+//
 // performInitialPromotion calls it because no primary has ever existed, and performPotentialPromotion calls it
 // after it has demoted every tablet of a MySQL GTID shard, because DemotePrimary reports only executed positions.
 func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 	ctx context.Context,
 	primaryElect *topodatapb.Tablet,
 	tabletMap map[string]*topo.TabletInfo,
+	demotedPositions map[string]replication.Position,
 	primaryElectExplicit bool,
 ) error {
 	primaryElectAliasStr := topoproto.TabletAliasString(primaryElect.Alias)
@@ -520,6 +527,16 @@ func (pr *PlannedReparenter) checkPrimaryElectContainsAllPositions(
 
 	if err := verifyPrimaryElectDominates(primaryElectAliasStr, positions, primaryElectExplicit); err != nil {
 		return err
+	}
+
+	// The primary-elect may have applied more since it was demoted, so compare the position that it has now with the
+	// positions that the other tablets reported when they were demoted.
+	if demotedPositions != nil {
+		demotedAndCurrent := maps.Clone(demotedPositions)
+		demotedAndCurrent[primaryElectAliasStr] = positions[primaryElectAliasStr]
+		if err := verifyPrimaryElectDominates(primaryElectAliasStr, demotedAndCurrent, primaryElectExplicit); err != nil {
+			return err
+		}
 	}
 
 	// As in the comparison above, the operator's explicit choice of a primary is honored on a file-position shard.
@@ -868,7 +885,9 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	// has received and not applied, so on a MySQL GTID shard compare the executed position of the primary-elect with
 	// the received positions of the other tablets. Replication is still running and nothing can write, so first give
 	// the primary-elect time to apply what it has received, as the graceful path gives it time to catch up to the
-	// primary. The check refuses a primary-elect that is still behind, and the error says how to proceed.
+	// primary. The check also compares the primary-elect with the positions that the tablets reported when they were
+	// demoted, in case one of them has fallen behind since. It refuses a primary-elect that is still behind, and the
+	// error says how to proceed.
 	//
 	// The check does not hold for another flavor. MariaDB reports gtid_slave_pos as the executed position, which
 	// leaves out the transactions that the tablet wrote to its own binlog, such as those of a former primary, while
@@ -879,7 +898,7 @@ func (pr *PlannedReparenter) performPotentialPromotion(
 	if allMySQLGTIDPositions(positionMap) {
 		waitErr := pr.waitForPrimaryElectToApplyReceivedTransactions(ctx, primaryElect, opts.WaitReplicasTimeout)
 
-		if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit); err != nil {
+		if err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, positionMap, primaryElectExplicit); err != nil {
 			if waitErr != nil {
 				return vterrors.Wrap(err, waitErr.Error())
 			}

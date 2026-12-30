@@ -2396,13 +2396,13 @@ func TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimary(t *testing
 
 	// Auto-election: file-position positions can't be compared across tablets, so
 	// fail closed.
-	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, false /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "file-position replication position")
 
 	// Explicit --new-primary: honor the operator's choice. This must pass despite
 	// the elect's file position sorting below the peer's, because file positions are
 	// excluded from the comparison, not compared with an arbitrary verdict.
-	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, true /* primaryElectExplicit */)
 	require.NoError(t, err)
 }
 
@@ -2429,10 +2429,10 @@ func TestCheckPrimaryElectContainsAllPositions_FilePosExplicitPrimaryWithBacklog
 		"zone1-0000000200": {Tablet: primaryElect},
 	}
 
-	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, false /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "has received transactions that it has not applied")
 
-	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, true /* primaryElectExplicit */)
 	require.NoError(t, err)
 }
 
@@ -2460,7 +2460,7 @@ func TestCheckPrimaryElectContainsAllPositions_MySQLGTIDExplicitPrimaryWithBackl
 	}
 
 	for _, primaryElectExplicit := range []bool{false, true} {
-		err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, primaryElectExplicit)
+		err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, primaryElectExplicit)
 		require.ErrorContains(t, err, "has received transactions that it has not applied", "primaryElectExplicit=%v", primaryElectExplicit)
 	}
 }
@@ -2491,7 +2491,7 @@ func TestCheckPrimaryElectContainsAllPositions_SingleFilePosCandidate(t *testing
 
 	// Auto-election, single candidate: no peers to compare against, so the sole
 	// file-position elect is safe to initialize and must not be rejected.
-	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, false /* primaryElectExplicit */)
 	require.NoError(t, err)
 }
 
@@ -2526,12 +2526,12 @@ func TestCheckPrimaryElectContainsAllPositions_MixedPositionFlavors(t *testing.T
 	}
 
 	// Auto-election fails closed on the mixed shard.
-	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	err := pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, false /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "mixes GTID-based and file-position replication")
 
 	// Explicit --new-primary must NOT bypass the mixed-shard rejection: the escape
 	// hatch only applies to a uniformly file-position shard.
-	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	err = pr.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, true /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "mixes GTID-based and file-position replication")
 
 	// The mirror case (file-position elect, GTID peer) is likewise rejected.
@@ -2546,7 +2546,7 @@ func TestCheckPrimaryElectContainsAllPositions_MixedPositionFlavors(t *testing.T
 	}
 	prMirror := NewPlannedReparenter(nil, tmcMirror, logutil.NewMemoryLogger())
 
-	err = prMirror.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	err = prMirror.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, true /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "mixes GTID-based and file-position replication")
 }
 
@@ -2589,7 +2589,7 @@ func TestCheckPrimaryElectContainsAllPositions_EmptyVsTypedEmpty(t *testing.T) {
 
 	// An empty peer is neither GTID nor file-position, so no mixed-flavor rejection,
 	// and the GTID elect contains the empty peer, so the check passes.
-	err := prFresh.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, false /* primaryElectExplicit */)
+	err := prFresh.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, false /* primaryElectExplicit */)
 	require.NoError(t, err)
 
 	// A typed-but-empty GTID elect ("MySQL56/") is still GTID-based, so a file-position
@@ -2605,7 +2605,7 @@ func TestCheckPrimaryElectContainsAllPositions_EmptyVsTypedEmpty(t *testing.T) {
 	}
 	prTypedEmpty := NewPlannedReparenter(nil, tmcTypedEmpty, logutil.NewMemoryLogger())
 
-	err = prTypedEmpty.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, true /* primaryElectExplicit */)
+	err = prTypedEmpty.checkPrimaryElectContainsAllPositions(ctx, primaryElect, tabletMap, nil /* demotedPositions */, true /* primaryElectExplicit */)
 	require.ErrorContains(t, err, "mixes GTID-based and file-position replication")
 }
 
@@ -3134,10 +3134,10 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			errShouldContain: "has not applied (executed position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10, received position: 3e11fa47-71ca-11e1-9e33-c80aa9429562:1-12); retry PlannedReparentShard once it has applied them, or, on a MySQL GTID shard that has already had a primary, recover the shard with EmergencyReparentShard and pass --required-position with the received position above (a vtctld before v25 ignores the flag), so that it fails instead of promoting a tablet that lacks these transactions",
 		},
 		{
-			// Replica 101 has applied transactions 11-12, which the primary-elect has only received (the demotion
-			// reports executed positions, so the primary-elect shows 1-10). The primary-elect has applied everything
-			// that it received, so PRS does not wait, and the check refuses it. A retry works once the primary-elect
-			// has applied its relay log, so the error says so.
+			// Replica 101 has applied transactions 11-12, which the primary-elect has not received (it has received and
+			// applied 1-10). PRS does not wait, and the check refuses the primary-elect. The refusal compares the
+			// primary-elect by its executed position, so the error gives the retry advice for the case that the
+			// primary-elect has received them without applying them.
 			name: "refuses with the retry advice: another replica has applied what the primary-elect has not",
 			tmc: &testutil.TabletManagerClient{
 				DemotePrimaryResults: map[string]struct {
@@ -3228,6 +3228,50 @@ func TestPlannedReparenter_performPotentialPromotion(t *testing.T) {
 			shouldErr:           true,
 			errShouldContain:    "cannot decode replication position (MySQL56/invalid) for tablet zone1-0000000101",
 			errShouldNotContain: "retry PlannedReparentShard",
+		},
+		{
+			// Replica 101 reported 1-12 when it was demoted. A restore that started after that has reset its GTIDs and
+			// is still loading the backup when PRS reads the position again, so the tablet is not a replica and reports
+			// an empty set. The tablet gets 11-12 back when the load ends, and the primary-elect holds 1-10 and
+			// applied all that it received, so the position that the demotion reported is what shows that promoting
+			// the primary-elect would lose them.
+			name: "refuses: a replica that reported more when it was demoted is being restored",
+			tmc: &testutil.TabletManagerClient{
+				DemotePrimaryResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000100": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-12"}},
+					"zone1-0000000102": {Status: &replicationdatapb.PrimaryStatus{Position: restoreTestDemotePosition}},
+				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+					"zone1-0000000101": {Error: vterrors.ToGRPC(vterrors.Wrap(mysql.ErrNotReplica, "not a replica"))},
+					"zone1-0000000102": {Position: &replicationdatapb.Status{Position: restoreTestDemotePosition, RelayLogPosition: restoreTestDemotePosition}},
+				},
+				PrimaryStatusResults: map[string]struct {
+					Status *replicationdatapb.PrimaryStatus
+					Error  error
+				}{
+					"zone1-0000000101": {Status: &replicationdatapb.PrimaryStatus{Position: "MySQL56/"}},
+				},
+			},
+			keyspace: "testkeyspace",
+			shard:    "-",
+			primaryElect: &topodatapb.Tablet{
+				Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}}},
+				"zone1-0000000101": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 101}}},
+				"zone1-0000000102": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 102}}},
+			},
+			shouldErr:        true,
+			errShouldContain: "contains transactions not found in primary-elect",
 		},
 		{
 			// MariaDB reports gtid_binlog_pos from DemotePrimary, which includes the transactions that the primary-elect
