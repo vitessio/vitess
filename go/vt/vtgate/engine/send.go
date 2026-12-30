@@ -63,6 +63,10 @@ type Send struct {
 
 	// QueryTimeout contains the optional timeout (in milliseconds) to apply to this query
 	QueryTimeout int
+
+	// LockFunctionsOnly specifies that the query selects only lock
+	// functions, which don't depend on the session's settings.
+	LockFunctionsOnly bool
 }
 
 // ShardName as key for setting shard name in bind variables map
@@ -97,6 +101,13 @@ func (s *Send) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[str
 		}
 	}
 
+	if s.LockFunctionsOnly {
+		// The query runs after MySQL refuses its connection's catch-up, as
+		// a lock function on the lock connection does, so release_lock()
+		// releases a lock a targeted get_lock() took.
+		vcursor.Session().SetRunsAfterRefusedCatchUp(true)
+		defer vcursor.Session().SetRunsAfterRefusedCatchUp(false)
+	}
 	rollbackOnError := s.IsDML // for non-dml queries, there's no need to do a rollback
 	result, errs := vcursor.ExecuteMultiShard(ctx, s, rss, queries, rollbackOnError, s.canAutoCommit(vcursor, rss), false)
 	err = vterrors.Aggregate(errs)
@@ -185,6 +196,9 @@ func (s *Send) description() PrimitiveDescription {
 		"MultishardAutocommit":     s.MultishardAutocommit,
 		"ReservedConnectionNeeded": s.ReservedConnectionNeeded,
 		"QueryTimeout":             s.QueryTimeout,
+	}
+	if s.LockFunctionsOnly {
+		other["LockFunctionsOnly"] = true
 	}
 	return PrimitiveDescription{
 		OperatorType:      "Send",

@@ -2352,7 +2352,28 @@ func TestUnlockTablesRunsAfterRefusedCatchUp(t *testing.T) {
 	assert.Zero(t, other.SettingsVersion)
 }
 
-// TestSetOfUnversionedValueSends: an older vtgate keeps no versions, and a
+// TestTargetedReleaseLockRunsAfterRefusedCatchUp: a shard-targeted SELECT
+// goes to the shard's reserved connection, where a targeted get_lock() took
+// the lock. A SELECT of lock functions only doesn't depend on the settings,
+// so it reaches a connection whose catch-up MySQL refuses and releases the
+// lock there.
+func TestTargetedReleaseLockRunsAfterRefusedCatchUp(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	otherSbc := env.primaries["40-60"]
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+
+	session.TargetString = KsTestSharded + ":40-60"
+	env.exec(t, session, "select release_lock('a')")
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
+		sentQuery{sql: "select release_lock('a') from dual", reservedID: other.ReservedId},
+	)
+	assert.Zero(t, other.SettingsVersion)
+}
+
+// TestSetOfUnversionedValueSends:an older vtgate keeps no versions, and a
 // SET that failed on one shard there leaves the value stored with none, so a
 // reserved connection may not hold it. Outside a transaction, a SET of the
 // same value here sends it to every reserved connection, rather than

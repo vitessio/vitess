@@ -66,8 +66,28 @@ func buildPlanForBypass(stmt sqlparser.Statement, _ *sqlparser.ReservedVars, vsc
 		SingleShardOnly:      false,
 		MultishardAutocommit: hints.multiShardAutocommit,
 		QueryTimeout:         hints.queryTimeout,
+		LockFunctionsOnly:    lockFunctionsOnly(stmt),
 	}
 	return newPlanResult(send), nil
+}
+
+// lockFunctionsOnly reports whether stmt selects only lock functions, such
+// as release_lock(), from dual.
+func lockFunctionsOnly(stmt sqlparser.Statement) bool {
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok || !isOnlyDual(sel) {
+		return false
+	}
+	for _, e := range sel.GetColumns() {
+		expr, ok := e.(*sqlparser.AliasedExpr)
+		if !ok {
+			return false
+		}
+		if _, ok := expr.Expr.(*sqlparser.LockingFunc); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func GetShardRoute(vschema plancontext.VSchema, keyspace, shard string) (*vindexes.Keyspace, error) {
