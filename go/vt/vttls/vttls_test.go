@@ -437,6 +437,41 @@ func TestKeepLastCRLsOfTheCAFile(t *testing.T) {
 	})
 }
 
+// TestKeepLastCRLsOfACACertificateRenewedUnderTheSameKey checks that a CA file
+// that holds a CA certificate twice, renewed under the same subject and key as
+// overlapping renewals and cross-signed certificates are, keeps the last CRL of
+// that CA once. Both certificates validate it, and carrying it for each would
+// double what is kept on every reload.
+func TestKeepLastCRLsOfACACertificateRenewedUnderTheSameKey(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+
+	// The client CA, issued again by the root under the same subject and key.
+	intermediate := loadOneCert(t, certs.ClientCA)
+	rootCert := path.Join(path.Dir(certs.ClientCA), "ca-cert.pem")
+	root, err := tls.LoadX509KeyPair(rootCert, path.Join(path.Dir(certs.ClientCA), "ca-key.pem"))
+	require.NoError(t, err)
+	renewal := *intermediate
+	renewal.SerialNumber = big.NewInt(1000)
+	renewal.NotBefore = intermediate.NotBefore.Add(-time.Minute)
+	der, err := x509.CreateCertificate(rand.Reader, &renewal, loadOneCert(t, rootCert), intermediate.PublicKey, root.PrivateKey)
+	require.NoError(t, err)
+	clientCA := fileContents(t, certs.ClientCA)
+	ca := TLSFileContents{Path: clientCA.Path, Contents: append(append([]byte(nil), clientCA.Contents...), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)}
+	require.Len(t, parseX509Certificates(ca.Contents), 2)
+
+	crls, err := ParseCRLs(fileContents(t, certs.ClientCRL))
+	require.NoError(t, err)
+	fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
+	require.NoError(t, err)
+	for range 5 {
+		crls, err = KeepLastCRLs(crls, fresh, ca, ca)
+		require.ErrorContains(t, err, "whose last CRL therefore stays in force")
+	}
+	require.Len(t, crls, 2, "the CRL file's CRL and one copy of the last CRL of the CA, however many reloads keep it")
+}
+
 // TestKeepLastCRLsOfAnIntermediate checks that the last CRL of an intermediate
 // CA that the CA file does not hold, whose certificate only the peers' chains
 // hold, stays in force while the CA file stays the same, and only then. With

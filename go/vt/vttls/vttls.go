@@ -466,9 +466,14 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	for _, crl := range fresh {
 		inFresh[string(crl.Raw)] = struct{}{}
 	}
+	// What was in force and the CRL file no longer holds, each CRL once.
 	var left []*x509.RevocationList
+	inLeft := make(map[string]struct{})
 	for _, crl := range inForce {
-		if _, found := inFresh[string(crl.Raw)]; !found {
+		_, found := inFresh[string(crl.Raw)]
+		_, listed := inLeft[string(crl.Raw)]
+		if !found && !listed {
+			inLeft[string(crl.Raw)] = struct{}{}
 			left = append(left, crl)
 		}
 	}
@@ -476,10 +481,19 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 		return fresh, nil
 	}
 
+	// kept holds each CRL once: two certificates of the CA file with the same
+	// subject and key, as a renewed or cross-signed CA certificate has, both
+	// validate the same CRL, and carrying it for each would double what is
+	// kept on every reload.
 	kept := append([]*x509.RevocationList(nil), fresh...)
+	inKept := inFresh
 	var missing []string
 	carry := func(issuer string, last, freshOfIssuer []*x509.RevocationList) {
 		for _, crl := range carriedCRLs(newestCompleteCRLs(last), freshOfIssuer) {
+			if _, done := inKept[string(crl.Raw)]; done {
+				continue
+			}
+			inKept[string(crl.Raw)] = struct{}{}
 			kept = append(kept, crl)
 			missing = append(missing, fmt.Sprintf("%s (%s)", issuer, describeCRLScope(crl)))
 		}

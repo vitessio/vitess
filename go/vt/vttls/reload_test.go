@@ -756,3 +756,48 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, warnings.Load(), "a CRL file that has not changed since it was loaded is nothing to warn about")
 }
+
+// TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads checks that a
+// config built from other contents of a CRL file while ReloadCachedFiles comes
+// to that file counts as a change, even when the file holds again what the
+// last reload saw by the time it is read. gRPC credentials rebuild their config
+// only when CachedFilesGeneration moves: without it, credentials built from the
+// contents in between would keep them, until another reload with
+// --tls-reload-on-sighup alone.
+func TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	ResetCachedFilesForTest()
+	t.Cleanup(ResetCachedFilesForTest)
+	root := t.TempDir()
+	file := func(name string) string { return path.Join(root, name) }
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, "ca", "02", "server", "server.example.com")
+	tlstest.CreateCRL(root, "ca")
+	crl := file("live-crl.pem")
+	copyFile(t, crl, file("ca-crl.pem"))
+	saw := file("saw-crl.pem")
+	copyFile(t, saw, file("ca-crl.pem"))
+	tlstest.RevokeCertAndRegenerateCRL(root, "ca", "server")
+	clientConfig := func() {
+		_, err := ClientConfig(VerifyIdentity, "", "", file("ca-cert.pem"), crl, "server.example.com")
+		require.NoError(t, err)
+	}
+	clientConfig()
+	changed, err := ReloadCachedFiles()
+	requireNoErrorFor(t, err, root)
+	require.False(t, changed, "the reload must have seen the CRL file for this test to be meaningful")
+
+	// As the reload comes to the CRL file, a config is built from the newer
+	// CRL, and the file then holds again what the last reload saw.
+	t.Cleanup(func() { beforeCRLReload = nil })
+	beforeCRLReload = func(crlWatch) {
+		copyFile(t, crl, file("ca-crl.pem"))
+		clientConfig()
+		copyFile(t, crl, saw)
+	}
+	generation := CachedFilesGeneration()
+	changed, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, root)
+	require.True(t, changed, "a config built from other contents of the CRL file during the reload must count as a change")
+	require.NotEqual(t, generation, CachedFilesGeneration(), "the credentials built from the other contents must be rebuilt")
+}
