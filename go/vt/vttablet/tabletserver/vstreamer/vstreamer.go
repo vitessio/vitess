@@ -298,7 +298,7 @@ func (vs *vstreamer) refreshHistorianForStartup(ctx context.Context) error {
 // parseEvents parses and sends events.
 // eventReceived is called after each event taken from events: with binlog
 // read-ahead on, it lets a binlog reader waiting for room go on.
-func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error, eventReceived func()) error {
+func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error, eventReceived func()) (err error) {
 	// bufferAndTransmit uses bufferedEvents and curSize to buffer events.
 	var (
 		bufferedEvents []*binlogdatapb.VEvent
@@ -353,6 +353,19 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		}
 		return vs.send(vevents)
 	}
+	// A stream that ends with an error first sends the complete transactions
+	// it holds. Without grouping they would have been sent already, and the
+	// error's position includes them: a retry would hold and drop them
+	// again, and moving the workflow past the failed event would skip them.
+	defer func() {
+		if err == nil || groupedTxns == 0 {
+			return
+		}
+		if flushErr := flushGroup(); flushErr != nil && flushErr != io.EOF {
+			log.Warn("failed to send grouped transactions before ending the stream",
+				slog.Any("error", flushErr), slog.Any("stream_error", err))
+		}
+	}()
 
 	// Only the following patterns are possible:
 	// BEGIN->ROWs or Statements->GTID->COMMIT. In the case of large transactions, this can be broken into chunks.

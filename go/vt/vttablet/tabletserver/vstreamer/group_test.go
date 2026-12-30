@@ -42,6 +42,10 @@ const groupTestWait = 30 * time.Second
 type groupTestStream struct {
 	vs   *vstreamer
 	msgs chan groupMsg
+	// For a replayed stream: ended is closed once parseEvents has returned
+	// result.
+	ended  chan struct{}
+	result error
 }
 
 // groupMsg is a message the stream sent. throttled is whether the stream's
@@ -159,12 +163,15 @@ func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, thrott
 	for _, ev := range evs {
 		events <- ev
 	}
-	done := make(chan error, 1)
-	go func() { done <- gs.vs.parseEvents(ctx, events, make(chan error), func() {}) }()
+	gs.ended = make(chan struct{})
+	go func() {
+		gs.result = gs.vs.parseEvents(ctx, events, make(chan error), func() {})
+		close(gs.ended)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case <-gs.ended:
 		case <-time.After(groupTestWait):
 			t.Error("stream did not end after cancel")
 		}
@@ -572,6 +579,39 @@ func TestVStreamerGroupFlushWhenQueueDrains(t *testing.T) {
 			require.FailNow(t, "held commits were not sent after the binlog rotation")
 		}
 	}
+}
+
+// TestVStreamerGroupFlushOnError checks that a stream ending with an error
+// first sends the complete transactions it holds. Without grouping they
+// would have been sent already, and the error's position includes them: a
+// retry would hold and drop them again, and skipping the failed event would
+// skip them too.
+func TestVStreamerGroupFlushOnError(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 20
+	execStatements(t, inserts("group_t1", 0, txns))
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == txns })
+	evs = append(evs, mysql.NewInvalidEvent())
+
+	base := engine.vstreamerGroupedCommits.Get()
+	gs := replayGroupStream(t, pos, evs, nil)
+	select {
+	case <-gs.ended:
+	case <-time.After(groupTestWait):
+		require.FailNow(t, "stream did not end at the invalid event")
+	}
+	require.ErrorContains(t, gs.result, "invalid data")
+	require.Greater(t, engine.vstreamerGroupedCommits.Get(), base, "no commit was held")
+	commits := 0
+	for len(gs.msgs) > 0 {
+		commits += countType((<-gs.msgs).evs, binlogdatapb.VEventType_COMMIT)
+	}
+	require.Equal(t, txns, commits, "held commits dropped at the error")
 }
 
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
