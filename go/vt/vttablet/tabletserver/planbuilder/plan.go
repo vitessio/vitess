@@ -193,8 +193,14 @@ type Plan struct {
 	// Permissions does not cover everything the statement touches, whether
 	// it is empty or names the tables the parser did keep. Under strict
 	// table ACL the executor denies such a statement rather than skip the
-	// check.
+	// check. The query engine also sets it for a statement that calls a
+	// stored function, which only MySQL can tell.
 	TablesUndetermined bool
+	// StoredFunction is the name of a stored function that the statement
+	// calls, for the denial or the dry run's log to name. It is empty when
+	// there is none, when BuildPermissions flags the statement already, or
+	// when neither strict table ACL nor its dry run is on.
+	StoredFunction string
 
 	// FullQuery will be set for all plans.
 	FullQuery *sqlparser.ParsedQuery

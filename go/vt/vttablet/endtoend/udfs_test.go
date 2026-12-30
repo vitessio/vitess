@@ -76,6 +76,12 @@ func TestUDFs(t *testing.T) {
 		`[[BINARY("myudf") INT8(1) BINARY("udf.so") ENUM("aggregate")]]`,
 		`[[VARBINARY("myudf") VARBINARY("double") VARBINARY("aggregate")]]`)
 
+	// A loadable function runs in the server and is no stored function, so table ACL
+	// lets it through. MySQL refuses to initialize this one without an argument, which
+	// is how the tablet asks about it.
+	_, err = client.Execute("select myudf(1.0e0)", nil)
+	require.NoError(t, err)
+
 	// dropping the user defined function.
 	err = cluster.Execute([]string{"drop function myudf"}, "vttest")
 	require.NoError(t, err)

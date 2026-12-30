@@ -98,6 +98,10 @@ type TxEngine struct {
 	preparedPool *TxPreparedPool
 	twoPC        *TwoPC
 	dxNotify     func()
+
+	// functions finds the calls to stored functions in the settings of a reservation.
+	// The query engine owns it, and refreshes its answers when the schema is reloaded.
+	functions *functionChecker
 }
 
 // TwoPC can be disallowed for various reasons. These are the reasons we keep track off
@@ -649,7 +653,7 @@ func rewriteDoubleSlashComments(parser *sqlparser.Parser, queries []string) []st
 // validateSettings validates the pre-queries of a reservation, which are
 // executed directly on the reserved connection, see
 // planbuilder.ValidateSettingsSQLMode.
-func (te *TxEngine) validateSettings(preQueries []string) error {
+func (te *TxEngine) validateSettings(ctx context.Context, preQueries []string) error {
 	for _, query := range preQueries {
 		if err := checkForwardedText(query); err != nil {
 			return err
@@ -660,6 +664,14 @@ func (te *TxEngine) validateSettings(preQueries []string) error {
 	rejectSubqueries, dryRunSetting := settingsRejectSubqueries(preQueries, parser, cfg.StrictTableACL, cfg.EnableTableACLDryRun)
 	if err := planbuilder.ValidateSettingsSQLMode(preQueries, parser, rejectSubqueries); err != nil {
 		return err
+	}
+	if cfg.StrictTableACL || cfg.EnableTableACLDryRun {
+		if te.functions == nil {
+			return vterrors.VT13001("the transaction engine has no function checker")
+		}
+		if err := te.functions.checkSettings(ctx, preQueries, parser); err != nil {
+			return err
+		}
 	}
 	logDryRunSetting(dryRunSetting, cfg.SanitizeLogMessages, parser)
 	return nil
@@ -673,7 +685,7 @@ func (te *TxEngine) ReserveBegin(ctx context.Context, options *querypb.ExecuteOp
 	// settings pool's BuildSettingQuery pass, so the settings validation must run here —
 	// before any connection is acquired or state is changed.
 	preQueries = rewriteDoubleSlashComments(te.env.Environment().Parser(), preQueries)
-	if err := te.validateSettings(preQueries); err != nil {
+	if err := te.validateSettings(ctx, preQueries); err != nil {
 		return 0, "", err
 	}
 	err := te.isTxPoolAvailable(te.beginRequests.Add)
@@ -704,7 +716,7 @@ func (te *TxEngine) Reserve(ctx context.Context, options *querypb.ExecuteOptions
 	defer span.Finish()
 	// see ReserveBegin: validate before any connection is acquired or tainted
 	preQueries = rewriteDoubleSlashComments(te.env.Environment().Parser(), preQueries)
-	if err := te.validateSettings(preQueries); err != nil {
+	if err := te.validateSettings(ctx, preQueries); err != nil {
 		return 0, err
 	}
 	if txID == 0 {

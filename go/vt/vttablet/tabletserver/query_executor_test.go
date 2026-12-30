@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,11 +41,13 @@ import (
 
 	"vitess.io/vitess/go/mysql"
 	"vitess.io/vitess/go/mysql/fakesqldb"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/sync2"
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/callinfo"
 	"vitess.io/vitess/go/vt/callinfo/fakecallinfo"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/sidecardb"
@@ -1488,18 +1492,28 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 	// may run the statement. A CALL can run a SQL SECURITY DEFINER procedure
 	// with its definer's privileges, and LOAD DATA INFILE reads files on the
 	// server, neither of which table ACL grants, so both stay exempt-only.
+	// A stored function is as opaque as a DO: the statement that calls it names none of
+	// the tables that it reads and writes.
+	const undetermined = "for a table set that cannot be determined (ACL check error)"
+	const callsFunction = "for a table set that cannot be determined: " +
+		"it calls function 'f', which is not built into MySQL (ACL check error)"
+	db.AddRejectedQuery(functionCheckQuery("f"), sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "FUNCTION does not exist"))
+	db.AddQuery("select f() from dual limit 10001", &sqltypes.Result{})
 	cases := []struct {
 		name          string
 		query         string
+		sent          string // what the backend sees
 		planID        planbuilder.PlanType
 		allTablesRuns bool
+		denial        string
 	}{
-		{"do with table subquery", "do (select email from test_table where pk = 3 limit 1)", planbuilder.PlanOtherAdmin, true},
-		{"call stored procedure", "call test_proc()", planbuilder.PlanCallProc, false},
+		{"do with table subquery", "do (select email from test_table where pk = 3 limit 1)", "do (select email from test_table where pk = 3 limit 1)", planbuilder.PlanOtherAdmin, true, undetermined},
+		{"select with stored function", "select f()", "select f() from dual limit 10001", planbuilder.PlanSelect, true, callsFunction},
+		{"call stored procedure", "call test_proc()", "call test_proc()", planbuilder.PlanCallProc, false, undetermined},
 		// LOAD DATA is the same gap on the write side: the parser discards
 		// everything after LOAD DATA, and the stock init_db.sql grants vt_app
 		// the FILE privilege, so a server-side INFILE into a denied table runs.
-		{"load data into table", "load data infile '/var/lib/mysql-files/x.csv' into table test_table", planbuilder.PlanLoad, false},
+		{"load data into table", "load data infile '/var/lib/mysql-files/x.csv' into table test_table", "load data infile '/var/lib/mysql-files/x.csv' into table test_table", planbuilder.PlanLoad, false, undetermined},
 	}
 
 	// test_table is readable only by "superuser"; the caller "u2" is in no group.
@@ -1561,15 +1575,15 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 				require.Equal(t, tc.planID, qre.plan.PlanID)
 				require.True(t, qre.plan.TablesUndetermined, "the planner must flag the statement's table set as undetermined")
 				deniedBefore := tsv.stats.TableaclDenied.Counts()[statsKey]
-				calledBefore := db.GetQueryCalledNum(tc.query)
+				calledBefore := db.GetQueryCalledNum(tc.sent)
 				_, err := qre.Execute()
 				require.Error(t, err, "an authenticated caller with no grants must not run an opaque statement under strict table ACL")
 				// Denied means denied before execution: the backend must not have
 				// seen the statement at all.
-				assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.query), "the backend must not see a statement the ACL denied")
+				assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.sent), "the backend must not see a statement the ACL denied")
 				assert.Equal(t, vtrpcpb.Code_PERMISSION_DENIED, vterrors.Code(err))
 				// The denial names the caller's groups like a per-table one does.
-				require.EqualError(t, err, tc.planID.String()+" command denied to user 'u2', in groups [eng, beta], for a table set that cannot be determined (ACL check error)")
+				require.EqualError(t, err, tc.planID.String()+" command denied to user 'u2', in groups [eng, beta], "+tc.denial)
 				assert.Equal(t, deniedBefore+1, tsv.stats.TableaclDenied.Counts()[statsKey], "the denial must be counted under the undetermined-table key")
 			})
 
@@ -1582,10 +1596,10 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 				require.NoError(t, err)
 				exemptCtx := callerid.NewContext(t.Context(), nil, &querypb.VTGateCallerID{Username: "exempt-acl"})
 				qre := newTestQueryExecutor(exemptCtx, tsv, tc.query, 0)
-				calledBefore := db.GetQueryCalledNum(tc.query)
+				calledBefore := db.GetQueryCalledNum(tc.sent)
 				_, err = qre.Execute()
 				require.NoError(t, err, "an exempt caller must still be able to run the statement under strict table ACL")
-				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.query), "the statement must reach the backend")
+				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.sent), "the statement must reach the backend")
 			})
 
 			t.Run("dry run only records", func(t *testing.T) {
@@ -1593,20 +1607,33 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 				tsv.qe.enableTableACLDryRun = true
 				qre := newTestQueryExecutor(ctx, tsv, tc.query, 0)
 				pseudoBefore := tsv.stats.TableaclPseudoDenied.Counts()[statsKey]
-				calledBefore := db.GetQueryCalledNum(tc.query)
+				calledBefore := db.GetQueryCalledNum(tc.sent)
+				logs := logtest.Capture(t, slog.LevelWarn)
 				_, err := qre.Execute()
 				require.NoError(t, err, "a dry run must not enforce the ACL")
-				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.query), "the statement must reach the backend")
+				// The log names the function, which the counter can't.
+				records := slices.DeleteFunc(logs.Records(t), func(record map[string]any) bool {
+					return record["logger"] != "functionDryRun"
+				})
+				if tc.denial != callsFunction {
+					assert.Empty(t, records)
+				} else if assert.Len(t, records, 1) {
+					assert.Equal(t, "f", records[0]["function"])
+					assert.Equal(t, tc.planID.String(), records[0]["plan_type"])
+					assert.Equal(t, "u2", records[0]["user"])
+					assert.Equal(t, []any{"eng", "beta"}, records[0]["groups"])
+				}
+				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.sent), "the statement must reach the backend")
 				assert.Equal(t, pseudoBefore+1, tsv.stats.TableaclPseudoDenied.Counts()[statsKey], "a dry run must count the denial under the undetermined-table key")
 			})
 
 			t.Run("strict table ACL off runs", func(t *testing.T) {
 				tsv := newServer(t, noFlags)
 				qre := newTestQueryExecutor(ctx, tsv, tc.query, 0)
-				calledBefore := db.GetQueryCalledNum(tc.query)
+				calledBefore := db.GetQueryCalledNum(tc.sent)
 				_, err := qre.Execute()
 				require.NoError(t, err, "with strict table ACL off the statement must still run")
-				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.query), "the statement must reach the backend")
+				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.sent), "the statement must reach the backend")
 			})
 
 			// A caller holding every role in a group that covers every table may
@@ -1618,18 +1645,18 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 				qre := newTestQueryExecutor(adminCtx, tsv, tc.query, 0)
 				require.True(t, qre.plan.TablesUndetermined)
 				if !tc.allTablesRuns {
-					calledBefore := db.GetQueryCalledNum(tc.query)
+					calledBefore := db.GetQueryCalledNum(tc.sent)
 					_, err := qre.Execute()
-					require.EqualError(t, err, tc.planID.String()+" command denied to user 'u4' for a table set that cannot be determined (ACL check error)")
-					assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.query), "the backend must not see a statement the ACL denied")
+					require.EqualError(t, err, tc.planID.String()+" command denied to user 'u4' "+tc.denial)
+					assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.sent), "the backend must not see a statement the ACL denied")
 					return
 				}
 				allowedKey := strings.Join([]string{"undetermined-table-set", "", tc.planID.String(), "u4"}, ".")
 				allowedBefore := tsv.stats.TableaclAllowed.Counts()[allowedKey]
-				calledBefore := db.GetQueryCalledNum(tc.query)
+				calledBefore := db.GetQueryCalledNum(tc.sent)
 				_, err := qre.Execute()
 				require.NoError(t, err, "a caller with every role on every table must be able to run the statement under strict table ACL")
-				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.query), "the statement must reach the backend")
+				assert.Equal(t, calledBefore+1, db.GetQueryCalledNum(tc.sent), "the statement must reach the backend")
 				assert.Equal(t, allowedBefore+1, tsv.stats.TableaclAllowed.Counts()[allowedKey], "the access must be counted as allowed, under the same empty table group as a denial")
 			})
 
@@ -1662,10 +1689,10 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 					// so an alert on it still matches with a "%" group.
 					deniedKey := strings.Join([]string{"undetermined-table-set", "", tc.planID.String(), user}, ".")
 					deniedBefore := tsv.stats.TableaclDenied.Counts()[deniedKey]
-					calledBefore := db.GetQueryCalledNum(tc.query)
+					calledBefore := db.GetQueryCalledNum(tc.sent)
 					_, err := qre.Execute()
-					require.EqualError(t, err, tc.planID.String()+" command denied to user '"+user+"' for a table set that cannot be determined (ACL check error)")
-					assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.query), "the backend must not see a statement the ACL denied")
+					require.EqualError(t, err, tc.planID.String()+" command denied to user '"+user+"' "+tc.denial)
+					assert.Equal(t, calledBefore, db.GetQueryCalledNum(tc.sent), "the backend must not see a statement the ACL denied")
 					assert.Equal(t, deniedBefore+1, tsv.stats.TableaclDenied.Counts()[deniedKey], "the denial must be counted under an empty table group")
 				})
 			}
@@ -1718,6 +1745,160 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		require.NoError(t, tableacl.InitFromProto(config))
 		_, err := qre.Execute()
 		require.NoError(t, err, "the plan must be checked against the configuration it was built with")
+	})
+
+	// With strict table ACL and its dry run off, a call costs no query to MySQL.
+	t.Run("a function is not checked with strict table ACL off", func(t *testing.T) {
+		tsv := newServer(t, noFlags)
+		setups := db.GetQueryCalledNum(functionCheckSetupQuery)
+		qre := newTestQueryExecutor(ctx, tsv, "select f()", 0)
+		_, err := qre.Execute()
+		require.NoError(t, err)
+		assert.False(t, qre.plan.TablesUndetermined)
+
+		// A change of the loadable functions doesn't drop the cached plans either.
+		schema := tsv.qe.schema.Load()
+		tsv.qe.schemaChanged(schema.tables, nil, nil, nil, true)
+		assert.Equal(t, schema.epoch, tsv.qe.schema.Load().epoch)
+		assert.Nil(t, tsv.qe.functions.refreshing)
+		assert.Equal(t, setups, db.GetQueryCalledNum(functionCheckSetupQuery))
+	})
+
+	// When MySQL gives no answer, only a caller that a stored function would be denied
+	// to is refused, and the plan isn't cached, so the next try asks again.
+	t.Run("a function that cannot be checked", func(t *testing.T) {
+		useAllTablesConfig(t)
+		const query = "select upper('a')"
+		check := functionCheckQuery("upper")
+		db.AddQuery("select upper('a') from dual limit 10001", &sqltypes.Result{})
+		db.AddRejectedQuery(check, sqlerror.NewSQLError(sqlerror.ERServerShutdown, sqlerror.SSNetError, "Server shutdown in progress"))
+		t.Cleanup(func() { db.DeleteRejectedQuery(check) })
+		tsv := newServer(t, enableStrictTableACL)
+		f, err := tableacl.GetCurrentACLFactory()
+		require.NoError(t, err)
+		tsv.qe.exemptACL, err = f.New([]string{"exempt-acl"})
+		require.NoError(t, err)
+
+		newExecutors := map[string]func(context.Context) *QueryExecutor{
+			"execute": func(ctx context.Context) *QueryExecutor { return newTestQueryExecutor(ctx, tsv, query, 0) },
+			"stream":  func(ctx context.Context) *QueryExecutor { return newTestQueryExecutorStreaming(ctx, tsv, query, 0) },
+		}
+		for name, newExecutor := range newExecutors {
+			err := newExecutor(ctx).checkPermissions()
+			require.ErrorContains(t, err, "cannot tell whether function 'upper' is built into MySQL", name)
+			// With UNAVAILABLE, VTGate would take the tablet for gone and drop the
+			// session's reserved connection, with its temporary tables.
+			assert.Equal(t, vtrpcpb.Code_INTERNAL, vterrors.Code(err), name)
+			exemptCtx := callerid.NewContext(t.Context(), nil, &querypb.VTGateCallerID{Username: "exempt-acl"})
+			require.NoError(t, newExecutor(exemptCtx).checkPermissions(), name)
+			require.NoError(t, newExecutor(adminCtx).checkPermissions(), name)
+			require.NoError(t, newExecutor(tabletenv.LocalContext()).checkPermissions(), name)
+		}
+		dryRun := newServer(t, enableTableACLDryRun)
+		require.NoError(t, newTestQueryExecutor(ctx, dryRun, query, 0).checkPermissions())
+
+		db.AddRejectedQuery(check, sqlerror.NewSQLError(sqlerror.ERWrongParamcountToNativeFct, sqlerror.SSUnknownSQLState, "Incorrect parameter count"))
+		for name, newExecutor := range newExecutors {
+			require.NoError(t, newExecutor(ctx).checkPermissions(), name)
+		}
+	})
+
+	// The tablet asks about common functions before it serves and keeps the answers, so
+	// a query that calls one doesn't depend on a new connection to MySQL.
+	t.Run("a common function while MySQL refuses connections", func(t *testing.T) {
+		db.AddQuery(functionCheckQuery("lower"), &sqltypes.Result{})
+		tsv := newServer(t, enableStrictTableACL)
+		db.EnableConnFail()
+		t.Cleanup(db.DisableConnFail)
+		const query = "select lower('a')"
+		require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
+
+		tables := tsv.qe.schema.Load().tables
+		altered := []*eschema.Table{tables["test_table"]}
+		tsv.qe.schemaChanged(tables, nil, altered, nil, true)
+		require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
+	})
+
+	// The answer is cached with the plan. A denial must not outlive a schema reload,
+	// because a loadable function can have been created since, and a plan or a connection
+	// setting that is allowed must not outlive a change of the loadable functions.
+	t.Run("a schema reload drops the plans and settings with an old answer", func(t *testing.T) {
+		const query = "select udf()"
+		check := functionCheckQuery("udf")
+		notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "FUNCTION does not exist")
+		db.AddRejectedQuery(check, notFound)
+		tsv := newServer(t, enableStrictTableACL)
+		for range 2 { // The cache doesn't keep a plan the first time it sees the query.
+			require.ErrorContains(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions(), "it calls function 'udf'")
+		}
+		// A plan that skips the cache doesn't ask MySQL each time.
+		checks := db.GetQueryCalledNum(check)
+		for range 2 {
+			plan, err := tsv.qe.GetPlan(ctx, tabletenv.NewLogStats(ctx, "test", streamlog.QueryLogConfig{}), query, true, false)
+			require.NoError(t, err)
+			assert.Equal(t, "udf", plan.StoredFunction)
+		}
+		assert.Equal(t, checks, db.GetQueryCalledNum(check))
+
+		db.DeleteRejectedQuery(check)
+		db.AddQuery(check, &sqltypes.Result{})
+		require.ErrorContains(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions(), "it calls function 'udf'")
+
+		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, false)
+		for range 2 {
+			require.NoError(t, newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions())
+		}
+
+		// A reload that changes no answer keeps the setting: a pooled connection that has
+		// it applied would need a reset for another one.
+		settings := []string{"set @@time_zone = udf()"}
+		allowed, err := tsv.qe.GetConnSetting(ctx, settings)
+		require.NoError(t, err)
+		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
+		refreshEnded := func() bool {
+			functions := tsv.qe.functions
+			functions.mu.Lock()
+			defer functions.mu.Unlock()
+			return functions.refreshing == nil
+		}
+		require.Eventually(t, refreshEnded, 30*time.Second, 10*time.Millisecond)
+		kept, err := tsv.qe.GetConnSetting(ctx, settings)
+		require.NoError(t, err)
+		assert.Same(t, allowed, kept)
+
+		// The reverse: a stored function has replaced the loadable one. The tablet asks
+		// MySQL in the background.
+		db.AddRejectedQuery(check, notFound)
+		tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
+		denied := func(c *assert.CollectT) {
+			err := newTestQueryExecutor(ctx, tsv, query, 0).checkPermissions()
+			require.ErrorContains(c, err, "it calls function 'udf'")
+			_, err = tsv.qe.GetConnSetting(ctx, settings)
+			assert.ErrorContains(c, err, "must not call function 'udf'")
+		}
+		assert.EventuallyWithT(t, denied, 30*time.Second, 10*time.Millisecond)
+		assert.NotEmpty(t, tsv.qe.schema.Load().tables, "the tables stay")
+
+		// A stored function replaces a loadable one, and a reload runs, while MySQL's
+		// answer to the first check is on its way. Neither cache may keep that answer.
+		replaceDuringCheck := func(name string) {
+			check := functionCheckQuery(name)
+			db.AddQuery(check, &sqltypes.Result{})
+			db.SetBeforeFunc(check, func() {
+				db.AddRejectedQuery(check, notFound)
+				tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
+			})
+		}
+		replaceDuringCheck("udf_in_query")
+		for range 2 {
+			err := newTestQueryExecutor(ctx, tsv, "select udf_in_query()", 0).checkPermissions()
+			require.ErrorContains(t, err, "it calls function 'udf_in_query'")
+		}
+		replaceDuringCheck("udf_in_setting")
+		for range 2 {
+			_, err := tsv.qe.GetConnSetting(ctx, []string{"set @@time_zone = udf_in_setting()"})
+			require.ErrorContains(t, err, "must not call function 'udf_in_setting'")
+		}
 	})
 }
 
@@ -3194,13 +3375,14 @@ func TestSettingsRejectUnsafeConnectionCharsets(t *testing.T) {
 }
 
 // A setting is applied with no table ACL check, so under strict table ACL one
-// that would read a table through a subquery is rejected before it reaches the
-// backend, on the settings-pool path and on both reservation paths alike.
+// that could read a table through a subquery or a stored function is rejected
+// before it reaches the backend, on the settings-pool path and on both
+// reservation paths alike.
 // Without strict table ACL there is nothing for the check to protect, and a
 // vtgate from before the value was sent still sends a targeted session's SET
 // expression as written, so the setting is accepted as it always was. A table
 // ACL dry run accepts it too, as it lets through any request the ACL would deny.
-func TestSettingsWithSubqueryUnderStrictTableACL(t *testing.T) {
+func TestSettingsUnderStrictTableACL(t *testing.T) {
 	subquerySetting := "set @@sql_select_limit = (select count(*) from test_table)"
 	settingErr := "connection setting must not contain a subquery"
 
@@ -3246,6 +3428,92 @@ func TestSettingsWithSubqueryUnderStrictTableACL(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	functionSetting := "set @@time_zone = f()"
+	functionErr := "connection setting must not call function 'f', which is not built into MySQL"
+	notFound := sqlerror.NewSQLError(sqlerror.ERSPDoesNotExist, sqlerror.SSClientError, "FUNCTION does not exist")
+	shutdown := sqlerror.NewSQLError(sqlerror.ERServerShutdown, sqlerror.SSNetError, "Server shutdown in progress")
+	// applySettings applies settings on each path that takes them, and returns the errors.
+	applySettings := func(t *testing.T, tsv *TabletServer, settings ...string) map[string]error {
+		ctx, options, errs := t.Context(), &querypb.ExecuteOptions{}, map[string]error{}
+		connID, _, err := tsv.te.ReserveBegin(ctx, options, settings)
+		errs["ReserveBegin"] = err
+		if err == nil {
+			require.NoError(t, tsv.te.Release(ctx, connID))
+		}
+		connID, err = tsv.te.Reserve(ctx, options, 0, settings)
+		errs["Reserve"] = err
+		if err == nil {
+			require.NoError(t, tsv.te.Release(ctx, connID))
+		}
+		_, errs["GetConnSetting"] = tsv.qe.GetConnSetting(ctx, settings)
+		return errs
+	}
+
+	t.Run("strict table ACL rejects a stored function", func(t *testing.T) {
+		db := setUpQueryExecutorTest(t)
+		defer db.Close()
+		tsv := newTestTabletServer(t.Context(), enableStrictTableACL, db)
+		defer tsv.StopService()
+
+		db.AddRejectedQuery(functionCheckQuery("f"), notFound)
+		for path, err := range applySettings(t, tsv, functionSetting) {
+			require.EqualError(t, err, functionErr, path)
+			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err), path)
+		}
+		for path, err := range applySettings(t, tsv, functionSetting, subquerySetting) {
+			require.EqualError(t, err, settingErr, path)
+		}
+		// sqlparser takes endpoint for st_endpoint, but MySQL can have a stored endpoint.
+		db.AddRejectedQuery(functionCheckQuery("endpoint"), notFound)
+		for path, err := range applySettings(t, tsv, "set @@time_zone = endpoint(1)") {
+			require.ErrorContains(t, err, "must not call function 'endpoint'", path)
+		}
+		db.AddRejectedQuery(functionCheckQuery("f"), shutdown)
+		tsv.qe.functions.forgetStored()
+		for path, err := range applySettings(t, tsv, functionSetting) {
+			require.EqualError(t, err, "cannot tell whether function 'f' is built into MySQL", path)
+		}
+		assert.Zero(t, db.GetQueryCalledNum(functionSetting), "a rejected setting must not reach the backend")
+
+		// Without the checker, a setting can't be checked, so none may be applied.
+		tsv.te.functions = nil
+		_, err := tsv.te.Reserve(t.Context(), &querypb.ExecuteOptions{}, 0, []string{functionSetting})
+		require.ErrorContains(t, err, "VT13001")
+	})
+
+	t.Run("a dry run applies and logs a stored function", func(t *testing.T) {
+		db := setUpQueryExecutorTest(t)
+		defer db.Close()
+		db.AddQuery(functionSetting, &sqltypes.Result{})
+		origLogger := logSettingFunctionDryRun
+		t.Cleanup(func() { logSettingFunctionDryRun = origLogger })
+		for _, flags := range []executorFlags{enableTableACLDryRun, enableStrictTableACL | enableTableACLDryRun} {
+			tsv := newTestTabletServer(t.Context(), flags, db)
+			defer tsv.StopService()
+			for _, reply := range []error{notFound, shutdown} {
+				db.AddRejectedQuery(functionCheckQuery("f"), reply)
+				tsv.qe.functions.forgetStored()
+				before := db.GetQueryCalledNum(functionSetting)
+				resetLog := func() {
+					logSettingFunctionDryRun = logutil.NewThrottledLogger("SettingFunctionDryRun", time.Minute)
+				}
+				resetLog()
+				for path, err := range applySettings(t, tsv, functionSetting) {
+					require.NoError(t, err, path)
+				}
+				assert.False(t, logSettingFunctionDryRun.GetLastLogTime().IsZero())
+				assert.Equal(t, before+2, db.GetQueryCalledNum(functionSetting))
+
+				// A reservation logs too, and not only the settings pool.
+				resetLog()
+				connID, err := tsv.te.Reserve(t.Context(), &querypb.ExecuteOptions{}, 0, []string{functionSetting})
+				require.NoError(t, err)
+				require.NoError(t, tsv.te.Release(t.Context(), connID))
+				assert.False(t, logSettingFunctionDryRun.GetLastLogTime().IsZero())
+			}
+		}
+	})
 
 	// the dry run logs a setting with a subquery only once the rest of the
 	// settings validation has passed, so a setting rejected for another reason
@@ -3406,6 +3674,7 @@ const baseShowTablesWithSizesPattern = `SELECT t\.table_name.*SUM\(i\.file_size\
 
 func initQueryExecutorTestDB(db *fakesqldb.DB) {
 	addQueryExecutorSupportedQueries(db)
+	db.AddQuery(functionCheckSetupQuery, &sqltypes.Result{})
 	db.AddQueryPattern(baseShowTablesWithSizesPattern, &sqltypes.Result{
 		Fields: mysql.BaseShowTablesWithSizesFields,
 		Rows: [][]sqltypes.Value{

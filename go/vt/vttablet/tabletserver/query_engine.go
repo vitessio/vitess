@@ -67,6 +67,10 @@ type TabletPlan struct {
 	// the ACL a caller must be a member of to run a statement whose tables
 	// cannot be determined. It is nil when the tables are determined.
 	AuthorizedUndetermined *tableacl.ACLResult
+	// functionCheckErr is set when MySQL couldn't be asked whether the statement calls
+	// a stored function. TablesUndetermined is set too, and a caller that it denies
+	// gets this error instead. Such a plan isn't cached.
+	functionCheckErr error
 
 	QueryCount   uint64
 	Time         uint64
@@ -113,6 +117,13 @@ func (ep *TabletPlan) buildAuthorized() {
 		// grants neither, so not even every role on every table covers them.
 		ep.AuthorizedUndetermined = &tableacl.ACLResult{ACL: tacl.DenyAllACL{}}
 	default:
+		// This includes a statement that calls a stored function, although one can
+		// have its definer's privileges too. MySQL lets a function do less than a
+		// procedure: no dynamic SQL, and no DDL except to create and drop temporary
+		// tables. But with the privileges for it, a function can still do what table
+		// ACL doesn't grant, such as use files on the server, SET GLOBAL or SHUTDOWN.
+		// We accept that risk: a caller with every role on every table must be trusted
+		// with every function that the operator creates.
 		ep.AuthorizedUndetermined = tableacl.AuthorizedForAllTables()
 	}
 }
@@ -194,6 +205,9 @@ type QueryEngine struct {
 	settings         *SettingsCache
 	queryRuleSources *rules.Map
 
+	// settingsEpoch goes up when a cached setting can be one that is refused now.
+	settingsEpoch atomic.Uint32
+
 	// Pools
 	conns       *connpool.Pool
 	streamConns *connpool.Pool
@@ -232,8 +246,14 @@ type QueryEngine struct {
 	// stats flags
 	enablePerWorkloadTableMetrics bool
 
+	// functions finds the calls to stored functions, for table ACL.
+	functions *functionChecker
+
 	// Loggers
 	accessCheckerLogger *logutil.ThrottledLogger
+	// functionDryRunLogger logs the calls to stored functions that a table ACL dry run
+	// allows and strict table ACL denies.
+	functionDryRunLogger *logutil.ThrottledLogger
 
 	redactUIQuery bool
 }
@@ -282,6 +302,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	}
 	qe.txSerializer = txserializer.New(env)
 
+	qe.functions = newFunctionChecker(env)
 	qe.strictTableACL = config.StrictTableACL
 	qe.enableTableACLDryRun = config.EnableTableACLDryRun
 
@@ -308,6 +329,7 @@ func NewQueryEngine(env tabletenv.Env, se *schema.Engine) *QueryEngine {
 	planbuilder.PassthroughDMLs = config.PassthroughDML
 
 	qe.accessCheckerLogger = logutil.NewThrottledLogger("accessChecker", 1*time.Second)
+	qe.functionDryRunLogger = logutil.NewThrottledLogger("functionDryRun", time.Minute)
 
 	env.Exporter().NewGaugeFunc("MaxResultSize", "Query engine max result size", qe.maxResultSize.Load)
 	env.Exporter().NewGaugeFunc("WarnResultSize", "Query engine warn result size", qe.warnResultSize.Load)
@@ -394,6 +416,8 @@ func (qe *QueryEngine) Open() error {
 
 	qe.streamConns.Open(config.DB.AppWithDB(), config.DB.DbaWithDB(), config.DB.AppDebugWithDB())
 	qe.se.RegisterNotifier("qe", qe.schemaChanged, true)
+	// The notifier has run and started this, so that the first queries don't have to.
+	qe.functions.waitForFirstRefresh()
 	qe.plans.EnsureOpen()
 	qe.settings.EnsureOpen()
 	qe.isOpen.Store(true)
@@ -420,7 +444,7 @@ func (qe *QueryEngine) Close() {
 
 var errNoCache = errors.New("plan should not be cached")
 
-func (qe *QueryEngine) getPlan(curSchema *currentSchema, sql string, noRowsLimit bool) (*TabletPlan, error) {
+func (qe *QueryEngine) getPlan(ctx context.Context, curSchema *currentSchema, sql string, noRowsLimit bool) (*TabletPlan, error) {
 	statement, err := qe.env.Environment().Parser().Parse(sql)
 	if err != nil {
 		return nil, err
@@ -431,12 +455,29 @@ func (qe *QueryEngine) getPlan(curSchema *currentSchema, sql string, noRowsLimit
 	}
 	plan := &TabletPlan{Plan: splan, Original: sql}
 	plan.Rules = qe.queryRuleSources.FilterByPlan(sql, []planbuilder.PlanType{plan.PlanID}, plan.TableNames()...)
+	qe.checkFunctions(ctx, plan, statement)
 	plan.buildAuthorized()
-	if sqlparser.CachePlan(statement) {
+	if sqlparser.CachePlan(statement) && plan.functionCheckErr == nil {
 		return plan, nil
 	}
 
 	return plan, errNoCache
+}
+
+// checkFunctions marks the plan's tables as undetermined when the statement calls a
+// stored function, whose body can read and write tables that the statement doesn't name.
+// It does so too when MySQL can't tell, and leaves the error in the plan: a caller that
+// may run the statement either way shouldn't fail for it.
+func (qe *QueryEngine) checkFunctions(
+	ctx context.Context, plan *TabletPlan, statement sqlparser.Statement,
+) {
+	if !qe.functions.enabled || plan.TablesUndetermined {
+		return
+	}
+	stored, err := qe.functions.firstStored(ctx, planbuilder.FunctionsCalled(statement))
+	plan.StoredFunction = stored
+	plan.functionCheckErr = err
+	plan.TablesUndetermined = stored != "" || err != nil
 }
 
 // GetPlan returns the TabletPlan that for the query. Plans are cached in an LRU cache.
@@ -450,10 +491,10 @@ func (qe *QueryEngine) GetPlan(ctx context.Context, logStats *tabletenv.LogStats
 	curSchema := qe.schema.Load()
 
 	if skipQueryPlanCache {
-		plan, err = qe.getPlan(curSchema, sql, noRowsLimit)
+		plan, err = qe.getPlan(ctx, curSchema, sql, noRowsLimit)
 	} else {
 		plan, logStats.CachedPlan, err = qe.plans.GetOrLoad(PlanCacheKey(qe.getPlanCacheKey(sql, noRowsLimit)), curSchema.epoch, func() (*TabletPlan, error) {
-			return qe.getPlan(curSchema, sql, noRowsLimit)
+			return qe.getPlan(ctx, curSchema, sql, noRowsLimit)
 		})
 	}
 
@@ -463,7 +504,7 @@ func (qe *QueryEngine) GetPlan(ctx context.Context, logStats *tabletenv.LogStats
 	return plan, err
 }
 
-func (qe *QueryEngine) getStreamPlan(curSchema *currentSchema, sql string) (*TabletPlan, error) {
+func (qe *QueryEngine) getStreamPlan(ctx context.Context, curSchema *currentSchema, sql string) (*TabletPlan, error) {
 	statement, err := qe.env.Environment().Parser().Parse(sql)
 	if err != nil {
 		return nil, err
@@ -494,9 +535,10 @@ func (qe *QueryEngine) getStreamPlan(curSchema *currentSchema, sql string) (*Tab
 		qe.queryRuleSources.PlanMatchesExclusively(sql, []planbuilder.PlanType{plan.PlanID}, legacyID, plan.TableNames()...) {
 		warnAnalyzeLegacyRuleMatch(sql)
 	}
+	qe.checkFunctions(ctx, plan, statement)
 	plan.buildAuthorized()
 
-	if sqlparser.CachePlan(statement) {
+	if sqlparser.CachePlan(statement) && plan.functionCheckErr == nil {
 		return plan, nil
 	}
 
@@ -514,10 +556,10 @@ func (qe *QueryEngine) GetStreamPlan(ctx context.Context, logStats *tabletenv.Lo
 	curSchema := qe.schema.Load()
 
 	if skipQueryPlanCache {
-		plan, err = qe.getStreamPlan(curSchema, sql)
+		plan, err = qe.getStreamPlan(ctx, curSchema, sql)
 	} else {
 		plan, logStats.CachedPlan, err = qe.plans.GetOrLoad(PlanCacheKey(qe.getStreamPlanCacheKey(sql)), curSchema.epoch, func() (*TabletPlan, error) {
-			return qe.getStreamPlan(curSchema, sql)
+			return qe.getStreamPlan(ctx, curSchema, sql)
 		})
 	}
 
@@ -578,12 +620,17 @@ func (qe *QueryEngine) GetConnSetting(ctx context.Context, settings []string) (*
 	}
 
 	cacheKey := SettingsCacheKey(buf.String())
-	connSetting, _, err := qe.settings.GetOrLoad(cacheKey, 0, func() (*smartconnpool.Setting, error) {
+	// Read before the check, so that an answer from before the epoch went up isn't kept.
+	epoch := qe.settingsEpoch.Load()
+	connSetting, _, err := qe.settings.GetOrLoad(cacheKey, epoch, func() (*smartconnpool.Setting, error) {
 		// build the setting queries
 		parser := qe.env.Environment().Parser()
 		rejectSubqueries, dryRunSetting := settingsRejectSubqueries(settings, parser, qe.strictTableACL, qe.enableTableACLDryRun)
 		query, resetQuery, err := planbuilder.BuildSettingQuery(settings, parser, rejectSubqueries)
 		if err != nil {
+			return nil, err
+		}
+		if err := qe.functions.checkSettings(ctx, settings, parser); err != nil {
 			return nil, err
 		}
 		logDryRunSetting(dryRunSetting, qe.env.Config().SanitizeLogMessages, parser)
@@ -652,6 +699,14 @@ func (qe *QueryEngine) ClearQueryPlanCache() {
 	})
 }
 
+// dropAllowedCalls drops the cached plans and connection settings, since they can call a
+// function that MySQL no longer has built in. The function checker must have forgotten the
+// function before, or the caches could take it back.
+func (qe *QueryEngine) dropAllowedCalls() {
+	qe.ClearQueryPlanCache()
+	qe.settingsEpoch.Add(1)
+}
+
 func (qe *QueryEngine) ForEachPlan(each func(plan *TabletPlan) bool) {
 	curSchema := qe.schema.Load()
 	qe.plans.Range(curSchema.epoch, func(_ PlanCacheKey, plan *TabletPlan) bool {
@@ -674,9 +729,13 @@ func (qe *QueryEngine) IsMySQLReachable() error {
 }
 
 func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, altered, dropped []*schema.Table, _ bool) {
+	// A loadable function can have been created, and a cached plan can deny a statement
+	// that calls it, from before MySQL knew it.
+	functionsStale := qe.functions.forgetStored()
+
 	qe.schemaMu.Lock()
 
-	if len(altered) != 0 || len(dropped) != 0 {
+	if len(altered) != 0 || len(dropped) != 0 || functionsStale {
 		qe.epoch++
 	}
 
@@ -685,6 +744,10 @@ func (qe *QueryEngine) schemaChanged(tables map[string]*schema.Table, created, a
 		epoch:  qe.epoch,
 	})
 	qe.schemaMu.Unlock()
+
+	// The reverse: a stored function can have replaced a loadable one that cached plans
+	// and connection settings call. Those go once MySQL says so.
+	qe.functions.startRefresh(qe.dropAllowedCalls)
 
 	// Piggyback on the schema-reload cadence (the notifier also runs when it
 	// is registered at query-service open): mirror mysqld's wait_timeout for

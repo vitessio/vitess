@@ -42,7 +42,7 @@ func (cached *Plan) CachedSize(alloc bool) int64 {
 	}
 	size := int64(0)
 	if alloc {
-		size += int64(128)
+		size += int64(144)
 	}
 	// field Table *vitess.io/vitess/go/vt/vttablet/tabletserver/schema.Table
 	size += cached.Table.CachedSize(true)
@@ -60,6 +60,8 @@ func (cached *Plan) CachedSize(alloc bool) int64 {
 			size += elem.CachedSize(false)
 		}
 	}
+	// field StoredFunction string
+	size += hack.RuntimeAllocSize(int64(len(cached.StoredFunction)))
 	// field FullQuery *vitess.io/vitess/go/vt/sqlparser.ParsedQuery
 	size += cached.FullQuery.CachedSize(true)
 	// field NextCount vitess.io/vitess/go/vt/vtgate/evalengine.Expr
