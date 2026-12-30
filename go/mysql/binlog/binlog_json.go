@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 
 	"vitess.io/vitess/go/hack"
@@ -70,6 +71,35 @@ func ParseBinaryJSON(data []byte) (*json.Value, error) {
 		}
 	}
 	return node, nil
+}
+
+// jsonDiffBasePlaceholder is the token that ParseBinaryJSONDiff writes in place
+// of the base column expression in a partial JSON diff (for example the "%s" in
+// "JSON_INSERT(%s, ...)"). It is always written as the first occurrence in the
+// diff, before any path or value bytes, and is substituted on the target side
+// by AppendJSONDiff.
+const jsonDiffBasePlaceholder = "%s"
+
+// AppendJSONDiff appends a partial JSON diff produced by ParseBinaryJSONDiff to
+// dst, with base in place of the base column placeholder, and returns the
+// extended slice. The diff embeds JSON paths and values verbatim, and those can
+// legitimately contain a '%' (for example the string "100% done"), so the diff
+// must never be used as a printf format string. See
+// https://github.com/vitessio/vitess/issues/20447.
+//
+// The placeholder is always the first occurrence in the diff, so a literal
+// first-match replace is unambiguous. A diff with no placeholder, such as a
+// bare JSON null literal, is appended unchanged. dst is grown once to the final
+// size, so a large diff or base is copied only once.
+func AppendJSONDiff(dst, diff, base []byte) []byte {
+	before, after, found := bytes.Cut(diff, []byte(jsonDiffBasePlaceholder))
+	if !found {
+		return append(dst, diff...)
+	}
+	dst = slices.Grow(dst, len(before)+len(base)+len(after))
+	dst = append(dst, before...)
+	dst = append(dst, base...)
+	return append(dst, after...)
 }
 
 // ParseBinaryJSONDiff provides the parsing function from the binary MySQL
@@ -191,7 +221,12 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 			diff.WriteString(innerStr)
 			diff.WriteString(", ")
 		} else { // Only the inner most function has the field name
-			diff.WriteString("%s, ") // This will later be replaced by the field name
+			// The base column expression is filled in on the target side by
+			// AppendJSONDiff. It is always written here first, before any path or
+			// value bytes, which is what makes the first-occurrence replace in
+			// AppendJSONDiff unambiguous.
+			diff.WriteString(jsonDiffBasePlaceholder)
+			diff.WriteString(", ")
 		}
 		outer = true
 
