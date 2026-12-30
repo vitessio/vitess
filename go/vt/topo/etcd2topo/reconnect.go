@@ -50,9 +50,9 @@ const minStallDuration = 3 * time.Second
 // its leader, before it gives up, by default.
 const maxCallWait = 7 * time.Second
 
-// maxWriteWait is how long writes in flight can go on using the previous connection
-// after a reconnect. etcd itself gives up on them sooner, unless its election timeout is
-// long, but if the connection is dead, the client doesn't hear about that.
+// maxWriteWait is how long the writes that don't move can go on using the previous
+// connection after a reconnect. etcd itself gives up on them sooner, unless its election
+// timeout is long, but if the connection is dead, the client doesn't hear about that.
 const maxWriteWait = 30 * time.Second
 
 // maxStreamWait is the longest that a connection must have been of no use before a
@@ -68,8 +68,9 @@ const streamWaitExpiry = 2 * maxStreamWait
 // reconnectPrefix starts the scheme of the names that reconnectEndpoint returns.
 const reconnectPrefix = "reconnect-"
 
-// errReconnect ends the reads and streams in flight when the client reconnects. The
-// etcd client retries reads, and resumes streams, that fail with code Unavailable.
+// errReconnect ends the streams, and the calls that movesOnReconnect selects, in flight
+// when the client reconnects. The etcd client retries those calls, and resumes streams,
+// that fail with code Unavailable.
 var errReconnect = status.Error(codes.Unavailable, "reconnecting to etcd")
 
 // connResetter makes the etcd client reconnect when the member it is connected to has
@@ -82,9 +83,10 @@ var errReconnect = status.Error(codes.Unavailable, "reconnecting to etcd")
 // on that member for as long as the member has no leader. A new connection gives
 // the load balancer the chance to choose another member.
 //
-// Reads, watches and lease keepalives in flight move to the new connection. Writes
-// can't, because etcd may already have made them, so they finish on the previous
-// connection, which gRPC then closes.
+// Reads, watches and lease grants, revokes and keepalives in flight move to the new
+// connection. The etcd client doesn't retry other writes that fail with code Unavailable,
+// because etcd may already have made them, so they finish on the previous connection,
+// which gRPC then closes.
 //
 // The client doesn't check whether a new connection is any better. If no member has
 // a leader, or if the address always leads to the same leaderless member, it isn't.
@@ -105,7 +107,7 @@ type connResetter struct {
 	// reconnects is how often the client has reconnected.
 	reconnects int
 	// current ends, by a call to endCurrent, when the client reconnects. It is a context
-	// so that context.AfterFunc can end the reads and streams in flight.
+	// so that context.AfterFunc can end the calls and streams in flight that move.
 	current    context.Context
 	endCurrent context.CancelFunc
 	// calls is the number of unary calls in flight that started since the client last
@@ -259,8 +261,7 @@ func (cr *connResetter) intercept(ctx context.Context, method string, req, reply
 	cr.mu.Unlock()
 
 	callCtx := ctx
-	read, isRead := req.(*etcdserverpb.RangeRequest)
-	if isRead {
+	if movesOnReconnect(req) {
 		var cancel context.CancelCauseFunc
 		callCtx, cancel = cr.endOnReconnect(ctx)
 		defer cancel(nil)
@@ -282,6 +283,7 @@ func (cr *connResetter) intercept(ctx context.Context, method string, req, reply
 		// The call never got a connection.
 	case err == nil:
 		// A member answers serializable reads without its leader.
+		read, isRead := req.(*etcdserverpb.RangeRequest)
 		if !isRead || !read.Serializable {
 			cr.markServed(&p)
 		}
@@ -294,12 +296,29 @@ func (cr *connResetter) intercept(ctx context.Context, method string, req, reply
 	return err
 }
 
-// endOnReconnect returns a context for a read or stream that is canceled with
-// errReconnect as its cause when the client reconnects. This also ends a call that is
-// only just starting: if it has already chosen the previous connection, gRPC would let it
-// wait until that is closed. A write can still wait like that, but no longer than the
-// writes that are already in flight, and gRPC then sends it on the new connection. The
-// caller must cancel the context after use.
+// movesOnReconnect returns whether a unary call that is in flight when the client
+// reconnects moves to the new connection. These are the calls that Vitess makes and that
+// the etcd client retries after an error with code Unavailable. If etcd has already
+// handled the first attempt, a retried grant leaves an unused lease behind until it
+// expires, and a retried revoke reports that the lease doesn't exist, so an unlock returns
+// an error although it released the lock. But an unlock that stayed on a dead connection
+// would fail and leave the lock held until its lease expires.
+func movesOnReconnect(req any) bool {
+	switch req.(type) {
+	case *etcdserverpb.RangeRequest,
+		*etcdserverpb.LeaseGrantRequest,
+		*etcdserverpb.LeaseRevokeRequest:
+		return true
+	}
+	return false
+}
+
+// endOnReconnect returns a context for a call or stream that moves to the new connection.
+// It is canceled with errReconnect as its cause when the client reconnects. This also ends
+// a call that is only just starting: if it has already chosen the previous connection, gRPC
+// would let it wait until that is closed. Another write can still wait like that, but no
+// longer than the writes that are already in flight, and gRPC then sends it on the new
+// connection. The caller must cancel the context after use.
 func (cr *connResetter) endOnReconnect(ctx context.Context) (context.Context, context.CancelCauseFunc) {
 	cr.mu.Lock()
 	current := cr.current
@@ -525,7 +544,7 @@ func (cr *connResetter) reconnectStalled() {
 }
 
 // reconnect makes the etcd client use a new connection instead of conn, except for the
-// writes in flight. The caller must hold cr.mu.
+// calls in flight that movesOnReconnect doesn't select. The caller must hold cr.mu.
 func (cr *connResetter) reconnect(addr string, conn *trackedConn, reason *stall) {
 	delete(cr.conns, addr)
 	cr.backOff(addr, conn)

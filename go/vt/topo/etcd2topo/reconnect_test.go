@@ -65,6 +65,10 @@ type fakeEtcd struct {
 	// succeeds.
 	write func(ctx context.Context) error
 
+	// lease handles a lease grant or revoke on the member without a leader. If nil,
+	// it succeeds.
+	lease func(ctx context.Context) error
+
 	// keepAliveErr is how the member without a leader ends a lease keepalive. If
 	// nil, the keepalive succeeds.
 	keepAliveErr error
@@ -123,10 +127,20 @@ func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcd
 }
 
 func (f *fakeEtcd) LeaseGrant(ctx context.Context, req *etcdserverpb.LeaseGrantRequest) (*etcdserverpb.LeaseGrantResponse, error) {
+	if f.onStalled(ctx) && f.lease != nil {
+		if err := f.lease(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return &etcdserverpb.LeaseGrantResponse{Header: &etcdserverpb.ResponseHeader{}, ID: fakeLeaseID, TTL: req.TTL}, nil
 }
 
 func (f *fakeEtcd) LeaseRevoke(ctx context.Context, req *etcdserverpb.LeaseRevokeRequest) (*etcdserverpb.LeaseRevokeResponse, error) {
+	if f.onStalled(ctx) && f.lease != nil {
+		if err := f.lease(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, req.ID)
@@ -679,44 +693,78 @@ func TestStreamStalledBackoff(t *testing.T) {
 // longer read in flight. If the reader gave up, the member may only be slow, so the
 // call in flight gets to finish, and its success keeps the connection. The same goes for
 // a failed lock check. If the member itself reports that a read timed out, the client
-// reconnects at once. A longer read then moves to the new connection, but a write can
-// still succeed on the previous one.
+// reconnects at once. A longer read, a lease grant or an unlock then moves to the new
+// connection, but another write can still succeed on the previous one.
 func TestReconnectWithCallInFlight(t *testing.T) {
+	write := func(ctx context.Context, server *Server) error {
+		_, err := server.Create(ctx, "new", nil)
+		return err
+	}
+	longRead := func(ctx context.Context, server *Server) error {
+		_, _, err := server.Get(ctx, "long")
+		return err
+	}
+	grant := func(ctx context.Context, server *Server) error {
+		_, err := server.cli.Grant(ctx, 30)
+		return err
+	}
+	unlock := func(ctx context.Context, server *Server) error {
+		return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Unlock(ctx)
+	}
 	testcases := []struct {
 		name            string
 		memberErr       error
 		lockCheck       bool
-		longRead        bool
+		inFlight        func(ctx context.Context, server *Server) error
+		moves           bool
 		inFlightErr     error
 		wantConnections int
 	}{{
 		name:            "reader gives up and write succeeds",
+		inFlight:        write,
 		wantConnections: 1,
 	}, {
 		name:            "reader gives up and longer read succeeds",
-		longRead:        true,
+		inFlight:        longRead,
 		wantConnections: 1,
 	}, {
 		// This error doesn't show a stall by itself.
 		name:            "reader gives up and write fails",
+		inFlight:        write,
 		inFlightErr:     rpctypes.ErrGRPCNoSpace,
 		wantConnections: 2,
 	}, {
 		name:            "lock check fails and write succeeds",
 		lockCheck:       true,
+		inFlight:        write,
 		wantConnections: 1,
 	}, {
 		name:            "member times out during write",
 		memberErr:       rpctypes.ErrGRPCTimeout,
+		inFlight:        write,
 		wantConnections: 2,
 	}, {
 		name:            "member times out during longer read",
 		memberErr:       rpctypes.ErrGRPCTimeout,
-		longRead:        true,
+		inFlight:        longRead,
+		moves:           true,
+		wantConnections: 2,
+	}, {
+		name:            "member times out during lease grant",
+		memberErr:       rpctypes.ErrGRPCTimeout,
+		inFlight:        grant,
+		moves:           true,
+		wantConnections: 2,
+	}, {
+		name:            "member times out during unlock",
+		memberErr:       rpctypes.ErrGRPCTimeout,
+		inFlight:        unlock,
+		moves:           true,
 		wantConnections: 2,
 	}, {
 		name:            "member reports deadline exceeded",
 		memberErr:       context.DeadlineExceeded,
+		inFlight:        write,
 		wantConnections: 2,
 	}}
 	for _, tc := range testcases {
@@ -750,18 +798,11 @@ func TestReconnectWithCallInFlight(t *testing.T) {
 			})
 			etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
 			etcd.write = inFlight
+			etcd.lease = inFlight
 			server := newResettingClient(t, etcd, 0)
 
 			done := make(chan error, 1)
-			go func() {
-				var err error
-				if tc.longRead {
-					_, _, err = server.Get(ctx, "long")
-				} else {
-					_, err = server.Create(ctx, "new", nil)
-				}
-				done <- err
-			}()
+			go func() { done <- tc.inFlight(ctx, server) }()
 			select {
 			case <-reached:
 			case <-ctx.Done():
@@ -779,8 +820,8 @@ func TestReconnectWithCallInFlight(t *testing.T) {
 			if tc.memberErr != nil {
 				// The read was retried on the new connection.
 				require.NoError(t, err)
-				if tc.longRead {
-					// So is the longer one, without waiting for the member.
+				if tc.moves {
+					// So is the call in flight, without waiting for the member.
 					require.NoError(t, <-done)
 				} else {
 					// A new write doesn't wait for the one in flight.
@@ -1009,10 +1050,10 @@ func TestMaxWriteWait(t *testing.T) {
 	})
 }
 
-// TestCallDuringReconnect checks that a reconnect ends a read, even one that hasn't
-// reached the member yet, with an error that makes the etcd client retry it, unless the
-// answer has just arrived, and that it doesn't end a write. It also checks that only
-// calls that start later delay the next reconnect.
+// TestCallDuringReconnect checks that a reconnect ends a read, or a lease grant or revoke,
+// even one that hasn't reached the member yet, with an error that makes the etcd client
+// retry it, unless the answer has just arrived, and that it doesn't end another write. It
+// also checks that only calls that start later delay the next reconnect.
 func TestCallDuringReconnect(t *testing.T) {
 	testcases := []struct {
 		name     string
@@ -1022,7 +1063,11 @@ func TestCallDuringReconnect(t *testing.T) {
 	}{
 		{name: "read", req: &etcdserverpb.RangeRequest{}, wantErr: errReconnect},
 		{name: "answered read", req: &etcdserverpb.RangeRequest{}, answered: true},
-		{name: "write", req: &etcdserverpb.TxnRequest{}},
+		{name: "lease grant", req: &etcdserverpb.LeaseGrantRequest{}, wantErr: errReconnect},
+		{name: "lease revoke", req: &etcdserverpb.LeaseRevokeRequest{}, wantErr: errReconnect},
+		{name: "transaction", req: &etcdserverpb.TxnRequest{}},
+		{name: "put", req: &etcdserverpb.PutRequest{}},
+		{name: "delete", req: &etcdserverpb.DeleteRangeRequest{}},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
