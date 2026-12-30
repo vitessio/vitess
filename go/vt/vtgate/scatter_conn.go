@@ -974,7 +974,8 @@ const (
 	// stored value. It still catches up first, so the settings MySQL accepts,
 	// such as sql_mode, which decides whether MySQL refuses an out-of-range
 	// value, hold when it runs. A query a SET runs to evaluate its value
-	// runs too. A lock function runs, so release_lock() releases the lock.
+	// runs too. A lock function runs, so release_lock() releases the lock,
+	// and so does UNLOCK TABLES, so it releases the table locks.
 	runsAfterRefusal
 	// ignoresSettings doesn't depend on the settings, so it runs with no
 	// catch-up, which waits for the next statement: a savepoint statement,
@@ -987,7 +988,7 @@ const (
 // a SET runs to evaluate its value belongs to the SET.
 func settingsUseOf(sql string, session *econtext.SafeSession) settingsUse {
 	switch sqlparser.Preview(sql) {
-	case sqlparser.StmtSet:
+	case sqlparser.StmtSet, sqlparser.StmtUnlockTables:
 		return runsAfterRefusal
 	case sqlparser.StmtSavepoint, sqlparser.StmtSRollback, sqlparser.StmtRelease:
 		return ignoresSettings

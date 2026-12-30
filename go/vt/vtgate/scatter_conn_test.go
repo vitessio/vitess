@@ -2330,6 +2330,28 @@ func TestCatchUpLockSessionMark(t *testing.T) {
 	)
 }
 
+// TestUnlockTablesRunsAfterRefusedCatchUp: UNLOCK TABLES doesn't depend on
+// the settings, so it reaches a connection whose catch-up MySQL refuses and
+// releases the table locks there.
+func TestUnlockTablesRunsAfterRefusedCatchUp(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+
+	env.exec(t, session, "unlock tables")
+	assertSent(t, firstSbc,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: first.ReservedId},
+		sentQuery{sql: "unlock tables", reservedID: first.ReservedId},
+	)
+	assertSent(t, otherSbc,
+		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
+		sentQuery{sql: "unlock tables", reservedID: other.ReservedId},
+	)
+	assert.Zero(t, other.SettingsVersion)
+}
+
 // TestSetOfUnversionedValueSends: an older vtgate keeps no versions, and a
 // SET that failed on one shard there leaves the value stored with none, so a
 // reserved connection may not hold it. Outside a transaction, a SET of the
