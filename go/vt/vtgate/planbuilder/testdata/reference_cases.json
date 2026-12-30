@@ -1218,20 +1218,24 @@
   },
   {
     "comment": "union all through a reference copy keeps the branch's filter and columns",
-    "query": "select id from source_of_ref where exists (select 1) union all select id from user",
+    "query": "select id from source_of_ref where exists (select 1) union all select id from user where id = 5",
     "plan": {
-      "Type": "Scatter",
+      "Type": "Passthrough",
       "QueryType": "SELECT",
-      "Original": "select id from source_of_ref where exists (select 1) union all select id from user",
+      "Original": "select id from source_of_ref where exists (select 1) union all select id from user where id = 5",
       "Instructions": {
         "OperatorType": "Route",
-        "Variant": "Scatter",
+        "Variant": "EqualUnique",
         "Keyspace": {
           "Name": "user",
           "Sharded": true
         },
         "FieldQuery": "select id from ref_with_source as source_of_ref where 1 != 1 union all select id from `user` where 1 != 1",
-        "Query": "select id from ref_with_source as source_of_ref where exists (select 1 from dual) union all select id from `user`"
+        "Query": "select id from ref_with_source as source_of_ref where exists (select 1 from dual) union all select id from `user` where id = 5",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
       },
       "TablesUsed": [
         "user.ref_with_source",

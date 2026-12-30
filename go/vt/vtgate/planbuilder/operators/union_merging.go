@@ -462,6 +462,55 @@ func tryMergeUnionShardedRouting(
 	return nil, nil
 }
 
+// repeatsRowsPerShard reports whether sending route to several shards instead of
+// one would return some of its rows once per shard. That is the case when a union
+// arm, or the whole route, reads no sharded table: reference tables have the same
+// rows on every shard, and dual has one row everywhere. A UNION ALL has no
+// DISTINCT above it to remove the extra rows.
+//
+// Only a route that targets a single shard can be affected. A None route returns
+// no rows, and a route that already targets several shards was not allowed to
+// take in such an arm.
+func repeatsRowsPerShard(route *Route) bool {
+	if !route.IsSingleShard() {
+		return false
+	}
+	if !readsShardedTable(route.Source) {
+		return true
+	}
+	repeats := false
+	_ = Visit(route.Source, func(op Operator) error {
+		union, ok := op.(*Union)
+		if !ok {
+			return nil
+		}
+		for _, source := range union.Sources {
+			if !readsShardedTable(source) {
+				repeats = true
+				return io.EOF
+			}
+		}
+		return nil
+	})
+	return repeats
+}
+
+// readsShardedTable reports whether op reads a table whose rows are spread over
+// the shards of its keyspace.
+func readsShardedTable(op Operator) bool {
+	found := false
+	_ = Visit(op, func(op Operator) error {
+		tbl, ok := op.(*Table)
+		if ok && tbl.VTable != nil && tbl.VTable.Keyspace != nil &&
+			tbl.VTable.Keyspace.Sharded && tbl.VTable.Type != vindexes.TypeReference {
+			found = true
+			return io.EOF
+		}
+		return nil
+	})
+	return found
+}
+
 func createMergedUnion(
 	ctx *plancontext.PlanningContext,
 	lhsRoute, rhsRoute *Route,
@@ -470,6 +519,11 @@ func createMergedUnion(
 	routing Routing,
 	conditions []engine.Condition,
 ) (Operator, []sqlparser.SelectExpr) {
+	if !distinct && !routing.OpCode().IsSingleShard() &&
+		(repeatsRowsPerShard(lhsRoute) || repeatsRowsPerShard(rhsRoute)) {
+		return nil, nil
+	}
+
 	// if there are `*` on either side, or a different number of SelectExpr items,
 	// we give up aligning the expressions and trust that we can push everything down
 	cols := make([]sqlparser.SelectExpr, len(lhsExprs))
