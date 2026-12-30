@@ -621,6 +621,25 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 	}
 }
 
+// partialJSONBaseColumn returns the name of the target column whose document
+// a partial JSON diff in the streamed field applies to. The UPDATE sets the
+// target column that the filter maps the field to, so the diff has to start
+// from that column's document too. Its name can differ from the field's,
+// which is the source column's name, when the filter renames columns, as in
+// "select id, b as a, a as b". If no target column copies the field as is,
+// the field's name is used, as before.
+func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) string {
+	if tp.TablePlanBuilder != nil {
+		for _, cexpr := range tp.TablePlanBuilder.colExprs {
+			col, ok := cexpr.expr.(*sqlparser.ColName)
+			if ok && cexpr.operation == opExpr && col.Name.EqualString(field.Name) {
+				return cexpr.colName.String()
+			}
+		}
+	}
+	return field.Name
+}
+
 func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable) error {
 	jsonIndex := 0
 	for i, field := range tp.Fields {
@@ -658,7 +677,7 @@ func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, a
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, nil))
 			} else {
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
-					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(field.Name))))
+					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(tp.partialJSONBaseColumn(field)))))
 			}
 		default: // A JSON value (which may be a JSON null literal value)
 			newVal, err = vjson.MarshalSQLValue(afterVals[i].Raw())

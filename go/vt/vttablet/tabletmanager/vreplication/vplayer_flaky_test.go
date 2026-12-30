@@ -4696,3 +4696,66 @@ func TestPlayerNoStallWhileThrottled(t *testing.T) {
 	}, 30*time.Second, 100*time.Millisecond, "the queued rows were not applied after the throttler allowed again")
 	require.NotContains(t, logs.String(), relayLogIOStalledMsg)
 }
+
+// TestPlayerPartialJSONRenamedColumns replicates PARTIAL_JSON updates through
+// a filter that swaps two JSON columns. Each diff must be applied to the
+// target column's own document, not to the one named like the source column.
+func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
+	if !runPartialJSONTest {
+		t.Skip("Skipping test as binlog_row_value_options=PARTIAL_JSON is not enabled")
+	}
+
+	defer deleteTablet(addTablet(100))
+	execStatements(t, []string{
+		"create table src_pjr (id int, a json, b json, primary key(id))",
+		fmt.Sprintf("create table %s.dst_pjr (id int, a json, b json, primary key(id))", vrepldb),
+	})
+	defer execStatements(t, []string{
+		"drop table src_pjr",
+		fmt.Sprintf("drop table %s.dst_pjr", vrepldb),
+	})
+
+	filter := &binlogdatapb.Filter{
+		Rules: []*binlogdatapb.Rule{{
+			Match:  "dst_pjr",
+			Filter: "select id, b as a, a as b from src_pjr",
+		}},
+	}
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   filter,
+		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
+	}
+	cancel, _ := startVReplication(t, bls, "")
+	defer cancel()
+
+	// MySQL logs a diff only when it is smaller than the whole document, so
+	// each document has a value that the diffs leave alone.
+	for _, tc := range []struct {
+		input string
+		query string
+		data  []string
+	}{{
+		input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}', '{"y": "bbbbbbbbbbbbbbbbbbbb", "k": 2}')`,
+		query: "/insert into dst_pjr",
+		data:  []string{"1", `{"k": 2, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+	}, {
+		// A change to the source's b, which is the target's a.
+		input: `update src_pjr set b = json_replace(b, '$.k', 20) where id = 1`,
+		query: "/update dst_pjr set a=JSON_REPLACE\\(`a`, ",
+		data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+	}, {
+		// A change to the source's a, which is the target's b.
+		input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+		query: "/update dst_pjr set b=JSON_REPLACE\\(`b`, ",
+		data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+	}} {
+		execStatements(t, []string{tc.input})
+		expectDBClientQueries(t, qh.Expect("begin", tc.query).Then(qh.Immediately(
+			"/update _vt.vreplication set pos=",
+			"commit",
+		)))
+		expectData(t, "dst_pjr", [][]string{tc.data})
+	}
+}
