@@ -2333,6 +2333,37 @@ func TestApplyChangeChecksPartialJSONDiffSizeForDeleteInsert(t *testing.T) {
 	require.Empty(t, executed)
 }
 
+// TestPartialJSONBaseColumn checks which column's document a partial JSON
+// diff is applied to: the target column that copies the streamed field, which
+// can be named differently when the filter renames columns.
+func TestPartialJSONBaseColumn(t *testing.T) {
+	extract, err := sqlparser.NewTestParser().ParseExpr("json_extract(b, '$.k')")
+	require.NoError(t, err)
+	swapped := &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id")},
+		{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("b")},
+		{colName: sqlparser.NewIdentifierCI("b"), expr: sqlparser.NewColName("a")},
+	}}
+	for _, tc := range []struct {
+		name  string
+		tpb   *tablePlanBuilder
+		field string
+		want  string
+	}{
+		{name: "renamed", tpb: swapped, field: "b", want: "a"},
+		{name: "renamed, field in another case", tpb: swapped, field: "B", want: "a"},
+		{name: "not copied as is", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: extract},
+		}}, field: "b", want: "b"},
+		{name: "no table plan builder", field: "b", want: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := &TablePlan{TablePlanBuilder: tc.tpb}
+			require.Equal(t, tc.want, tp.partialJSONBaseColumn(&querypb.Field{Name: tc.field, Type: querypb.Type_JSON}))
+		})
+	}
+}
+
 func TestApplyChangeChecksJSONSizeBeforeMarshalling(t *testing.T) {
 	raw := []byte(`{"big":"` + strings.Repeat("x", 64))
 	tp := &TablePlan{
