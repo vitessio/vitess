@@ -162,8 +162,11 @@ func (check *ThrottlerCheck) Check(ctx context.Context, appName string, scope ba
 			metricName = disaggregatedName
 		}
 
+		unread := false
 		metricResultFunc := func() (metricResult base.MetricResult, threshold float64) {
-			return check.throttler.getScopedMetric(metricScope, metricName)
+			metricResult, threshold = check.throttler.getScopedMetric(metricScope, metricName)
+			unread = metricResult == base.NoHostsMetricResult
+			return metricResult, threshold
 		}
 
 		metricCheckResult := check.checkAppMetricResult(ctx, appName, metricResultFunc, flags)
@@ -192,6 +195,7 @@ func (check *ThrottlerCheck) Check(ctx context.Context, appName string, scope ba
 			Message:      metricCheckResult.Message,
 			AppName:      metricCheckResult.AppName,
 			Scope:        metricScope.String(), // This reports back the actual scope used for the check
+			Unread:       unread,
 		}
 		checkResult.Metrics[metricName.String()] = metric
 		if !metricCheckResult.IsOK() && metricName != base.DefaultMetricName {

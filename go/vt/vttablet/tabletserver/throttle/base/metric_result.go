@@ -46,6 +46,7 @@ func NewMetricResultMap() MetricResultMap {
 var (
 	ErrThresholdExceeded = errors.New("threshold exceeded")
 	ErrNoResultYet       = errors.New("metric not collected yet")
+	ErrMetricNotRead     = errors.New("metric could not be read")
 )
 
 // ErrNoSuchMetric is for when a user requests a metric by an unknown metric name

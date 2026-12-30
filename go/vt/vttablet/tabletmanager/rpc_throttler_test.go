@@ -26,6 +26,7 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/base"
 	"vitess.io/vitess/go/vt/vttablet/tabletservermock"
 )
 
@@ -34,15 +35,23 @@ type throttlerTypeRecorder struct {
 	*tabletservermock.Controller
 	checkType  tabletmanagerdatapb.ThrottlerType
 	statusType tabletmanagerdatapb.ThrottlerType
+	check      *throttle.CheckResult
+	status     *throttle.ThrottlerStatus
 }
 
 func (r *throttlerTypeRecorder) CheckThrottler(ctx context.Context, appName string, flags *throttle.CheckFlags, throttlerType tabletmanagerdatapb.ThrottlerType) *throttle.CheckResult {
 	r.checkType = throttlerType
+	if r.check != nil {
+		return r.check
+	}
 	return &throttle.CheckResult{}
 }
 
 func (r *throttlerTypeRecorder) GetThrottlerStatus(ctx context.Context, throttlerType tabletmanagerdatapb.ThrottlerType) *throttle.ThrottlerStatus {
 	r.statusType = throttlerType
+	if r.status != nil {
+		return r.status
+	}
 	return &throttle.ThrottlerStatus{}
 }
 
@@ -123,4 +132,48 @@ func TestTabletManager_ThrottlerRPCsReportAnsweringThrottlerType(t *testing.T) {
 			assert.Equal(t, tt.answered, statusResp.ThrottlerType)
 		})
 	}
+}
+
+// CheckThrottler must report an error for a metric that could not be read, and none for a metric above its threshold,
+// whose value is valid.
+func TestTabletManager_CheckThrottlerReportsUnreadMetrics(t *testing.T) {
+	ctx := t.Context()
+	qsc := &throttlerTypeRecorder{
+		Controller: tabletservermock.NewController(),
+		check: &throttle.CheckResult{Metrics: map[string]*throttle.MetricResult{
+			"lag":     {ResponseCode: tabletmanagerdatapb.CheckThrottlerResponseCode_OK, Unread: true},
+			"loadavg": {ResponseCode: tabletmanagerdatapb.CheckThrottlerResponseCode_THRESHOLD_EXCEEDED, Value: 3, Error: base.ErrThresholdExceeded},
+		}},
+	}
+	tm := &TabletManager{
+		QueryServiceControl: qsc,
+		Env:                 vtenv.NewTestEnv(),
+		BatchCtx:            ctx,
+	}
+	tm.tmState = newTMState(tm, newTestTablet(t, 100, "ks", "-80", nil))
+
+	resp, err := tm.CheckThrottler(ctx, &tabletmanagerdatapb.CheckThrottlerRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, tabletmanagerdatapb.CheckThrottlerResponseCode_OK, resp.Metrics["lag"].ResponseCode)
+	assert.Equal(t, base.ErrMetricNotRead.Error(), resp.Metrics["lag"].Error)
+	assert.Empty(t, resp.Metrics["loadavg"].Error)
+}
+
+// GetThrottlerStatus must report the shard percentiles that the throttler uses.
+func TestTabletManager_GetThrottlerStatusReportsMetricShardPercentiles(t *testing.T) {
+	ctx := t.Context()
+	qsc := &throttlerTypeRecorder{
+		Controller: tabletservermock.NewController(),
+		status:     &throttle.ThrottlerStatus{MetricShardPercentiles: map[string]float64{"lag": 75}},
+	}
+	tm := &TabletManager{
+		QueryServiceControl: qsc,
+		Env:                 vtenv.NewTestEnv(),
+		BatchCtx:            ctx,
+	}
+	tm.tmState = newTMState(tm, newTestTablet(t, 100, "ks", "-80", nil))
+
+	resp, err := tm.GetThrottlerStatus(ctx, &tabletmanagerdatapb.GetThrottlerStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"lag": 75}, resp.MetricShardPercentiles)
 }

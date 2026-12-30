@@ -58,6 +58,7 @@ type MetricResult struct {
 	Error        error                                          `json:"-"`
 	Message      string                                         `json:"Message"`
 	AppName      string                                         `json:"AppName"`
+	Unread       bool                                           `json:"-"`
 }
 
 func (m *MetricResult) IsOK() bool {
