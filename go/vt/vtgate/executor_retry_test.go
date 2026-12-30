@@ -692,6 +692,42 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 		})
 	}
 
+	// VTGate runs only the lookup write again, because it ignores the rows that
+	// are already there. What the first attempt committed still counts when the
+	// last one fails.
+	t.Run("repeated lookup write denied by every shard", func(t *testing.T) {
+		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+			lookup := ordersLookup{column: "a", vindexType: "lookup_unique", commitParam: "multi_shard_autocommit"}
+			saveOrdersVSchema(t, executor, lookup)
+
+			session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
+			conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, err = executorExecSession(ctx, executor, session, "insert ignore into orders(id, a) values (4, 1), (4, 3)", nil)
+			}()
+
+			// otherShard committed its row in the first attempt. Both shards deny
+			// the others, which start when a new vschema arrives.
+			for range MaxBufferingRetries - 1 {
+				time.Sleep(vschemaWaitTimeout / 10)
+				synctest.Wait()
+				conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+				conns[otherShard].EphemeralShardErr = newDeniedTablesError()
+				saveOrdersVSchema(t, executor, lookup)
+			}
+			<-done
+
+			require.ErrorContains(t, err, "enforce denied tables")
+			assert.Equal(t, 1, strings.Count(err.Error(), vterrors.PartialLookupExecCommitted), "in error: %v", err)
+			assert.Equal(t, MaxBufferingRetries, countRuns(conns[otherShard]), "runs of the lookup write")
+			assert.Zero(t, countRuns(conns[orderShard]), "runs of the insert")
+			assert.False(t, session.InTransaction())
+		})
+	})
+
 	// VTGate inserts the rows of the other shards while it still reads.
 	t.Run("source table of a streamed insert denied", func(t *testing.T) {
 		runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
