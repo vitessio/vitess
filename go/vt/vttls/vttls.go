@@ -524,6 +524,17 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	// told by its name and the key its CRLs name as their authority, and a CRL
 	// that names no key is taken to be of every key of its name, so that one
 	// of them cannot stay in the way of a re-keyed intermediate's.
+	//
+	// Without the intermediate's certificate, nothing here tells which key
+	// signed a CRL that names none. Kept next to a CRL of a re-keyed
+	// intermediate of the same name, it would not verify against the new key,
+	// and the checker, which refuses such a CRL rather than pass it over,
+	// would refuse every peer of the new key until a restart. So when the last
+	// CRL of an intermediate names no key and the CRL file holds a CRL of a
+	// key of its name, that CRL replaces it, and the certificates of the old
+	// key are checked against the CRLs of that key that the CRL file holds,
+	// as Vitess did before reloads. RFC 5280 section 5.2.1 has conforming CAs
+	// name their key in every CRL.
 	if caKept {
 		type issuerKey struct{ name, key string }
 		var order []issuerKey
