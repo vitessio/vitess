@@ -36,6 +36,7 @@ import java.sql.ResultSet;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
 import java.sql.Savepoint;
@@ -48,11 +49,15 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * Created by harshit.gangal on 23/01/16.
  */
 public class VitessConnection extends ConnectionProperties implements Connection {
+
+  private static final Logger logger = LogManager.getLogger(VitessConnection.class);
 
   /* Get actual class name to be printed on */
   private static DatabaseMetaData databaseMetaData = null;
@@ -143,6 +148,7 @@ public class VitessConnection extends ConnectionProperties implements Connection
   public void setAutoCommit(boolean autoCommit) throws SQLException {
     checkOpen();
     if (this.vtSession.isAutoCommit() != autoCommit) { //If same then no-op
+      clearFailedTransactionIfNeeded();
       //Old Transaction Needs to be committed as per JDBC 4.1 Spec.
       if (isInTransaction()) {
         this.commit();
@@ -157,6 +163,11 @@ public class VitessConnection extends ConnectionProperties implements Connection
   public void commit() throws SQLException {
     checkOpen();
     checkAutoCommit(Constants.SQLExceptionMessages.COMMIT_WHEN_AUTO_COMMIT_TRUE);
+    if (this.vtSession.isErrorUntilRollback()) {
+      throw new SQLTransactionRollbackException("vtgate aborted this transaction (VT09032: "
+          + "previous transaction failed), so the commit was not applied. Call rollback() to "
+          + "clear the session.");
+    }
     if (isInTransaction()) {
       commitTx();
     }
@@ -174,11 +185,27 @@ public class VitessConnection extends ConnectionProperties implements Connection
     checkAutoCommit(Constants.SQLExceptionMessages.ROLLBACK_WHEN_AUTO_COMMIT_TRUE);
     if (isInTransaction()) {
       rollbackTx();
+    } else {
+      clearFailedTransactionIfNeeded();
     }
   }
 
   private void rollbackTx() throws SQLException {
     executeCommand("rollback");
+  }
+
+  private void clearFailedTransactionIfNeeded() throws SQLException {
+    clearFailedTransactionIfNeeded(getTimeout());
+  }
+
+  private void clearFailedTransactionIfNeeded(long deadlineAfterMillis) throws SQLException {
+    if (this.vtSession.isErrorUntilRollback()) {
+      logger.warn("vtgate has latched this session in the failed-transaction state (VT09032), "
+          + "usually after a reparent aborted a transaction; sending ROLLBACK to clear it. "
+          + "target={}", this.vtSession.getSession().getTargetString());
+      getVtGateConn().execute(createContext(deadlineAfterMillis), "rollback", null, this.vtSession)
+          .checkedGet();
+    }
   }
 
   private void executeCommand(String sql) throws SQLException {
@@ -195,6 +222,13 @@ public class VitessConnection extends ConnectionProperties implements Connection
       try {
         if (isInTransaction()) { //Rolling back active transaction on close
           this.rollback();
+        } else {
+          try {
+            clearFailedTransactionIfNeeded();
+          } catch (SQLException ex) {
+            logger.warn("could not clear the failed-transaction latch while closing the connection",
+                ex);
+          }
         }
         closeAllOpenStatements();
       } finally {
@@ -423,7 +457,18 @@ public class VitessConnection extends ConnectionProperties implements Connection
     if (timeout < 0) {
       throw new SQLException(Constants.SQLExceptionMessages.TIMEOUT_NEGATIVE);
     }
-    return closed ? Boolean.FALSE : Boolean.TRUE;
+    if (this.closed) {
+      return false;
+    }
+    if (!this.vtSession.isAutoCommit()) {
+      return !this.vtSession.isErrorUntilRollback();
+    }
+    try {
+      clearFailedTransactionIfNeeded(timeout > 0 ? timeout * 1000L : getTimeout());
+    } catch (SQLException ignored) {
+      return false;
+    }
+    return !this.vtSession.isErrorUntilRollback();
   }
 
   /**
