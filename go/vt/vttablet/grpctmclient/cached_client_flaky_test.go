@@ -427,18 +427,19 @@ func TestCachedConnClient_evictions(t *testing.T) {
 // and that it uses a slot that a failed dial frees.
 func TestCachedConnClient_evictionQueueEmpty(t *testing.T) {
 	addr, shutdown := grpcTestServer(t, tmrpctest.NewFakeRPCTM(t))
-	defer shutdown()
+	t.Cleanup(shutdown)
 	tablet := &topodatapb.Tablet{
 		Hostname: addr.IP.String(),
 		PortMap:  map[string]int32{"grpc": int32(addr.Port)},
 	}
 
 	client := NewCachedConnClient(1)
+	t.Cleanup(client.Close)
 	dialer := client.dialer.(*cachedConnDialer)
 	require.True(t, dialer.connWaitSema.TryAcquire(1))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
+	t.Cleanup(cancel)
 	_, _, err := dialer.dial(ctx, tablet)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
@@ -451,5 +452,4 @@ func TestCachedConnClient_evictionQueueEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NoError(t, closer.Close())
-	client.Close()
 }
