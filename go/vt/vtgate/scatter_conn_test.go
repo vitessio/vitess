@@ -2635,6 +2635,38 @@ func TestSetOfStoredTextAfterChangeOnConnection(t *testing.T) {
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
+// TestSetOfStoredTextInTransactionAfterChangeOnConnection: in a
+// transaction on -20, a procedure has set time_zone on 40-60's reserved
+// connection, which vtgate doesn't see. A SET of the stored text finds that
+// the probe's connection holds another value too, so the set goes to every
+// shard session, and 40-60 joins the transaction for it.
+func TestSetOfStoredTextInTransactionAfterChangeOnConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	require.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	env.exec(t, session, "begin")
+	env.exec(t, session, firstShard)
+	sent(firstSbc)
+	sent(otherSbc)
+
+	// the connection holds '+02:00', so MySQL returns the value
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, firstSbc,
+		sentQuery{sql: "select '+01:00' from dual where @@time_zone != '+01:00'", reservedID: first.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+	)
+	assertSent(t, otherSbc,
+		sentQuery{sql: "select 1 from dual", reservedID: other.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId},
+	)
+	assert.NotZero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
 // TestSetOfMergedFlagsAfterChangeOnConnection: the session stores
 // optimizer_trace as 'one_line=on,enabled=on', and a procedure sets
 // enabled=off on -20's reserved connection, which vtgate doesn't see. A SET

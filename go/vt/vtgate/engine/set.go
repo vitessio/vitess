@@ -480,14 +480,9 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	// when the probe found that its connection holds another value, as a
 	// procedure can leave it, so the set goes too. The probe compares a list
 	// of flags with the connection's whole list, so a list that merges to
-	// the stored one comes here too. In a transaction, such a set goes only
-	// to the connections in it, so none joins the transaction for it.
-	// Otherwise a value the session already holds sends nothing.
-	changes := svs.changesStored(vcursor, storedValue)
-	send := changes || vcursor.Session().InReservedConn()
-	if !changes && vcursor.Session().InTransaction() {
-		rss = inTransaction(vcursor, rss)
-	}
+	// the stored one comes here too. Otherwise a value the session already
+	// holds sends nothing.
+	send := svs.changesStored(vcursor, storedValue) || vcursor.Session().InReservedConn()
 	if send {
 		if err := openTransactions(ctx, vcursor, rss); err != nil {
 			return err
@@ -497,7 +492,7 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if needReservedConn {
 		vcursor.Session().NeedsReservedConn()
 	}
-	if restore == nil && (!send || len(rss) == 0) {
+	if restore == nil && !send {
 		return nil
 	}
 	shardErrs, errsByShard := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
