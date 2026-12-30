@@ -19,7 +19,10 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,10 +30,13 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 func setupMoveTables(t *testing.T, ctx context.Context) *testEnv {
@@ -287,4 +293,155 @@ func TestGetCellsWithShardReadsSwitched(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIgnoreSourceKeyspaceWithinOneKeyspace verifies that a workflow within one
+// keyspace whose source shards are gone can be deleted with
+// --ignore-source-keyspace when nothing needs the source shards, and that the
+// flag fails with INVALID_ARGUMENT before the workflow is stopped otherwise.
+func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
+	deleteWorkflow := func(keepData *bool) func(context.Context, *testEnv, string) error {
+		return func(ctx context.Context, env *testEnv, workflow string) error {
+			_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+				Keyspace:             "ks",
+				Workflow:             workflow,
+				KeepData:             keepData,
+				IgnoreSourceKeyspace: true,
+			})
+			return err
+		}
+	}
+	complete := func(ctx context.Context, env *testEnv, workflow string) error {
+		_, err := env.ws.MoveTablesComplete(ctx, &vtctldatapb.MoveTablesCompleteRequest{
+			TargetKeyspace:       "ks",
+			Workflow:             workflow,
+			IgnoreSourceKeyspace: true,
+		})
+		return err
+	}
+
+	unsharded, sharded := []string{"0"}, []string{"-80", "80-"}
+	tests := []struct {
+		name         string
+		workflow     string
+		workflowType binlogdatapb.VReplicationWorkflowType
+		sourceShards []string
+		targetShards []string
+		run          func(context.Context, *testEnv, string) error
+		wantErr      string
+	}{
+		{
+			name:         "delete Reshard",
+			workflow:     "wf",
+			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
+			sourceShards: unsharded,
+			targetShards: sharded,
+			run:          deleteWorkflow(nil),
+			wantErr:      "cannot read the state of workflow ks.wf without its source shards",
+		},
+		{
+			name:         "complete Reshard",
+			workflow:     "wf",
+			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
+			sourceShards: unsharded,
+			targetShards: sharded,
+			run:          complete,
+			wantErr:      "cannot read the state of workflow ks.wf without its source shards",
+		},
+		{
+			name:         "delete reverse Reshard and its data",
+			workflow:     "wf_reverse",
+			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
+			sourceShards: sharded,
+			targetShards: unsharded,
+			run:          deleteWorkflow(new(false)),
+			wantErr:      "cannot drop the target tables of workflow ks.wf_reverse without its source shards",
+		},
+		{
+			name:         "delete reverse Reshard",
+			workflow:     "wf_reverse",
+			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
+			sourceShards: sharded,
+			targetShards: unsharded,
+			run:          deleteWorkflow(nil),
+		},
+		{
+			name:         "delete lookup vindex backfill",
+			workflow:     "lookup_wf",
+			workflowType: binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
+			sourceShards: unsharded,
+			targetShards: sharded,
+			run:          deleteWorkflow(nil),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			env := newTestEnv(t, ctx, defaultCellName,
+				&testKeyspace{KeyspaceName: "ks", ShardNames: unsharded},
+				&testKeyspace{KeyspaceName: "ks", ShardNames: sharded})
+			t.Cleanup(env.close)
+			tmc := &workflowChangeCountingTMClient{testTMClient: env.tmc}
+			env.ws.tmc = tmc
+
+			for _, tablet := range env.tablets["ks"] {
+				if !slices.Contains(tt.targetShards, tablet.Shard) {
+					continue
+				}
+				res := &tabletmanagerdata.ReadVReplicationWorkflowResponse{Workflow: tt.workflow, WorkflowType: tt.workflowType}
+				for i, shard := range tt.sourceShards {
+					res.Streams = append(res.Streams, &tabletmanagerdata.ReadVReplicationWorkflowResponse_Stream{
+						Id: int32(i + 1),
+						Bls: &binlogdatapb.BinlogSource{
+							Keyspace: "ks",
+							Shard:    shard,
+							Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/.*"}}},
+						},
+					})
+				}
+				env.tmc.expectReadVReplicationWorkflowRequest(tablet.Alias.Uid, &readVReplicationWorkflowRequestResponse{
+					req: &tabletmanagerdata.ReadVReplicationWorkflowRequest{Workflow: tt.workflow},
+					res: res,
+				})
+			}
+			for _, shard := range tt.sourceShards {
+				require.NoError(t, env.ws.DeleteShard(ctx, "ks", shard, true, true))
+			}
+
+			err := tt.run(ctx, env, tt.workflow)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				assert.Zero(t, tmc.stopped.Load())
+				assert.Zero(t, tmc.deleted.Load())
+				return
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, len(tt.targetShards), tmc.deleted.Load())
+		})
+	}
+}
+
+// workflowChangeCountingTMClient counts the tablets on which a workflow is
+// stopped or deleted.
+type workflowChangeCountingTMClient struct {
+	*testTMClient
+
+	// stopped is the number of UpdateVReplicationWorkflow calls.
+	stopped atomic.Int32
+
+	// deleted is the number of DeleteVReplicationWorkflow calls.
+	deleted atomic.Int32
+}
+
+func (tmc *workflowChangeCountingTMClient) UpdateVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdata.UpdateVReplicationWorkflowRequest) (*tabletmanagerdata.UpdateVReplicationWorkflowResponse, error) {
+	tmc.stopped.Add(1)
+	return tmc.testTMClient.UpdateVReplicationWorkflow(ctx, tablet, req)
+}
+
+func (tmc *workflowChangeCountingTMClient) DeleteVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdata.DeleteVReplicationWorkflowRequest) (*tabletmanagerdata.DeleteVReplicationWorkflowResponse, error) {
+	tmc.deleted.Add(1)
+	return tmc.testTMClient.DeleteVReplicationWorkflow(ctx, tablet, req)
 }
