@@ -18,7 +18,6 @@ package mathutil
 
 import (
 	"fmt"
-	"sort"
 )
 
 type UnknownElementError struct {
@@ -126,20 +125,4 @@ func (r *EquivalenceRelation) Related(element1, element2 string) (bool, error) {
 		return false, err
 	}
 	return class1 == class2, nil
-}
-
-// OrderedClasses returns the list of classes, increasing
-func (r *EquivalenceRelation) OrderedClasses() []int {
-	// The classes are the map's keys.
-	classes := make([]int, 0, len(r.classElementsMap))
-	for class := range r.classElementsMap {
-		classes = append(classes, class)
-	}
-	sort.Ints(classes)
-	return classes
-}
-
-// Map returns the complete map of classes to list of elements.
-func (r *EquivalenceRelation) Map() map[int]([]string) {
-	return r.classElementsMap
 }

@@ -469,6 +469,20 @@ func (e *InvalidColumnReferencedInViewError) Error() string {
 	return fmt.Sprintf("view %s references unqualified but non-existent column %s", sqlescape.EscapeID(e.View), sqlescape.EscapeID(e.Column))
 }
 
+// InvalidViewSemanticsError is returned if the query of a view is invalid.
+type InvalidViewSemanticsError struct {
+	View string
+	err  error
+}
+
+func (e *InvalidViewSemanticsError) Error() string {
+	return fmt.Sprintf("view %s has invalid semantics: %s", sqlescape.EscapeID(e.View), e.err)
+}
+
+func (e *InvalidViewSemanticsError) Unwrap() error {
+	return e.err
+}
+
 type InvalidStarExprInViewError struct {
 	View string
 }
