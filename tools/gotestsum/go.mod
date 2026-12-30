@@ -1,6 +1,6 @@
 module vitess.io/vitess/tools/gotestsum
 
-go 1.27.5
+go 1.28rc1
 
 tool gotest.tools/gotestsum
 

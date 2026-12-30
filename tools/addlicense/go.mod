@@ -1,6 +1,6 @@
 module vitess.io/vitess/tools/addlicense
 
-go 1.27.5
+go 1.28rc1
 
 tool github.com/google/addlicense
 
