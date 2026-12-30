@@ -276,6 +276,13 @@ func TestDeniedTablesRetryQueryText(t *testing.T) {
 		sql:     update,
 		code:    vtrpcpb.Code_DEADLINE_EXCEEDED,
 		errText: "context deadline exceeded (CallerID: %[2]s)",
+	}, {
+		// A procedure can commit a write before it fails.
+		name:    "failed procedure",
+		target:  oneShard,
+		sql:     "call proc('%s')",
+		code:    vtrpcpb.Code_FAILED_PRECONDITION,
+		errText: "Cannot add or update a child row: a foreign key constraint fails (`d`.`child`, CONSTRAINT `fk` FOREIGN KEY (`x`) REFERENCES `parent` (`id`)) (errno 1452) (sqlstate 23000): Sql: %[1]q, BindVars: {}",
 	}}
 	for _, tc := range testCases {
 		for _, text := range []string{"enforce denied tables", "other text"} {
