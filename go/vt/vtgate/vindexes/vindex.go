@@ -19,7 +19,10 @@ package vindexes
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
@@ -243,6 +246,165 @@ func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 		firstCols = append(firstCols, val[0])
 	}
 	return firstCols
+}
+
+// numericKeyToUint64 converts a key for the vindexes that read it as an
+// integer (hash, numeric, numeric_static_map, reverse_bits and the region
+// vindexes). MySQL compares an integer column equal to the same integer
+// given as a DECIMAL (1.00), a FLOAT/DOUBLE (1e0) or text ('-13', as
+// produced by e.g. IF(0, 'x', -13)), so those forms must map to the same
+// shard as the integer itself instead of to no shard.
+//
+// Only hash accepts a negative key, keeping the bit pattern of the signed
+// value as it has always done, with the same caveat as below: a newly
+// accepted form such as -13.0 or '-13' routes by -13 while MySQL stores 0
+// in a BIGINT UNSIGNED column, and the vindex does not know the column
+// type. The other vindexes refuse negative keys
+// (allowNegative false), as they did before this conversion existed. A
+// table whose primary vindex is one of those cannot have received a
+// negative key through vtgate, and accepting one would route it by its
+// signed bit pattern to a shard where MySQL would store a different value
+// (e.g. INSERT IGNORE of -13 into a BIGINT UNSIGNED column stores 0, on a
+// different shard), making the row unreachable by routed queries.
+//
+// A key that is not an integer in the range [0, math.MaxUint64] (or
+// [math.MinInt64, math.MaxUint64] when allowNegative) is an error, and the
+// caller maps it to no destination. Byte-based vindexes and lookups do
+// not use this conversion: their keys keep their original encoding.
+func numericKeyToUint64(id sqltypes.Value, allowNegative bool) (uint64, error) {
+	// A key the legacy conversion already accepts keeps its legacy
+	// value: a FLOAT key whose text is the integer MySQL printed (e.g.
+	// 1152921504606847000 for a DOUBLE(20,0) column) must route by that
+	// integer, not by the float64 it parses to, or rows copied through
+	// vtgate land on a different shard than queries for the stored ID.
+	// ToCastUint64 rejects a leading '-', so negative keys still fall
+	// through to the allowNegative handling below.
+	if num, err := id.ToCastUint64(); err == nil {
+		return num, nil
+	}
+	switch {
+	case id.IsSigned():
+		num, err := strconv.ParseInt(id.ToString(), 10, 64)
+		if err != nil || (num < 0 && !allowNegative) {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		return uint64(num), nil
+	case id.IsUnsigned():
+		num, err := strconv.ParseUint(id.ToString(), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		return num, nil
+	case id.IsFloat():
+		// Convert from the float64 value, not its text: integral values
+		// large enough to print in exponent form (2e15, 1<<60) must hash
+		// as the integer the float represents.
+		f, err := id.ToFloat64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
+			f < math.MinInt64 || f >= 1<<64 || (f < 0 && !allowNegative) {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		if f < 0 {
+			return uint64(int64(f)), nil
+		}
+		return uint64(f), nil
+	default:
+		// DECIMAL and text keys: parse the exact decimal text so that
+		// 1.00 and -13.0 are the integers 1 and -13, while 1.5 is not
+		// an integer key at all.
+		return parseIntegralDecimal(id.ToString(), allowNegative)
+	}
+}
+
+// parseIntegralDecimal parses s as an exact decimal number and returns it
+// as a uint64 bit pattern if it is an integer in [0, math.MaxUint64], or
+// in [math.MinInt64, math.MaxUint64] when allowNegative.
+func parseIntegralDecimal(s string, allowNegative bool) (uint64, error) {
+	orig := s
+	// Trim only spaces and tabs, like ToCastUint64: MySQL does not
+	// skip other whitespace before a number, so a key such as
+	// "\u00a01" or "\n1" is not the integer 1 and must map to no
+	// shard, as it did before this conversion existed.
+	s = strings.Trim(s, " \t")
+	neg := false
+	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
+		neg = s[0] == '-'
+		s = s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		var err error
+		exp, err = strconv.Atoi(s[i+1:])
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		s = s[:i]
+	}
+	intPart, fracPart, _ := strings.Cut(s, ".")
+	digits := intPart + fracPart
+	if digits == "" || strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return 0, nil
+	}
+	// Bound the exponent before deriving shift from it: a text key can
+	// carry an exponent near math.MinInt64/math.MaxInt64, where the shift
+	// arithmetic below would overflow into a negative slice index or an
+	// enormous allocation. A shift above 20 makes the value wider than
+	// any uint64, and a shift at or below -len(digits) makes it a
+	// non-zero fraction; both are rejected here with comparisons that
+	// cannot overflow, since the lengths are bounded by the input.
+	if exp > 20+len(fracPart) || exp <= len(fracPart)-len(digits) {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	// The value is digits * 10^shift, with -len(digits) < shift <= 20.
+	shift := exp - len(fracPart)
+	switch {
+	case shift > 0:
+		if len(digits)+shift > 20 {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		digits += strings.Repeat("0", shift)
+	case shift < 0:
+		// Integral only if the fractional digits are all zero.
+		if -shift >= len(digits) || strings.TrimRight(digits[len(digits)+shift:], "0") != "" {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		digits = digits[:len(digits)+shift]
+	}
+	if neg {
+		if !allowNegative {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		num, err := strconv.ParseInt("-"+digits, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		return uint64(num), nil
+	}
+	num, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	return num, nil
+}
+
+// canonicalNumericKey returns the form of a key that numericKeyToUint64
+// converted to num, for byte-based hashing of the key. A key the legacy
+// ToCastUint64 conversion already accepted (integers, and text such as
+// "02" or " 2") is returned unchanged, preserving the byte encoding it
+// has always hashed with: rewriting it would move existing rows to a
+// different keyspace ID, and resharding filters using the same mapping
+// would then skip them. Only newly accepted forms (2.00, "2.00", 2e0)
+// are rewritten as the integer they represent, so equivalent forms of
+// the same integer hash identically.
+func canonicalNumericKey(id sqltypes.Value, num uint64) sqltypes.Value {
+	if _, err := id.ToCastUint64(); err == nil {
+		return id
+	}
+	return sqltypes.NewUint64(num)
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.

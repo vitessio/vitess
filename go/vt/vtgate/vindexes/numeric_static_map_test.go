@@ -295,3 +295,77 @@ func TestNumericStaticMapWithFallbackVerify(t *testing.T) {
 	_, err = singleCol.Verify(t.Context(), nil, []sqltypes.Value{sqltypes.NewVarBinary("aa")}, [][]byte{nil})
 	require.EqualError(t, err, "cannot parse uint64 from \"aa\"")
 }
+
+// On a lookup miss, equivalent forms of the same integer must route
+// identically through byte-based fallbacks (xxhash, binary), not hash
+// their original text ("2" vs "2.00").
+func TestNumericStaticMapFallbackEquivalentKeys(t *testing.T) {
+	for _, fallback := range []string{"xxhash", "binary"} {
+		vindex, err := CreateVindex(
+			"numeric_static_map",
+			t.Name(),
+			map[string]string{
+				"json":          `{"1":2}`,
+				"fallback_type": fallback,
+			},
+		)
+		require.NoError(t, err, fallback)
+		singleCol := vindex.(SingleColumn)
+		for _, tc := range []struct {
+			key  sqltypes.Value
+			want sqltypes.Value
+		}{
+			{sqltypes.NewDecimal("2.00"), sqltypes.NewInt64(2)},
+			{sqltypes.NewVarChar("2.00"), sqltypes.NewInt64(2)},
+			{sqltypes.NewFloat64(2), sqltypes.NewInt64(2)},
+			{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615)},
+		} {
+			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{tc.key})
+			require.NoError(t, err, fallback)
+			want, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{tc.want})
+			require.NoError(t, err, fallback)
+			assert.Equalf(t, want[0].String(), got[0].String(), "%s fallback Map(%v)", fallback, tc.key)
+
+			ksid, ok := want[0].(key.DestinationKeyspaceID)
+			require.True(t, ok, fallback)
+			verified, err := singleCol.Verify(t.Context(), nil, []sqltypes.Value{tc.key}, [][]byte{[]byte(ksid)})
+			require.NoError(t, err, fallback)
+			assert.Equalf(t, []bool{true}, verified, "%s fallback Verify(%v)", fallback, tc.key)
+		}
+
+		// Text keys the legacy conversion already accepted keep the
+		// keyspace ID they have always had ("02" hashes as "02", not
+		// as 2), so existing rows stay reachable and resharding
+		// filters using this mapping still copy them.
+		for _, legacy := range []sqltypes.Value{
+			sqltypes.NewVarChar("02"),
+			sqltypes.NewVarChar(" 2"),
+		} {
+			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{legacy})
+			require.NoError(t, err, fallback)
+			var wantKsid []byte
+			switch fallback {
+			case "binary":
+				wantKsid = []byte(legacy.ToString())
+			case "xxhash":
+				xxhash, err := CreateVindex("xxhash", t.Name(), nil)
+				require.NoError(t, err)
+				dest, err := xxhash.(SingleColumn).Map(t.Context(), nil, []sqltypes.Value{legacy})
+				require.NoError(t, err)
+				wantKsid = []byte(dest[0].(key.DestinationKeyspaceID))
+			}
+			assert.Equalf(t, key.DestinationKeyspaceID(wantKsid).String(), got[0].String(), "%s fallback Map(%v)", fallback, legacy)
+		}
+
+		// Negative keys are refused, as before, in every form.
+		for _, negative := range []sqltypes.Value{
+			sqltypes.NewInt64(-13),
+			sqltypes.NewDecimal("-13.00"),
+			sqltypes.NewVarChar("-13"),
+		} {
+			got, err := singleCol.Map(t.Context(), nil, []sqltypes.Value{negative})
+			require.NoError(t, err, fallback)
+			assert.Equalf(t, key.DestinationNone{}.String(), got[0].String(), "%s fallback Map(%v)", fallback, negative)
+		}
+	}
+}

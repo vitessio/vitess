@@ -134,3 +134,28 @@ func TestNumericReverseMapBadData(t *testing.T) {
 	_, err := numeric.(Reversible).ReverseMap(nil, [][]byte{[]byte("aa")})
 	assert.EqualError(t, err, `Numeric.ReverseMap: length of keyspaceId is not 8: 2`, "numeric.Map")
 }
+
+func TestNumericRangeMap(t *testing.T) {
+	sequential := numeric.(Sequential)
+	for _, tc := range []struct {
+		start sqltypes.Value
+		end   sqltypes.Value
+		want  string
+	}{
+		{sqltypes.NewInt64(1), sqltypes.NewInt64(10), "DestinationKeyRange(0000000000000001-000000000000000a)"},
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewDecimal("10.00"), "DestinationKeyRange(0000000000000001-000000000000000a)"},
+		{sqltypes.NewInt64(5), sqltypes.NewInt64(5), "DestinationKeyRange(0000000000000005-0000000000000005)"},
+	} {
+		got, err := sequential.RangeMap(t.Context(), nil, tc.start, tc.end)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equalf(t, tc.want, got[0].String(), "RangeMap(%v, %v)", tc.start, tc.end)
+	}
+
+	// Numeric refuses negative keys, so a negative bound is an error,
+	// as on main.
+	_, err := sequential.RangeMap(t.Context(), nil, sqltypes.NewInt64(-1), sqltypes.NewInt64(10))
+	require.Error(t, err)
+	_, err = sequential.RangeMap(t.Context(), nil, sqltypes.NewDecimal("-1.00"), sqltypes.NewDecimal("10.00"))
+	require.Error(t, err)
+}

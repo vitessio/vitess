@@ -129,7 +129,7 @@ func (vind *Numeric) UnknownParams() []string {
 }
 
 func (*Numeric) Hash(id sqltypes.Value) ([]byte, error) {
-	num, err := id.ToCastUint64()
+	num, err := numericKeyToUint64(id, false)
 	if err != nil {
 		return nil, err
 	}

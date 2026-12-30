@@ -17,6 +17,8 @@ limitations under the License.
 package vindexes
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -174,4 +176,134 @@ func TestHashReverseMap(t *testing.T) {
 func TestHashReverseMapNeg(t *testing.T) {
 	_, err := hashTest.(Reversible).ReverseMap(nil, [][]byte{[]byte("\x16k@\xb4J\xbaK\xd6\x16k@\xb4J\xbaK\xd6")})
 	require.EqualError(t, err, "invalid keyspace id: 166b40b44aba4bd6166b40b44aba4bd6")
+}
+
+// A numeric vindex key given as a DECIMAL, as text or as an integral
+// FLOAT must map to the same shard as the integer itself, since MySQL
+// compares them equal to the integer column. Only hash accepts a
+// negative key; the other vindexes refuse it, as they did before, so a
+// negative key in any form maps to no shard there. Non-integral and
+// out-of-range keys map to no shard.
+func TestNumericVindexesIntegralKey(t *testing.T) {
+	cases := map[string]map[string]string{
+		"hash":               {},
+		"numeric":            {},
+		"reverse_bits":       {},
+		"numeric_static_map": {"json": `{"1": 2}`},
+	}
+	equivalent := []struct {
+		key      sqltypes.Value
+		want     sqltypes.Value
+		negative bool
+	}{
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewDecimal("-13.0"), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewVarChar("-13"), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewVarChar("1.00"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewVarChar("1.00e2"), sqltypes.NewInt64(100), false},
+		{sqltypes.NewVarChar("100e-2"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewVarChar("1e3"), sqltypes.NewInt64(1000), false},
+		{sqltypes.NewDecimal("0.00"), sqltypes.NewInt64(0), false},
+		// 1<<60 prints in exponent form as text; the float value itself
+		// is the integer 1152921504606846976.
+		{sqltypes.NewFloat64(1 << 60), sqltypes.NewInt64(1152921504606846976), false},
+		{sqltypes.NewFloat64(-13), sqltypes.NewInt64(-13), true},
+		{sqltypes.NewFloat64(2e15), sqltypes.NewInt64(2000000000000000), false},
+		// MySQL prints a DOUBLE(20,0) value without an exponent, so the
+		// FLOAT key text can be an integer that is not the float64 it
+		// parses to; it must route by the printed integer, as on main.
+		{sqltypes.MakeTrusted(sqltypes.Float64, []byte("1152921504606847000")), sqltypes.NewUint64(1152921504606847000), false},
+		{sqltypes.NewVarChar("+1"), sqltypes.NewInt64(1), false},
+		{sqltypes.NewDecimal("18446744073709551615.00"), sqltypes.NewUint64(18446744073709551615), false},
+		{sqltypes.NewDecimal("-9223372036854775808.00"), sqltypes.NewInt64(-9223372036854775808), true},
+	}
+	for name, params := range cases {
+		vindex, err := CreateVindex(name, name, params)
+		require.NoError(t, err, name)
+		single := vindex.(SingleColumn)
+		for _, tc := range equivalent {
+			got, err := single.Map(t.Context(), nil, []sqltypes.Value{tc.key})
+			require.NoError(t, err, name)
+			want, err := single.Map(t.Context(), nil, []sqltypes.Value{tc.want})
+			require.NoError(t, err, name)
+			assert.Equalf(t, want[0].String(), got[0].String(), "%s Map(%v)", name, tc.key)
+			if tc.negative && name != "hash" {
+				assert.Equalf(t, key.DestinationNone{}.String(), got[0].String(), "%s Map(%v)", name, tc.key)
+				continue
+			}
+
+			ksid, ok := want[0].(key.DestinationKeyspaceID)
+			require.True(t, ok, name)
+			verified, err := single.Verify(t.Context(), nil, []sqltypes.Value{tc.key}, [][]byte{[]byte(ksid)})
+			require.NoError(t, err, name)
+			assert.Equalf(t, []bool{true}, verified, "%s Verify(%v)", name, tc.key)
+		}
+		for _, badKey := range []sqltypes.Value{
+			sqltypes.NewDecimal("1.5"),
+			sqltypes.NewVarChar("-13.5"),
+			sqltypes.NewFloat64(1.5),
+			sqltypes.NewFloat64(1 << 64),
+			sqltypes.NewFloat64(-1e19),
+			sqltypes.NewDecimal("18446744073709551616.00"),
+			sqltypes.NewDecimal("-9223372036854775809.00"),
+			// Extreme exponents must be rejected, not overflow the
+			// shift arithmetic into a panic or a huge allocation.
+			sqltypes.NewVarChar("1e-9223372036854775808"),
+			sqltypes.NewVarChar("1e9223372036854775807"),
+			sqltypes.NewVarChar("1.0e-9223372036854775808"),
+			sqltypes.NewVarChar("-1e9223372036854775807"),
+			// Only spaces and tabs are skipped before a number, as in
+			// ToCastUint64; other leading whitespace is not the integer.
+			sqltypes.NewVarChar("\u00a01"),
+			sqltypes.NewVarChar("\n1"),
+		} {
+			got, err := single.Map(t.Context(), nil, []sqltypes.Value{badKey})
+			require.NoError(t, err, name)
+			assert.Equalf(t, key.DestinationNone{}.String(), got[0].String(), "%s Map(%v)", name, badKey)
+		}
+	}
+
+	region, err := CreateVindex("region_experimental", "region", map[string]string{"region_bytes": "1"})
+	require.NoError(t, err)
+	multi := region.(MultiColumn)
+	got, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("13")}})
+	require.NoError(t, err)
+	want, err := multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(1), sqltypes.NewInt64(13)}})
+	require.NoError(t, err)
+	assert.Equal(t, want[0].String(), got[0].String())
+
+	// The second column accepts the same equivalent forms.
+	got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(1), sqltypes.NewVarChar("13.00")}})
+	require.NoError(t, err)
+	assert.Equal(t, want[0].String(), got[0].String())
+
+	// The region vindexes refuse negative keys like the other non-hash
+	// vindexes, in the region column as well as the hashed column.
+	for _, row := range [][]sqltypes.Value{
+		{sqltypes.NewDecimal("1.00"), sqltypes.NewVarChar("-13")},
+		{sqltypes.NewInt64(-1), sqltypes.NewInt64(13)},
+	} {
+		got, err = multi.Map(t.Context(), nil, [][]sqltypes.Value{row})
+		require.NoError(t, err)
+		assert.Equal(t, key.DestinationNone{}.String(), got[0].String())
+	}
+
+	// region_json hashes its first column the same way and refuses
+	// negative keys there.
+	regionMap := filepath.Join(t.TempDir(), "region_map.json")
+	require.NoError(t, os.WriteFile(regionMap, []byte(`{"us": 1}`), 0o644))
+	regionJSON, err := CreateVindex("region_json", "region_json", map[string]string{
+		"region_bytes": "1",
+		"region_map":   regionMap,
+	})
+	require.NoError(t, err)
+	multiJSON := regionJSON.(MultiColumn)
+	got, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewDecimal("13.00"), sqltypes.NewVarChar("us")}})
+	require.NoError(t, err)
+	want, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(13), sqltypes.NewVarChar("us")}})
+	require.NoError(t, err)
+	assert.Equal(t, want[0].String(), got[0].String())
+	got, err = multiJSON.Map(t.Context(), nil, [][]sqltypes.Value{{sqltypes.NewInt64(-13), sqltypes.NewVarChar("us")}})
+	require.NoError(t, err)
+	assert.Equal(t, key.DestinationNone{}.String(), got[0].String())
 }
