@@ -548,6 +548,10 @@ func (s *Server) loadWorkflowState(ctx context.Context, ts *trafficSwitcher) (*S
 		shards := ts.SourceShards()
 		if state.IsReverse {
 			shards = ts.TargetShards()
+		} else if len(shards) == 0 {
+			return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+				"cannot read the state of workflow %s.%s without its source shards: --ignore-source-keyspace is only supported for MoveTables workflows",
+				targetKeyspace, workflowName)
 		}
 		shard := slices.MinFunc(shards, func(a, b *topo.ShardInfo) int {
 			return cmp.Compare(a.ShardName(), b.ShardName())
@@ -2332,6 +2336,11 @@ func (s *Server) dropTargets(
 	warnings *[]string, opts ...WorkflowActionOption,
 ) (logs *[]string, err error) {
 	wopts := processWorkflowActionOptions(opts)
+	if wopts.ignoreSourceKeyspace && !keepData && ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT,
+			"cannot drop the target tables of workflow %s.%s without its source shards: --ignore-source-keyspace requires --keep-data for this workflow",
+			ts.TargetKeyspaceName(), ts.WorkflowName())
+	}
 	var (
 		sw                         iswitcher
 		lockErr                    error
