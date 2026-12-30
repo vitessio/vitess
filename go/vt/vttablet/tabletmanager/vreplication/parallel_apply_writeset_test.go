@@ -1624,6 +1624,11 @@ func TestBuildTxnWritesetPadSpaceTextPrimaryKeyUsesTrailingSpaceEquality(t *test
 		{name: "space followed by an ignorable", fieldType: querypb.Type_VARCHAR, collation: "utf8mb4_unicode_ci", a: "a", b: "a \u200b", equal: true},
 		{name: "trailing 0xA0 under cp1250", fieldType: querypb.Type_VARCHAR, collation: "cp1250_general_ci", a: "a", b: "a\xa0", equal: true},
 		{name: "different values", fieldType: querypb.Type_VARCHAR, collation: "utf8mb4_unicode_ci", a: "a", b: "ab"},
+		// MySQL reports the binary types for text columns with a _bin collation.
+		{name: "trailing space under utf8mb4_bin", fieldType: querypb.Type_VARBINARY, collation: "utf8mb4_bin", a: "a", b: "a  ", equal: true},
+		{name: "trailing space under utf16_bin", fieldType: querypb.Type_VARBINARY, collation: "utf16_bin", a: "\x00a", b: "\x00a\x00 ", equal: true},
+		{name: "case under utf8mb4_bin", fieldType: querypb.Type_VARBINARY, collation: "utf8mb4_bin", a: "a", b: "A"},
+		{name: "trailing space in a binary column", fieldType: querypb.Type_VARBINARY, collation: "binary", a: "a", b: "a "},
 		{name: "no-break space inside the value", fieldType: querypb.Type_VARCHAR, collation: "utf8mb4_unicode_ci", a: "a\u00a0b", b: "ab"},
 		{name: "NO PAD keeps a trailing space significant", fieldType: querypb.Type_VARCHAR, collation: "utf8mb4_0900_ai_ci", a: "a", b: "a "},
 		{name: "negative zero double", fieldType: querypb.Type_FLOAT64, a: "0E+00", b: "-0E+00", equal: true},
@@ -1641,6 +1646,52 @@ func TestBuildTxnWritesetPadSpaceTextPrimaryKeyUsesTrailingSpaceEquality(t *test
 			}
 		})
 	}
+
+	// Get the field types from MySQL, as it reports a binary type for text with
+	// a _bin collation. The collation is Unknown for those that Vitess doesn't
+	// know, as in a streamed field.
+	t.Run("trailing space under every _bin collation", func(t *testing.T) {
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+			"select character_set_name, collation_name from information_schema.collations "+
+				"where collation_name like '%\\_bin'")
+		require.NoError(t, err)
+		require.NotEmpty(t, qr.Rows)
+		unknown := 0
+		for _, row := range qr.Rows {
+			charset, name := row[0].ToString(), row[1].ToString()
+			text := fmt.Sprintf("convert('a' using %s) collate %s", charset, name)
+			values, err := env.Mysqld.FetchSuperQuery(t.Context(), fmt.Sprintf(
+				"select %s, cast(convert('a' using %s) as binary), "+
+					"cast(convert('a  ' using %s) as binary)", text, charset, charset))
+			require.NoError(t, err)
+			field := &querypb.Field{
+				Name:    "email",
+				Type:    values.Fields[0].Type,
+				Charset: uint32(collations.MySQL8().LookupByName(name)),
+			}
+			if field.Charset == 0 {
+				unknown++
+			}
+			var a, b xxhash.Digest
+			a.Reset()
+			b.Reset()
+			require.NoError(t, writesetDigestAddFieldValue(&a, field,
+				sqltypes.MakeTrusted(field.Type, values.Rows[0][1].Raw())))
+			require.NoError(t, writesetDigestAddFieldValue(&b, field,
+				sqltypes.MakeTrusted(field.Type, values.Rows[0][2].Raw())))
+			assert.Equal(t, a.Sum64(), b.Sum64(), "%s, type %v", name, field.Type)
+		}
+		assert.Positive(t, unknown)
+	})
+
+	t.Run("value without a field", func(t *testing.T) {
+		var a, b xxhash.Digest
+		a.Reset()
+		b.Reset()
+		require.NoError(t, writesetDigestAddFieldValue(&a, nil, sqltypes.NewVarBinary("a")))
+		require.NoError(t, writesetDigestAddFieldValue(&b, nil, sqltypes.NewVarBinary("a ")))
+		require.NotEqual(t, a.Sum64(), b.Sum64())
+	})
 
 	// collationUsesPadSpace decides whether trailing spaces are significant,
 	// both here and in fkColumnsHashAlike, so a wrong entry lets conflicting
@@ -2575,6 +2626,26 @@ func TestBuildTxnWritesetFKStreamedMetadataMismatchSerializes(t *testing.T) {
 	require.Contains(t, err.Error(), "streamed field metadata mismatch")
 	require.Nil(t, keys)
 	require.True(t, writesetErrorForcesSerialization(err), "metadata mismatch must serialize the txn, not fail the workflow")
+
+	// Text columns with a _bin collation stream with the same binary type,
+	// whatever their character set, so only the collation tells them apart.
+	utf8Bin := uint32(collations.MySQL8().LookupByName("utf8mb4_bin"))
+	latin1Bin := uint32(collations.MySQL8().LookupByName("latin1_bin"))
+	parentPlan.Fields[0] = &querypb.Field{
+		Name: "id", Type: querypb.Type_VARBINARY, Charset: utf8Bin,
+	}
+	for charset, wantErr := range map[uint32]bool{utf8Bin: false, latin1Bin: true} {
+		childPlan.Fields[1] = &querypb.Field{
+			Name: "parent_id", Type: querypb.Type_VARBINARY, Charset: charset,
+		}
+		_, err := buildTxnWriteset(
+			tablePlans, fkRefs, buildParentFKRefs(fkRefs), []*binlogdatapb.VEvent{vevent})
+		if wantErr {
+			require.ErrorContains(t, err, "streamed field metadata mismatch")
+		} else {
+			require.NoError(t, err)
+		}
+	}
 }
 
 func (s *stubDBClient) SetMultiStatements(on bool) error { return nil }

@@ -229,9 +229,11 @@ func writesetCollationMismatchColumns(streamedFields []*querypb.Field, colInfos 
 			continue
 		}
 		// Mirror writesetDigestAddFieldValue: text fields with a charset are
-		// digested under that (streamed) collation, everything else as raw
-		// bytes. readColumnInfo records a collation only for target text
-		// columns, so an empty target collation means raw target semantics.
+		// digested under that (streamed) collation, everything else by its
+		// bytes. readColumnInfo leaves the collation empty for target columns
+		// that MySQL compares by their bytes, those with a _bin collation
+		// included. Two different _bin collations match here, as the digest
+		// drops trailing spaces for all of them.
 		var mismatch bool
 		if sqltypes.IsText(field.Type) && field.Charset != 0 {
 			// An unknown or empty target collation resolves to Unknown and

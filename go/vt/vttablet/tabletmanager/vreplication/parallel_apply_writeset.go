@@ -114,6 +114,13 @@ func writesetDigestAddValue(d *xxhash.Digest, v sqltypes.Value) {
 //     dropped, since MySQL compares as if the shorter value were padded with
 //     spaces; that covers every codepoint that weighs like a space (e.g.
 //     U+00A0 under the legacy UCA collations), not only ' ' itself.
+//   - text values under a _bin collation hash their bytes without the trailing
+//     spaces. MySQL reports their columns with a binary type, so only the
+//     collation tells them apart from real binary columns, whose trailing
+//     spaces count. Trailing zero bytes go too, as a space in ucs2, utf16 and
+//     utf32 has them. That can only make different values hash alike (a false
+//     conflict), as it also does for utf8mb4_0900_bin, the one NO PAD
+//     collation among them.
 //   - a negative zero FLOAT/DOUBLE hashes as zero, since -0 = 0 in MySQL.
 func writesetDigestAddFieldValue(d *xxhash.Digest, field *querypb.Field, v sqltypes.Value) error {
 	if field != nil && sqltypes.IsFloat(field.Type) {
@@ -121,6 +128,9 @@ func writesetDigestAddFieldValue(d *xxhash.Digest, field *querypb.Field, v sqlty
 		return nil
 	}
 	if field == nil || !sqltypes.IsText(field.Type) || field.Charset == 0 {
+		if fieldHasBinCollation(field) {
+			v = sqltypes.MakeTrusted(v.Type(), bytes.TrimRight(v.Raw(), " \x00"))
+		}
 		writesetDigestAddValue(d, v)
 		return nil
 	}
@@ -157,6 +167,15 @@ func writesetDigestAddFieldValue(d *xxhash.Digest, field *querypb.Field, v sqlty
 	binary.LittleEndian.PutUint64(payload[len(writesetTextValueMarker):], semanticHash)
 	writesetDigestAddPayload(d, payload[:])
 	return nil
+}
+
+// fieldHasBinCollation reports whether a field is a text column with a _bin
+// collation, which streams with a binary type. Its charset is 0 for a collation
+// that Vitess doesn't know, such as gbk_bin. A real binary column has the binary
+// collation.
+func fieldHasBinCollation(field *querypb.Field) bool {
+	return field != nil && sqltypes.IsBinary(field.Type) &&
+		field.Charset != collations.CollationBinaryID
 }
 
 // writesetWeightStringPoolMaxCap bounds the buffers kept in
@@ -520,7 +539,8 @@ func writesetKeysForUniqueKey(tableName string, ordinal int, colIdxs []int, fiel
 // hashes text fields via their collation (driven by Field.Charset) and
 // everything else as a 2-byte type discriminator plus raw bytes — so the FK
 // child/parent hash equality the scheduler relies on requires matching
-// textness, charset (text), or exact type (non-text).
+// textness, charset (text), or exact type (non-text). MySQL reports text with a
+// _bin collation as a binary type, so there the charset has to match too.
 func writesetFieldsHashCompatible(a, b *querypb.Field) bool {
 	if a == nil || b == nil {
 		return false
@@ -533,7 +553,7 @@ func writesetFieldsHashCompatible(a, b *querypb.Field) bool {
 	if aText {
 		return a.Charset == b.Charset
 	}
-	return a.Type == b.Type
+	return a.Type == b.Type && a.Charset == b.Charset
 }
 
 // validateFKStreamedFieldCompatibility fails closed when a child table's FK
@@ -1337,7 +1357,8 @@ type fkColumnDigestMeta struct {
 //   - Integers hash the streamed type and the decimal digits, which display
 //     width and ZEROFILL do not change. MySQL requires the same size and sign.
 //   - VARBINARY values compare and hash byte for byte, whatever the length.
-//   - Text values hash their collation weights, so the collation must match.
+//   - Text values hash their collation weights, or their bytes under a _bin
+//     collation, so the collation must match.
 //     A CHAR and a VARCHAR column also need a PAD SPACE collation: under NO
 //     PAD the FK check can match values that differ in trailing spaces (a
 //     VARCHAR child 'b   ' matches a CHAR(4) parent 'b'), which the digest
