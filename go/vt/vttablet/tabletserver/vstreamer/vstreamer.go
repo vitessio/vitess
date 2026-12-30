@@ -296,9 +296,10 @@ func (vs *vstreamer) refreshHistorianForStartup(ctx context.Context) error {
 }
 
 // parseEvents parses and sends events.
-// eventReceived is called after each event taken from events: with binlog
-// read-ahead on, it lets a binlog reader waiting for room go on.
-func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error, eventReceived func()) (err error) {
+// eventReceived is called with each event taken from events: with binlog
+// read-ahead on, it frees the event's room, so a binlog reader waiting for
+// room can go on.
+func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error, eventReceived func(mysql.BinlogEvent)) (err error) {
 	// bufferAndTransmit uses bufferedEvents and curSize to buffer events.
 	var (
 		bufferedEvents []*binlogdatapb.VEvent
@@ -642,7 +643,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				}
 				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "unexpected server EOF while parsing events")
 			}
-			eventReceived()
+			eventReceived(ev)
 			if groupedTxns > 0 {
 				readSinceHold += len(ev.Bytes())
 				if readSinceHold > vs.config.VStreamPacketSize {

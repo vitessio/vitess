@@ -169,7 +169,7 @@ func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, thrott
 	}
 	gs.ended = make(chan struct{})
 	go func() {
-		gs.result = gs.vs.parseEvents(ctx, events, make(chan error), func() {})
+		gs.result = gs.vs.parseEvents(ctx, events, make(chan error), func(mysql.BinlogEvent) {})
 		close(gs.ended)
 	}()
 	t.Cleanup(func() {
