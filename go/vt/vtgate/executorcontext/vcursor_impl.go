@@ -107,6 +107,7 @@ type (
 	iExecute interface {
 		Execute(ctx context.Context, mysqlCtx vtgateservice.MySQLConnection, method string, session *SafeSession, s string, vars map[string]*querypb.BindVariable, prepared bool) (*sqltypes.Result, error)
 		ExecuteMultiShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, ignoreMaxMemoryRows bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (qr *sqltypes.Result, errs []error)
+		ExecuteMultiShardWithShardErrors(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, ignoreMaxMemoryRows bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (qr *sqltypes.Result, errs []error, shardErrs []error)
 		ExecuteMultiShardPerShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (results []*sqltypes.Result, errs []error)
 		StreamExecuteMulti(ctx context.Context, primitive engine.Primitive, query string, rss []*srvtopo.ResolvedShard, vars []map[string]*querypb.BindVariable, session *SafeSession, autocommit bool, callback func(reply *sqltypes.Result) error, observer ResultsObserver, fetchLastInsertID bool) []error
 		ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *SafeSession, lockFuncType sqlparser.LockingFuncType) (*sqltypes.Result, error)
@@ -322,7 +323,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     vc.tabletType,
 		destination:    vc.destination,
@@ -350,7 +351,7 @@ func (vc *VCursorImpl) CloneForMirroring(ctx context.Context) engine.VCursor {
 func (vc *VCursorImpl) CloneForReplicaWarming(ctx context.Context) engine.VCursor {
 	v := &VCursorImpl{
 		config:         vc.config,
-		SafeSession:    NewAutocommitSession(vc.SafeSession.Session),
+		SafeSession:    vc.SafeSession.autocommitCopy(),
 		keyspace:       vc.keyspace,
 		tabletType:     topodatapb.TabletType_REPLICA,
 		destination:    vc.destination,
@@ -925,6 +926,30 @@ func (vc *VCursorImpl) markSavepoint(ctx context.Context, needsRollbackOnParialE
 
 // ExecuteMultiShard is part of the engine.VCursor interface.
 func (vc *VCursorImpl) ExecuteMultiShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, rollbackOnError, canAutocommit, fetchLastInsertID bool) (*sqltypes.Result, []error) {
+	return vc.executeMultiShard(ctx, primitive, rss, queries, rollbackOnError, canAutocommit, fetchLastInsertID, vc.executor.ExecuteMultiShard)
+}
+
+// ExecuteMultiShardWithShardErrors is part of the engine.MultiShardErrorsExecutor
+// interface.
+func (vc *VCursorImpl) ExecuteMultiShardWithShardErrors(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, rollbackOnError, canAutocommit, fetchLastInsertID bool) (*sqltypes.Result, []error, []error) {
+	var shardErrs []error
+	qr, errs := vc.executeMultiShard(ctx, primitive, rss, queries, rollbackOnError, canAutocommit, fetchLastInsertID,
+		func(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit, ignoreMaxMemoryRows bool, observer ResultsObserver, fetchLastInsertID bool) (*sqltypes.Result, []error) {
+			var qr *sqltypes.Result
+			var errs []error
+			qr, errs, shardErrs = vc.executor.ExecuteMultiShardWithShardErrors(ctx, primitive, rss, queries, session, autocommit, ignoreMaxMemoryRows, observer, fetchLastInsertID)
+			return qr, errs
+		})
+	if shardErrs == nil {
+		shardErrs = make([]error, len(rss))
+	}
+	return qr, errs, shardErrs
+}
+
+// executeMultiShard runs ExecuteMultiShard's queries through execute.
+func (vc *VCursorImpl) executeMultiShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, rollbackOnError, canAutocommit, fetchLastInsertID bool,
+	execute func(context.Context, engine.Primitive, []*srvtopo.ResolvedShard, []*querypb.BoundQuery, *SafeSession, bool, bool, ResultsObserver, bool) (*sqltypes.Result, []error),
+) (*sqltypes.Result, []error) {
 	noOfShards := len(rss)
 	atomic.AddUint64(&vc.logStats.ShardQueries, uint64(noOfShards))
 	err := vc.markSavepoint(ctx, rollbackOnError && (noOfShards > 1), map[string]*querypb.BindVariable{})
@@ -932,7 +957,7 @@ func (vc *VCursorImpl) ExecuteMultiShard(ctx context.Context, primitive engine.P
 		return nil, []error{err}
 	}
 
-	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), vc.SafeSession, canAutocommit, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
+	qr, errs := execute(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), vc.SafeSession, canAutocommit, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.setRollbackOnPartialExecIfRequired(len(errs) != len(rss), rollbackOnError)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr != nil && qr.InsertIDUpdated() {
@@ -953,7 +978,7 @@ func (vc *VCursorImpl) ExecuteMultiShardPerShard(ctx context.Context, primitive 
 	// in the vtgatepb.Session proto, so NewAutocommitSession would drop it and the
 	// EXPLAINs would route through the gateway to another tablet of that type. Carry the
 	// alias over so each EXPLAIN reaches the same tablet the wrapped query would.
-	standaloneSession := NewAutocommitSession(vc.SafeSession.Session)
+	standaloneSession := vc.SafeSession.autocommitCopy()
 	standaloneSession.SetTargetTabletAlias(vc.SafeSession.GetTargetTabletAlias())
 	results, errs := vc.executor.ExecuteMultiShardPerShard(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), standaloneSession, false /* autocommit */, vc.observer, false /* fetchLastInsertID */)
 	vc.logShardsQueried(primitive, len(rss))
@@ -994,7 +1019,7 @@ func (vc *VCursorImpl) ExecuteStandalone(ctx context.Context, primitive engine.P
 	}
 	// The autocommit flag is always set to false because we currently don't
 	// execute DMLs through ExecuteStandalone.
-	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, NewAutocommitSession(vc.SafeSession.Session), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
+	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, bqs, vc.SafeSession.autocommitCopy(), false /* autocommit */, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr.InsertIDUpdated() {
 		vc.SetLastInsertID(qr.InsertID)
@@ -1155,6 +1180,87 @@ func (vc *VCursorImpl) SetUDV(key string, value any) error {
 
 func (vc *VCursorImpl) SetSysVar(name string, expr string) {
 	vc.SafeSession.SetSystemVariable(name, expr)
+}
+
+// GetSysVar implements the SessionActions interface
+func (vc *VCursorImpl) GetSysVar(name string) (string, bool) {
+	return vc.SafeSession.GetSystemVariable(name)
+}
+
+// SetSysVarToSend implements the SessionActions interface
+func (vc *VCursorImpl) SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard) func() {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.SetSystemVariableToSend(name, expr, targets)
+}
+
+// ReservedConnShards implements the SessionActions interface
+func (vc *VCursorImpl) ReservedConnShards() []*srvtopo.ResolvedShard {
+	targets := vc.SafeSession.ReservedConnTargets()
+	rss := make([]*srvtopo.ResolvedShard, len(targets))
+	for i, target := range targets {
+		rss[i] = &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
+	}
+	return rss
+}
+
+// InTransactionWithoutReservedConn implements the SessionActions interface
+func (vc *VCursorImpl) InTransactionWithoutReservedConn(rss []*srvtopo.ResolvedShard) bool {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.InTransactionWithoutReservedConn(targets)
+}
+
+// InTransactionOn implements the SessionActions interface
+func (vc *VCursorImpl) InTransactionOn(rss []*srvtopo.ResolvedShard) bool {
+	targets := make([]*querypb.Target, len(rss))
+	for i, rs := range rss {
+		targets[i] = rs.Target
+	}
+	return vc.SafeSession.InTransactionOn(targets)
+}
+
+// SetExecReadQuery implements the SessionActions interface
+func (vc *VCursorImpl) SetExecReadQuery(value bool) {
+	vc.SafeSession.SetExecReadQuery(value)
+}
+
+// SysVarVersioned implements the SessionActions interface
+func (vc *VCursorImpl) SysVarVersioned(name string) bool {
+	return vc.SafeSession.SysVarVersioned(name)
+}
+
+// HoldsSetting implements the SessionActions interface
+func (vc *VCursorImpl) HoldsSetting(rs *srvtopo.ResolvedShard, name string) bool {
+	return vc.SafeSession.HoldsSetting(rs.Target, name)
+}
+
+// SetRunsAfterRefusedCatchUp implements the SessionActions interface
+func (vc *VCursorImpl) SetRunsAfterRefusedCatchUp(value bool) {
+	vc.SafeSession.SetRunsAfterRefusedCatchUp(value)
+}
+
+// LockSession implements the SessionActions interface
+func (vc *VCursorImpl) LockSession() *srvtopo.ResolvedShard {
+	target := vc.SafeSession.LockSessionTarget()
+	if target == nil {
+		return nil
+	}
+	return &srvtopo.ResolvedShard{Target: target, Gateway: vc.resolver.GetGateway()}
+}
+
+// MarkSysVarUncertain implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarUncertain(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableUncertain(target, name)
+}
+
+// MarkSysVarKept implements the SessionActions interface
+func (vc *VCursorImpl) MarkSysVarKept(target *querypb.Target, name string) {
+	vc.SafeSession.MarkSystemVariableKept(target, name)
 }
 
 func (vc *VCursorImpl) CheckForReservedConnection(setVarComment string, stmt sqlparser.Statement) {

@@ -273,6 +273,8 @@ const (
 	ERJSONValueTooBig              = ErrorCode(3150)
 	ERJSONDocumentTooDeep          = ErrorCode(3157)
 
+	ERVariableNotSettableInTransaction = ErrorCode(1766)
+
 	ERLockNowait                          = ErrorCode(3572)
 	ERCTERecursiveRequiresUnion           = ErrorCode(3573)
 	ERCTERecursiveForbidsAggregation      = ErrorCode(3575)

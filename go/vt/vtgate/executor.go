@@ -1929,6 +1929,11 @@ func (e *Executor) ExecuteMultiShard(ctx context.Context, primitive engine.Primi
 	return e.scatterConn.ExecuteMultiShard(ctx, primitive, rss, queries, session, autocommit, ignoreMaxMemoryRows, resultsObserver, fetchLastInsertID)
 }
 
+// ExecuteMultiShardWithShardErrors implements the IExecutor interface
+func (e *Executor) ExecuteMultiShardWithShardErrors(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *econtext.SafeSession, autocommit bool, ignoreMaxMemoryRows bool, resultsObserver econtext.ResultsObserver, fetchLastInsertID bool) (qr *sqltypes.Result, errs []error, shardErrs []error) {
+	return e.scatterConn.ExecuteMultiShardWithShardErrors(ctx, primitive, rss, queries, session, autocommit, ignoreMaxMemoryRows, resultsObserver, fetchLastInsertID)
+}
+
 // ExecuteMultiShardPerShard implements the IExecutor interface
 func (e *Executor) ExecuteMultiShardPerShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *econtext.SafeSession, autocommit bool, resultsObserver econtext.ResultsObserver, fetchLastInsertID bool) (results []*sqltypes.Result, errs []error) {
 	return e.scatterConn.ExecuteMultiShardPerShard(ctx, primitive, rss, queries, session, autocommit, resultsObserver, fetchLastInsertID)
@@ -1941,7 +1946,7 @@ func (e *Executor) StreamExecuteMulti(ctx context.Context, primitive engine.Prim
 
 // ExecuteLock implements the IExecutor interface
 func (e *Executor) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedShard, query *querypb.BoundQuery, session *econtext.SafeSession, lockFuncType sqlparser.LockingFuncType) (*sqltypes.Result, error) {
-	return e.scatterConn.ExecuteLock(ctx, rs, query, session, lockFuncType)
+	return e.scatterConn.ExecuteLock(ctx, rs, query, session, lockFuncType, false /* heartbeat */)
 }
 
 // ExecuteMessageStream implements the IExecutor interface

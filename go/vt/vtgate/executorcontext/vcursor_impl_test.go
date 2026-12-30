@@ -479,6 +479,11 @@ func (f fakeExecutor) ExecuteMultiShard(ctx context.Context, primitive engine.Pr
 	panic("implement me")
 }
 
+func (f fakeExecutor) ExecuteMultiShardWithShardErrors(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, ignoreMaxMemoryRows bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (qr *sqltypes.Result, errs []error, shardErrs []error) {
+	// TODO implement me
+	panic("implement me")
+}
+
 func (f fakeExecutor) ExecuteMultiShardPerShard(ctx context.Context, primitive engine.Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, session *SafeSession, autocommit bool, resultsObserver ResultsObserver, fetchLastInsertID bool) (results []*sqltypes.Result, errs []error) {
 	// TODO implement me
 	panic("implement me")

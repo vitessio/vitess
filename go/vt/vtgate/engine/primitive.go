@@ -199,6 +199,59 @@ type (
 
 		SetSysVar(name string, expr string)
 
+		// GetSysVar returns the session's value of the system variable name.
+		GetSysVar(name string) (string, bool)
+
+		// SysVarVersioned reports whether the session stores name with a
+		// version. A vtgate that keeps no versions stores a value without
+		// one, so a connection may not hold it.
+		SysVarVersioned(name string) bool
+
+		// HoldsSetting reports whether the connection the session has on
+		// rs holds the session's value of name, or the tablet applies the
+		// settings to each query.
+		HoldsSetting(rs *srvtopo.ResolvedShard, name string) bool
+
+		// SetSysVarToSend stores the system variable ahead of a set sent to
+		// the shard sessions on rss. It returns a func that restores the
+		// previous value for a send that failed, or nil when nothing changed.
+		SetSysVarToSend(name string, expr string, rss []*srvtopo.ResolvedShard) (restore func())
+
+		// ReservedConnShards returns the shards of the shard sessions that
+		// hold a reserved connection.
+		ReservedConnShards() []*srvtopo.ResolvedShard
+
+		// InTransactionWithoutReservedConn reports whether a shard session
+		// on rss has a transaction open with no reserved connection.
+		InTransactionWithoutReservedConn(rss []*srvtopo.ResolvedShard) bool
+
+		// InTransactionOn reports whether a shard session on rss has a
+		// transaction open.
+		InTransactionOn(rss []*srvtopo.ResolvedShard) bool
+
+		// SetExecReadQuery sets whether the queries that follow count as
+		// reads for a SINGLE transaction's shard limit.
+		SetExecReadQuery(bool)
+
+		// SetRunsAfterRefusedCatchUp sets whether the queries that follow
+		// belong to a SET or select only lock functions, so they run after
+		// MySQL refuses their connection's catch-up, as a SET's own set does.
+		SetRunsAfterRefusedCatchUp(bool)
+
+		// LockSession returns the shard of the session's lock connection, or
+		// nil when the session holds none.
+		LockSession() *srvtopo.ResolvedShard
+
+		// MarkSysVarUncertain marks name on the reserved connection the
+		// session has on the target, where a set of name ended with no known
+		// outcome.
+		MarkSysVarUncertain(target *querypb.Target, name string)
+
+		// MarkSysVarKept marks name on the reserved connection the session
+		// has on the target, where a failed set of a value the session keeps
+		// may not have reached it. A 1766 doesn't clear the mark.
+		MarkSysVarKept(target *querypb.Target, name string)
+
 		// NeedsReservedConn marks this session as needing a dedicated connection to underlying database
 		NeedsReservedConn()
 
@@ -299,6 +352,18 @@ type (
 		// description is the description, sans the inputs, of this Primitive.
 		// to get the plan description with all children, use PrimitiveToPlanDescription()
 		description() PrimitiveDescription
+	}
+
+	// MultiShardErrorsExecutor is an optional interface a VCursor may implement
+	// to run ExecuteMultiShard and also get back the error each shard's query
+	// failed with, aligned by index to rss. An error from the settings
+	// catch-up before the query counts as the query's. A shard that succeeded,
+	// or that failed before it reached its tablet, has a nil entry. A SET
+	// type-asserts to it to mark only the shards that may hold its value. It
+	// is kept separate from VCursor so that adding it does not break
+	// out-of-tree VCursor implementations.
+	MultiShardErrorsExecutor interface {
+		ExecuteMultiShardWithShardErrors(ctx context.Context, primitive Primitive, rss []*srvtopo.ResolvedShard, queries []*querypb.BoundQuery, rollbackOnError, canAutocommit, fetchLastInsertID bool) (*sqltypes.Result, []error, []error)
 	}
 
 	// MultiShardPerShardExecutor is an optional interface a VCursor may implement

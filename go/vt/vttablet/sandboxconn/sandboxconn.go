@@ -142,6 +142,15 @@ type SandboxConn struct {
 	// this error will only happen once
 	EphemeralShardErr error
 
+	// SQLErrors maps a statement to the errors Execute returns for it, one
+	// per call, in order. A nil error, or none left, runs it as usual.
+	SQLErrors map[string][]error
+
+	// SettingsPool makes the Reserve calls return no reserved ID, as a
+	// tablet does when it runs the query on its settings pool or on the
+	// connection of a transaction the session already has open.
+	SettingsPool bool
+
 	// KeepAliveGoneIDs, when set, makes a reserved-connection keepalive touch
 	// report the listed reserved ids as gone (as the real tablet would when a
 	// reserved connection no longer exists).
@@ -378,6 +387,12 @@ func (sbc *SandboxConn) Execute(ctx context.Context, session queryservice.Sessio
 	sbc.appendToExecuteReservedIDs(reservedID)
 	if err := sbc.getError(); err != nil {
 		return nil, err
+	}
+	if errs := sbc.SQLErrors[query]; len(errs) > 0 {
+		sbc.SQLErrors[query] = errs[1:]
+		if errs[0] != nil {
+			return nil, errs[0]
+		}
 	}
 	if err := sbc.waitForExecDelay(ctx); err != nil {
 		return nil, err
@@ -827,7 +842,13 @@ func (sbc *SandboxConn) HandlePanic(err *error) {
 // ReserveBeginExecute implements the QueryService interface
 func (sbc *SandboxConn) ReserveBeginExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions) (queryservice.ReservedTransactionState, *sqltypes.Result, error) {
 	sbc.panicIfNeeded()
-	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	reservedID, err := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	if err != nil {
+		return queryservice.ReservedTransactionState{}, nil, err
+	}
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	state, result, err := sbc.BeginExecute(ctx, session, target, postBeginQueries, sql, bindVariables, reservedID, options)
 	if state.TransactionID != 0 {
 		sbc.setTxReservedID(state.TransactionID, reservedID)
@@ -842,7 +863,13 @@ func (sbc *SandboxConn) ReserveBeginExecute(ctx context.Context, session queryse
 // ReserveBeginStreamExecute is part of the QueryService interface.
 func (sbc *SandboxConn) ReserveBeginStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, postBeginQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedTransactionState, error) {
 	sbc.panicIfNeeded()
-	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	reservedID, err := sbc.reserve(ctx, session, target, preQueries, bindVariables, 0, options)
+	if err != nil {
+		return queryservice.ReservedTransactionState{}, err
+	}
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
 	state, err := sbc.BeginStreamExecute(ctx, session, target, postBeginQueries, sql, bindVariables, reservedID, options, callback)
 	if state.TransactionID != 0 {
 		sbc.setTxReservedID(state.TransactionID, reservedID)
@@ -857,7 +884,21 @@ func (sbc *SandboxConn) ReserveBeginStreamExecute(ctx context.Context, session q
 // ReserveExecute implements the QueryService interface
 func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (queryservice.ReservedState, *sqltypes.Result, error) {
 	sbc.panicIfNeeded()
-	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
+	isSet := sqlparser.Preview(sql) == sqlparser.StmtSet
+	if sbc.SettingsPool && isSet && len(preQueries) > 0 && transactionID == 0 {
+		// A tablet takes a set with settings outside a transaction as the
+		// settings for the next query, and returns OK without running either.
+		sbc.ReserveCount.Add(1)
+		return queryservice.ReservedState{TabletAlias: sbc.tablet.Alias}, &sqltypes.Result{}, nil
+	}
+	reservedID, err := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
+	if err != nil {
+		return queryservice.ReservedState{}, nil, err
+	}
+	// A set with no settings needs a reserved connection.
+	if sbc.SettingsPool && !(isSet && len(preQueries) == 0) {
+		reservedID = 0
+	}
 	result, err := sbc.Execute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options)
 	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)
@@ -871,8 +912,14 @@ func (sbc *SandboxConn) ReserveExecute(ctx context.Context, session queryservice
 // ReserveStreamExecute is part of the QueryService interface.
 func (sbc *SandboxConn) ReserveStreamExecute(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) (queryservice.ReservedState, error) {
 	sbc.panicIfNeeded()
-	reservedID := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
-	err := sbc.StreamExecute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options, callback)
+	reservedID, err := sbc.reserve(ctx, session, target, preQueries, bindVariables, transactionID, options)
+	if err != nil {
+		return queryservice.ReservedState{}, err
+	}
+	if sbc.SettingsPool {
+		reservedID = 0
+	}
+	err = sbc.StreamExecute(ctx, session, target, sql, bindVariables, transactionID, reservedID, options, callback)
 	if transactionID != 0 {
 		sbc.setTxReservedID(transactionID, reservedID)
 	}
@@ -882,15 +929,18 @@ func (sbc *SandboxConn) ReserveStreamExecute(ctx context.Context, session querys
 	}, err
 }
 
-func (sbc *SandboxConn) reserve(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) int64 {
+func (sbc *SandboxConn) reserve(ctx context.Context, session queryservice.Session, target *querypb.Target, preQueries []string, bindVariables map[string]*querypb.BindVariable, transactionID int64, options *querypb.ExecuteOptions) (int64, error) {
 	sbc.ReserveCount.Add(1)
 	for _, query := range preQueries {
-		sbc.Execute(ctx, session, target, query, bindVariables, transactionID, 0, options)
+		// A tablet returns a failed setting at once, without the query.
+		if _, err := sbc.Execute(ctx, session, target, query, bindVariables, transactionID, 0, options); err != nil {
+			return 0, err
+		}
 	}
 	if transactionID != 0 {
-		return transactionID
+		return transactionID, nil
 	}
-	return sbc.ReserveID.Add(1)
+	return sbc.ReserveID.Add(1), nil
 }
 
 // Release implements the QueryService interface

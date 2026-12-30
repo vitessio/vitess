@@ -18,6 +18,7 @@ package executorcontext
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"vitess.io/vitess/go/mysql/datetime"
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -63,6 +65,11 @@ type (
 		// execReadQuery is used to avoid erroring out on multi-db transaction
 		// as the query that started a new transaction on the shard belong to a vindex.
 		execReadQuery bool
+
+		// runsAfterRefusedCatchUp is set while a SET runs the queries that
+		// evaluate its value, or while a SELECT of only lock functions runs.
+		// Those queries run after a refused catch-up, as a SET does.
+		runsAfterRefusedCatchUp bool
 
 		logging *ExecuteLogger
 
@@ -227,9 +234,17 @@ func (session *SafeSession) resetCommonLocked() {
 // NewAutocommitSession returns a SafeSession based on the original
 // session, but with autocommit enabled.
 func (session *SafeSession) NewAutocommitSession() *SafeSession {
-	ss := NewAutocommitSession(session.Session)
+	ss := session.autocommitCopy()
 	ss.logging = session.logging
 	return ss
+}
+
+// autocommitCopy clones the session under the session mutex: a catch-up on
+// another goroutine of the same statement records its settings version.
+func (session *SafeSession) autocommitCopy() *SafeSession {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return NewAutocommitSession(session.Session)
 }
 
 // IsFoundRowsHandled returns the foundRowsHandled.
@@ -266,6 +281,23 @@ func (session *SafeSession) SetExecReadQuery(value bool) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.execReadQuery = value
+}
+
+// SetRunsAfterRefusedCatchUp sets whether the queries that follow belong to
+// a SET or select only lock functions, so they run after MySQL refuses their
+// connection's catch-up.
+func (session *SafeSession) SetRunsAfterRefusedCatchUp(value bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.runsAfterRefusedCatchUp = value
+}
+
+// RunsAfterRefusedCatchUp reports whether the queries that run now belong
+// to a SET or select only lock functions.
+func (session *SafeSession) RunsAfterRefusedCatchUp() bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.runsAfterRefusedCatchUp
 }
 
 // SetQueryTimeout sets the query timeout
@@ -495,25 +527,422 @@ func (session *SafeSession) ShardSessionsForReleaseAll() []*vtgatepb.Session_Sha
 // - txMode: The transaction mode (e.g., Single, Multi).
 //
 // Returns:
-// - The matching ShardSession, if found and valid for the operation.
+// - The matching ShardSession and its settings state, if found and valid for the operation.
 // - An error if a Single-mode transaction attempts to span multiple shards.
-func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (*vtgatepb.Session_ShardSession, error) {
+func (session *SafeSession) FindAndChangeSessionIfInSingleTxMode(keyspace, shard string, tabletType topodatapb.TabletType, txMode vtgatepb.TransactionMode) (ShardSessionInfo, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
 	shardSession := session.findSessionLocked(keyspace, shard, tabletType)
+	sessionInfo := session.shardSessionInfoLocked(shardSession)
 
 	if shardSession == nil || !shardSession.ReadOnly || session.execReadQuery {
-		return shardSession, nil
+		return sessionInfo, nil
 	}
 
 	if err := session.singleModeErrorOnCrossShard(txMode, 0); err != nil {
-		return nil, err
+		return ShardSessionInfo{}, err
 	}
 
 	// the shard session is now used by dml query as well.
 	shardSession.ReadOnly = false
-	return shardSession, nil
+	return sessionInfo, nil
+}
+
+// ShardSessionInfo is a shard session and whether its reserved connection
+// needs the session's settings. Every field but ShardSession is read under
+// the session mutex; ShardSession is the live shard session.
+type ShardSessionInfo struct {
+	ShardSession         *vtgatepb.Session_ShardSession
+	NeedsSettingsCatchUp bool
+	// SettingsVersion is the shard session's settings version.
+	SettingsVersion uint64
+	// AppliedSettings is a copy of the shard session's setting states. The
+	// states are shared: a state is replaced, never changed.
+	AppliedSettings map[string]*vtgatepb.SettingState
+}
+
+func (session *SafeSession) shardSessionInfoLocked(ss *vtgatepb.Session_ShardSession) ShardSessionInfo {
+	if ss == nil {
+		return ShardSessionInfo{}
+	}
+	info := ShardSessionInfo{ShardSession: ss, SettingsVersion: ss.SettingsVersion}
+	if ss.ReservedId != 0 {
+		// A slot whose reservation a failed commit released keeps its
+		// setting states until it gets a new reservation, and they never
+		// cause a catch-up.
+		info.NeedsSettingsCatchUp = ss.SettingsVersion != session.SettingsVersion || hasUncertain(ss.AppliedSettings)
+		info.AppliedSettings = maps.Clone(ss.AppliedSettings)
+	}
+	return info
+}
+
+// LockSessionInfo returns the lock session and its settings state, read
+// under the session mutex.
+func (session *SafeSession) LockSessionInfo() ShardSessionInfo {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.shardSessionInfoLocked(session.LockSession)
+}
+
+// reservedSessionsLocked calls f with each shard session, the lock session
+// included, that holds the reserved connection reservedID on the tablet alias.
+func (session *SafeSession) reservedSessionsLocked(alias *topodatapb.TabletAlias, reservedID int64, f func(ss *vtgatepb.Session_ShardSession)) {
+	for _, sessions := range [][]*vtgatepb.Session_ShardSession{session.PreSessions, session.ShardSessions, session.PostSessions, {session.LockSession}} {
+		for _, ss := range sessions {
+			if ss != nil && ss.ReservedId == reservedID && proto.Equal(ss.TabletAlias, alias) {
+				f(ss)
+			}
+		}
+	}
+}
+
+// RecordSettingsVersion records that the reserved connection reservedID on
+// the tablet alias holds the session's settings at version, after a catch-up
+// that sent each name the connection didn't hold. It clears the connection's
+// setting states.
+func (session *SafeSession) RecordSettingsVersion(alias *topodatapb.TabletAlias, reservedID int64, version uint64) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
+		ss.AppliedSettings = nil
+		ss.SettingsVersion = version
+	})
+}
+
+// Setting is one assignment of a catch-up.
+type Setting struct {
+	Name string
+	// SQL is the assignment's statement, `set name = value`.
+	SQL string
+	// SendAlone is set for a reset value that isn't a constant. The tablet
+	// refuses a non-constant sql_mode in a set with other assignments, so
+	// such a value is sent in a set of its own.
+	SendAlone bool
+	// assignment is `name = value`, without `set`, for joining several
+	// settings into one statement.
+	assignment string
+	// applied is the state the connection's name has once MySQL accepts
+	// the setting, or nil for a reset of a name the session doesn't store.
+	applied *vtgatepb.SettingState
+}
+
+// SettingsCatchUp is what a reserved connection is sent to catch up.
+type SettingsCatchUp struct {
+	// Settings are sorted by name.
+	Settings []Setting
+	// SQL sets every setting but the SendAlone ones in one statement. It is
+	// empty when there is none.
+	SQL string
+	// Version is the session's version when the catch-up was built.
+	Version uint64
+}
+
+// Combined returns the settings SQL sets.
+func (cu SettingsCatchUp) Combined() []Setting {
+	return slices.DeleteFunc(slices.Clone(cu.Settings), func(s Setting) bool { return s.SendAlone })
+}
+
+// SettingsSince returns the catch-up for a reserved connection at the
+// settings version settingsVersion with the setting states states: each name
+// the connection doesn't hold, as holdsLocked tells. An UNCERTAIN name may
+// hold a value the session never stored, so it is sent as a value that
+// replaces the connection's: a list of flags with the default command first,
+// since MySQL merges an assigned list into the current one, or the reset
+// value of a name the session doesn't store.
+func (session *SafeSession) SettingsSince(settingsVersion uint64, states map[string]*vtgatepb.SettingState) SettingsCatchUp {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	cu := SettingsCatchUp{Version: session.SettingsVersion}
+	names := make([]string, 0, len(states))
+	for name := range session.SystemVariableVersions {
+		if _, ok := states[name]; !ok && !session.holdsLocked(settingsVersion, states, name) {
+			names = append(names, name)
+		}
+	}
+	for name := range states {
+		if !session.holdsLocked(settingsVersion, states, name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		version, versioned := session.SystemVariableVersions[name]
+		value, stored := session.SystemVariables[name]
+		var applied *vtgatepb.SettingState
+		if stored && versioned {
+			applied = &vtgatepb.SettingState{Version: version, Value: value}
+		}
+		sendAlone := false
+		switch {
+		case !stored:
+			value = sysvars.ResetValue(name)
+			sendAlone = value != "default"
+		case uncertain(states[name]) && sysvars.IsFlags(name):
+			value = sysvars.FlagsReset(value)
+		}
+		assignment := fmt.Sprintf("%s = %s", name, value)
+		cu.Settings = append(cu.Settings, Setting{Name: name, SQL: "set " + assignment, SendAlone: sendAlone, assignment: assignment, applied: applied})
+	}
+	var assignments []string
+	for _, s := range cu.Settings {
+		if !s.SendAlone {
+			assignments = append(assignments, s.assignment)
+		}
+	}
+	if len(assignments) > 0 {
+		cu.SQL = "set " + strings.Join(assignments, ", ")
+	}
+	return cu
+}
+
+// AcceptSetting records that MySQL accepted s on the reserved connection
+// reservedID on the tablet alias, so the connection holds s's value, at the
+// version it had when the catch-up was built, until the session changes it.
+// A reset of a name the session doesn't store leaves no state.
+func (session *SafeSession) AcceptSetting(alias *topodatapb.TabletAlias, reservedID int64, s Setting) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
+		if s.applied == nil {
+			delete(ss.AppliedSettings, s.Name)
+			return
+		}
+		if ss.AppliedSettings == nil {
+			ss.AppliedSettings = make(map[string]*vtgatepb.SettingState, 1)
+		}
+		ss.AppliedSettings[s.Name] = s.applied
+	})
+}
+
+// holdsLocked reports whether a reserved connection at the settings version
+// settingsVersion with the setting states states holds the session's value
+// of name. An UNCERTAIN name doesn't. An APPLIED one holds it when it is at
+// the name's version with the session's value: a SET's restore moves a
+// version back down, and a vtgate that keeps no versions changes a value
+// without its version. Otherwise the connection holds every name whose
+// version is at or below settingsVersion, and one the session doesn't store
+// or stores with no version, which no catch-up sends.
+func (session *SafeSession) holdsLocked(settingsVersion uint64, states map[string]*vtgatepb.SettingState, name string) bool {
+	state := states[name]
+	if uncertain(state) {
+		return false
+	}
+	version, versioned := session.SystemVariableVersions[name]
+	value, stored := session.SystemVariables[name]
+	if !stored || !versioned {
+		return true
+	}
+	if state != nil && state.Version == version && state.Value == value {
+		return true
+	}
+	return version <= settingsVersion
+}
+
+// uncertain reports whether state marks its name UNCERTAIN.
+func uncertain(state *vtgatepb.SettingState) bool {
+	return state != nil && state.Application == vtgatepb.SettingState_UNCERTAIN
+}
+
+// hasUncertain reports whether states marks a name UNCERTAIN.
+func hasUncertain(states map[string]*vtgatepb.SettingState) bool {
+	for _, state := range states {
+		if uncertain(state) {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkUncertain marks names on the reserved connection reservedID on the
+// tablet alias: a set of them ended with no known outcome under the
+// transaction transactionID. The connection's next catch-up sends each.
+func (session *SafeSession) MarkUncertain(alias *topodatapb.TabletAlias, reservedID int64, names []string, transactionID int64) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
+		for _, name := range names {
+			markUncertainLocked(ss, name, transactionID)
+		}
+	})
+}
+
+// Refused records that MySQL refused s, sent alone with the error code to
+// the reserved connection reservedID on the tablet alias, at the settings
+// version settingsVersion, under the transaction transactionID. It reports
+// whether the connection holds the session's value of s's name anyway.
+//
+// 1766 refuses the variable for the whole transaction whatever the value, so
+// a mark the connection got under the same transaction was refused too, and
+// it drops. Some codes refuse the variable on the connection whatever the
+// value, as refusedWhateverTheValue lists, so when the session holds no
+// value of the name, the set that marked the connection was refused too, the
+// connection holds the default, and the mark drops. A dropped mark leaves the
+// APPLIED state it replaced, as the connection holds the value MySQL last
+// accepted. The connection then holds the session's value as holdsLocked
+// tells, so a name whose version is above settingsVersion, and that isn't
+// APPLIED at that version, is a change the connection still owes.
+func (session *SafeSession) Refused(alias *topodatapb.TabletAlias, reservedID, transactionID int64, settingsVersion uint64, s Setting, code sqlerror.ErrorCode) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	_, stored := session.SystemVariables[s.Name]
+	denied := refusedWhateverTheValue(code) && !stored
+	holds := false
+	session.reservedSessionsLocked(alias, reservedID, func(ss *vtgatepb.Session_ShardSession) {
+		state := ss.AppliedSettings[s.Name]
+		if uncertain(state) && (denied || code == sqlerror.ERVariableNotSettableInTransaction && transactionID != 0 && state.TransactionId == transactionID) {
+			// the set that marked the connection applied nothing, so the
+			// connection holds what MySQL last accepted
+			if state.Version == 0 {
+				delete(ss.AppliedSettings, s.Name)
+			} else {
+				ss.AppliedSettings[s.Name] = &vtgatepb.SettingState{Version: state.Version, Value: state.Value}
+			}
+		}
+		holds = session.holdsLocked(settingsVersion, ss.AppliedSettings, s.Name)
+	})
+	return holds
+}
+
+// refusedWhateverTheValue reports whether MySQL refuses a set with code
+// whatever the value, `default` included: the user lacks the privilege to set
+// the variable, or the server, such as one of another MySQL version, has no
+// session variable of the name or can't set it.
+func refusedWhateverTheValue(code sqlerror.ErrorCode) bool {
+	switch code {
+	case sqlerror.ERSpecifiedAccessDenied, sqlerror.ERUnknownSystemVariable,
+		sqlerror.ERGlobalVariable, sqlerror.ERIncorrectGlobalLocalVar:
+		return true
+	}
+	return false
+}
+
+// MarkSystemVariableUncertain marks name on the reserved connection the
+// session has on the target: a set of name on it ended with no known
+// outcome.
+func (session *SafeSession) MarkSystemVariableUncertain(target *querypb.Target, name string) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+	if ss == nil || ss.ReservedId == 0 {
+		return
+	}
+	markUncertainLocked(ss, name, ss.TransactionId)
+}
+
+// MarkSystemVariableKept marks name on the reserved connection the session
+// has on the target: the session keeps a value of name that a failed send
+// may not have brought to the connection. The mark carries no transaction,
+// so a 1766 doesn't clear it, and the connection's catch-up sends the value
+// until it accepts it.
+func (session *SafeSession) MarkSystemVariableKept(target *querypb.Target, name string) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+	if ss == nil || ss.ReservedId == 0 {
+		return
+	}
+	markUncertainLocked(ss, name, 0)
+}
+
+// markUncertainLocked marks name on ss under the transaction transactionID.
+// A mark ss already has for name keeps its transaction: the value may have
+// reached the connection then, and a 1766 under a later transaction doesn't
+// show that it didn't. A mark under no transaction replaces it, as a 1766
+// never clears that one. An APPLIED state isn't a mark, so a mark replaces it
+// and keeps its version and value.
+func markUncertainLocked(ss *vtgatepb.Session_ShardSession, name string, transactionID int64) {
+	if ss.AppliedSettings == nil {
+		ss.AppliedSettings = make(map[string]*vtgatepb.SettingState, 1)
+	}
+	state := ss.AppliedSettings[name]
+	if uncertain(state) && transactionID != 0 {
+		return
+	}
+	// The mark keeps the version and value MySQL last accepted, which the
+	// connection holds again when a 1766 shows the marked set applied
+	// nothing.
+	ss.AppliedSettings[name] = &vtgatepb.SettingState{
+		Application:   vtgatepb.SettingState_UNCERTAIN,
+		Version:       state.GetVersion(),
+		Value:         state.GetValue(),
+		TransactionId: transactionID,
+	}
+}
+
+// ReservedConnTargets returns the targets of the shard sessions that hold a
+// reserved connection.
+func (session *SafeSession) ReservedConnTargets() []*querypb.Target {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	var targets []*querypb.Target
+	for _, ss := range session.ShardSessions {
+		if ss.ReservedId != 0 {
+			targets = append(targets, ss.Target)
+		}
+	}
+	return targets
+}
+
+// InTransactionWithoutReservedConn reports whether a shard session on one of
+// targets has a transaction open with no reserved connection.
+func (session *SafeSession) InTransactionWithoutReservedConn(targets []*querypb.Target) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	for _, target := range targets {
+		ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+		if ss != nil && ss.TransactionId != 0 && ss.ReservedId == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// InTransactionOn reports whether a shard session on one of targets has a
+// transaction open.
+func (session *SafeSession) InTransactionOn(targets []*querypb.Target) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	for _, target := range targets {
+		ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+		if ss != nil && ss.TransactionId != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SysVarVersioned reports whether the session stores name with a version.
+func (session *SafeSession) SysVarVersioned(name string) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	_, ok := session.SystemVariableVersions[name]
+	return ok
+}
+
+// HoldsSetting reports whether the connection the session has on target
+// holds the session's value of name, as holdsLocked tells, or there is
+// none, as the tablet applies the settings to a query with no reserved
+// connection.
+func (session *SafeSession) HoldsSetting(target *querypb.Target, name string) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ss := session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType)
+	if ss == nil || ss.ReservedId == 0 {
+		return true
+	}
+	return session.holdsLocked(ss.SettingsVersion, ss.AppliedSettings, name)
+}
+
+// LockSessionTarget returns the lock session's target, or nil when the
+// session holds no lock connection.
+func (session *SafeSession) LockSessionTarget() *querypb.Target {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.LockSession == nil {
+		return nil
+	}
+	return session.LockSession.Target
 }
 
 func (session *SafeSession) findSessionLocked(keyspace, shard string, tabletType topodatapb.TabletType) *vtgatepb.Session_ShardSession {
@@ -566,6 +995,15 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 
 	if existingSession != nil {
 		existingSession.TransactionId = info.TransactionID()
+		if existingSession.ReservedId != info.ReservedID() {
+			// The setting states belong to the shard session's previous
+			// reserved connection, and a new one applied the session's
+			// settings as pre-queries. The same connection keeps its
+			// version: a query on it after a refused catch-up leaves it
+			// behind.
+			existingSession.AppliedSettings = nil
+			existingSession.SettingsVersion = session.SettingsVersion
+		}
 		existingSession.ReservedId = info.ReservedID()
 		if !existingSession.RowsAffected {
 			existingSession.RowsAffected = info.RowsAffected()
@@ -586,6 +1024,7 @@ func (session *SafeSession) AppendOrUpdate(target *querypb.Target, info ShardAct
 		RowsAffected:  info.RowsAffected(),
 		ReadOnly:      session.execReadQuery,
 	}
+	newSession.SettingsVersion = session.SettingsVersion
 
 	// Always append, in order for rollback to succeed.
 	switch session.commitOrder {
@@ -689,14 +1128,123 @@ func (session *SafeSession) SetTargetString(target string) {
 	session.TargetString = target
 }
 
-// SetSystemVariable sets the system variable in the session.
+// SetSystemVariable sets the system variable in the session. A change to a
+// MySQL variable bumps the settings version and versions the name, so each
+// reserved connection gets the value in its next catch-up.
 func (session *SafeSession) SetSystemVariable(name string, expr string) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	session.setSystemVariableLocked(name, expr)
+}
+
+// SetSystemVariableToSend stores the system variable ahead of a set the
+// caller sends to the shard sessions on targets, so a connection that the
+// call reserves, or a transaction with no reserved connection, gets it in
+// its pre-queries. Each of those reserved connections already at the
+// session's settings version moves to the new version, as the set brings it
+// the value. When the value changes, it returns a func that restores the
+// previous value and version, for a send that failed. The restore also marks
+// each of those reserved connections it didn't move: the catch-up before the
+// set may have applied the value there, whatever error the send then met,
+// when it caught the connection up or MySQL accepted the value alone. It
+// returns nil when nothing changed.
+func (session *SafeSession) SetSystemVariableToSend(name string, expr string, targets []*querypb.Target) (restore func()) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	before := session.SettingsVersion
+	old, had := session.SystemVariables[name]
+	oldVersion, hadVersion := session.SystemVariableVersions[name]
+	if !session.setSystemVariableLocked(name, expr) {
+		return nil
+	}
+	version := session.SystemVariableVersions[name]
+	sent := make([]*vtgatepb.Session_ShardSession, 0, len(targets))
+	for _, target := range targets {
+		sent = append(sent, session.findSessionLocked(target.Keyspace, target.Shard, target.TabletType))
+	}
+	var behind []*vtgatepb.Session_ShardSession
+	for _, ss := range sent {
+		if ss == nil || ss.ReservedId == 0 {
+			continue
+		}
+		// A connection with an UNCERTAIN state catches up before the set,
+		// as one that is behind does, so it isn't moved and the restore may
+		// mark it.
+		if ss.SettingsVersion == before && !hasUncertain(ss.AppliedSettings) {
+			ss.SettingsVersion = session.SettingsVersion
+		} else {
+			behind = append(behind, ss)
+		}
+	}
+	return func() {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if had {
+			session.SystemVariables[name] = old
+		} else {
+			delete(session.SystemVariables, name)
+		}
+		if hadVersion {
+			session.SystemVariableVersions[name] = oldVersion
+		} else {
+			delete(session.SystemVariableVersions, name)
+		}
+		for _, ss := range behind {
+			// The catch-up sent the value when it brought the connection to
+			// the set's version, or when MySQL accepted it alone. A mark
+			// stays a mark.
+			state := ss.AppliedSettings[name]
+			sent := ss.SettingsVersion >= version || uncertain(state) || state != nil && state.Version == version
+			if sent {
+				markUncertainLocked(ss, name, ss.TransactionId)
+			}
+		}
+	}
+}
+
+// setSystemVariableLocked stores the variable, and reports whether its value
+// changed. A stored value with no version counts as changed: a vtgate that
+// keeps no versions stored it, so a connection may not hold it.
+func (session *SafeSession) setSystemVariableLocked(name string, expr string) bool {
+	if old, ok := session.SystemVariables[name]; ok {
+		// A session that isn't reserved carries a list of flags only in a
+		// SET_VAR hint, which MySQL ignores whole when one flag is bad, and
+		// no statement checks the list. So a SET replaces it, as on main.
+		// MySQL merges the list into the lock connection's in its catch-up,
+		// so the mark starts that catch-up over with the default command.
+		merged := sysvars.MergeFlags(name, old, expr)
+		if session.Session.InReservedConn {
+			expr = merged
+		}
+		_, versioned := session.SystemVariableVersions[name]
+		if old == expr && (versioned || sysvars.IsVitessAware(name)) {
+			return false
+		}
+		if merged != expr && session.LockSession != nil {
+			markUncertainLocked(session.LockSession, name, 0)
+		}
+	}
 	if session.SystemVariables == nil {
 		session.SystemVariables = make(map[string]string)
 	}
 	session.SystemVariables[name] = expr
+	if sysvars.IsVitessAware(name) {
+		return true
+	}
+	session.SettingsVersion++
+	if session.SystemVariableVersions == nil {
+		session.SystemVariableVersions = make(map[string]uint64)
+	}
+	session.SystemVariableVersions[name] = session.SettingsVersion
+	return true
+}
+
+// GetSystemVariable returns the session's value of name.
+func (session *SafeSession) GetSystemVariable(name string) (string, bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	value, ok := session.SystemVariables[name]
+	return value, ok
 }
 
 // GetSystemVariables takes a visitor function that will receive each MySQL system variable in the session.
@@ -826,6 +1374,7 @@ func (session *SafeSession) SetPreQueries() []string {
 func (session *SafeSession) SetLockSession(lockSession *vtgatepb.Session_ShardSession) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	lockSession.SettingsVersion = session.SettingsVersion
 	session.LockSession = lockSession
 	session.LastLockHeartbeat = time.Now().Unix()
 }
