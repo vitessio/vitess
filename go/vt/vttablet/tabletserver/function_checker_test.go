@@ -141,10 +141,10 @@ func TestFunctionChecker(t *testing.T) {
 		fc := newTestFunctionChecker(db, true, false)
 
 		for i := range maxStoredNames {
-			fc.remember(fmt.Sprintf("f%d", i), true)
+			fc.remember(fmt.Sprintf("f%d", i), true, 0)
 		}
 		assert.Len(t, fc.stored, maxStoredNames)
-		fc.remember("g", true)
+		fc.remember("g", true, 0)
 		assert.Equal(t, map[string]struct{}{"g": {}}, fc.stored)
 		assert.True(t, fc.forgetStored())
 		assert.Empty(t, fc.stored)
@@ -153,7 +153,7 @@ func TestFunctionChecker(t *testing.T) {
 		query := "select f()"
 		name := query[7:8]
 		for _, stored := range []bool{true, false} {
-			fc.remember(name, stored)
+			assert.True(t, fc.remember(name, stored, fc.reloads.Load()))
 		}
 		for _, names := range []map[string]struct{}{fc.stored, fc.builtIn} {
 			require.Len(t, names, 1)
@@ -162,6 +162,38 @@ func TestFunctionChecker(t *testing.T) {
 				assert.NotSame(t, unsafe.StringData(name), unsafe.StringData(key))
 			}
 		}
+	})
+
+	// Twice, a schema reload runs after MySQL has decided on an answer and before the
+	// caller gets it. A refresh doesn't ask about a name that nobody knows yet, so an old
+	// answer would stay until the next reload.
+	t.Run("an answer from before a schema reload is not kept", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		query := functionCheckQuery("udf")
+		db.AddQuery(query, &sqltypes.Result{})
+		db.SetBeforeFunc(query, func() {
+			if db.GetQueryCalledNum(query) == 2 {
+				reject(db, "udf", sqlerror.ERSPDoesNotExist)
+			}
+			fc.forgetStored()
+		})
+		for range 2 {
+			stored, err := fc.firstStored(t.Context(), functionCalls("udf"))
+			require.NoError(t, err)
+			assert.Equal(t, "udf", stored)
+		}
+		assert.Equal(t, 3, db.GetQueryCalledNum(query), "once more for each reload")
+		assert.Equal(t, 1, db.GetQueryCalledNum(functionCheckSetupQuery))
+		assert.Empty(t, fc.builtIn)
+
+		// The same goes for an answer that the function is a stored one.
+		reloads := fc.reloads.Load()
+		fc.forgetStored()
+		assert.False(t, fc.remember("udf", true, reloads))
+		assert.Empty(t, fc.stored)
 	})
 
 	t.Run("an unexpected error is not an answer", func(t *testing.T) {
@@ -600,6 +632,19 @@ func TestFunctionCheckerBounds(t *testing.T) {
 		db.SetBeforeFunc(query, func() { <-release })
 		requireTimeout(t, fc)
 		assert.Empty(t, fc.connections)
+	})
+
+	t.Run("a schema reload during each query", func(t *testing.T) {
+		db := fakesqldb.New(t)
+		t.Cleanup(db.Close)
+		fc := newTestFunctionChecker(db, true, false)
+
+		query := functionCheckQuery("upper")
+		db.AddQuery(query, &sqltypes.Result{})
+		db.SetBeforeFunc(query, func() { fc.forgetStored() })
+		requireTimeout(t, fc)
+		assert.Empty(t, fc.connections)
+		assert.Empty(t, fc.builtIn)
 	})
 
 	t.Run("a connection", func(t *testing.T) {

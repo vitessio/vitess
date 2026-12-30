@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vitess.io/vitess/go/mysql/sqlerror"
@@ -85,6 +86,8 @@ type functionChecker struct {
 	// would ask again each time without it. An old entry can only deny, and a name that is
 	// in builtIn too counts as built in.
 	stored map[string]struct{}
+	// reloads counts the schema reloads. It goes up under mu only.
+	reloads atomic.Uint64
 	// refreshing is closed when the refresh that runs ends. It is nil when none runs.
 	refreshing chan struct{}
 	// refreshAgain is whether a refresh was asked for while one ran.
@@ -187,17 +190,36 @@ func (fc *functionChecker) askMySQL(
 	// Skipping on each pass keeps a statement that repeats a name to one query for it.
 	known := ""
 	for ; len(calls) > 0; calls, known = fc.skipKnown(calls[1:]) {
-		name, spelled := calls[0].Name, spelling(calls[0])
-		stored, err := askWhetherStored(conn, spelled)
+		name := calls[0].Name
+		stored, err := fc.askAndRemember(conn, spelling(calls[0]))
 		if err != nil {
 			return "", fc.noAnswer(err, name)
 		}
-		fc.remember(spelled, stored)
 		if stored {
 			return name, nil
 		}
 	}
 	return known, nil
+}
+
+// askAndRemember is askWhetherStored for a caller, and remembers the answer. When a schema
+// reload ran meanwhile, it asks again: the answer can be from before a change that the
+// reload is for, and the refresh after the reload doesn't ask about a name that wasn't
+// known yet. To forget the old answer isn't enough, since the caller would cache a plan or
+// a setting with it. The check's timeout bounds this, since it closes the connection.
+func (fc *functionChecker) askAndRemember(
+	conn *dbconnpool.DBConnection, spelled string,
+) (bool, error) {
+	for {
+		reloads := fc.reloads.Load()
+		stored, err := askWhetherStored(conn, spelled)
+		if err != nil {
+			return false, err
+		}
+		if fc.remember(spelled, stored, reloads) {
+			return stored, nil
+		}
+	}
 }
 
 // takeSlot waits until a check may connect. returnSlot must follow when it returns nil.
@@ -443,31 +465,38 @@ func (fc *functionChecker) skipKnown(
 	return nil, ""
 }
 
-// remember records MySQL's answer to a caller. When there is no room for the name of
-// another stored function, it forgets the others, so that made-up names can't keep out the
-// ones in use.
-func (fc *functionChecker) remember(spelled string, stored bool) {
+// remember records MySQL's answer to a caller, who read fc.reloads before asking. It
+// returns false, and records nothing, when there was a schema reload since. When there is
+// no room for the name of another stored function, it forgets the others, so that made-up
+// names can't keep out the ones in use.
+func (fc *functionChecker) remember(spelled string, stored bool, reloads uint64) bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	if reloads != fc.reloads.Load() {
+		return false
+	}
 	// Without the clone, the key can be a part of the client's query, and keep all of it in
 	// memory.
 	key := strings.Clone(strings.ToLower(spelled))
 	if !stored {
 		fc.builtIn[key] = struct{}{}
-		return
+		return true
 	}
 	if len(fc.stored) >= maxStoredNames {
 		clear(fc.stored)
 	}
 	fc.stored[key] = struct{}{}
+	return true
 }
 
 // forgetStored forgets the names of stored functions, and returns whether there were any.
 // A plan that was built on one can be out of date after a schema reload, since a loadable
-// function can have been created.
+// function can have been created. It must run on each reload, before startRefresh: the
+// refresh then asks again about each built-in name that remember accepted before the reload.
 func (fc *functionChecker) forgetStored() bool {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	fc.reloads.Add(1)
 	found := len(fc.stored) > 0
 	clear(fc.stored)
 	return found

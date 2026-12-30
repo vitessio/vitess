@@ -1878,6 +1878,27 @@ func TestQueryExecutorTableAclPassthroughDenied(t *testing.T) {
 		}
 		assert.EventuallyWithT(t, denied, 30*time.Second, 10*time.Millisecond)
 		assert.NotEmpty(t, tsv.qe.schema.Load().tables, "the tables stay")
+
+		// A stored function replaces a loadable one, and a reload runs, while MySQL's
+		// answer to the first check is on its way. Neither cache may keep that answer.
+		replaceDuringCheck := func(name string) {
+			check := functionCheckQuery(name)
+			db.AddQuery(check, &sqltypes.Result{})
+			db.SetBeforeFunc(check, func() {
+				db.AddRejectedQuery(check, notFound)
+				tsv.qe.schemaChanged(tsv.qe.schema.Load().tables, nil, nil, nil, true)
+			})
+		}
+		replaceDuringCheck("udf_in_query")
+		for range 2 {
+			err := newTestQueryExecutor(ctx, tsv, "select udf_in_query()", 0).checkPermissions()
+			require.ErrorContains(t, err, "it calls function 'udf_in_query'")
+		}
+		replaceDuringCheck("udf_in_setting")
+		for range 2 {
+			_, err := tsv.qe.GetConnSetting(ctx, []string{"set @@time_zone = udf_in_setting()"})
+			require.ErrorContains(t, err, "must not call function 'udf_in_setting'")
+		}
 	})
 }
 
