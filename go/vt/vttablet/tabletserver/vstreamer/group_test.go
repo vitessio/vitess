@@ -872,6 +872,46 @@ func TestVStreamerGroupStopDuringCompressedTxn(t *testing.T) {
 	require.EqualValues(t, 1, sends.Load(), "the stream sent after its consumer stopped it")
 }
 
+// TestVStreamerStopDuringStreamedCompressedTxn checks that when the consumer
+// stops the stream (its send returns io.EOF) while a large compressed
+// transaction's internal events are streamed one at a time, the stream ends
+// there, successfully, rather than reading on. Batching is off: this path
+// does not depend on it.
+func TestVStreamerStopDuringStreamedCompressedTxn(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+	// Stream the internal events of compressed transactions above 1 KiB, as
+	// for those above 128 MiB by default.
+	origMaxSize := mysql.ZstdInMemoryDecompressorMaxSize
+	mysql.ZstdInMemoryDecompressorMaxSize = 1024
+	t.Cleanup(func() { mysql.ZstdInMemoryDecompressorMaxSize = origMaxSize })
+
+	pos, evs := compressedTxnBinlog(t)
+	// Take the commits before the compressed transaction, and stop at the
+	// first send after them: the compressed transaction's.
+	var commits, stopped atomic.Int32
+	stop := func(vs *vstreamer) {
+		vs.send = func(evs []*binlogdatapb.VEvent) error {
+			if commits.Load() >= compressedTxnTxns {
+				stopped.Add(1)
+				return io.EOF
+			}
+			commits.Add(int32(countType(evs, binlogdatapb.VEventType_COMMIT)))
+			return nil
+		}
+	}
+	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-catchup-batching": "false"}, stop)
+	select {
+	case <-gs.ended:
+	case <-time.After(groupTestWait):
+		require.FailNow(t, "the stream did not end when its consumer stopped it", "commits sent before: %d", commits.Load())
+	}
+	require.NoError(t, gs.result)
+	require.EqualValues(t, compressedTxnTxns, commits.Load())
+	require.EqualValues(t, 1, stopped.Load(), "the stream sent after its consumer stopped it")
+}
+
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
 // its message even when held commits were sent in the middle of it: vtgate
 // ends its stream at a journal.

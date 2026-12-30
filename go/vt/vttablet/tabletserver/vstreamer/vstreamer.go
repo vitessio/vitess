@@ -789,7 +789,8 @@ func groupedRowSize(row *querypb.Row) int {
 
 // errStreamStopped is returned by parseEvent when the consumer stopped the
 // stream (its send returned io.EOF) while parseEvent was reading a compressed
-// transaction: parseEvents then ends the stream without an error.
+// transaction, as it sent held transactions or streamed a large transaction's
+// internal events: parseEvents then ends the stream without an error.
 var errStreamStopped = errors.New("stream stopped by its consumer")
 
 // catchupReadAheadBytes bounds the binlog events the reader may queue ahead
@@ -1190,7 +1191,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 					tpvevent.CurrentTime = timeNowUnixNano
 					if err := bufferAndTransmit(tpvevent); err != nil {
 						if err == io.EOF {
-							return nil, nil
+							return nil, errStreamStopped
 						}
 						vs.vse.errorCounts.Add("TransactionPayloadBufferAndTransmit", 1)
 						return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "error sending compressed transaction payload's internal event: %v", err)
