@@ -138,6 +138,17 @@ type vstreamer struct {
 	// a commit was held. If it returns io.EOF, the consumer stopped the
 	// stream: parseEvent then returns errStreamStopped.
 	payloadEventRead func(size int) error
+
+	// flushHeld, set by parseEvents while it groups transactions, sends the
+	// transactions it holds. parseEvent calls it before it reloads the
+	// schema at a DDL, which waits for MySQL to commit the DDL and can take
+	// a while. If it returns io.EOF, the consumer stopped the stream:
+	// parseEvent then returns errStreamStopped.
+	flushHeld func() error
+
+	// schemaReloadForTest, if set, is called as parseEvent starts to reload
+	// the schema at a DDL.
+	schemaReloadForTest func()
 }
 
 // streamerPlan extends the original plan to also include
@@ -582,6 +593,18 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// forwarding goroutine this replaced. Its heartbeats still report the
 	// throttler's state.
 	allowed := false
+	// sendHeld sends the held commits. An io.EOF (the consumer stopped the
+	// stream) is returned as is.
+	sendHeld := func() error {
+		if err := flushGroup(); err != nil {
+			if err == io.EOF {
+				return err
+			}
+			vs.vse.errorCounts.Add("Send", 1)
+			return vterrors.Wrapf(err, "failed to send grouped transactions")
+		}
+		return nil
+	}
 	// countRead counts binlog bytes read while commits are held, and sends
 	// them once more than the packet size has been read since the last one
 	// was held.
@@ -593,18 +616,12 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		if readSinceHold <= vs.config.VStreamPacketSize {
 			return nil
 		}
-		if err := flushGroup(); err != nil {
-			if err == io.EOF {
-				return err
-			}
-			vs.vse.errorCounts.Add("Send", 1)
-			return vterrors.Wrapf(err, "failed to send grouped transactions")
-		}
-		return nil
+		return sendHeld()
 	}
 	if maxGroup > 1 {
 		vs.payloadEventRead = countRead
-		defer func() { vs.payloadEventRead = nil }()
+		vs.flushHeld = sendHeld
+		defer func() { vs.payloadEventRead, vs.flushHeld = nil, nil }()
 	}
 
 	// readerErr holds a binlog read error that arrived while events read
@@ -789,8 +806,9 @@ func groupedRowSize(row *querypb.Row) int {
 
 // errStreamStopped is returned by parseEvent when the consumer stopped the
 // stream (its send returned io.EOF) while parseEvent was reading a compressed
-// transaction, as it sent held transactions or streamed a large transaction's
-// internal events: parseEvents then ends the stream without an error.
+// transaction or at a DDL, as it sent held transactions or streamed a large
+// transaction's internal events: parseEvents then ends the stream without an
+// error.
 var errStreamStopped = errors.New("stream stopped by its consumer")
 
 // catchupReadAheadBytes bounds the binlog events the reader may queue ahead
@@ -992,6 +1010,18 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				})
 			}
 			if schema.MustReloadSchemaOnDDL(q.SQL, vs.cp.DBName(), vs.vse.env.Environment().Parser()) {
+				// Don't make held commits wait for the reload.
+				if vs.flushHeld != nil {
+					if err := vs.flushHeld(); err != nil {
+						if err == io.EOF {
+							return nil, errStreamStopped
+						}
+						return nil, err
+					}
+				}
+				if vs.schemaReloadForTest != nil {
+					vs.schemaReloadForTest()
+				}
 				if err := vs.se.ReloadAtDDL(vs.ctx, vs.pos, vs.gtid); err != nil {
 					return nil, vterrors.Wrap(err, "failed to reload schema after DDL encountered in stream")
 				}

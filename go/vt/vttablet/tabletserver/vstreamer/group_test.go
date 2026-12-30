@@ -779,6 +779,46 @@ func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
 	require.Equal(t, txns, commits, "queued transactions dropped at the reader error")
 }
 
+// TestVStreamerGroupFlushBeforeDDLReload checks that commits held because a
+// DDL is queued are sent before the stream reloads the schema at that DDL,
+// which waits for MySQL to commit the DDL and can take a while.
+func TestVStreamerGroupFlushBeforeDDLReload(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 5
+	execStatements(t, append(inserts("group_t1", 0, txns), "alter table group_t1 add column extra int"))
+	// Up to the DDL: its GTID and query events follow the last commit.
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
+		return xidsSeen(evs) == txns && !evs[len(evs)-1].IsXID() && !evs[len(evs)-1].IsGTID()
+	})
+
+	var sent, sentAtReload atomic.Int32
+	sentAtReload.Store(-1)
+	record := func(vs *vstreamer) {
+		send := vs.send
+		vs.send = func(evs []*binlogdatapb.VEvent) error {
+			sent.Add(int32(countType(evs, binlogdatapb.VEventType_COMMIT)))
+			return send(evs)
+		}
+		vs.schemaReloadForTest = func() { sentAtReload.Store(sent.Load()) }
+	}
+	gs := replayGroupStream(t, pos, evs, nil, nil, record)
+	deadline := time.After(groupTestWait)
+	for ddl := false; !ddl; {
+		select {
+		case m := <-gs.msgs:
+			ddl = countType(m.evs, binlogdatapb.VEventType_DDL) > 0
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for the DDL")
+		}
+	}
+	require.EqualValues(t, txns, sentAtReload.Load(), "held commits waited for the schema reload")
+}
+
 // compressedTxnTxns and compressedTxnPacketSize are the commits held before
 // the compressed transaction of compressedTxnBinlog, and the packet size its
 // tests use.
