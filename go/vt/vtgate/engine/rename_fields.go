@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 
 	"vitess.io/vitess/go/sqltypes"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -60,12 +61,15 @@ func (r *RenameFields) TryExecute(ctx context.Context, vcursor VCursor, bindVars
 }
 
 func (r *RenameFields) renameFields(qr *sqltypes.Result) {
+	// the input can share its fields between columns and between executions
+	qr.Fields = slices.Clone(qr.Fields)
 	for ind, index := range r.Indices {
 		if index >= len(qr.Fields) {
 			continue
 		}
-		colName := r.Cols[ind]
-		qr.Fields[index].Name = colName
+		field := qr.Fields[index].CloneVT()
+		field.Name = r.Cols[ind]
+		qr.Fields[index] = field
 	}
 }
 
