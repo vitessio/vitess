@@ -5484,12 +5484,24 @@ func TestApplyEvent_FIELDAfterExecutedDDLRefreshesUniqueSecondaryLookup(t *testi
 }
 
 func TestWorkerLoop_FIELDRefreshesPublishedDDLBarrierState(t *testing.T) {
+	for _, onDDL := range []binlogdatapb.OnDDLAction{
+		binlogdatapb.OnDDLAction_EXEC, binlogdatapb.OnDDLAction_EXEC_IGNORE,
+	} {
+		t.Run(onDDL.String(), func(t *testing.T) {
+			testWorkerLoopFIELDRefreshesPublishedDDLBarrierState(t, onDDL)
+		})
+	}
+}
+
+func testWorkerLoopFIELDRefreshesPublishedDDLBarrierState(
+	t *testing.T, onDDL binlogdatapb.OnDDLAction,
+) {
 	ctx, cancel := context.WithCancel(testCtx(t))
 	defer cancel()
 
 	vp, _ := testVPlayer(t)
 	vp.vr.workflowConfig.ParallelReplicationWorkers = 2
-	vp.vr.source.OnDdl = binlogdatapb.OnDDLAction_EXEC
+	vp.vr.source.OnDdl = onDDL
 
 	tableName := "parallel_apply_worker_field_refresh_after_unique_ddl"
 	qualifiedTableName := vrepldb + "." + tableName
