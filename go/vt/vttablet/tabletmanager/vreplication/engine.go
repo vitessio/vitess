@@ -522,9 +522,13 @@ func (vre *Engine) exec(query string, runAsAdmin bool) (*sqltypes.Result, error)
 		// Stop and delete the current controllers.
 		for _, id := range ids {
 			if ct := vre.controllers[id]; ct != nil {
-				vdbc := newVDBClient(dbClient, binlogplayer.NewStats(), ct.WorkflowConfig.RelayLogMaxSize)
+				// These stats only carry the log write below. Stop them, or
+				// their Rates and Gauges keep a goroutine each running.
+				stats := binlogplayer.NewStats()
+				vdbc := newVDBClient(dbClient, stats, ct.WorkflowConfig.RelayLogMaxSize)
 				vre.removeController(id)
 				insertLogWithParams(vdbc, LogStreamDelete, id, nil)
+				stats.Stop()
 			}
 		}
 		if err := dbClient.Begin(); err != nil {

@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/pprof"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -232,6 +235,10 @@ func TestEngineExec(t *testing.T) {
 
 	// Test Delete
 
+	// The stream's stats are stopped with it, and nothing the deletion
+	// creates keeps running: one goroutine of stats.Rates fewer.
+	ratesBefore := stableGoroutineCount(t, "stats.(*Rates).track")
+
 	dbClient.ExpectRequest("use _vt", &sqltypes.Result{}, nil)
 	dbClient.ExpectRequest("select id from _vt.vreplication where id = 1", testSelectorResponse1, nil)
 	dbClient.ExpectRequest("begin", nil, nil)
@@ -248,6 +255,9 @@ func TestEngineExec(t *testing.T) {
 
 	ct = vre.controllers[1]
 	assert.Nilf(t, ct, "ct: %v, want nil", ct)
+	assert.Eventually(t, func() bool {
+		return goroutineCount("stats.(*Rates).track") == ratesBefore-1
+	}, 30*time.Second, 10*time.Millisecond, "a deleted stream's stats must not leave goroutines running")
 
 	// Verify stats
 	assert.Equalf(t, vre.controllers, globalStats.controllers, "stats are mismatched")
@@ -473,4 +483,40 @@ func TestGetDBClient(t *testing.T) {
 
 	shouldBeFilteredClient := vre.getDBClient(false /*runAsAdmin*/)
 	assert.Equal(t, shouldBeFilteredClient, dbClientFiltered)
+}
+
+// goroutineCount returns how many goroutines have fn in their stack.
+func goroutineCount(fn string) int {
+	var b strings.Builder
+	_ = pprof.Lookup("goroutine").WriteTo(&b, 1)
+	n := 0
+	// Each record starts with "<count> @ <addresses>", then its frames.
+	profile := b.String()
+	// The first record follows the profile's header line.
+	if _, rest, ok := strings.Cut(profile, "\n"); ok {
+		profile = rest
+	}
+	for record := range strings.SplitSeq(profile, "\n\n") {
+		if !strings.Contains(record, fn) {
+			continue
+		}
+		if c, err := strconv.Atoi(strings.SplitN(record, " ", 2)[0]); err == nil {
+			n += c
+		}
+	}
+	return n
+}
+
+// stableGoroutineCount waits until goroutineCount(fn) holds still, so that
+// goroutines still exiting from earlier steps don't count.
+func stableGoroutineCount(t *testing.T, fn string) int {
+	t.Helper()
+	last := -1
+	require.Eventually(t, func() bool {
+		n := goroutineCount(fn)
+		settled := n == last
+		last = n
+		return settled
+	}, 30*time.Second, 50*time.Millisecond, "the count of %s goroutines didn't settle", fn)
+	return last
 }
