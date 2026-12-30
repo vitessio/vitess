@@ -177,7 +177,6 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	parentConfig := tabletenv.NewDefaultConfig()
 	parentConfig.SchemaReloadInterval = 5 * time.Minute
 	parentConfig.SchemaChangeReloadTimeout = 10 * time.Second
-	parentConfig.SignalWhenSchemaChange = false
 	parentConfig.RowStreamer.MaxInnoDBTrxHistLen = 123
 	parentConfig.RowStreamer.MaxMySQLReplLagSecs = 456
 	parentConfig.TrackSchemaVersions = true
@@ -203,7 +202,6 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	// verify that the relevant tablet configuration is propagated.
 	assert.Equal(t, parentConfig.SchemaReloadInterval, config.SchemaReloadInterval)
 	assert.Equal(t, parentConfig.SchemaChangeReloadTimeout, config.SchemaChangeReloadTimeout)
-	assert.Equal(t, parentConfig.SignalWhenSchemaChange, config.SignalWhenSchemaChange)
 	assert.Equal(t, parentConfig.RowStreamer, config.RowStreamer)
 
 	// TrackSchemaVersions must retain its default value because external

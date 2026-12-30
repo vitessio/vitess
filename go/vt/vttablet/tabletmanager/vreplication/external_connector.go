@@ -123,9 +123,12 @@ func (ec *externalConnector) newConfig(name string) (*tabletenv.TabletConfig, er
 		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "external mysqlConnector %v not found", name)
 	}
 
+	// SignalWhenSchemaChange is intentionally not propagated: the schema engine
+	// only uses it when isServingPrimary is set, which happens only for the
+	// tablet's own schema engine (via the state manager), never for an
+	// external connector's schema engine.
 	config.SchemaReloadInterval = ec.config.SchemaReloadInterval
 	config.SchemaChangeReloadTimeout = ec.config.SchemaChangeReloadTimeout
-	config.SignalWhenSchemaChange = ec.config.SignalWhenSchemaChange
 
 	return config, nil
 }
