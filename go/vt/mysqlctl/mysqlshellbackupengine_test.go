@@ -418,11 +418,13 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		require.NoError(t, err)
 
 		var verified []replication.Position
+		var reportedManifest string
 		verifyingParams := params
 		verifyingParams.VerifyPosition = func(ctx context.Context, p replication.Position) error {
 			verified = append(verified, p)
 			return nil
 		}
+		verifyingParams.ManifestOut = &reportedManifest
 		result, err := be.ExecuteBackup(t.Context(), verifyingParams, bh)
 		require.NoError(t, err)
 		assert.Equal(t, BackupUsable, result)
@@ -432,6 +434,12 @@ func TestMySQLShellBackupEngine_ExecuteBackup_ReleaseLock(t *testing.T) {
 		var manifest MySQLShellBackupManifest
 		err = json.Unmarshal(manifestBuffer.Bytes(), &manifest)
 		require.NoError(t, err)
+		// ManifestOut is the stored MANIFEST without the operator's load flags.
+		reported := manifest
+		reported.Params = ""
+		want, err := json.MarshalIndent(&reported, "", "  ")
+		require.NoError(t, err)
+		require.Equal(t, string(want), reportedManifest)
 
 		require.Equal(t, mysqlShellBackupEngineName, manifest.BackupMethod)
 
@@ -691,5 +699,26 @@ func TestMySQLShellLogOmitsFlags(t *testing.T) {
 		}})
 		require.ErrorContains(t, err, "mysqlshell failed")
 		assertRanAndLogged(t, logs, stream, path.Join(bin, "mysqlsh"), argsFile, "loadDump", mysqlShellLoadFlags, "<--mysql-shell-load-flags>")
+	})
+
+	t.Run("reported MANIFEST", func(t *testing.T) {
+		mysqlShellBackupLocation = t.TempDir()
+		mysqlShellLoadFlags = withSecret(`{"updateGtidSet":"replace","skipBinlog":true,"progressFile":"",` + credentials + `}`)
+		be := &MySQLShellBackupEngine{binaryName: path.Join(t.TempDir(), "mysqlsh.sh")}
+		generateTestFile(t, be.binaryName, fmt.Sprintf(
+			"#!/usr/bin/env bash\n>&2 echo %s; echo \"backup completed\"", mysqlShellLockMessage))
+		stored := ioutil.NewBytesBufferWriter()
+		var reported string
+
+		_, err := be.ExecuteBackup(t.Context(), BackupParams{
+			TabletAlias: "test",
+			Logger:      logutil.NewMemoryLogger(),
+			Mysqld:      newMysqld(t),
+			ManifestOut: &reported,
+		}, &FakeBackupHandle{Dir: t.TempDir(), NameV: t.Name(), AddFileReturn: FakeBackupHandleAddFileReturn{WriteCloser: stored}})
+		require.NoError(t, err)
+		assert.Contains(t, stored.String(), secret, "the stored MANIFEST keeps the load flags")
+		assert.NotEmpty(t, reported)
+		assert.NotContains(t, reported, secret)
 	})
 }

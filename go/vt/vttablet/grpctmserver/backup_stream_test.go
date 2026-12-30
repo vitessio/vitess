@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc"
 
 	"vitess.io/vitess/go/vt/logutil"
+	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/vttablet/tabletmanager"
 	"vitess.io/vitess/go/vt/vttablet/tmrpctest"
 
@@ -75,9 +76,9 @@ type concurrentBackupTM struct {
 	restoreErr error
 }
 
-func (tm *concurrentBackupTM) Backup(_ context.Context, logger logutil.Logger, _ *tabletmanagerdatapb.BackupRequest) error {
+func (tm *concurrentBackupTM) Backup(_ context.Context, logger logutil.Logger, _ *tabletmanagerdatapb.BackupRequest) (mysqlctl.BackupOutcome, error) {
 	logConcurrentProgress(logger)
-	return tm.backupErr
+	return mysqlctl.BackupOutcome{}, tm.backupErr
 }
 
 func (tm *concurrentBackupTM) RestoreFromBackup(_ context.Context, logger logutil.Logger, _ *tabletmanagerdatapb.RestoreFromBackupRequest) error {

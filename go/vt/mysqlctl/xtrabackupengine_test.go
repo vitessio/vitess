@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -380,6 +381,11 @@ echo "backup data"
 	oldEnginePath, oldUser := xtrabackupEnginePath, xtrabackupUser
 	xtrabackupEnginePath, xtrabackupUser = binDir, "backup"
 	t.Cleanup(func() { xtrabackupEnginePath, xtrabackupUser = oldEnginePath, oldUser })
+	// Operator flags that the MANIFEST stores but that ManifestOut must leave out.
+	const flagSecret = "xtrabackup_secret_4c1e"
+	oldBackupFlags, oldDecompressor := xtrabackupBackupFlags, ManifestExternalDecompressorCmd
+	xtrabackupBackupFlags, ManifestExternalDecompressorCmd = "--password="+flagSecret, "decompress --token "+flagSecret
+	t.Cleanup(func() { xtrabackupBackupFlags, ManifestExternalDecompressorCmd = oldBackupFlags, oldDecompressor })
 
 	fakedb := fakesqldb.New(t)
 	t.Cleanup(fakedb.Close)
@@ -416,10 +422,14 @@ echo "backup data"
 		{name: "asynchronous MANIFEST upload fails", asyncUpload: true, uploadErr: errors.New("remote upload rejected")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			manifest := ioutil.NewBytesBufferWriter()
 			bh := &FakeBackupHandle{
 				AddFileReturnF: func(name string) FakeBackupHandleAddFileReturn {
-					if name == backupManifestFileName && tc.closeErr != nil {
-						return FakeBackupHandleAddFileReturn{WriteCloser: failingCloseWriter{tc.closeErr}}
+					if name == backupManifestFileName {
+						if tc.closeErr != nil {
+							return FakeBackupHandleAddFileReturn{WriteCloser: failingCloseWriter{tc.closeErr}}
+						}
+						return FakeBackupHandleAddFileReturn{WriteCloser: manifest}
 					}
 					return FakeBackupHandleAddFileReturn{WriteCloser: ioutil.NewBytesBufferWriter()}
 				},
@@ -431,11 +441,13 @@ echo "backup data"
 				handle = asyncHandle
 			}
 			var verified []replication.Position
+			var reportedManifest string
 			params := BackupParams{
-				Cnf:    cnf,
-				Mysqld: mysqld,
-				Logger: logutil.NewMemoryLogger(),
-				Stats:  backupstats.NoStats(),
+				Cnf:         cnf,
+				Mysqld:      mysqld,
+				Logger:      logutil.NewMemoryLogger(),
+				Stats:       backupstats.NoStats(),
+				ManifestOut: &reportedManifest,
 				VerifyPosition: func(ctx context.Context, pos replication.Position) error {
 					verified = append(verified, pos)
 					return tc.verifyErr
@@ -462,6 +474,19 @@ echo "backup data"
 				require.NoError(t, err)
 				assert.Equal(t, BackupUsable, result)
 				assert.Contains(t, added, backupManifestFileName)
+				assert.NotContains(t, reportedManifest, flagSecret)
+				if tc.asyncUpload {
+					assert.NotEmpty(t, reportedManifest)
+				} else {
+					// ManifestOut is the stored MANIFEST without the operator's flag values.
+					assert.Contains(t, manifest.String(), flagSecret)
+					var stored xtraBackupManifest
+					require.NoError(t, json.Unmarshal(manifest.Bytes(), &stored))
+					stored.Params, stored.ExternalDecompressor = "", ""
+					want, err := json.MarshalIndent(&stored, "", "  ")
+					require.NoError(t, err)
+					assert.Equal(t, string(want), reportedManifest)
+				}
 			default:
 				require.ErrorContains(t, err, "errant GTIDs")
 				assert.Equal(t, BackupUnusable, result)

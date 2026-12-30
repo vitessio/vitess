@@ -282,6 +282,15 @@ func (be *MySQLShellBackupEngine) ExecuteBackup(ctx context.Context, params Back
 	if _, err := mwc.Write([]byte(data)); err != nil {
 		return BackupUnusable, vterrors.Wrapf(err, "cannot write %v", backupManifestFileName)
 	}
+	if params.ManifestOut != nil {
+		// Report the MANIFEST without --mysql-shell-load-flags, which can hold
+		// credentials. The stored MANIFEST keeps them.
+		reported := *bm
+		reported.Params = ""
+		if out, err := json.MarshalIndent(&reported, "", "  "); err == nil {
+			*params.ManifestOut = string(out)
+		}
+	}
 
 	params.Logger.Info("Backup completed")
 	return BackupUsable, nil

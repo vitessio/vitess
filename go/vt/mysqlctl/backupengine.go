@@ -107,6 +107,30 @@ type BackupParams struct {
 	// VerifyPosition, if set, is called with the position that the backup's MANIFEST will record,
 	// just before each attempt to write the MANIFEST. An error makes the backup unusable, so it is aborted.
 	VerifyPosition func(ctx context.Context, pos replication.Position) error
+	// ManifestOut, when non-nil, is set by the backup engine to the JSON of the
+	// MANIFEST it wrote, so callers can surface it without reading it back from
+	// backup storage. Flag values that can hold credentials, such as Params and
+	// ExternalDecompressor, are left out of it; the stored MANIFEST keeps them.
+	// An engine that reports it should leave such values out too. Callers set it
+	// only when they need the MANIFEST, since the engine then keeps a copy of it.
+	// It is optional for engines: for one that leaves it unset, the backup outcome
+	// simply has no manifest.
+	ManifestOut *string
+}
+
+// BackupOutcome describes a completed backup.
+type BackupOutcome struct {
+	// Name is the backup's name in backup storage, which is also its directory,
+	// e.g. "2026-09-10.161343.zone1-0000000102". It identifies the backup for a
+	// later restore. Empty when no backup was stored.
+	Name string
+	// Manifest is the JSON of the backup's MANIFEST as written to storage, without
+	// the flag values that can hold credentials (see BackupParams.ManifestOut).
+	// Empty when no backup was stored, when the caller did not set
+	// BackupParams.ManifestOut, or if the engine did not report it there.
+	Manifest string
+	// Result classifies the outcome of the backup.
+	Result BackupResult
 }
 
 func (b *BackupParams) Copy() BackupParams {
@@ -129,6 +153,7 @@ func (b *BackupParams) Copy() BackupParams {
 		InitSQL:              b.InitSQL,
 		IncludeBinlogs:       b.IncludeBinlogs,
 		VerifyPosition:       b.VerifyPosition,
+		ManifestOut:          b.ManifestOut,
 	}
 }
 

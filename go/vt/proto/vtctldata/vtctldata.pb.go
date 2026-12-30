@@ -2380,6 +2380,10 @@ type BackupRequest struct {
 	// IncludeBinlogs includes the source's binary logs in a full builtin backup.
 	// Restores use them automatically.
 	IncludeBinlogs bool `protobuf:"varint,9,opt,name=include_binlogs,json=includeBinlogs,proto3" json:"include_binlogs,omitempty"`
+	// IncludeOutcome asks for a terminal message carrying the backup's status,
+	// name and MANIFEST at the end of the stream. See
+	// tabletmanagerdata.BackupRequest.include_outcome.
+	IncludeOutcome bool `protobuf:"varint,10,opt,name=include_outcome,json=includeOutcome,proto3" json:"include_outcome,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2477,13 +2481,29 @@ func (x *BackupRequest) GetIncludeBinlogs() bool {
 	return false
 }
 
+func (x *BackupRequest) GetIncludeOutcome() bool {
+	if x != nil {
+		return x.IncludeOutcome
+	}
+	return false
+}
+
 type BackupResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// TabletAlias is the alias being used for the backup.
-	TabletAlias   *topodata.TabletAlias `protobuf:"bytes,1,opt,name=tablet_alias,json=tabletAlias,proto3" json:"tablet_alias,omitempty"`
-	Keyspace      string                `protobuf:"bytes,2,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
-	Shard         string                `protobuf:"bytes,3,opt,name=shard,proto3" json:"shard,omitempty"`
-	Event         *logutil.Event        `protobuf:"bytes,4,opt,name=event,proto3" json:"event,omitempty"`
+	TabletAlias *topodata.TabletAlias `protobuf:"bytes,1,opt,name=tablet_alias,json=tabletAlias,proto3" json:"tablet_alias,omitempty"`
+	Keyspace    string                `protobuf:"bytes,2,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	Shard       string                `protobuf:"bytes,3,opt,name=shard,proto3" json:"shard,omitempty"`
+	Event       *logutil.Event        `protobuf:"bytes,4,opt,name=event,proto3" json:"event,omitempty"`
+	// Manifest, Status and BackupName are only set on the terminal message,
+	// which is sent only when the request set include_outcome. See the
+	// tabletmanagerdata.BackupResponse fields of the same names, and
+	// tabletmanagerdata.BackupRequest.include_outcome for when an error follows
+	// it. If vtctld drops the MANIFEST to stay under its gRPC message size
+	// limit, it puts a warning in this message's event.
+	Manifest      string                                  `protobuf:"bytes,5,opt,name=manifest,proto3" json:"manifest,omitempty"`
+	Status        tabletmanagerdata.BackupResponse_Status `protobuf:"varint,6,opt,name=status,proto3,enum=tabletmanagerdata.BackupResponse_Status" json:"status,omitempty"`
+	BackupName    string                                  `protobuf:"bytes,7,opt,name=backup_name,json=backupName,proto3" json:"backup_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2546,6 +2566,27 @@ func (x *BackupResponse) GetEvent() *logutil.Event {
 	return nil
 }
 
+func (x *BackupResponse) GetManifest() string {
+	if x != nil {
+		return x.Manifest
+	}
+	return ""
+}
+
+func (x *BackupResponse) GetStatus() tabletmanagerdata.BackupResponse_Status {
+	if x != nil {
+		return x.Status
+	}
+	return tabletmanagerdata.BackupResponse_Status(0)
+}
+
+func (x *BackupResponse) GetBackupName() string {
+	if x != nil {
+		return x.BackupName
+	}
+	return ""
+}
+
 type BackupShardRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
@@ -2576,9 +2617,13 @@ type BackupShardRequest struct {
 	// When empty, the tablet with the lowest replication lag among REPLICA, RDONLY and
 	// SPARE is used. PRIMARY cannot be listed: AllowPrimary falls back to the primary
 	// when no listed type can take the backup.
-	TabletTypes   []topodata.TabletType `protobuf:"varint,10,rep,packed,name=tablet_types,json=tabletTypes,proto3,enum=topodata.TabletType" json:"tablet_types,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TabletTypes []topodata.TabletType `protobuf:"varint,10,rep,packed,name=tablet_types,json=tabletTypes,proto3,enum=topodata.TabletType" json:"tablet_types,omitempty"`
+	// IncludeOutcome asks for a terminal message carrying the backup's status,
+	// name and MANIFEST at the end of the stream. See
+	// tabletmanagerdata.BackupRequest.include_outcome.
+	IncludeOutcome bool `protobuf:"varint,11,opt,name=include_outcome,json=includeOutcome,proto3" json:"include_outcome,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *BackupShardRequest) Reset() {
@@ -2679,6 +2724,13 @@ func (x *BackupShardRequest) GetTabletTypes() []topodata.TabletType {
 		return x.TabletTypes
 	}
 	return nil
+}
+
+func (x *BackupShardRequest) GetIncludeOutcome() bool {
+	if x != nil {
+		return x.IncludeOutcome
+	}
+	return false
 }
 
 type CancelSchemaMigrationRequest struct {
@@ -18108,7 +18160,7 @@ const file_vtctldata_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12?\n" +
 	"\x05value\x18\x02 \x01(\v2).vtctldata.ApplyVSchemaResponse.ParamListR\x05value:\x028\x01\x1a#\n" +
 	"\tParamList\x12\x16\n" +
-	"\x06params\x18\x01 \x03(\tR\x06params\"\xd7\x03\n" +
+	"\x06params\x18\x01 \x03(\tR\x06params\"\x80\x04\n" +
 	"\rBackupRequest\x128\n" +
 	"\ftablet_alias\x18\x01 \x01(\v2\x15.topodata.TabletAliasR\vtabletAlias\x12#\n" +
 	"\rallow_primary\x18\x02 \x01(\bR\fallowPrimary\x12 \n" +
@@ -18118,13 +18170,19 @@ const file_vtctldata_proto_rawDesc = "" +
 	"\rbackup_engine\x18\x06 \x01(\tH\x00R\fbackupEngine\x88\x01\x01\x12F\n" +
 	"\x16mysql_shutdown_timeout\x18\a \x01(\v2\x10.vttime.DurationR\x14mysqlShutdownTimeout\x12C\n" +
 	"\binit_sql\x18\b \x01(\v2(.tabletmanagerdata.BackupRequest.InitSQLR\ainitSql\x12'\n" +
-	"\x0finclude_binlogs\x18\t \x01(\bR\x0eincludeBinlogsB\x10\n" +
-	"\x0e_backup_engine\"\xa2\x01\n" +
+	"\x0finclude_binlogs\x18\t \x01(\bR\x0eincludeBinlogs\x12'\n" +
+	"\x0finclude_outcome\x18\n" +
+	" \x01(\bR\x0eincludeOutcomeB\x10\n" +
+	"\x0e_backup_engine\"\xa1\x02\n" +
 	"\x0eBackupResponse\x128\n" +
 	"\ftablet_alias\x18\x01 \x01(\v2\x15.topodata.TabletAliasR\vtabletAlias\x12\x1a\n" +
 	"\bkeyspace\x18\x02 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05shard\x18\x03 \x01(\tR\x05shard\x12$\n" +
-	"\x05event\x18\x04 \x01(\v2\x0e.logutil.EventR\x05event\"\xd1\x03\n" +
+	"\x05event\x18\x04 \x01(\v2\x0e.logutil.EventR\x05event\x12\x1a\n" +
+	"\bmanifest\x18\x05 \x01(\tR\bmanifest\x12@\n" +
+	"\x06status\x18\x06 \x01(\x0e2(.tabletmanagerdata.BackupResponse.StatusR\x06status\x12\x1f\n" +
+	"\vbackup_name\x18\a \x01(\tR\n" +
+	"backupName\"\xfa\x03\n" +
 	"\x12BackupShardRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
 	"\x05shard\x18\x02 \x01(\tR\x05shard\x12#\n" +
@@ -18136,7 +18194,8 @@ const file_vtctldata_proto_rawDesc = "" +
 	"\binit_sql\x18\b \x01(\v2(.tabletmanagerdata.BackupRequest.InitSQLR\ainitSql\x12'\n" +
 	"\x0finclude_binlogs\x18\t \x01(\bR\x0eincludeBinlogs\x127\n" +
 	"\ftablet_types\x18\n" +
-	" \x03(\x0e2\x14.topodata.TabletTypeR\vtabletTypes\"|\n" +
+	" \x03(\x0e2\x14.topodata.TabletTypeR\vtabletTypes\x12'\n" +
+	"\x0finclude_outcome\x18\v \x01(\bR\x0eincludeOutcome\"|\n" +
 	"\x1cCancelSchemaMigrationRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x12\n" +
 	"\x04uuid\x18\x02 \x01(\tR\x04uuid\x12,\n" +
@@ -19525,35 +19584,36 @@ var file_vtctldata_proto_goTypes = []any{
 	(*vtrpc.CallerID)(nil),                                      // 335: vtrpc.CallerID
 	(*vschema.Keyspace)(nil),                                    // 336: vschema.Keyspace
 	(*tabletmanagerdata.BackupRequest_InitSQL)(nil),             // 337: tabletmanagerdata.BackupRequest.InitSQL
-	(topodata.TabletType)(0),                                    // 338: topodata.TabletType
-	(*topodata.Tablet)(nil),                                     // 339: topodata.Tablet
-	(tabletmanagerdata.ThrottlerType)(0),                        // 340: tabletmanagerdata.ThrottlerType
-	(*tabletmanagerdata.CheckThrottlerResponse)(nil),            // 341: tabletmanagerdata.CheckThrottlerResponse
-	(topodata.KeyspaceType)(0),                                  // 342: topodata.KeyspaceType
-	(*query.QueryResult)(nil),                                   // 343: query.QueryResult
-	(*tabletmanagerdata.ExecuteHookRequest)(nil),                // 344: tabletmanagerdata.ExecuteHookRequest
-	(*tabletmanagerdata.ExecuteHookResponse)(nil),               // 345: tabletmanagerdata.ExecuteHookResponse
-	(*mysqlctl.BackupInfo)(nil),                                 // 346: mysqlctl.BackupInfo
-	(*replicationdata.FullStatus)(nil),                          // 347: replicationdata.FullStatus
-	(*tabletmanagerdata.Permissions)(nil),                       // 348: tabletmanagerdata.Permissions
-	(*tabletmanagerdata.SchemaDefinition)(nil),                  // 349: tabletmanagerdata.SchemaDefinition
-	(*topodata.ThrottledAppRule)(nil),                           // 350: topodata.ThrottledAppRule
-	(*vschema.SrvVSchema)(nil),                                  // 351: vschema.SrvVSchema
-	(*tabletmanagerdata.GetThrottlerStatusResponse)(nil),        // 352: tabletmanagerdata.GetThrottlerStatusResponse
-	(*query.TransactionMetadata)(nil),                           // 353: query.TransactionMetadata
-	(*query.Target)(nil),                                        // 354: query.Target
-	(*topodata.ShardReplicationError)(nil),                      // 355: topodata.ShardReplicationError
-	(*topodata.KeyRange)(nil),                                   // 356: topodata.KeyRange
-	(*topodata.CellsAlias)(nil),                                 // 357: topodata.CellsAlias
-	(*tabletmanagerdata.UpdateVReplicationWorkflowRequest)(nil), // 358: tabletmanagerdata.UpdateVReplicationWorkflowRequest
-	(*vschema.MirrorRules)(nil),                                 // 359: vschema.MirrorRules
-	(*querythrottler.Config)(nil),                               // 360: querythrottler.Config
-	(*topodata.Shard_TabletControl)(nil),                        // 361: topodata.Shard.TabletControl
-	(*binlogdata.BinlogSource)(nil),                             // 362: binlogdata.BinlogSource
-	(*topodata.ShardReplication)(nil),                           // 363: topodata.ShardReplication
-	(*topodata.SrvKeyspace)(nil),                                // 364: topodata.SrvKeyspace
-	(*replicationdata.Status)(nil),                              // 365: replicationdata.Status
-	(*tabletmanagerdata.VDiffResponse)(nil),                     // 366: tabletmanagerdata.VDiffResponse
+	(tabletmanagerdata.BackupResponse_Status)(0),                // 338: tabletmanagerdata.BackupResponse.Status
+	(topodata.TabletType)(0),                                    // 339: topodata.TabletType
+	(*topodata.Tablet)(nil),                                     // 340: topodata.Tablet
+	(tabletmanagerdata.ThrottlerType)(0),                        // 341: tabletmanagerdata.ThrottlerType
+	(*tabletmanagerdata.CheckThrottlerResponse)(nil),            // 342: tabletmanagerdata.CheckThrottlerResponse
+	(topodata.KeyspaceType)(0),                                  // 343: topodata.KeyspaceType
+	(*query.QueryResult)(nil),                                   // 344: query.QueryResult
+	(*tabletmanagerdata.ExecuteHookRequest)(nil),                // 345: tabletmanagerdata.ExecuteHookRequest
+	(*tabletmanagerdata.ExecuteHookResponse)(nil),               // 346: tabletmanagerdata.ExecuteHookResponse
+	(*mysqlctl.BackupInfo)(nil),                                 // 347: mysqlctl.BackupInfo
+	(*replicationdata.FullStatus)(nil),                          // 348: replicationdata.FullStatus
+	(*tabletmanagerdata.Permissions)(nil),                       // 349: tabletmanagerdata.Permissions
+	(*tabletmanagerdata.SchemaDefinition)(nil),                  // 350: tabletmanagerdata.SchemaDefinition
+	(*topodata.ThrottledAppRule)(nil),                           // 351: topodata.ThrottledAppRule
+	(*vschema.SrvVSchema)(nil),                                  // 352: vschema.SrvVSchema
+	(*tabletmanagerdata.GetThrottlerStatusResponse)(nil),        // 353: tabletmanagerdata.GetThrottlerStatusResponse
+	(*query.TransactionMetadata)(nil),                           // 354: query.TransactionMetadata
+	(*query.Target)(nil),                                        // 355: query.Target
+	(*topodata.ShardReplicationError)(nil),                      // 356: topodata.ShardReplicationError
+	(*topodata.KeyRange)(nil),                                   // 357: topodata.KeyRange
+	(*topodata.CellsAlias)(nil),                                 // 358: topodata.CellsAlias
+	(*tabletmanagerdata.UpdateVReplicationWorkflowRequest)(nil), // 359: tabletmanagerdata.UpdateVReplicationWorkflowRequest
+	(*vschema.MirrorRules)(nil),                                 // 360: vschema.MirrorRules
+	(*querythrottler.Config)(nil),                               // 361: querythrottler.Config
+	(*topodata.Shard_TabletControl)(nil),                        // 362: topodata.Shard.TabletControl
+	(*binlogdata.BinlogSource)(nil),                             // 363: binlogdata.BinlogSource
+	(*topodata.ShardReplication)(nil),                           // 364: topodata.ShardReplication
+	(*topodata.SrvKeyspace)(nil),                                // 365: topodata.SrvKeyspace
+	(*replicationdata.Status)(nil),                              // 366: replicationdata.Status
+	(*tabletmanagerdata.VDiffResponse)(nil),                     // 367: tabletmanagerdata.VDiffResponse
 }
 var file_vtctldata_proto_depIdxs = []int32{
 	324, // 0: vtctldata.ExecuteVtctlCommandResponse.event:type_name -> logutil.Event
@@ -19600,230 +19660,231 @@ var file_vtctldata_proto_depIdxs = []int32{
 	337, // 41: vtctldata.BackupRequest.init_sql:type_name -> tabletmanagerdata.BackupRequest.InitSQL
 	328, // 42: vtctldata.BackupResponse.tablet_alias:type_name -> topodata.TabletAlias
 	324, // 43: vtctldata.BackupResponse.event:type_name -> logutil.Event
-	329, // 44: vtctldata.BackupShardRequest.mysql_shutdown_timeout:type_name -> vttime.Duration
-	337, // 45: vtctldata.BackupShardRequest.init_sql:type_name -> tabletmanagerdata.BackupRequest.InitSQL
-	338, // 46: vtctldata.BackupShardRequest.tablet_types:type_name -> topodata.TabletType
-	335, // 47: vtctldata.CancelSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	291, // 48: vtctldata.CancelSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CancelSchemaMigrationResponse.RowsAffectedByShardEntry
-	328, // 49: vtctldata.ChangeTabletTagsRequest.tablet_alias:type_name -> topodata.TabletAlias
-	292, // 50: vtctldata.ChangeTabletTagsRequest.tags:type_name -> vtctldata.ChangeTabletTagsRequest.TagsEntry
-	293, // 51: vtctldata.ChangeTabletTagsResponse.before_tags:type_name -> vtctldata.ChangeTabletTagsResponse.BeforeTagsEntry
-	294, // 52: vtctldata.ChangeTabletTagsResponse.after_tags:type_name -> vtctldata.ChangeTabletTagsResponse.AfterTagsEntry
-	328, // 53: vtctldata.ChangeTabletTypeRequest.tablet_alias:type_name -> topodata.TabletAlias
-	338, // 54: vtctldata.ChangeTabletTypeRequest.db_type:type_name -> topodata.TabletType
-	339, // 55: vtctldata.ChangeTabletTypeResponse.before_tablet:type_name -> topodata.Tablet
-	339, // 56: vtctldata.ChangeTabletTypeResponse.after_tablet:type_name -> topodata.Tablet
-	328, // 57: vtctldata.CheckThrottlerRequest.tablet_alias:type_name -> topodata.TabletAlias
-	340, // 58: vtctldata.CheckThrottlerRequest.throttler_type:type_name -> tabletmanagerdata.ThrottlerType
-	328, // 59: vtctldata.CheckThrottlerResponse.tablet_alias:type_name -> topodata.TabletAlias
-	341, // 60: vtctldata.CheckThrottlerResponse.Check:type_name -> tabletmanagerdata.CheckThrottlerResponse
-	335, // 61: vtctldata.CleanupSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	295, // 62: vtctldata.CleanupSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CleanupSchemaMigrationResponse.RowsAffectedByShardEntry
-	335, // 63: vtctldata.CompleteSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	296, // 64: vtctldata.CompleteSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CompleteSchemaMigrationResponse.RowsAffectedByShardEntry
-	328, // 65: vtctldata.CopySchemaShardRequest.source_tablet_alias:type_name -> topodata.TabletAlias
-	329, // 66: vtctldata.CopySchemaShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
-	342, // 67: vtctldata.CreateKeyspaceRequest.type:type_name -> topodata.KeyspaceType
-	327, // 68: vtctldata.CreateKeyspaceRequest.snapshot_time:type_name -> vttime.Time
-	10,  // 69: vtctldata.CreateKeyspaceResponse.keyspace:type_name -> vtctldata.Keyspace
-	10,  // 70: vtctldata.CreateShardResponse.keyspace:type_name -> vtctldata.Keyspace
-	12,  // 71: vtctldata.CreateShardResponse.shard:type_name -> vtctldata.Shard
-	12,  // 72: vtctldata.DeleteShardsRequest.shards:type_name -> vtctldata.Shard
-	328, // 73: vtctldata.DeleteTabletsRequest.tablet_aliases:type_name -> topodata.TabletAlias
-	328, // 74: vtctldata.EmergencyReparentShardRequest.new_primary:type_name -> topodata.TabletAlias
-	328, // 75: vtctldata.EmergencyReparentShardRequest.ignore_replicas:type_name -> topodata.TabletAlias
-	329, // 76: vtctldata.EmergencyReparentShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
-	328, // 77: vtctldata.EmergencyReparentShardRequest.expected_primary:type_name -> topodata.TabletAlias
-	328, // 78: vtctldata.EmergencyReparentShardResponse.promoted_primary:type_name -> topodata.TabletAlias
-	324, // 79: vtctldata.EmergencyReparentShardResponse.events:type_name -> logutil.Event
-	328, // 80: vtctldata.ExecuteFetchAsAppRequest.tablet_alias:type_name -> topodata.TabletAlias
-	343, // 81: vtctldata.ExecuteFetchAsAppResponse.result:type_name -> query.QueryResult
-	328, // 82: vtctldata.ExecuteFetchAsDBARequest.tablet_alias:type_name -> topodata.TabletAlias
-	343, // 83: vtctldata.ExecuteFetchAsDBAResponse.result:type_name -> query.QueryResult
-	328, // 84: vtctldata.ExecuteHookRequest.tablet_alias:type_name -> topodata.TabletAlias
-	344, // 85: vtctldata.ExecuteHookRequest.tablet_hook_request:type_name -> tabletmanagerdata.ExecuteHookRequest
-	345, // 86: vtctldata.ExecuteHookResponse.hook_result:type_name -> tabletmanagerdata.ExecuteHookResponse
-	328, // 87: vtctldata.ExecuteMultiFetchAsDBARequest.tablet_alias:type_name -> topodata.TabletAlias
-	343, // 88: vtctldata.ExecuteMultiFetchAsDBAResponse.results:type_name -> query.QueryResult
-	297, // 89: vtctldata.FindAllShardsInKeyspaceResponse.shards:type_name -> vtctldata.FindAllShardsInKeyspaceResponse.ShardsEntry
-	335, // 90: vtctldata.ForceCutOverSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	298, // 91: vtctldata.ForceCutOverSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.ForceCutOverSchemaMigrationResponse.RowsAffectedByShardEntry
-	346, // 92: vtctldata.GetBackupsResponse.backups:type_name -> mysqlctl.BackupInfo
-	331, // 93: vtctldata.GetCellInfoResponse.cell_info:type_name -> topodata.CellInfo
-	299, // 94: vtctldata.GetCellsAliasesResponse.aliases:type_name -> vtctldata.GetCellsAliasesResponse.AliasesEntry
-	328, // 95: vtctldata.GetFullStatusRequest.tablet_alias:type_name -> topodata.TabletAlias
-	347, // 96: vtctldata.GetFullStatusResponse.status:type_name -> replicationdata.FullStatus
-	10,  // 97: vtctldata.GetKeyspacesResponse.keyspaces:type_name -> vtctldata.Keyspace
-	10,  // 98: vtctldata.GetKeyspaceResponse.keyspace:type_name -> vtctldata.Keyspace
-	328, // 99: vtctldata.GetPermissionsRequest.tablet_alias:type_name -> topodata.TabletAlias
-	348, // 100: vtctldata.GetPermissionsResponse.permissions:type_name -> tabletmanagerdata.Permissions
-	332, // 101: vtctldata.GetKeyspaceRoutingRulesResponse.keyspace_routing_rules:type_name -> vschema.KeyspaceRoutingRules
-	333, // 102: vtctldata.GetRoutingRulesResponse.routing_rules:type_name -> vschema.RoutingRules
-	328, // 103: vtctldata.GetSchemaRequest.tablet_alias:type_name -> topodata.TabletAlias
-	349, // 104: vtctldata.GetSchemaResponse.schema:type_name -> tabletmanagerdata.SchemaDefinition
-	5,   // 105: vtctldata.GetSchemaMigrationsRequest.status:type_name -> vtctldata.SchemaMigration.Status
-	329, // 106: vtctldata.GetSchemaMigrationsRequest.recent:type_name -> vttime.Duration
-	1,   // 107: vtctldata.GetSchemaMigrationsRequest.order:type_name -> vtctldata.QueryOrdering
-	11,  // 108: vtctldata.GetSchemaMigrationsResponse.migrations:type_name -> vtctldata.SchemaMigration
-	300, // 109: vtctldata.GetShardReplicationResponse.shard_replication_by_cell:type_name -> vtctldata.GetShardReplicationResponse.ShardReplicationByCellEntry
-	12,  // 110: vtctldata.GetShardResponse.shard:type_name -> vtctldata.Shard
-	334, // 111: vtctldata.GetShardRoutingRulesResponse.shard_routing_rules:type_name -> vschema.ShardRoutingRules
-	301, // 112: vtctldata.GetSrvKeyspaceNamesResponse.names:type_name -> vtctldata.GetSrvKeyspaceNamesResponse.NamesEntry
-	303, // 113: vtctldata.GetSrvKeyspacesResponse.srv_keyspaces:type_name -> vtctldata.GetSrvKeyspacesResponse.SrvKeyspacesEntry
-	350, // 114: vtctldata.UpdateThrottlerConfigRequest.throttled_app:type_name -> topodata.ThrottledAppRule
-	351, // 115: vtctldata.GetSrvVSchemaResponse.srv_v_schema:type_name -> vschema.SrvVSchema
-	304, // 116: vtctldata.GetSrvVSchemasResponse.srv_v_schemas:type_name -> vtctldata.GetSrvVSchemasResponse.SrvVSchemasEntry
-	328, // 117: vtctldata.GetTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
-	339, // 118: vtctldata.GetTabletResponse.tablet:type_name -> topodata.Tablet
-	328, // 119: vtctldata.GetTabletsRequest.tablet_aliases:type_name -> topodata.TabletAlias
-	338, // 120: vtctldata.GetTabletsRequest.tablet_type:type_name -> topodata.TabletType
-	339, // 121: vtctldata.GetTabletsResponse.tablets:type_name -> topodata.Tablet
-	328, // 122: vtctldata.GetThrottlerStatusRequest.tablet_alias:type_name -> topodata.TabletAlias
-	340, // 123: vtctldata.GetThrottlerStatusRequest.throttler_type:type_name -> tabletmanagerdata.ThrottlerType
-	352, // 124: vtctldata.GetThrottlerStatusResponse.status:type_name -> tabletmanagerdata.GetThrottlerStatusResponse
-	124, // 125: vtctldata.GetTopologyPathResponse.cell:type_name -> vtctldata.TopologyCell
-	353, // 126: vtctldata.GetUnresolvedTransactionsResponse.transactions:type_name -> query.TransactionMetadata
-	353, // 127: vtctldata.GetTransactionInfoResponse.metadata:type_name -> query.TransactionMetadata
-	128, // 128: vtctldata.GetTransactionInfoResponse.shard_states:type_name -> vtctldata.ShardTransactionState
-	354, // 129: vtctldata.ConcludeTransactionRequest.participants:type_name -> query.Target
-	328, // 130: vtctldata.GetVersionRequest.tablet_alias:type_name -> topodata.TabletAlias
-	336, // 131: vtctldata.GetVSchemaResponse.v_schema:type_name -> vschema.Keyspace
-	14,  // 132: vtctldata.GetWorkflowsResponse.workflows:type_name -> vtctldata.Workflow
-	328, // 133: vtctldata.InitShardPrimaryRequest.primary_elect_tablet_alias:type_name -> topodata.TabletAlias
-	329, // 134: vtctldata.InitShardPrimaryRequest.wait_replicas_timeout:type_name -> vttime.Duration
-	324, // 135: vtctldata.InitShardPrimaryResponse.events:type_name -> logutil.Event
-	335, // 136: vtctldata.LaunchSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	305, // 137: vtctldata.LaunchSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.LaunchSchemaMigrationResponse.RowsAffectedByShardEntry
-	336, // 138: vtctldata.LookupVindexCreateRequest.vindex:type_name -> vschema.Keyspace
-	338, // 139: vtctldata.LookupVindexCreateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 140: vtctldata.LookupVindexCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	9,   // 141: vtctldata.MaterializeCreateRequest.settings:type_name -> vtctldata.MaterializeSettings
-	8,   // 142: vtctldata.WorkflowAddTablesRequest.table_settings:type_name -> vtctldata.TableMaterializeSettings
-	0,   // 143: vtctldata.WorkflowAddTablesRequest.materialization_intent:type_name -> vtctldata.MaterializationIntent
-	338, // 144: vtctldata.MigrateCreateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 145: vtctldata.MigrateCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	338, // 146: vtctldata.MoveTablesCreateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 147: vtctldata.MoveTablesCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	13,  // 148: vtctldata.MoveTablesCreateRequest.workflow_options:type_name -> vtctldata.WorkflowOptions
-	306, // 149: vtctldata.MoveTablesCreateResponse.details:type_name -> vtctldata.MoveTablesCreateResponse.TabletInfo
-	328, // 150: vtctldata.PingTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 151: vtctldata.PlannedReparentShardRequest.new_primary:type_name -> topodata.TabletAlias
-	328, // 152: vtctldata.PlannedReparentShardRequest.avoid_primary:type_name -> topodata.TabletAlias
-	329, // 153: vtctldata.PlannedReparentShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
-	329, // 154: vtctldata.PlannedReparentShardRequest.tolerable_replication_lag:type_name -> vttime.Duration
-	328, // 155: vtctldata.PlannedReparentShardRequest.expected_primary:type_name -> topodata.TabletAlias
-	328, // 156: vtctldata.PlannedReparentShardResponse.promoted_primary:type_name -> topodata.TabletAlias
-	324, // 157: vtctldata.PlannedReparentShardResponse.events:type_name -> logutil.Event
-	328, // 158: vtctldata.RefreshStateRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 159: vtctldata.ReloadSchemaRequest.tablet_alias:type_name -> topodata.TabletAlias
-	324, // 160: vtctldata.ReloadSchemaKeyspaceResponse.events:type_name -> logutil.Event
-	324, // 161: vtctldata.ReloadSchemaShardResponse.events:type_name -> logutil.Event
-	328, // 162: vtctldata.ReparentTabletRequest.tablet:type_name -> topodata.TabletAlias
-	328, // 163: vtctldata.ReparentTabletResponse.primary:type_name -> topodata.TabletAlias
-	338, // 164: vtctldata.ReshardCreateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 165: vtctldata.ReshardCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	13,  // 166: vtctldata.ReshardCreateRequest.workflow_options:type_name -> vtctldata.WorkflowOptions
-	328, // 167: vtctldata.RestoreFromBackupRequest.tablet_alias:type_name -> topodata.TabletAlias
-	327, // 168: vtctldata.RestoreFromBackupRequest.backup_time:type_name -> vttime.Time
-	327, // 169: vtctldata.RestoreFromBackupRequest.restore_to_timestamp:type_name -> vttime.Time
-	328, // 170: vtctldata.RestoreFromBackupResponse.tablet_alias:type_name -> topodata.TabletAlias
-	324, // 171: vtctldata.RestoreFromBackupResponse.event:type_name -> logutil.Event
-	335, // 172: vtctldata.RetrySchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
-	307, // 173: vtctldata.RetrySchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.RetrySchemaMigrationResponse.RowsAffectedByShardEntry
-	328, // 174: vtctldata.RunHealthCheckRequest.tablet_alias:type_name -> topodata.TabletAlias
-	326, // 175: vtctldata.SetKeyspaceDurabilityPolicyResponse.keyspace:type_name -> topodata.Keyspace
-	326, // 176: vtctldata.SetKeyspaceShardingInfoResponse.keyspace:type_name -> topodata.Keyspace
-	330, // 177: vtctldata.SetShardIsPrimaryServingResponse.shard:type_name -> topodata.Shard
-	338, // 178: vtctldata.SetShardTabletControlRequest.tablet_type:type_name -> topodata.TabletType
-	330, // 179: vtctldata.SetShardTabletControlResponse.shard:type_name -> topodata.Shard
-	328, // 180: vtctldata.SetWritableRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 181: vtctldata.ShardReplicationAddRequest.tablet_alias:type_name -> topodata.TabletAlias
-	355, // 182: vtctldata.ShardReplicationFixResponse.error:type_name -> topodata.ShardReplicationError
-	308, // 183: vtctldata.ShardReplicationPositionsResponse.replication_statuses:type_name -> vtctldata.ShardReplicationPositionsResponse.ReplicationStatusesEntry
-	309, // 184: vtctldata.ShardReplicationPositionsResponse.tablet_map:type_name -> vtctldata.ShardReplicationPositionsResponse.TabletMapEntry
-	328, // 185: vtctldata.ShardReplicationRemoveRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 186: vtctldata.SleepTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
-	329, // 187: vtctldata.SleepTabletRequest.duration:type_name -> vttime.Duration
-	356, // 188: vtctldata.SourceShardAddRequest.key_range:type_name -> topodata.KeyRange
-	330, // 189: vtctldata.SourceShardAddResponse.shard:type_name -> topodata.Shard
-	330, // 190: vtctldata.SourceShardDeleteResponse.shard:type_name -> topodata.Shard
-	328, // 191: vtctldata.StartReplicationRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 192: vtctldata.StopReplicationRequest.tablet_alias:type_name -> topodata.TabletAlias
-	328, // 193: vtctldata.TabletExternallyReparentedRequest.tablet:type_name -> topodata.TabletAlias
-	328, // 194: vtctldata.TabletExternallyReparentedResponse.new_primary:type_name -> topodata.TabletAlias
-	328, // 195: vtctldata.TabletExternallyReparentedResponse.old_primary:type_name -> topodata.TabletAlias
-	331, // 196: vtctldata.UpdateCellInfoRequest.cell_info:type_name -> topodata.CellInfo
-	331, // 197: vtctldata.UpdateCellInfoResponse.cell_info:type_name -> topodata.CellInfo
-	357, // 198: vtctldata.UpdateCellsAliasRequest.cells_alias:type_name -> topodata.CellsAlias
-	357, // 199: vtctldata.UpdateCellsAliasResponse.cells_alias:type_name -> topodata.CellsAlias
-	310, // 200: vtctldata.ValidateResponse.results_by_keyspace:type_name -> vtctldata.ValidateResponse.ResultsByKeyspaceEntry
-	311, // 201: vtctldata.ValidateKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateKeyspaceResponse.ResultsByShardEntry
-	312, // 202: vtctldata.ValidateSchemaKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateSchemaKeyspaceResponse.ResultsByShardEntry
-	313, // 203: vtctldata.ValidateVersionKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateVersionKeyspaceResponse.ResultsByShardEntry
-	314, // 204: vtctldata.ValidateVSchemaResponse.results_by_shard:type_name -> vtctldata.ValidateVSchemaResponse.ResultsByShardEntry
-	338, // 205: vtctldata.VDiffCreateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 206: vtctldata.VDiffCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	329, // 207: vtctldata.VDiffCreateRequest.filtered_replication_wait_time:type_name -> vttime.Duration
-	329, // 208: vtctldata.VDiffCreateRequest.wait_update_interval:type_name -> vttime.Duration
-	329, // 209: vtctldata.VDiffCreateRequest.max_diff_duration:type_name -> vttime.Duration
-	315, // 210: vtctldata.VDiffShowResponse.tablet_responses:type_name -> vtctldata.VDiffShowResponse.TabletResponsesEntry
-	338, // 211: vtctldata.VDiffUpdateRequest.tablet_types:type_name -> topodata.TabletType
-	325, // 212: vtctldata.VDiffUpdateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	316, // 213: vtctldata.VDiffUpdateResponse.results:type_name -> vtctldata.VDiffUpdateResponse.ShardResult
-	317, // 214: vtctldata.WorkflowDeleteResponse.details:type_name -> vtctldata.WorkflowDeleteResponse.TabletInfo
-	321, // 215: vtctldata.WorkflowStatusResponse.table_copy_state:type_name -> vtctldata.WorkflowStatusResponse.TableCopyStateEntry
-	322, // 216: vtctldata.WorkflowStatusResponse.shard_streams:type_name -> vtctldata.WorkflowStatusResponse.ShardStreamsEntry
-	338, // 217: vtctldata.WorkflowSwitchTrafficRequest.tablet_types:type_name -> topodata.TabletType
-	329, // 218: vtctldata.WorkflowSwitchTrafficRequest.max_replication_lag_allowed:type_name -> vttime.Duration
-	329, // 219: vtctldata.WorkflowSwitchTrafficRequest.timeout:type_name -> vttime.Duration
-	358, // 220: vtctldata.WorkflowUpdateRequest.tablet_request:type_name -> tabletmanagerdata.UpdateVReplicationWorkflowRequest
-	323, // 221: vtctldata.WorkflowUpdateResponse.details:type_name -> vtctldata.WorkflowUpdateResponse.TabletInfo
-	359, // 222: vtctldata.GetMirrorRulesResponse.mirror_rules:type_name -> vschema.MirrorRules
-	338, // 223: vtctldata.WorkflowMirrorTrafficRequest.tablet_types:type_name -> topodata.TabletType
-	360, // 224: vtctldata.UpdateQueryThrottlerConfigRequest.query_throttler_config:type_name -> querythrottler.Config
-	283, // 225: vtctldata.Workflow.ShardStreamsEntry.value:type_name -> vtctldata.Workflow.ShardStream
-	284, // 226: vtctldata.Workflow.ShardStream.streams:type_name -> vtctldata.Workflow.Stream
-	361, // 227: vtctldata.Workflow.ShardStream.tablet_controls:type_name -> topodata.Shard.TabletControl
-	328, // 228: vtctldata.Workflow.Stream.tablet:type_name -> topodata.TabletAlias
-	362, // 229: vtctldata.Workflow.Stream.binlog_source:type_name -> binlogdata.BinlogSource
-	327, // 230: vtctldata.Workflow.Stream.transaction_timestamp:type_name -> vttime.Time
-	327, // 231: vtctldata.Workflow.Stream.time_updated:type_name -> vttime.Time
-	285, // 232: vtctldata.Workflow.Stream.copy_states:type_name -> vtctldata.Workflow.Stream.CopyState
-	286, // 233: vtctldata.Workflow.Stream.logs:type_name -> vtctldata.Workflow.Stream.Log
-	287, // 234: vtctldata.Workflow.Stream.throttler_status:type_name -> vtctldata.Workflow.Stream.ThrottlerStatus
-	338, // 235: vtctldata.Workflow.Stream.tablet_types:type_name -> topodata.TabletType
-	325, // 236: vtctldata.Workflow.Stream.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
-	327, // 237: vtctldata.Workflow.Stream.Log.created_at:type_name -> vttime.Time
-	327, // 238: vtctldata.Workflow.Stream.Log.updated_at:type_name -> vttime.Time
-	327, // 239: vtctldata.Workflow.Stream.ThrottlerStatus.time_throttled:type_name -> vttime.Time
-	290, // 240: vtctldata.ApplyVSchemaResponse.UnknownVindexParamsEntry.value:type_name -> vtctldata.ApplyVSchemaResponse.ParamList
-	12,  // 241: vtctldata.FindAllShardsInKeyspaceResponse.ShardsEntry.value:type_name -> vtctldata.Shard
-	357, // 242: vtctldata.GetCellsAliasesResponse.AliasesEntry.value:type_name -> topodata.CellsAlias
-	363, // 243: vtctldata.GetShardReplicationResponse.ShardReplicationByCellEntry.value:type_name -> topodata.ShardReplication
-	302, // 244: vtctldata.GetSrvKeyspaceNamesResponse.NamesEntry.value:type_name -> vtctldata.GetSrvKeyspaceNamesResponse.NameList
-	364, // 245: vtctldata.GetSrvKeyspacesResponse.SrvKeyspacesEntry.value:type_name -> topodata.SrvKeyspace
-	351, // 246: vtctldata.GetSrvVSchemasResponse.SrvVSchemasEntry.value:type_name -> vschema.SrvVSchema
-	328, // 247: vtctldata.MoveTablesCreateResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
-	365, // 248: vtctldata.ShardReplicationPositionsResponse.ReplicationStatusesEntry.value:type_name -> replicationdata.Status
-	339, // 249: vtctldata.ShardReplicationPositionsResponse.TabletMapEntry.value:type_name -> topodata.Tablet
-	239, // 250: vtctldata.ValidateResponse.ResultsByKeyspaceEntry.value:type_name -> vtctldata.ValidateKeyspaceResponse
-	245, // 251: vtctldata.ValidateKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
-	245, // 252: vtctldata.ValidateSchemaKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
-	245, // 253: vtctldata.ValidateVersionKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
-	245, // 254: vtctldata.ValidateVSchemaResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
-	366, // 255: vtctldata.VDiffShowResponse.TabletResponsesEntry.value:type_name -> tabletmanagerdata.VDiffResponse
-	328, // 256: vtctldata.WorkflowDeleteResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
-	3,   // 257: vtctldata.WorkflowStatusResponse.TableCopyState.phase:type_name -> vtctldata.TableCopyPhase
-	328, // 258: vtctldata.WorkflowStatusResponse.ShardStreamState.tablet:type_name -> topodata.TabletAlias
-	319, // 259: vtctldata.WorkflowStatusResponse.ShardStreams.streams:type_name -> vtctldata.WorkflowStatusResponse.ShardStreamState
-	318, // 260: vtctldata.WorkflowStatusResponse.TableCopyStateEntry.value:type_name -> vtctldata.WorkflowStatusResponse.TableCopyState
-	320, // 261: vtctldata.WorkflowStatusResponse.ShardStreamsEntry.value:type_name -> vtctldata.WorkflowStatusResponse.ShardStreams
-	328, // 262: vtctldata.WorkflowUpdateResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
-	263, // [263:263] is the sub-list for method output_type
-	263, // [263:263] is the sub-list for method input_type
-	263, // [263:263] is the sub-list for extension type_name
-	263, // [263:263] is the sub-list for extension extendee
-	0,   // [0:263] is the sub-list for field type_name
+	338, // 44: vtctldata.BackupResponse.status:type_name -> tabletmanagerdata.BackupResponse.Status
+	329, // 45: vtctldata.BackupShardRequest.mysql_shutdown_timeout:type_name -> vttime.Duration
+	337, // 46: vtctldata.BackupShardRequest.init_sql:type_name -> tabletmanagerdata.BackupRequest.InitSQL
+	339, // 47: vtctldata.BackupShardRequest.tablet_types:type_name -> topodata.TabletType
+	335, // 48: vtctldata.CancelSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	291, // 49: vtctldata.CancelSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CancelSchemaMigrationResponse.RowsAffectedByShardEntry
+	328, // 50: vtctldata.ChangeTabletTagsRequest.tablet_alias:type_name -> topodata.TabletAlias
+	292, // 51: vtctldata.ChangeTabletTagsRequest.tags:type_name -> vtctldata.ChangeTabletTagsRequest.TagsEntry
+	293, // 52: vtctldata.ChangeTabletTagsResponse.before_tags:type_name -> vtctldata.ChangeTabletTagsResponse.BeforeTagsEntry
+	294, // 53: vtctldata.ChangeTabletTagsResponse.after_tags:type_name -> vtctldata.ChangeTabletTagsResponse.AfterTagsEntry
+	328, // 54: vtctldata.ChangeTabletTypeRequest.tablet_alias:type_name -> topodata.TabletAlias
+	339, // 55: vtctldata.ChangeTabletTypeRequest.db_type:type_name -> topodata.TabletType
+	340, // 56: vtctldata.ChangeTabletTypeResponse.before_tablet:type_name -> topodata.Tablet
+	340, // 57: vtctldata.ChangeTabletTypeResponse.after_tablet:type_name -> topodata.Tablet
+	328, // 58: vtctldata.CheckThrottlerRequest.tablet_alias:type_name -> topodata.TabletAlias
+	341, // 59: vtctldata.CheckThrottlerRequest.throttler_type:type_name -> tabletmanagerdata.ThrottlerType
+	328, // 60: vtctldata.CheckThrottlerResponse.tablet_alias:type_name -> topodata.TabletAlias
+	342, // 61: vtctldata.CheckThrottlerResponse.Check:type_name -> tabletmanagerdata.CheckThrottlerResponse
+	335, // 62: vtctldata.CleanupSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	295, // 63: vtctldata.CleanupSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CleanupSchemaMigrationResponse.RowsAffectedByShardEntry
+	335, // 64: vtctldata.CompleteSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	296, // 65: vtctldata.CompleteSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.CompleteSchemaMigrationResponse.RowsAffectedByShardEntry
+	328, // 66: vtctldata.CopySchemaShardRequest.source_tablet_alias:type_name -> topodata.TabletAlias
+	329, // 67: vtctldata.CopySchemaShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
+	343, // 68: vtctldata.CreateKeyspaceRequest.type:type_name -> topodata.KeyspaceType
+	327, // 69: vtctldata.CreateKeyspaceRequest.snapshot_time:type_name -> vttime.Time
+	10,  // 70: vtctldata.CreateKeyspaceResponse.keyspace:type_name -> vtctldata.Keyspace
+	10,  // 71: vtctldata.CreateShardResponse.keyspace:type_name -> vtctldata.Keyspace
+	12,  // 72: vtctldata.CreateShardResponse.shard:type_name -> vtctldata.Shard
+	12,  // 73: vtctldata.DeleteShardsRequest.shards:type_name -> vtctldata.Shard
+	328, // 74: vtctldata.DeleteTabletsRequest.tablet_aliases:type_name -> topodata.TabletAlias
+	328, // 75: vtctldata.EmergencyReparentShardRequest.new_primary:type_name -> topodata.TabletAlias
+	328, // 76: vtctldata.EmergencyReparentShardRequest.ignore_replicas:type_name -> topodata.TabletAlias
+	329, // 77: vtctldata.EmergencyReparentShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
+	328, // 78: vtctldata.EmergencyReparentShardRequest.expected_primary:type_name -> topodata.TabletAlias
+	328, // 79: vtctldata.EmergencyReparentShardResponse.promoted_primary:type_name -> topodata.TabletAlias
+	324, // 80: vtctldata.EmergencyReparentShardResponse.events:type_name -> logutil.Event
+	328, // 81: vtctldata.ExecuteFetchAsAppRequest.tablet_alias:type_name -> topodata.TabletAlias
+	344, // 82: vtctldata.ExecuteFetchAsAppResponse.result:type_name -> query.QueryResult
+	328, // 83: vtctldata.ExecuteFetchAsDBARequest.tablet_alias:type_name -> topodata.TabletAlias
+	344, // 84: vtctldata.ExecuteFetchAsDBAResponse.result:type_name -> query.QueryResult
+	328, // 85: vtctldata.ExecuteHookRequest.tablet_alias:type_name -> topodata.TabletAlias
+	345, // 86: vtctldata.ExecuteHookRequest.tablet_hook_request:type_name -> tabletmanagerdata.ExecuteHookRequest
+	346, // 87: vtctldata.ExecuteHookResponse.hook_result:type_name -> tabletmanagerdata.ExecuteHookResponse
+	328, // 88: vtctldata.ExecuteMultiFetchAsDBARequest.tablet_alias:type_name -> topodata.TabletAlias
+	344, // 89: vtctldata.ExecuteMultiFetchAsDBAResponse.results:type_name -> query.QueryResult
+	297, // 90: vtctldata.FindAllShardsInKeyspaceResponse.shards:type_name -> vtctldata.FindAllShardsInKeyspaceResponse.ShardsEntry
+	335, // 91: vtctldata.ForceCutOverSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	298, // 92: vtctldata.ForceCutOverSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.ForceCutOverSchemaMigrationResponse.RowsAffectedByShardEntry
+	347, // 93: vtctldata.GetBackupsResponse.backups:type_name -> mysqlctl.BackupInfo
+	331, // 94: vtctldata.GetCellInfoResponse.cell_info:type_name -> topodata.CellInfo
+	299, // 95: vtctldata.GetCellsAliasesResponse.aliases:type_name -> vtctldata.GetCellsAliasesResponse.AliasesEntry
+	328, // 96: vtctldata.GetFullStatusRequest.tablet_alias:type_name -> topodata.TabletAlias
+	348, // 97: vtctldata.GetFullStatusResponse.status:type_name -> replicationdata.FullStatus
+	10,  // 98: vtctldata.GetKeyspacesResponse.keyspaces:type_name -> vtctldata.Keyspace
+	10,  // 99: vtctldata.GetKeyspaceResponse.keyspace:type_name -> vtctldata.Keyspace
+	328, // 100: vtctldata.GetPermissionsRequest.tablet_alias:type_name -> topodata.TabletAlias
+	349, // 101: vtctldata.GetPermissionsResponse.permissions:type_name -> tabletmanagerdata.Permissions
+	332, // 102: vtctldata.GetKeyspaceRoutingRulesResponse.keyspace_routing_rules:type_name -> vschema.KeyspaceRoutingRules
+	333, // 103: vtctldata.GetRoutingRulesResponse.routing_rules:type_name -> vschema.RoutingRules
+	328, // 104: vtctldata.GetSchemaRequest.tablet_alias:type_name -> topodata.TabletAlias
+	350, // 105: vtctldata.GetSchemaResponse.schema:type_name -> tabletmanagerdata.SchemaDefinition
+	5,   // 106: vtctldata.GetSchemaMigrationsRequest.status:type_name -> vtctldata.SchemaMigration.Status
+	329, // 107: vtctldata.GetSchemaMigrationsRequest.recent:type_name -> vttime.Duration
+	1,   // 108: vtctldata.GetSchemaMigrationsRequest.order:type_name -> vtctldata.QueryOrdering
+	11,  // 109: vtctldata.GetSchemaMigrationsResponse.migrations:type_name -> vtctldata.SchemaMigration
+	300, // 110: vtctldata.GetShardReplicationResponse.shard_replication_by_cell:type_name -> vtctldata.GetShardReplicationResponse.ShardReplicationByCellEntry
+	12,  // 111: vtctldata.GetShardResponse.shard:type_name -> vtctldata.Shard
+	334, // 112: vtctldata.GetShardRoutingRulesResponse.shard_routing_rules:type_name -> vschema.ShardRoutingRules
+	301, // 113: vtctldata.GetSrvKeyspaceNamesResponse.names:type_name -> vtctldata.GetSrvKeyspaceNamesResponse.NamesEntry
+	303, // 114: vtctldata.GetSrvKeyspacesResponse.srv_keyspaces:type_name -> vtctldata.GetSrvKeyspacesResponse.SrvKeyspacesEntry
+	351, // 115: vtctldata.UpdateThrottlerConfigRequest.throttled_app:type_name -> topodata.ThrottledAppRule
+	352, // 116: vtctldata.GetSrvVSchemaResponse.srv_v_schema:type_name -> vschema.SrvVSchema
+	304, // 117: vtctldata.GetSrvVSchemasResponse.srv_v_schemas:type_name -> vtctldata.GetSrvVSchemasResponse.SrvVSchemasEntry
+	328, // 118: vtctldata.GetTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
+	340, // 119: vtctldata.GetTabletResponse.tablet:type_name -> topodata.Tablet
+	328, // 120: vtctldata.GetTabletsRequest.tablet_aliases:type_name -> topodata.TabletAlias
+	339, // 121: vtctldata.GetTabletsRequest.tablet_type:type_name -> topodata.TabletType
+	340, // 122: vtctldata.GetTabletsResponse.tablets:type_name -> topodata.Tablet
+	328, // 123: vtctldata.GetThrottlerStatusRequest.tablet_alias:type_name -> topodata.TabletAlias
+	341, // 124: vtctldata.GetThrottlerStatusRequest.throttler_type:type_name -> tabletmanagerdata.ThrottlerType
+	353, // 125: vtctldata.GetThrottlerStatusResponse.status:type_name -> tabletmanagerdata.GetThrottlerStatusResponse
+	124, // 126: vtctldata.GetTopologyPathResponse.cell:type_name -> vtctldata.TopologyCell
+	354, // 127: vtctldata.GetUnresolvedTransactionsResponse.transactions:type_name -> query.TransactionMetadata
+	354, // 128: vtctldata.GetTransactionInfoResponse.metadata:type_name -> query.TransactionMetadata
+	128, // 129: vtctldata.GetTransactionInfoResponse.shard_states:type_name -> vtctldata.ShardTransactionState
+	355, // 130: vtctldata.ConcludeTransactionRequest.participants:type_name -> query.Target
+	328, // 131: vtctldata.GetVersionRequest.tablet_alias:type_name -> topodata.TabletAlias
+	336, // 132: vtctldata.GetVSchemaResponse.v_schema:type_name -> vschema.Keyspace
+	14,  // 133: vtctldata.GetWorkflowsResponse.workflows:type_name -> vtctldata.Workflow
+	328, // 134: vtctldata.InitShardPrimaryRequest.primary_elect_tablet_alias:type_name -> topodata.TabletAlias
+	329, // 135: vtctldata.InitShardPrimaryRequest.wait_replicas_timeout:type_name -> vttime.Duration
+	324, // 136: vtctldata.InitShardPrimaryResponse.events:type_name -> logutil.Event
+	335, // 137: vtctldata.LaunchSchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	305, // 138: vtctldata.LaunchSchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.LaunchSchemaMigrationResponse.RowsAffectedByShardEntry
+	336, // 139: vtctldata.LookupVindexCreateRequest.vindex:type_name -> vschema.Keyspace
+	339, // 140: vtctldata.LookupVindexCreateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 141: vtctldata.LookupVindexCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	9,   // 142: vtctldata.MaterializeCreateRequest.settings:type_name -> vtctldata.MaterializeSettings
+	8,   // 143: vtctldata.WorkflowAddTablesRequest.table_settings:type_name -> vtctldata.TableMaterializeSettings
+	0,   // 144: vtctldata.WorkflowAddTablesRequest.materialization_intent:type_name -> vtctldata.MaterializationIntent
+	339, // 145: vtctldata.MigrateCreateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 146: vtctldata.MigrateCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	339, // 147: vtctldata.MoveTablesCreateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 148: vtctldata.MoveTablesCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	13,  // 149: vtctldata.MoveTablesCreateRequest.workflow_options:type_name -> vtctldata.WorkflowOptions
+	306, // 150: vtctldata.MoveTablesCreateResponse.details:type_name -> vtctldata.MoveTablesCreateResponse.TabletInfo
+	328, // 151: vtctldata.PingTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 152: vtctldata.PlannedReparentShardRequest.new_primary:type_name -> topodata.TabletAlias
+	328, // 153: vtctldata.PlannedReparentShardRequest.avoid_primary:type_name -> topodata.TabletAlias
+	329, // 154: vtctldata.PlannedReparentShardRequest.wait_replicas_timeout:type_name -> vttime.Duration
+	329, // 155: vtctldata.PlannedReparentShardRequest.tolerable_replication_lag:type_name -> vttime.Duration
+	328, // 156: vtctldata.PlannedReparentShardRequest.expected_primary:type_name -> topodata.TabletAlias
+	328, // 157: vtctldata.PlannedReparentShardResponse.promoted_primary:type_name -> topodata.TabletAlias
+	324, // 158: vtctldata.PlannedReparentShardResponse.events:type_name -> logutil.Event
+	328, // 159: vtctldata.RefreshStateRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 160: vtctldata.ReloadSchemaRequest.tablet_alias:type_name -> topodata.TabletAlias
+	324, // 161: vtctldata.ReloadSchemaKeyspaceResponse.events:type_name -> logutil.Event
+	324, // 162: vtctldata.ReloadSchemaShardResponse.events:type_name -> logutil.Event
+	328, // 163: vtctldata.ReparentTabletRequest.tablet:type_name -> topodata.TabletAlias
+	328, // 164: vtctldata.ReparentTabletResponse.primary:type_name -> topodata.TabletAlias
+	339, // 165: vtctldata.ReshardCreateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 166: vtctldata.ReshardCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	13,  // 167: vtctldata.ReshardCreateRequest.workflow_options:type_name -> vtctldata.WorkflowOptions
+	328, // 168: vtctldata.RestoreFromBackupRequest.tablet_alias:type_name -> topodata.TabletAlias
+	327, // 169: vtctldata.RestoreFromBackupRequest.backup_time:type_name -> vttime.Time
+	327, // 170: vtctldata.RestoreFromBackupRequest.restore_to_timestamp:type_name -> vttime.Time
+	328, // 171: vtctldata.RestoreFromBackupResponse.tablet_alias:type_name -> topodata.TabletAlias
+	324, // 172: vtctldata.RestoreFromBackupResponse.event:type_name -> logutil.Event
+	335, // 173: vtctldata.RetrySchemaMigrationRequest.caller_id:type_name -> vtrpc.CallerID
+	307, // 174: vtctldata.RetrySchemaMigrationResponse.rows_affected_by_shard:type_name -> vtctldata.RetrySchemaMigrationResponse.RowsAffectedByShardEntry
+	328, // 175: vtctldata.RunHealthCheckRequest.tablet_alias:type_name -> topodata.TabletAlias
+	326, // 176: vtctldata.SetKeyspaceDurabilityPolicyResponse.keyspace:type_name -> topodata.Keyspace
+	326, // 177: vtctldata.SetKeyspaceShardingInfoResponse.keyspace:type_name -> topodata.Keyspace
+	330, // 178: vtctldata.SetShardIsPrimaryServingResponse.shard:type_name -> topodata.Shard
+	339, // 179: vtctldata.SetShardTabletControlRequest.tablet_type:type_name -> topodata.TabletType
+	330, // 180: vtctldata.SetShardTabletControlResponse.shard:type_name -> topodata.Shard
+	328, // 181: vtctldata.SetWritableRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 182: vtctldata.ShardReplicationAddRequest.tablet_alias:type_name -> topodata.TabletAlias
+	356, // 183: vtctldata.ShardReplicationFixResponse.error:type_name -> topodata.ShardReplicationError
+	308, // 184: vtctldata.ShardReplicationPositionsResponse.replication_statuses:type_name -> vtctldata.ShardReplicationPositionsResponse.ReplicationStatusesEntry
+	309, // 185: vtctldata.ShardReplicationPositionsResponse.tablet_map:type_name -> vtctldata.ShardReplicationPositionsResponse.TabletMapEntry
+	328, // 186: vtctldata.ShardReplicationRemoveRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 187: vtctldata.SleepTabletRequest.tablet_alias:type_name -> topodata.TabletAlias
+	329, // 188: vtctldata.SleepTabletRequest.duration:type_name -> vttime.Duration
+	357, // 189: vtctldata.SourceShardAddRequest.key_range:type_name -> topodata.KeyRange
+	330, // 190: vtctldata.SourceShardAddResponse.shard:type_name -> topodata.Shard
+	330, // 191: vtctldata.SourceShardDeleteResponse.shard:type_name -> topodata.Shard
+	328, // 192: vtctldata.StartReplicationRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 193: vtctldata.StopReplicationRequest.tablet_alias:type_name -> topodata.TabletAlias
+	328, // 194: vtctldata.TabletExternallyReparentedRequest.tablet:type_name -> topodata.TabletAlias
+	328, // 195: vtctldata.TabletExternallyReparentedResponse.new_primary:type_name -> topodata.TabletAlias
+	328, // 196: vtctldata.TabletExternallyReparentedResponse.old_primary:type_name -> topodata.TabletAlias
+	331, // 197: vtctldata.UpdateCellInfoRequest.cell_info:type_name -> topodata.CellInfo
+	331, // 198: vtctldata.UpdateCellInfoResponse.cell_info:type_name -> topodata.CellInfo
+	358, // 199: vtctldata.UpdateCellsAliasRequest.cells_alias:type_name -> topodata.CellsAlias
+	358, // 200: vtctldata.UpdateCellsAliasResponse.cells_alias:type_name -> topodata.CellsAlias
+	310, // 201: vtctldata.ValidateResponse.results_by_keyspace:type_name -> vtctldata.ValidateResponse.ResultsByKeyspaceEntry
+	311, // 202: vtctldata.ValidateKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateKeyspaceResponse.ResultsByShardEntry
+	312, // 203: vtctldata.ValidateSchemaKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateSchemaKeyspaceResponse.ResultsByShardEntry
+	313, // 204: vtctldata.ValidateVersionKeyspaceResponse.results_by_shard:type_name -> vtctldata.ValidateVersionKeyspaceResponse.ResultsByShardEntry
+	314, // 205: vtctldata.ValidateVSchemaResponse.results_by_shard:type_name -> vtctldata.ValidateVSchemaResponse.ResultsByShardEntry
+	339, // 206: vtctldata.VDiffCreateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 207: vtctldata.VDiffCreateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	329, // 208: vtctldata.VDiffCreateRequest.filtered_replication_wait_time:type_name -> vttime.Duration
+	329, // 209: vtctldata.VDiffCreateRequest.wait_update_interval:type_name -> vttime.Duration
+	329, // 210: vtctldata.VDiffCreateRequest.max_diff_duration:type_name -> vttime.Duration
+	315, // 211: vtctldata.VDiffShowResponse.tablet_responses:type_name -> vtctldata.VDiffShowResponse.TabletResponsesEntry
+	339, // 212: vtctldata.VDiffUpdateRequest.tablet_types:type_name -> topodata.TabletType
+	325, // 213: vtctldata.VDiffUpdateRequest.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	316, // 214: vtctldata.VDiffUpdateResponse.results:type_name -> vtctldata.VDiffUpdateResponse.ShardResult
+	317, // 215: vtctldata.WorkflowDeleteResponse.details:type_name -> vtctldata.WorkflowDeleteResponse.TabletInfo
+	321, // 216: vtctldata.WorkflowStatusResponse.table_copy_state:type_name -> vtctldata.WorkflowStatusResponse.TableCopyStateEntry
+	322, // 217: vtctldata.WorkflowStatusResponse.shard_streams:type_name -> vtctldata.WorkflowStatusResponse.ShardStreamsEntry
+	339, // 218: vtctldata.WorkflowSwitchTrafficRequest.tablet_types:type_name -> topodata.TabletType
+	329, // 219: vtctldata.WorkflowSwitchTrafficRequest.max_replication_lag_allowed:type_name -> vttime.Duration
+	329, // 220: vtctldata.WorkflowSwitchTrafficRequest.timeout:type_name -> vttime.Duration
+	359, // 221: vtctldata.WorkflowUpdateRequest.tablet_request:type_name -> tabletmanagerdata.UpdateVReplicationWorkflowRequest
+	323, // 222: vtctldata.WorkflowUpdateResponse.details:type_name -> vtctldata.WorkflowUpdateResponse.TabletInfo
+	360, // 223: vtctldata.GetMirrorRulesResponse.mirror_rules:type_name -> vschema.MirrorRules
+	339, // 224: vtctldata.WorkflowMirrorTrafficRequest.tablet_types:type_name -> topodata.TabletType
+	361, // 225: vtctldata.UpdateQueryThrottlerConfigRequest.query_throttler_config:type_name -> querythrottler.Config
+	283, // 226: vtctldata.Workflow.ShardStreamsEntry.value:type_name -> vtctldata.Workflow.ShardStream
+	284, // 227: vtctldata.Workflow.ShardStream.streams:type_name -> vtctldata.Workflow.Stream
+	362, // 228: vtctldata.Workflow.ShardStream.tablet_controls:type_name -> topodata.Shard.TabletControl
+	328, // 229: vtctldata.Workflow.Stream.tablet:type_name -> topodata.TabletAlias
+	363, // 230: vtctldata.Workflow.Stream.binlog_source:type_name -> binlogdata.BinlogSource
+	327, // 231: vtctldata.Workflow.Stream.transaction_timestamp:type_name -> vttime.Time
+	327, // 232: vtctldata.Workflow.Stream.time_updated:type_name -> vttime.Time
+	285, // 233: vtctldata.Workflow.Stream.copy_states:type_name -> vtctldata.Workflow.Stream.CopyState
+	286, // 234: vtctldata.Workflow.Stream.logs:type_name -> vtctldata.Workflow.Stream.Log
+	287, // 235: vtctldata.Workflow.Stream.throttler_status:type_name -> vtctldata.Workflow.Stream.ThrottlerStatus
+	339, // 236: vtctldata.Workflow.Stream.tablet_types:type_name -> topodata.TabletType
+	325, // 237: vtctldata.Workflow.Stream.tablet_selection_preference:type_name -> tabletmanagerdata.TabletSelectionPreference
+	327, // 238: vtctldata.Workflow.Stream.Log.created_at:type_name -> vttime.Time
+	327, // 239: vtctldata.Workflow.Stream.Log.updated_at:type_name -> vttime.Time
+	327, // 240: vtctldata.Workflow.Stream.ThrottlerStatus.time_throttled:type_name -> vttime.Time
+	290, // 241: vtctldata.ApplyVSchemaResponse.UnknownVindexParamsEntry.value:type_name -> vtctldata.ApplyVSchemaResponse.ParamList
+	12,  // 242: vtctldata.FindAllShardsInKeyspaceResponse.ShardsEntry.value:type_name -> vtctldata.Shard
+	358, // 243: vtctldata.GetCellsAliasesResponse.AliasesEntry.value:type_name -> topodata.CellsAlias
+	364, // 244: vtctldata.GetShardReplicationResponse.ShardReplicationByCellEntry.value:type_name -> topodata.ShardReplication
+	302, // 245: vtctldata.GetSrvKeyspaceNamesResponse.NamesEntry.value:type_name -> vtctldata.GetSrvKeyspaceNamesResponse.NameList
+	365, // 246: vtctldata.GetSrvKeyspacesResponse.SrvKeyspacesEntry.value:type_name -> topodata.SrvKeyspace
+	352, // 247: vtctldata.GetSrvVSchemasResponse.SrvVSchemasEntry.value:type_name -> vschema.SrvVSchema
+	328, // 248: vtctldata.MoveTablesCreateResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
+	366, // 249: vtctldata.ShardReplicationPositionsResponse.ReplicationStatusesEntry.value:type_name -> replicationdata.Status
+	340, // 250: vtctldata.ShardReplicationPositionsResponse.TabletMapEntry.value:type_name -> topodata.Tablet
+	239, // 251: vtctldata.ValidateResponse.ResultsByKeyspaceEntry.value:type_name -> vtctldata.ValidateKeyspaceResponse
+	245, // 252: vtctldata.ValidateKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
+	245, // 253: vtctldata.ValidateSchemaKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
+	245, // 254: vtctldata.ValidateVersionKeyspaceResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
+	245, // 255: vtctldata.ValidateVSchemaResponse.ResultsByShardEntry.value:type_name -> vtctldata.ValidateShardResponse
+	367, // 256: vtctldata.VDiffShowResponse.TabletResponsesEntry.value:type_name -> tabletmanagerdata.VDiffResponse
+	328, // 257: vtctldata.WorkflowDeleteResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
+	3,   // 258: vtctldata.WorkflowStatusResponse.TableCopyState.phase:type_name -> vtctldata.TableCopyPhase
+	328, // 259: vtctldata.WorkflowStatusResponse.ShardStreamState.tablet:type_name -> topodata.TabletAlias
+	319, // 260: vtctldata.WorkflowStatusResponse.ShardStreams.streams:type_name -> vtctldata.WorkflowStatusResponse.ShardStreamState
+	318, // 261: vtctldata.WorkflowStatusResponse.TableCopyStateEntry.value:type_name -> vtctldata.WorkflowStatusResponse.TableCopyState
+	320, // 262: vtctldata.WorkflowStatusResponse.ShardStreamsEntry.value:type_name -> vtctldata.WorkflowStatusResponse.ShardStreams
+	328, // 263: vtctldata.WorkflowUpdateResponse.TabletInfo.tablet:type_name -> topodata.TabletAlias
+	264, // [264:264] is the sub-list for method output_type
+	264, // [264:264] is the sub-list for method input_type
+	264, // [264:264] is the sub-list for extension type_name
+	264, // [264:264] is the sub-list for extension extendee
+	0,   // [0:264] is the sub-list for field type_name
 }
 
 func init() { file_vtctldata_proto_init() }
