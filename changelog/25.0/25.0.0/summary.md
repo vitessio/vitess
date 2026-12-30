@@ -94,7 +94,7 @@
     - **[Backup/Restore](#minor-changes-backup)**
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
-        - [Builtin backups include InnoDB undo tablespaces](#backup-undo-tablespaces)
+        - [Builtin backups include all InnoDB tablespaces](#backup-innodb-tablespaces)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
         - [AWS SDK retry changes in S3 backups and restores](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
@@ -1215,19 +1215,31 @@ The builtin backup engine's shutdown deadline (`--builtinbackup-mysqld-timeout`)
 
 In addition, when `mysqladmin` gives up waiting for mysqld to stop, the shutdown is no longer failed immediately: the `SHUTDOWN` command has already been delivered at that point, so Vitess keeps waiting on the pid/socket files until the caller's deadline expires (or for a 30 second grace period, when the caller has no deadline). Slow-but-clean shutdowns, such as upgrade-safe backups running with `innodb_fast_shutdown=0` on large databases, previously failed with `Aborted waiting on pid file` even though mysqld was stopping normally.
 
-#### <a id="backup-undo-tablespaces"/>Builtin backups include InnoDB undo tablespaces</a>
+#### <a id="backup-innodb-tablespaces"/>Builtin backups include all InnoDB tablespaces</a>
 
-Full `builtin` backups now include the InnoDB undo tablespaces. Without them, a restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
+Full `builtin` backups now include every InnoDB tablespace that mysqld uses. Previously, they silently left out:
 
-- Backups can grow by up to the size of the undo tablespaces.
-- Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
-- The restored tablet must use the same `innodb_undo_directory`, relative to its data directory, and the same keyring if undo is encrypted.
-- If an undo tablespace is outside of the data and InnoDB directories, the backup leaves all of them out and logs a warning. Empty `innodb_undo_directory` before restoring such a backup in place.
+- Undo tablespaces. A restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
+- General tablespaces, and tables with a `DATA DIRECTORY`. Their tables were lost.
+
+Take a new backup if you use general tablespaces or `DATA DIRECTORY`, because existing backups do not have those tables. Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
+
+Backups:
+
+- They can grow by up to the size of the added tablespaces.
+- A backup fails before it stops mysqld if it can't include a tablespace. This happens if vttablet can't read the file, or if two tablespaces outside of the data directories have the same file name.
+
+Restores:
+
+- Tablespaces that were outside of the data directories are restored into the data directory, which needs room for them.
+- `builtin` backups can't be restored onto a tablet whose mysqld has tablespaces outside of its data directories, including an external `innodb_undo_directory`. The restore fails before it deletes any data. Move or drop those tablespaces first. If mysqld is not running, the restore only logs a warning.
+- If the tablet that took the backup has its `innodb_undo_directory` in a subdirectory of the data directory, the restored tablet must use the same one.
+- The restored tablet needs the same keyring if undo is encrypted.
 - `XA PREPARE` transactions are restored as prepared and keep their locks until they are committed or rolled back.
 
-Older Vitess versions can restore these backups.
+Older Vitess versions can restore these backups, but they do not check the location of the undo tablespaces. If the tablet uses a different `innodb_undo_directory`, mysqld fails to start after the restore.
 
-See [#22652](https://github.com/vitessio/vitess/issues/22652) for details.
+See [#22652](https://github.com/vitessio/vitess/issues/22652) and [#22786](https://github.com/vitessio/vitess/issues/22786) for details.
 
 #### <a id="backup-lz4-v4"/>lz4 engine: library upgrade and `--compression-level` mapping</a>
 

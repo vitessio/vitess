@@ -257,111 +257,6 @@ func TestExecuteBackup(t *testing.T) {
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
-func TestExecuteBackupUndoTablespaces(t *testing.T) {
-	outsideDir := t.TempDir()
-	testCases := []struct {
-		name        string
-		undoFiles   []string
-		queryErr    error
-		wantResult  mysqlctl.BackupResult
-		wantUndo    []string
-		wantWarning string
-	}{
-		{
-			name:       "included in the backup",
-			undoFiles:  []string{"./undo_001", "./undo_002"},
-			wantResult: mysqlctl.BackupUsable,
-			wantUndo:   []string{"undo_001", "undo_002"},
-		},
-		{
-			name:        "left out with a warning if one is outside of the data directories",
-			undoFiles:   []string{"./undo_001", path.Join(outsideDir, "other.ibu")},
-			wantResult:  mysqlctl.BackupUsable,
-			wantWarning: path.Join(outsideDir, "other.ibu"),
-		},
-		{
-			name:       "backup fails before stopping mysqld if they can't be listed",
-			queryErr:   errors.New("query failed"),
-			wantResult: mysqlctl.BackupUnusable,
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := utils.LeakCheckContext(t)
-			backupRoot, keyspace, shard, ts := SetupCluster(ctx, t, 1, 1, 13)
-			dataDir := path.Join(backupRoot, "datadir")
-			for _, file := range []string{path.Join(dataDir, "undo_001"), path.Join(dataDir, "undo_002"), path.Join(outsideDir, "other.ibu")} {
-				require.NoError(t, os.WriteFile(file, []byte("undo"), 0o644))
-			}
-
-			fakedb := fakesqldb.New(t)
-			t.Cleanup(fakedb.Close)
-			mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
-			t.Cleanup(mysqld.Close)
-			mysqld.Replicating = tc.queryErr != nil
-			mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
-			mysqld.FetchSuperQueryCallback = func(query string) (*sqltypes.Result, error) {
-				assert.True(t, mysqld.Running, "undo tablespaces must be listed while mysqld is running")
-				rows := make([][]sqltypes.Value, 0, len(tc.undoFiles))
-				for _, file := range tc.undoFiles {
-					rows = append(rows, []sqltypes.Value{sqltypes.NewVarChar(file)})
-				}
-				return &sqltypes.Result{Rows: rows}, tc.queryErr
-			}
-
-			manifestFile := newWriteCloseFailFirstWrite(true)
-			bh := &mysqlctl.FakeBackupHandle{}
-			bh.AddFileReturnF = func(filename string) mysqlctl.FakeBackupHandleAddFileReturn {
-				if filename == "MANIFEST" {
-					return mysqlctl.FakeBackupHandleAddFileReturn{WriteCloser: manifestFile}
-				}
-				return mysqlctl.FakeBackupHandleAddFileReturn{WriteCloser: newWriteCloseFailFirstWrite(true)}
-			}
-
-			logger := logutil.NewMemoryLogger()
-			be := &mysqlctl.BuiltinBackupEngine{}
-			result, err := be.ExecuteBackup(ctx, mysqlctl.BackupParams{
-				Logger: logger,
-				Mysqld: mysqld,
-				Cnf: &mysqlctl.Mycnf{
-					InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
-					InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
-					DataDir:               dataDir,
-				},
-				Stats:                backupstats.NewFakeStats(),
-				Concurrency:          1,
-				HookExtraEnv:         map[string]string{},
-				TopoServer:           ts,
-				Keyspace:             keyspace,
-				Shard:                shard,
-				MysqlShutdownTimeout: MysqlShutdownTimeout,
-			}, bh)
-			assert.Equal(t, tc.wantResult, result)
-			if tc.queryErr != nil {
-				require.ErrorContains(t, err, tc.queryErr.Error())
-				assert.Empty(t, bh.AddFileCalls)
-				assert.True(t, mysqld.Running)
-				assert.True(t, mysqld.Replicating)
-				return
-			}
-			require.NoError(t, err)
-
-			var manifest struct{ FileEntries []mysqlctl.FileEntry }
-			require.NoError(t, json.Unmarshal(manifestFile.Bytes(), &manifest))
-			var undo []string
-			for _, fe := range manifest.FileEntries {
-				if fe.Name != "test1/0.ibd" {
-					undo = append(undo, fe.Name)
-				}
-			}
-			assert.ElementsMatch(t, tc.wantUndo, undo)
-			if tc.wantWarning != "" {
-				assert.Contains(t, logger.String(), tc.wantWarning)
-			}
-		})
-	}
-}
-
 func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 
@@ -427,8 +322,8 @@ func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	defer mysqld.Close()
 	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 	mysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{
-		"SET GLOBAL innodb_fast_shutdown=0":                 {},
-		"SELECT FILE_NAME FROM information_schema.FILES .*": {},
+		"SET GLOBAL innodb_fast_shutdown=0":                                  {},
+		"SELECT FILE_NAME, TABLESPACE_NAME FROM information_schema.FILES .*": {},
 	}
 
 	backupResult, err := be.ExecuteBackup(ctx, mysqlctl.BackupParams{

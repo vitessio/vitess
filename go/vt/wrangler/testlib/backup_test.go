@@ -196,7 +196,7 @@ func testBackupRestore(t *testing.T, cDetails *compressionDetails) error {
 	}
 	sourceTablet.FakeMysqlDaemon.FetchSuperQueryMap = map[string]*sqltypes.Result{
 		"SHOW DATABASES": {},
-		"SELECT FILE_NAME FROM information_schema.FILES .*": {},
+		"SELECT FILE_NAME, TABLESPACE_NAME FROM information_schema.FILES .*": {},
 	}
 	sourceTablet.StartActionLoop(t, wr)
 	defer sourceTablet.StopActionLoop(t)

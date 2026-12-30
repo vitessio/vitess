@@ -236,6 +236,10 @@ type FileEntry struct {
 	// We don't care about adding this information to the MANIFEST and also to not cause any compatibility issue
 	// we are adding the - json tag to let Go know it can ignore the field.
 	RetryCount int `json:"-"`
+
+	// sourcePath is the file to back up, if it is not the one that Base and Name describe.
+	// It is only set while taking a backup, and is not in the MANIFEST.
+	sourcePath string
 }
 
 // FileChunk describes one chunk of a large file that has been split for parallel backup/restore.
@@ -297,10 +301,13 @@ func registerBuiltinBackupEngineFlags(fs *pflag.FlagSet) {
 // errInvalidBinlogEntry is returned for a stripped binlog whose name is not binlog.<seq>.
 var errInvalidBinlogEntry = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid binlog entry name")
 
-// fullPath returns the full path of the entry, based on its type.
+// fullPath returns the full path of the entry, based on its type, or of the file to back up if that is a different one.
 // It validates that the resolved path does not escape the base directory
 // via path traversal (e.g. "../../" sequences in fe.Name).
 func (fe *FileEntry) fullPath(cnf *Mycnf) (string, error) {
+	if fe.sourcePath != "" {
+		return fe.sourcePath, nil
+	}
 	if fe.Base == backupBinlogStripped {
 		seq, ok := strings.CutPrefix(fe.Name, "binlog.")
 		if !ok || !binlogSeqRE.MatchString(seq) {
@@ -683,7 +690,7 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		return BackupUnusable, vterrors.Wrap(err, "can't get MySQL version")
 	}
 
-	undoFiles, err := fetchUndoFiles(ctx, params.Mysqld)
+	tablespaces, err := findTablespacesToBackup(ctx, params.Mysqld, params.Cnf)
 	if err != nil {
 		return BackupUnusable, err
 	}
@@ -708,7 +715,7 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	}
 
 	// Backup everything, capture the error.
-	fes, backupErr := findFullBackupFiles(params, undoFiles)
+	fes, backupErr := findFullBackupFiles(params, tablespaces)
 	if backupErr == nil {
 		backupErr = be.backupFiles(ctx, params, bh, replicationPosition, gtidPurgedPosition, replication.Position{}, "", fes, serverUUID, mysqlVersion, nil)
 	}
@@ -819,22 +826,14 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	return backupResult, backupErr
 }
 
-// findFullBackupFiles returns the entries for all of the files in a full backup, with any binlogs last. The given undo
-// files are the ones that mysqld reported before it was shut down.
-func findFullBackupFiles(params BackupParams, undoFiles []string) ([]FileEntry, error) {
+// findFullBackupFiles returns the entries for all of the files in a full backup, with any binlogs last. The given
+// tablespaces are the ones that mysqld reported before it was shut down.
+func findFullBackupFiles(params BackupParams, tablespaces []FileEntry) ([]FileEntry, error) {
 	fes, _, err := findFilesToBackup(params.Cnf)
 	if err != nil {
 		return nil, vterrors.Wrap(err, "can't find files to backup")
 	}
-	fes, unsupported, err := addUndoFiles(fes, params.Cnf, undoFiles)
-	if err != nil {
-		return nil, vterrors.Wrap(err, "can't find undo tablespace files to backup")
-	}
-	if len(unsupported) > 0 {
-		params.Logger.Warn("Backing up without any InnoDB undo tablespaces, because some are outside of the data directories. "+
-			"Rows that are not purged yet will permanently use space after a restore, and unfinished transactions will be restored as committed. "+
-			"Empty the undo directory before restoring this backup on a tablet that already has data.", slog.Any("files", unsupported))
-	}
+	fes = addTablespaces(fes, tablespaces)
 	if !params.IncludeBinlogs {
 		return fes, nil
 	}
@@ -1540,7 +1539,7 @@ func (be *BuiltinBackupEngine) ExecuteRestore(ctx context.Context, params Restor
 	}
 
 	if !bm.Incremental {
-		if err := checkUndoDirectory(ctx, params, bm.FileEntries); err != nil {
+		if err := checkRestoreTarget(ctx, params, bm.FileEntries); err != nil {
 			return nil, err
 		}
 	}

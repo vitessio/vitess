@@ -260,7 +260,7 @@ func NewFakeMysqlDaemon(db *fakesqldb.DB) *FakeMysqlDaemon {
 		IOThreadRunning: true,
 		Version:         "8.0.32",
 		FetchSuperQueryMap: map[string]*sqltypes.Result{
-			undoFilesQuery: {},
+			tablespacesQuery: {},
 		},
 	}
 	if db != nil {

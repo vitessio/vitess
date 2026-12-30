@@ -1180,14 +1180,18 @@ func chunkedRestoreNonChunkedBackup(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// restorePreparedTransaction backs up replica1 while it has a prepared XA transaction, restores that backup on
-// replica2, and verifies that the transaction is only visible on replica2 once the primary commits it.
-func restorePreparedTransaction(t *testing.T) {
+// restoreAllTablespaces backs up replica1 while it has a table in a general tablespace and a prepared XA transaction, and
+// restores that backup on replica2. It verifies that replica2 has the table's row, and that the transaction is only
+// visible there once the primary commits it.
+func restoreAllTablespaces(t *testing.T) {
 	const preparedXAs = "XA RECOVER"
 
 	verifyInitialReplication(t)
 
 	err := primary.VttabletProcess.QueryTabletMultiple([]string{
+		"CREATE TABLESPACE vt_general ADD DATAFILE 'vt_general.ibd'",
+		"create table vt_general_test (id bigint primary key) TABLESPACE vt_general",
+		"insert into vt_general_test (id) values (1)",
 		"XA START 'backup'",
 		"insert into vt_insert_test (msg) values ('prepared')",
 		"XA END 'backup'",
@@ -1212,6 +1216,9 @@ func restorePreparedTransaction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, qr.Rows, 1)
 	assert.Equal(t, []string{"test1"}, ReadRowsFromTablet(t, replica2))
+	qr, err = replica2.VttabletProcess.QueryTablet("select id from vt_general_test", keyspaceName, true)
+	require.NoError(t, err)
+	assert.Len(t, qr.Rows, 1)
 
 	_, err = primary.VttabletProcess.QueryTablet("XA COMMIT 'backup'", keyspaceName, true)
 	require.NoError(t, err)
@@ -1219,7 +1226,10 @@ func restorePreparedTransaction(t *testing.T) {
 	assert.Equal(t, []string{"test1", "prepared"}, ReadRowsFromTablet(t, replica2))
 
 	verifyAfterRemovingBackupNoBackupShouldBePresent(t, backups)
-	_, err = primary.VttabletProcess.QueryTablet("DROP TABLE vt_insert_test", keyspaceName, true)
+	err = primary.VttabletProcess.QueryTabletMultiple([]string{
+		"DROP TABLE vt_insert_test, vt_general_test",
+		"DROP TABLESPACE vt_general",
+	}, keyspaceName, true)
 	require.NoError(t, err)
 }
 
