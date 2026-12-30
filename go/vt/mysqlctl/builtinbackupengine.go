@@ -567,6 +567,10 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 		LastTimestamp:        FormatRFC3339(protoutil.TimeFromProto(resp.LastTimestamp).UTC()),
 		LastTimestampBinlog:  filepath.Base(resp.LastTimestampBinlog),
 	}
+	fes, _, err := binlogFilesToBackup(params.Cnf, binaryLogsToBackup)
+	if err != nil {
+		return BackupUnusable, vterrors.Wrap(err, "can't find files to backup")
+	}
 	// It's worthwhile we explain the difference between params.IncrementalFromPos and incrementalBackupFromPosition.
 	// params.IncrementalFromPos is supplied by the user. They want an incremental backup that covers that position.
 	// However, we implement incremental backups by copying complete binlog files. That position could potentially
@@ -576,10 +580,6 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 	// incrementalBackupFromGTID is the "previous GTIDs" of the first binlog file we back up.
 	// It is a fact that incrementalBackupFromGTID is earlier or equal to params.IncrementalFromPos.
 	// In the backup manifest file, we document incrementalBackupFromGTID, not the user's requested position.
-	fes, _, err := binlogFilesToBackup(params.Cnf, binaryLogsToBackup)
-	if err != nil {
-		return BackupUnusable, vterrors.Wrap(err, "can't find files to backup")
-	}
 	if err := be.backupFiles(ctx, params, bh, incrementalBackupToPosition, gtidPurged, incrementalBackupFromPosition, fromBackupName, fes, serverUUID, mysqlVersion, incrDetails); err != nil {
 		return BackupUnusable, err
 	}
