@@ -1181,15 +1181,18 @@ func TestBackupReportsReplacedPrimaryThatDoesNotReplicate(t *testing.T) {
 
 // TestBackupOfReplicaRestoresReplication checks that a backup keeps the type of
 // a replica and repoints it to the shard primary without starting replication
-// that was stopped, and that a durability policy that became invalid during the backup
-// doesn't fail it.
+// that was stopped. It turns replica semi-sync back on for a REPLICA, also while
+// the tablet record still says BACKUP. A durability policy that became invalid
+// during the backup doesn't fail it.
 func TestBackupOfReplicaRestoresReplication(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		tabletType    topodatapb.TabletType
-		invalidPolicy bool
+		name           string
+		tabletType     topodatapb.TabletType
+		publishPending bool
+		invalidPolicy  bool
+		wantSemiSync   bool
 	}{
-		{name: "REPLICA", tabletType: topodatapb.TabletType_REPLICA},
+		{name: "REPLICA, change from BACKUP not published", tabletType: topodatapb.TabletType_REPLICA, publishPending: true, wantSemiSync: true},
 		{name: "RDONLY", tabletType: topodatapb.TabletType_RDONLY},
 		{name: "durability policy becomes invalid", tabletType: topodatapb.TabletType_REPLICA, invalidPolicy: true},
 	} {
@@ -1211,6 +1214,14 @@ func TestBackupOfReplicaRestoresReplication(t *testing.T) {
 			mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 				FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 				during: func() {
+					assert.False(t, fake.SemiSyncReplicaEnabled)
+					if tc.publishPending {
+						// While a failed publish waits to be retried, the tablet record
+						// keeps its earlier type.
+						tm.tmState.mu.Lock()
+						tm.tmState.isPublishing = true
+						tm.tmState.mu.Unlock()
+					}
 					if tc.invalidPolicy {
 						reparenttestutil.SetKeyspaceDurability(ctx, t, tm.TopoServer, "ks", "unknown-policy")
 					}
@@ -1223,6 +1234,7 @@ func TestBackupOfReplicaRestoresReplication(t *testing.T) {
 			assert.False(t, fake.Replicating)
 			repointed := netutil.JoinHostPort(fake.CurrentSourceHost, fake.CurrentSourcePort) == source
 			assert.Equal(t, !tc.invalidPolicy, repointed)
+			assert.Equal(t, tc.wantSemiSync, fake.SemiSyncReplicaEnabled)
 		})
 	}
 }
