@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/decimal"
 )
@@ -74,6 +75,33 @@ func TestIntervalType(t *testing.T) {
 		assert.Equal(t, tc.wantNeedsPrecision, got)
 
 		assert.Equal(t, tc.wantPartCount, tc.in.PartCount())
+	}
+}
+
+// TestParseIntervalWithoutDigits verifies that strings without any digits parse as a zero interval.
+func TestParseIntervalWithoutDigits(t *testing.T) {
+	units := []IntervalType{
+		IntervalMicrosecond,
+		IntervalSecond,
+		IntervalMinute,
+		IntervalHour,
+		IntervalDay,
+		IntervalWeek,
+		IntervalMonth,
+		IntervalQuarter,
+		IntervalYear,
+		IntervalDayHour,
+	}
+
+	for _, unit := range units {
+		for _, in := range []string{"", " ", "-", "abc"} {
+			t.Run(unit.ToString()+"/"+in, func(t *testing.T) {
+				got := ParseInterval(in, unit, false)
+				require.NotNil(t, got)
+				assert.Equal(t, unit, got.Unit())
+				assert.Equal(t, timeparts{prec: got.prec}, got.timeparts)
+			})
+		}
 	}
 }
 
