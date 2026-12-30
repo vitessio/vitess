@@ -654,6 +654,78 @@ func TestVStreamerGroupFlushDuringLargeTxn(t *testing.T) {
 	require.Equal(t, []int{txns, 1}, perMsg, "held commits waited for the large transaction")
 }
 
+// TestVStreamerGroupSplitThenThrottle checks that splitting a transaction
+// across packets, which sends the commits held before it, also forgets them:
+// a throttler denial later in the same transaction must not send them, or
+// anything else, again. Rows of NULLs in a wide table cost far more in the
+// message than in the binlog, so the split comes before enough binlog bytes
+// are read to send the held commit anyway.
+func TestVStreamerGroupSplitThenThrottle(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	cols := make([]string, 40)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("c%d int", i)
+	}
+	execStatements(t, []string{fmt.Sprintf("create table group_t1(id int, %s, primary key(id))", strings.Join(cols, ", "))})
+	t.Cleanup(func() { execStatements(t, []string{"drop table group_t1"}) })
+	pos := primaryPosition(t)
+	const bigRows, packetSize = 500, 16000
+	vals := make([]string, bigRows)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("(%d)", i+1)
+	}
+	execStatements(t, []string{
+		"insert into group_t1(id) values (0)",
+		"insert into group_t1(id) values " + strings.Join(vals, ", "),
+	})
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == 2 })
+	var xids []int
+	for i, ev := range evs {
+		if ev.IsXID() {
+			xids = append(xids, i)
+		}
+	}
+
+	// The stream checks the throttler before taking each event: deny once,
+	// just before the large transaction's COMMIT.
+	base := engine.vstreamerGroupedCommits.Get()
+	var checks atomic.Int64
+	gs := replayGroupStream(t, pos, evs, func() bool {
+		return checks.Add(1) == int64(xids[1]+1)
+	}, map[string]string{"vstream-packet-size": strconv.Itoa(packetSize)})
+	var ids []string
+	commits, msgs := 0, 0
+	deadline := time.After(groupTestWait)
+	for commits < 2 {
+		select {
+		case m := <-gs.msgs:
+			msgs++
+			commits += countType(m.evs, binlogdatapb.VEventType_COMMIT)
+			for _, ev := range m.evs {
+				if ev.Type != binlogdatapb.VEventType_ROW {
+					continue
+				}
+				for _, rc := range ev.RowEvent.RowChanges {
+					ids = append(ids, string(rc.After.Values[:rc.After.Lengths[0]]))
+				}
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for commits", "got %d", commits)
+		}
+	}
+	require.Equal(t, base+1, engine.vstreamerGroupedCommits.Get(), "the first commit was not held")
+	// Unsplit, both transactions would be in one message.
+	require.GreaterOrEqual(t, msgs, 2, "the large transaction was not split")
+	require.GreaterOrEqual(t, checks.Load(), int64(xids[1]+1), "the throttler did not deny")
+	require.Len(t, ids, bigRows+1)
+	for i, id := range ids {
+		require.Equal(t, strconv.Itoa(i), id, "rows out of order or repeated")
+	}
+}
+
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
 // its message even when held commits were sent in the middle of it: vtgate
 // ends its stream at a journal.
