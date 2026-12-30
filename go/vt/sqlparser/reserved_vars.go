@@ -34,6 +34,26 @@ type ReservedVars struct {
 
 var subQueryBaseArgName = []byte("__sq")
 
+// These are the names of the bind variables that VTGate sets itself, together with
+// LastInsertIDName. A name that is added here also belongs in isInternalBindName.
+const (
+	// SeqVarName is the bind variable name for sequence values. A row number follows it.
+	SeqVarName = "__seq"
+	// ListVarName is the bind variable name for the values of an IN list that go to
+	// one shard. A column number can follow it.
+	ListVarName = "__vals"
+	// UpperLimitName is the bind variable name for the number of rows that a shard
+	// has to return for a LIMIT.
+	UpperLimitName = "__upper_limit"
+	// DMLValsName is the bind variable name for the rows that a DML changes, when
+	// another query selects them first.
+	DMLValsName = "dml_vals"
+
+	// internalBindNamePrefix is the prefix of the other names, such as the ones of
+	// variables and functions.
+	internalBindNamePrefix = "__vt"
+)
+
 // ReserveAll tries to reserve all the given variable names. If they're all available,
 // they are reserved and the function returns true. Otherwise, the function returns false.
 func (r *ReservedVars) ReserveAll(names ...string) bool {
@@ -53,11 +73,25 @@ func (r *ReservedVars) ReserveAll(names ...string) bool {
 // to make it unique.
 func (r *ReservedVars) ReserveColName(col *ColName) string {
 	reserveName := col.CompliantName()
-	if r.fast && strings.HasPrefix(reserveName, r.prefix) {
+	if isInternalBindName(reserveName) || r.fast && strings.HasPrefix(reserveName, r.prefix) {
 		reserveName = "_" + reserveName
 	}
 
 	return r.ReserveVariable(reserveName)
+}
+
+// isInternalBindName returns true if VTGate can set the bind variable with this
+// name itself, for example to the value of a user-defined variable. A column can
+// have such a name, but its literals must not share the bind variable.
+func isInternalBindName(name string) bool {
+	if strings.HasPrefix(name, internalBindNamePrefix) {
+		return true
+	}
+	switch strings.TrimRight(name, "0123456789") {
+	case LastInsertIDName, SeqVarName, ListVarName, UpperLimitName, DMLValsName:
+		return true
+	}
+	return false
 }
 
 func (r *ReservedVars) ReserveVariable(compliantName string) string {

@@ -38,11 +38,11 @@ import (
 
 const (
 	// SeqVarName is a reserved bind var name for sequence values.
-	SeqVarName = "__seq"
+	SeqVarName = sqlparser.SeqVarName
 	// ListVarName is a reserved bind var name for list vars.
 	// This is used for sending different IN clause values
 	// to different shards.
-	ListVarName = "__vals"
+	ListVarName = sqlparser.ListVarName
 )
 
 type (
