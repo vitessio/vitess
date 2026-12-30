@@ -572,6 +572,16 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			data:     []byte{15, 252, 2, 202, 254},
 			expected: `CAST(x'CAFE' as JSON)`,
 		},
+		{
+			name:     `large array [1]`,
+			data:     []byte{3, 1, 0, 0, 0, 13, 0, 0, 0, 7, 1, 0, 0, 0},
+			expected: `JSON_ARRAY(1)`,
+		},
+		{
+			name:     `large object {"": 1}`,
+			data:     []byte{1, 1, 0, 0, 0, 19, 0, 0, 0, 19, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0},
+			expected: `JSON_OBJECT(_utf8mb4'', 1)`,
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -585,8 +595,9 @@ func TestMarshalJSONToSQL(t *testing.T) {
 
 func TestParseBinaryJSONTruncated(t *testing.T) {
 	testcases := []struct {
-		name string
-		data []byte
+		name        string
+		data        []byte
+		expectedErr string
 	}{
 		{
 			name: "string length past data",
@@ -613,12 +624,14 @@ func TestParseBinaryJSONTruncated(t *testing.T) {
 			data: []byte{0x04},
 		},
 		{
-			name: "large object oversized element count",
-			data: []byte{0x01, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			name:        "large object oversized element count",
+			data:        []byte{0x01, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			expectedErr: "object element count 2147483647 exceeds",
 		},
 		{
-			name: "large array oversized element count",
-			data: []byte{0x03, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			name:        "large array oversized element count",
+			data:        []byte{0x03, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			expectedErr: "array element count 2147483647 exceeds",
 		},
 		{
 			name: "small object truncated key entry",
@@ -631,6 +644,47 @@ func TestParseBinaryJSONTruncated(t *testing.T) {
 		{
 			name: "small array zero offset self recursion",
 			data: []byte{2, 1, 0, 7, 0, 2, 0, 0},
+		},
+		{
+			name: "small array offset into header",
+			data: []byte{2, 1, 0, 7, 0, 12, 1, 0},
+		},
+		{
+			name: "array with truncated count",
+			data: []byte{2, 1},
+		},
+		{
+			name: "array with truncated size",
+			data: []byte{2, 0, 0, 1},
+		},
+		{
+			name: "object with truncated size",
+			data: []byte{0, 0, 0, 1},
+		},
+		{
+			name: "object key offset past data",
+			data: []byte{0, 1, 0, 12, 0, 200, 0, 1, 0, 5, 2, 0, 97},
+		},
+		{
+			name: "object key length past data",
+			data: []byte{0, 1, 0, 12, 0, 11, 0, 9, 0, 5, 2, 0, 97},
+		},
+		{
+			name: "array element offset past data",
+			data: []byte{2, 1, 0, 9, 0, 12, 200, 0, 1, 97},
+		},
+		{
+			name: "opaque with truncated length",
+			data: []byte{15, 252, 0x80},
+		},
+		{
+			name: "decimal one byte short",
+			data: []byte{15, 246, 3, 3, 2, 0x81},
+		},
+		{
+			name:        "unsupported opaque type",
+			data:        []byte{15, 200, 1, 0x01},
+			expectedErr: "unsupported opaque JSON field type 200",
 		},
 		{
 			name: "opaque new decimal missing packed payload",
@@ -660,6 +714,9 @@ func TestParseBinaryJSONTruncated(t *testing.T) {
 				_, err := ParseBinaryJSON(tc.data)
 				require.Error(t, err)
 				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				if tc.expectedErr != "" {
+					require.ErrorContains(t, err, tc.expectedErr)
+				}
 			})
 		})
 	}

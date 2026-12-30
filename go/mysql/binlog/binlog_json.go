@@ -421,7 +421,7 @@ func binparserElement(data []byte, pos int, large bool) (*json.Value, int, error
 		if err != nil {
 			return nil, 0, err
 		}
-		if offset == 0 || offset >= len(data) { // consistency check, should only come here is there is a bug in the code
+		if offset < pos-1 || offset >= len(data) { // consistency check, should only come here is there is a bug in the code
 			return nil, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unable to decode element: offset %d out of range (len %d)", offset, len(data))
 		}
 		newData := data[offset:]
@@ -596,7 +596,7 @@ func binparserOpaque(_ jsonDataType, data []byte, pos int) (node *json.Value, er
 	case TypeBit:
 		node = json.NewBit(string(data[start:end]))
 	default:
-		node = json.NewOpaqueValue(string(data[start:end]))
+		return nil, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "unsupported opaque JSON field type %d", dataType)
 	}
 	return node, nil
 }
