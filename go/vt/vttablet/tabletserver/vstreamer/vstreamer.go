@@ -577,8 +577,10 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// readerErr holds a binlog read error that arrived while events read
 	// before it were still queued (with read-ahead): it is returned once they
 	// are processed, as the reader hands over every event before its error
-	// when nothing is queued.
+	// when nothing is queued. The reader sends at most one error and then
+	// closes errs, so readerErrs stops being selected once it is received.
 	var readerErr error
+	readerErrs := errs
 
 	for {
 		if !retried {
@@ -683,11 +685,14 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			}
 		case vs.vschema = <-vs.vevents:
 			select {
-			case err := <-errs:
-				if len(events) == 0 {
-					return err
+			case err, ok := <-readerErrs:
+				readerErrs = nil
+				if ok {
+					readerErr = err
 				}
-				readerErr = err
+				if len(events) == 0 {
+					return readerErr
+				}
 			case <-ctx.Done():
 				return nil
 			default:
@@ -695,11 +700,14 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			if err := vs.rebuildPlans(); err != nil {
 				return vterrors.Wrap(err, "failed to rebuild replication plans after vschema change notification")
 			}
-		case err := <-errs:
-			if len(events) == 0 {
-				return err
+		case err, ok := <-readerErrs:
+			readerErrs = nil
+			if ok {
+				readerErr = err
 			}
-			readerErr = err
+			if len(events) == 0 {
+				return readerErr
+			}
 		case <-ctx.Done():
 			return nil
 		case <-throttleRetryC:

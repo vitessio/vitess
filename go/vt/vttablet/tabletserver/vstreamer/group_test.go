@@ -749,12 +749,16 @@ func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
 	start, err := replication.DecodePosition(pos)
 	require.NoError(t, err)
 	gs.vs.pos = start
+	// Like the binlog reader, send the events, then the error, then close
+	// both channels.
 	events := make(chan mysql.BinlogEvent, len(evs))
 	for _, ev := range evs {
 		events <- ev
 	}
+	close(events)
 	errs := make(chan error, 1)
 	errs <- errors.New("binlog read failed")
+	close(errs)
 	result := make(chan error, 1)
 	go func() { result <- gs.vs.parseEvents(ctx, events, errs, func(mysql.BinlogEvent) {}) }()
 	select {
