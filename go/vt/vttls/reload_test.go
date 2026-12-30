@@ -18,6 +18,8 @@ package vttls
 
 import (
 	"crypto/tls"
+	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -451,6 +454,8 @@ func TestReloadCachedFilesDoesNotPassByAFirstCRLRead(t *testing.T) {
 // second call reads the new file, the CRL kept for a file that no longer
 // holds one of that CA is the newer one.
 func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
+	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
+	SetFilesReloadedForTest(t, true)
 	root := t.TempDir()
 	file := func(name string) string { return path.Join(root, name) }
 	tlstest.CreateCA(root)
@@ -515,6 +520,8 @@ func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
 // to it, and reads the CRL file only after other calls have read that CA's CRL,
 // does not drop that CRL.
 func TestClientConfigDelayedSinceItLoadedTheCAKeepsTheCRLOfACAAddedSince(t *testing.T) {
+	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
+	SetFilesReloadedForTest(t, true)
 	newCA := func() (dir string) {
 		dir = t.TempDir()
 		tlstest.CreateCA(dir)
@@ -599,4 +606,153 @@ func TestReloadCachedFilesKeepsAConfigWhoseFilesKeepChanging(t *testing.T) {
 	res := handshake(t, serverRequiringClientsOf(t, oldCerts), config)
 	require.NoError(t, res.clientErr, "the client must keep the CA it loaded")
 	require.NoError(t, res.serverErr, "the client must keep the certificate it loaded")
+}
+
+// TestClientConfigKeepsTheLastCRLOnlyWhileFilesAreReloaded checks that a client
+// of a process that reloads its TLS files keeps the last CRL of a CA it still
+// trusts when its CRL file holds another CA's CRL alone, and that a client of a
+// process that does not takes its CRL file as it is, as Vitess did before.
+func TestClientConfigKeepsTheLastCRLOnlyWhileFilesAreReloaded(t *testing.T) {
+	for _, reloaded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reloaded=%v", reloaded), func(t *testing.T) {
+			SetFilesReloadedForTest(t, reloaded)
+			t.Cleanup(ResetCachedFilesForTest)
+			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+			other := tlstest.CreateClientServerCertPairs(t.TempDir())
+			crl := path.Join(t.TempDir(), "crl.pem")
+			copyFile(t, crl, certs.ServerCRL)
+			revokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", certs.ServerCA)
+			require.NoError(t, err)
+			handshakeRevoked := func() handshakeResult {
+				config, err := ClientConfig(VerifyIdentity, "", "", certs.ServerCA, crl, certs.RevokedServerName)
+				require.NoError(t, err)
+				return handshake(t, revokedServer, config)
+			}
+			require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "the CRL must revoke the server for this test to be meaningful")
+
+			copyFile(t, crl, other.ServerCRL)
+			res := handshakeRevoked()
+			if !reloaded {
+				require.NoError(t, res.clientErr, "a client of a process that does not reload its files must take the CRL file as it is")
+				return
+			}
+			require.ErrorContains(t, res.clientErr, "Certificate revoked", "a client must keep the last CRL of a CA it still trusts")
+		})
+	}
+}
+
+// TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs checks that a
+// client warns when its CRL file loses the CRL of one of the CAs it trusts,
+// although what it checks, the CRLs of both, stays the same, and that it warns
+// once, not on every config it builds while the CRL file stays that way.
+func TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	serverCA, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+	clientCA, err := os.ReadFile(certs.ClientCA)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ca, append(serverCA, clientCA...), 0o600))
+	copyFile(t, crl, certs.CombinedCRL)
+
+	var warnings atomic.Int32
+	warn := log.Warn
+	log.Warn = func(string, ...slog.Attr) { warnings.Add(1) }
+	t.Cleanup(func() { log.Warn = warn })
+
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	require.Zero(t, warnings.Load(), "a CRL file that holds the CRL of every CA is nothing to warn about")
+
+	copyFile(t, crl, certs.ServerCRL)
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, warnings.Load(), "a CRL file that loses the CRL of one of two CAs must be warned about")
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, warnings.Load(), "a CRL file that stays that way must not be warned about on every config")
+}
+
+// TestReloadCachedFilesRefusesAFileCutOffMidWrite checks that ReloadCachedFiles
+// keeps what it loaded before when it finds a CA or CRL file that ends in an
+// incomplete PEM block, as one read while it is written does, rather than load
+// the blocks written so far as if they were the whole file.
+func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	first, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+	second, err := os.ReadFile(other.ServerCA)
+	require.NoError(t, err)
+	whole := append(append([]byte(nil), first...), second...)
+	require.NoError(t, os.WriteFile(ca, whole, 0o600))
+	firstCRL, err := os.ReadFile(certs.ServerCRL)
+	require.NoError(t, err)
+	secondCRL, err := os.ReadFile(other.ServerCRL)
+	require.NoError(t, err)
+	wholeCRL := append(append([]byte(nil), firstCRL...), secondCRL...)
+	require.NoError(t, os.WriteFile(crl, wholeCRL, 0o600))
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, other.ServerName)
+	require.NoError(t, err)
+	key := crlWatch{crl: crl, files: clientFilesKey{ca: ca}}
+	cachedCAs := func() int {
+		f, ok := cachedClientFiles.Load(key.files)
+		require.True(t, ok)
+		return len(f.(*clientFiles).caCertificates)
+	}
+	crlsInForce := func() int {
+		s, ok := clientCRLsInForce.Load(key)
+		require.True(t, ok)
+		return len(s.(*clientCRLState).crls)
+	}
+	require.Equal(t, 2, cachedCAs())
+	require.Equal(t, 2, crlsInForce())
+
+	// The CA file is read halfway through its second certificate.
+	require.NoError(t, os.WriteFile(ca, append(append([]byte(nil), first...), second[:len(second)/2]...), 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, "incomplete PEM block")
+	require.ErrorContains(t, err, ca)
+	require.Equal(t, 2, cachedCAs(), "a CA file cut off must not drop the CA certificate it has not written yet")
+
+	// The CRL file is read halfway through its second CRL.
+	require.NoError(t, os.WriteFile(ca, whole, 0o600))
+	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), secondCRL[:len(secondCRL)/2]...), 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, "incomplete PEM block")
+	require.ErrorContains(t, err, crl)
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, other.ServerName)
+	require.NoError(t, err, "a client must still be built while its CRL file is written")
+	require.Equal(t, 2, crlsInForce(), "a CRL file cut off must not drop the CRLs it has not written yet")
+
+	// Once the files are whole again, they are taken.
+	require.NoError(t, os.WriteFile(crl, wholeCRL, 0o600))
+	_, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+
+	// Files that already ended so when a client first loaded them, which it
+	// loads as it did before, are not ones caught while they are written: the
+	// reloads that find them unchanged must not fail on them, nor the configs
+	// built from them warn.
+	ResetCachedFilesForTest()
+	require.NoError(t, os.WriteFile(ca, append(append([]byte(nil), first...), second[:len(second)/2]...), 0o600))
+	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), secondCRL[:len(secondCRL)/2]...), 0o600))
+	var warnings atomic.Int32
+	warn := log.Warn
+	log.Warn = func(string, ...slog.Attr) { warnings.Add(1) }
+	t.Cleanup(func() { log.Warn = warn })
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err, "a client must still be built from files whose last PEM block is cut off")
+	_, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	require.Zero(t, warnings.Load(), "a CRL file that has not changed since it was loaded is nothing to warn about")
 }

@@ -165,6 +165,8 @@ func TestSecureCredentialsReload(t *testing.T) {
 // last CRL, a connection that reconnects in the middle of the rotation would
 // accept a server that the CRL in force revokes.
 func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
+	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
+	vttls.SetFilesReloadedForTest(t, true)
 	t.Cleanup(vttls.ResetCachedFilesForTest)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them. The old CA's CRL
@@ -224,6 +226,78 @@ func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
 
 	requireRevoked(creds, "credentials rebuilt halfway through a rotation must keep the last CRL of the CA they still trust")
 	requireRevoked(newCreds(), "a new client must keep the last CRL of the CA it still trusts too")
+}
+
+// TestSecureCredentialsKeepTheLastCRLThatOnlyAReloadRead checks that the last
+// CRL of a CA still trusted is the last one that a reload read, not only the
+// last one that a config was built from. A gRPC connection builds its config
+// on its next handshake, which can come long after the reloads: credentials
+// that a reload gave a newer CRL of their CA, and that then reconnect halfway
+// through a rotation to another CA, must keep holding that newer CRL against
+// the server, not the one they were dialed with.
+func TestSecureCredentialsKeepTheLastCRLThatOnlyAReloadRead(t *testing.T) {
+	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
+	vttls.SetFilesReloadedForTest(t, true)
+	t.Cleanup(vttls.ResetCachedFilesForTest)
+	// Two unrelated CAs, each with a server and a client certificate,
+	// under the same names, as a CA rotation issues them. Neither CRL
+	// revokes anything yet.
+	oldRoot, newRoot, live := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		tlstest.CreateCA(root)
+		tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+		tlstest.CreateSignedCert(root, tlstest.CA, "02", "client", "client.example.com")
+		tlstest.CreateCRL(root, tlstest.CA)
+	}
+	crl := path.Join(live, "ca-crl.pem")
+	install := func(root string, names ...string) {
+		for _, name := range names {
+			b, err := os.ReadFile(path.Join(root, name))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path.Join(live, name), b, 0o600))
+		}
+	}
+	install(oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
+
+	config, err := vttls.ServerConfig(path.Join(oldRoot, "server-cert.pem"), path.Join(oldRoot, "server-key.pem"), path.Join(oldRoot, "ca-cert.pem"), "", "")
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	go server.Serve(ln)
+	t.Cleanup(server.Stop)
+
+	check := func(creds credentials.TransportCredentials) error {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		require.NoError(t, err)
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(false))
+		return err
+	}
+	creds, err := secureCredentials(path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
+	require.NoError(t, err)
+	require.NoError(t, check(creds), "the server must be accepted before a CRL revokes it for this test to be meaningful")
+
+	// A newer CRL of the CA revokes the server, and a reload reads it. No
+	// connection is made after it, so no config is built from it.
+	tlstest.RevokeCertAndRegenerateCRL(oldRoot, tlstest.CA, "server")
+	install(oldRoot, "ca-crl.pem")
+	_, err = vttls.ReloadCachedFiles()
+	require.NoError(t, err)
+
+	// The rotation copies the new CA's certificate, CA and CRL, but not the
+	// key yet: the next reload keeps the old client files, and the CRL file
+	// holds no CRL of the CA still trusted.
+	install(newRoot, "client-cert.pem", "ca-cert.pem", "ca-crl.pem")
+	_, err = vttls.ReloadCachedFiles()
+	require.ErrorContains(t, err, crl, "a CRL file that holds no CRL of a CA still trusted must be reported")
+
+	require.ErrorContains(t, check(creds), "Certificate revoked: CommonName=server.example.com",
+		"credentials rebuilt after two reloads must keep the CRL the first reload read, not the one they were built with")
 }
 
 // TestReloadingCredsRetriesFailedBuild checks that credentials that

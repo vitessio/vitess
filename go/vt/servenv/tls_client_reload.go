@@ -65,6 +65,11 @@ func registerTLSReloadFlags(fs *pflag.FlagSet) {
 // positive, until the process terminates. Otherwise it leaves SIGHUP to
 // the rest of the process.
 func startClientTLSReload(onSIGHUP bool, interval time.Duration) {
+	// Before any TLS config is built: the servers and clients of a process
+	// that reloads its files keep the last CRL of an issuer their CRL file
+	// loses, and their reloads refuse a file cut off mid-write. Those of a
+	// process that does not reload behave as they did before reloads.
+	vttls.SetFilesReloaded(onSIGHUP || interval > 0)
 	if !onSIGHUP && interval <= 0 {
 		return
 	}

@@ -142,7 +142,11 @@ func TestStartClientTLSReload(t *testing.T) {
 	files.install(oldCerts)
 	require.Equal(t, readCert(t, oldCerts.ClientCert).Raw, files.clientCert())
 
+	// startClientTLSReload records whether the process reloads its TLS files,
+	// which the tests after this one must not inherit.
+	vttls.SetFilesReloadedForTest(t, false)
 	startClientTLSReload(true, 0)
+	require.True(t, vttls.FilesReloaded(), "a process that reloads its TLS files on SIGHUP must keep the last CRL of an issuer")
 
 	tlsReloadSuccessTimestamp.Set(clientTLSReloadName, 0)
 	files.install(newCerts)
@@ -175,7 +179,11 @@ func TestStartClientTLSReloadOnTheIntervalAlone(t *testing.T) {
 	files.install(oldCerts)
 	require.Equal(t, readCert(t, oldCerts.ClientCert).Raw, files.clientCert())
 
+	// startClientTLSReload records whether the process reloads its TLS files,
+	// which the tests after this one must not inherit.
+	vttls.SetFilesReloadedForTest(t, false)
 	startClientTLSReload(false, 10*time.Millisecond)
+	require.True(t, vttls.FilesReloaded(), "a process that reloads its TLS files on a timer must keep the last CRL of an issuer")
 
 	files.install(newCerts)
 	newCert := readCert(t, newCerts.ClientCert).Raw
@@ -201,7 +209,11 @@ func TestStartClientTLSReloadLeavesSIGHUPAloneByDefault(t *testing.T) {
 	oldCert := readCert(t, oldCerts.ClientCert).Raw
 	require.Equal(t, oldCert, files.clientCert())
 
+	// startClientTLSReload records whether the process reloads its TLS files,
+	// which the tests after this one must not inherit.
+	vttls.SetFilesReloadedForTest(t, false)
 	startClientTLSReload(false, 0)
+	require.False(t, vttls.FilesReloaded(), "a process that does not reload its TLS files must take its CRL files as they are")
 
 	files.install(newCerts)
 	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))

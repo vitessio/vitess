@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -404,9 +405,9 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 
 // ParseCRLs returns the CRLs that the contents of the CRL file crl hold, the
 // CRLs a server's config checks client certificates against. A server keeps
-// the CRLs of the config it has in use, and gives them to KeepCRLsOfTrustedCAs
-// with the CRLs of the CRL file, so that a CRL file that no longer has a CRL
-// for a CA the server still trusts does not drop that CA's revocations. A CRL
+// the CRLs of the config it has in use, and gives them to KeepLastCRLs with the
+// CRLs of the CRL file, so that a CRL file that no longer has a CRL of an
+// issuer the server still trusts does not drop that issuer's revocations. A CRL
 // file that holds nothing parsable, an empty one above all, is an error here:
 // a server that keeps its config has to be told its CRL file cannot be used,
 // rather than have that file quietly left out of what it checks against.
@@ -417,82 +418,171 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 	return parseCRLSet(crl.Path, crl.Contents)
 }
 
-// KeepCRLsOfTrustedCAs returns fresh, the CRLs that a CRL file holds now,
-// together with the CRLs of inForce, the ones a config checked until now, that
-// a certificate of the CA file ca still needs: for every certificate of ca, the
-// newest CRLs of inForce that it validates, of each scope that no CRL of fresh
-// that it validates has. The error names those certificates, and is nil when
-// nothing of inForce was kept.
+// KeepLastCRLs returns fresh, the CRLs that a CRL file holds now, together
+// with the last CRLs of inForce, the ones a config checked until now, of the
+// issuers that fresh holds no CRL of. inForceCA is the CA file that config was
+// built from, and ca the one the config to come is built from. The error names
+// the issuers whose last CRL was kept, and is nil when nothing of inForce was.
+// It does all this only while FilesReloaded: a process that does not reload its
+// files takes the CRL file as it is, as Vitess did before reloads, and fresh is
+// returned unchanged.
 //
-// While a CA certificate stays in the CA file, its last CRL stays in force
-// until the CRL file holds a CRL of that CA again. This does not extend to an
-// intermediate CA that only a peer's chain holds: its CRL is applied while the
-// CRL file holds it, since only a handshake shows whether it is still trusted.
-// For a CA of the CA file, halfway through a rotation to another CA, the CRL
-// file can hold that CA's CRL alone, or a CRL file for several CAs can be read
-// while half-written, and either says nothing about the CA still trusted.
-// Dropping its CRL then would admit a client that is refused a moment before.
-// A CRL file that does hold a CRL of the CA is taken as it is, so a CRL file
-// put back to an earlier one takes effect, and the CRL of a CA that ca no
-// longer holds is dropped. What is returned holds at most one CRL of inForce
-// per CA certificate and scope, so it does not grow with every CRL a process
-// is given.
-func KeepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, ca TLSFileContents) ([]*x509.RevocationList, error) {
-	return keepCRLsOfTrustedCAs(inForce, fresh, parseX509Certificates(ca.Contents))
+// Halfway through a rotation to another CA, the CRL file can hold that CA's
+// CRL alone, or a CRL file for several CAs can be read while half-written, and
+// either says nothing about the CAs still trusted. Dropping their CRLs then
+// would admit a client that was refused a moment before. So:
+//
+//   - While a certificate stays in the CA file, its last CRL stays in force
+//     until the CRL file holds a CRL of it again.
+//   - While the CA file stays the same, so does what it lets peers chain to,
+//     and the last CRL of an intermediate CA that only a peer's chain holds
+//     stays in force too. Its CRL is dropped when the CA file changes: only a
+//     handshake shows whether the intermediate is still trusted then. The CRL
+//     of any other issuer that the CRL file held, such as a CA that the CA
+//     file does not trust at all, cannot be told from an intermediate's here,
+//     and is kept the same way.
+//
+// A CRL file that does hold a CRL of an issuer is taken as it is for that
+// issuer, so a CRL file put back to an earlier one takes effect. A complete CRL
+// of an issuer, one without an issuing distribution point, covers every
+// certificate of the issuer, and so replaces every partition of the issuer that
+// was kept. What is returned holds at most one CRL of inForce per issuer and
+// partition, so it does not grow with every CRL a process is given. A restart
+// forgets what was kept.
+func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileContents) ([]*x509.RevocationList, error) {
+	issuers := parseX509Certificates(ca.Contents)
+	return keepLastCRLs(inForce, fresh, issuers, sameCertificates(parseX509Certificates(inForceCA.Contents), issuers))
 }
 
-func keepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate) ([]*x509.RevocationList, error) {
+// keepLastCRLs is KeepLastCRLs for the certificates of the CA file, issuers,
+// where sameCA says whether inForce was checked under that same CA file.
+func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, sameCA bool) ([]*x509.RevocationList, error) {
+	if !FilesReloaded() {
+		return fresh, nil
+	}
 	// What a reload on a timer finds nearly every time: the CRL file holds
 	// every CRL in force, so nothing is missing and no signature is checked.
 	inFresh := make(map[string]struct{}, len(fresh))
 	for _, crl := range fresh {
 		inFresh[string(crl.Raw)] = struct{}{}
 	}
-	missing := false
+	var left []*x509.RevocationList
 	for _, crl := range inForce {
 		if _, found := inFresh[string(crl.Raw)]; !found {
-			missing = true
-			break
+			left = append(left, crl)
 		}
 	}
-	if !missing {
+	if len(left) == 0 {
 		return fresh, nil
 	}
 
 	kept := append([]*x509.RevocationList(nil), fresh...)
+	var missing []string
+	carry := func(issuer string, last, freshOfIssuer []*x509.RevocationList) {
+		for _, crl := range carriedCRLs(newestCompleteCRLs(last), freshOfIssuer) {
+			kept = append(kept, crl)
+			missing = append(missing, fmt.Sprintf("%s (%s)", issuer, describeCRLScope(crl)))
+		}
+	}
+
+	// The certificates of the CA file, whose CRLs are told apart by their
+	// signatures.
+	ofCA := make(map[string]struct{}, len(left))
 	seenIssuers := make(map[string]struct{}, len(issuers))
-	var names []string
 	for _, issuer := range issuers {
 		if _, done := seenIssuers[string(issuer.Raw)]; done {
 			continue
 		}
 		seenIssuers[string(issuer.Raw)] = struct{}{}
-		scopes := make(map[string]struct{})
-		for _, crl := range crlsValidatedBy(fresh, issuer) {
-			scopes[crlScope(crl)] = struct{}{}
+		last := crlsValidatedBy(left, issuer)
+		for _, crl := range last {
+			ofCA[string(crl.Raw)] = struct{}{}
 		}
-		carried := false
-		for _, crl := range newestCompleteCRLs(crlsValidatedBy(inForce, issuer)) {
-			if _, found := scopes[crlScope(crl)]; found {
-				continue
-			}
-			if _, found := inFresh[string(crl.Raw)]; found {
-				continue
-			}
-			inFresh[string(crl.Raw)] = struct{}{}
-			kept = append(kept, crl)
-			carried = true
-		}
-		if carried {
-			names = append(names, issuer.Subject.String())
+		if len(last) > 0 {
+			carry(issuer.Subject.String(), last, crlsValidatedBy(fresh, issuer))
 		}
 	}
-	if len(names) == 0 {
+
+	// The intermediates, of which only their CRLs are known here: an issuer is
+	// told by its name and the key its CRLs name as their authority, and a CRL
+	// that names no key is taken to be of every key of its name, so that one
+	// of them cannot stay in the way of a re-keyed intermediate's.
+	if sameCA {
+		type issuerKey struct{ name, key string }
+		var order []issuerKey
+		lastOf := make(map[issuerKey][]*x509.RevocationList)
+		for _, crl := range left {
+			if _, done := ofCA[string(crl.Raw)]; done {
+				continue
+			}
+			k := issuerKey{string(crl.RawIssuer), string(crl.AuthorityKeyId)}
+			if _, found := lastOf[k]; !found {
+				order = append(order, k)
+			}
+			lastOf[k] = append(lastOf[k], crl)
+		}
+		for _, k := range order {
+			var freshOfIssuer []*x509.RevocationList
+			for _, crl := range fresh {
+				if string(crl.RawIssuer) == k.name && (k.key == "" || len(crl.AuthorityKeyId) == 0 || string(crl.AuthorityKeyId) == k.key) {
+					freshOfIssuer = append(freshOfIssuer, crl)
+				}
+			}
+			carry(lastOf[k][0].Issuer.String(), lastOf[k], freshOfIssuer)
+		}
+	}
+
+	if len(missing) == 0 {
 		return kept, nil
 	}
 	return kept, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
-		"the CRL file holds no CRL of the trusted CA certificate(s) %s, whose last CRL therefore stays in force: put a CRL of each of them in the CRL file, or remove them from the CA file",
-		strings.Join(names, "; "))
+		"the CRL file holds no CRL of %s, whose last CRL therefore stays in force: put a CRL of each of them, of that scope or a complete one, in the CRL file. "+
+			"Otherwise, a CA certificate's CRL stays in force until the CA file no longer holds it, an intermediate CA's until the CA file changes, and any of them until the process restarts",
+		strings.Join(missing, "; "))
+}
+
+// carriedCRLs returns the CRLs of last, the newest CRLs of one issuer that were
+// in force, that the CRLs of that issuer that the CRL file holds now,
+// freshOfIssuer, leave out: the ones of a partition that freshOfIssuer has no
+// CRL of, unless it has a complete CRL of the issuer, which covers every
+// partition.
+func carriedCRLs(last, freshOfIssuer []*x509.RevocationList) []*x509.RevocationList {
+	scopes := make(map[string]struct{}, len(freshOfIssuer))
+	for _, crl := range freshOfIssuer {
+		scopes[crlScope(crl)] = struct{}{}
+	}
+	if _, complete := scopes[""]; complete {
+		return nil
+	}
+	var carried []*x509.RevocationList
+	for _, crl := range last {
+		if _, found := scopes[crlScope(crl)]; !found {
+			carried = append(carried, crl)
+		}
+	}
+	return carried
+}
+
+// sameCertificates reports whether a and b hold the same certificates, in any
+// order.
+func sameCertificates(a, b []*x509.Certificate) bool {
+	set := func(certs []*x509.Certificate) map[string]struct{} {
+		s := make(map[string]struct{}, len(certs))
+		for _, cert := range certs {
+			s[string(cert.Raw)] = struct{}{}
+		}
+		return s
+	}
+	sa, sb := set(a), set(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for raw := range sa {
+		if _, found := sb[raw]; !found {
+			return false
+		}
+	}
+	return true
 }
 
 // ServerConfigWithCRL returns a copy of config, which ServerConfig built
@@ -501,8 +591,7 @@ func keepCRLsOfTrustedCAs(inForce, fresh []*x509.RevocationList, issuers []*x509
 // are: a server reloads its CRL alone with it.
 //
 // crls are what a caller read with ParseCRLs, with the CRLs that
-// KeepCRLsOfTrustedCAs keeps in force for the CAs that the CRL file has no CRL
-// of. Of two CRLs of one issuer the newest is the one that applies.
+// KeepLastCRLs keeps in force for the issuers that the CRL file has no CRL of. Of two CRLs of one issuer the newest is the one that applies.
 func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls []*x509.RevocationList) (*tls.Config, error) {
 	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(ca.Contents))
 	if err != nil {

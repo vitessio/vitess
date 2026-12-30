@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -542,6 +543,49 @@ func crlScope(crl *x509.RevocationList) string {
 		}
 	}
 	return ""
+}
+
+// describeCRLScope renders the scope of crl for an operator: "complete"
+// for a CRL without an issuing distribution point, the URIs of its
+// distribution point when it names it by them, and the encoding of the
+// extension otherwise.
+func describeCRLScope(crl *x509.RevocationList) string {
+	scope := crlScope(crl)
+	if scope == "" {
+		return "complete"
+	}
+	for _, extension := range crl.Extensions {
+		if !extension.Id.Equal(oidIssuingDistributionPoint) {
+			continue
+		}
+		var idp issuingDistributionPoint
+		if _, err := asn1.Unmarshal(extension.Value, &idp); err != nil {
+			break
+		}
+		// distributionPoint [0] holds a DistributionPointName, whose
+		// fullName [0] holds GeneralNames, whose uniformResourceIdentifier
+		// is [6].
+		var name asn1.RawValue
+		if _, err := asn1.Unmarshal(idp.DistributionPoint.Bytes, &name); err != nil || name.Class != asn1.ClassContextSpecific || name.Tag != 0 {
+			break
+		}
+		var uris []string
+		for rest := name.Bytes; len(rest) > 0; {
+			var general asn1.RawValue
+			var err error
+			if rest, err = asn1.Unmarshal(rest, &general); err != nil {
+				uris = nil
+				break
+			}
+			if general.Class == asn1.ClassContextSpecific && general.Tag == 6 {
+				uris = append(uris, string(general.Bytes))
+			}
+		}
+		if len(uris) > 0 {
+			return "distribution point " + strings.Join(uris, ", ")
+		}
+	}
+	return "issuing distribution point " + scope
 }
 
 // newerCRL reports whether a is a newer CRL than b: by number when

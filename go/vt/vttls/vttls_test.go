@@ -339,14 +339,16 @@ func TestServerConfigWithCRLKeepsTheConfig(t *testing.T) {
 	require.NoError(t, res.serverErr, "the config handed to ServerConfigWithCRL must stay as it was")
 }
 
-// TestKeepCRLsOfTrustedCAs checks that, while a CA certificate stays trusted,
+// TestKeepLastCRLsOfTheCAFile checks that, while a CA certificate stays trusted,
 // its last CRL stays in force when the CRL file holds none of it, and only then.
 // Mid-rotation the CRL file can hold another CA's CRL alone, which says nothing
 // about the CA still trusted, and a client that CA's CRL refuses has to stay
 // refused. A CRL file that does hold a CRL of the CA is taken as it is, so a
 // certificate taken off hold comes back, and nothing is kept for a CA that is no
 // longer trusted, nor more than the newest CRL of a CA however many it was given.
-func TestKeepCRLsOfTrustedCAs(t *testing.T) {
+func TestKeepLastCRLsOfTheCAFile(t *testing.T) {
+	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
+	SetFilesReloadedForTest(t, true)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 
@@ -377,7 +379,7 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 	t.Run("another CA's CRL keeps the last CRL of the CA still trusted", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
 		require.NoError(t, err)
-		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
+		kept, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCA))
 		require.ErrorContains(t, err, "Clients", "a CRL file that holds no CRL of a CA still trusted must be reported, naming the CA")
 		require.Len(t, kept, 2, "the CRL file's CRL and the last CRL of the CA still trusted")
 		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), kept)
@@ -388,7 +390,7 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 
 	t.Run("a CRL file that holds a CRL of the CA is taken as it is", func(t *testing.T) {
 		fresh := crlsThatRevokeNothing(t, certs.ClientCA, 3)
-		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
+		kept, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCA))
 		require.NoError(t, err)
 		require.Equal(t, fresh, kept, "the CRL file's CRL of the CA replaces the one in force")
 		withCRL, err := ServerConfigWithCRL(config, fileContents(t, certs.ClientCA), kept)
@@ -398,7 +400,7 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 		// An earlier CRL of the CA, as an operator who put the earlier CRL file
 		// back gives it, is taken as it is too.
 		earlier := crlsThatRevokeNothing(t, certs.ClientCA, 1)
-		kept, err = KeepCRLsOfTrustedCAs(inForce, earlier, fileContents(t, certs.ClientCA))
+		kept, err = KeepLastCRLs(inForce, earlier, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCA))
 		require.NoError(t, err)
 		require.Equal(t, earlier, kept, "a CRL file put back to an earlier CRL of the CA must take effect")
 	})
@@ -406,7 +408,7 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 	t.Run("nothing is kept for a CA no longer trusted", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
 		require.NoError(t, err)
-		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, other.ClientCA))
+		kept, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, other.ClientCA))
 		require.NoError(t, err)
 		require.Equal(t, fresh, kept, "the CRL of a CA the CA file no longer holds must be dropped")
 	})
@@ -420,7 +422,7 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 		crls := inForce
 		for number := int64(3); number < 23; number++ {
 			crls = append(crls, crlsThatRevokeNothing(t, certs.ClientCA, number)...)
-			crls, err = KeepCRLsOfTrustedCAs(crls, fresh, fileContents(t, certs.ClientCA))
+			crls, err = KeepLastCRLs(crls, fresh, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCA))
 			require.Error(t, err)
 		}
 		require.Len(t, crls, 2, "the CRL file's CRL and the newest CRL of the CA still trusted, not every CRL of it")
@@ -429,10 +431,132 @@ func TestKeepCRLsOfTrustedCAs(t *testing.T) {
 	t.Run("a CRL read again unchanged is kept once", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, certs.ClientCRL))
 		require.NoError(t, err)
-		kept, err := KeepCRLsOfTrustedCAs(inForce, fresh, fileContents(t, certs.ClientCA))
+		kept, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, certs.ClientCA))
 		require.NoError(t, err)
 		require.Len(t, kept, len(inForce))
 	})
+}
+
+// TestKeepLastCRLsOfAnIntermediate checks that the last CRL of an intermediate
+// CA that the CA file does not hold, whose certificate only the peers' chains
+// hold, stays in force while the CA file stays the same, and only then. With
+// only the root in the CA file, a CRL file that holds another CA's CRL alone
+// says nothing about the intermediate below that root.
+func TestKeepLastCRLsOfAnIntermediate(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	root := fileContents(t, path.Join(path.Dir(certs.ClientCA), "ca-cert.pem"))
+	otherRoot := fileContents(t, path.Join(path.Dir(other.ClientCA), "ca-cert.pem"))
+	inForce, err := ParseCRLs(fileContents(t, certs.ClientCRL))
+	require.NoError(t, err)
+	fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
+	require.NoError(t, err)
+	intermediate := loadOneCert(t, certs.ClientCA).Subject.String()
+
+	t.Run("kept while the CA file stays the same", func(t *testing.T) {
+		kept, err := KeepLastCRLs(inForce, fresh, root, root)
+		require.ErrorContains(t, err, intermediate, "a CRL file that holds no CRL of an intermediate still trusted must be reported, naming it")
+		require.Len(t, kept, 2, "the CRL file's CRL and the last CRL of the intermediate")
+	})
+
+	t.Run("dropped once the CA file changes", func(t *testing.T) {
+		changed := TLSFileContents{Path: root.Path, Contents: append(append([]byte(nil), root.Contents...), otherRoot.Contents...)}
+		kept, err := KeepLastCRLs(inForce, fresh, root, changed)
+		require.NoError(t, err)
+		require.Equal(t, fresh, kept, "once the CA file changes, only a handshake shows whether the intermediate is still trusted")
+	})
+
+	t.Run("a CRL of the intermediate in the CRL file is taken as it is", func(t *testing.T) {
+		earlier := crlsThatRevokeNothing(t, certs.ClientCA, 1)
+		kept, err := KeepLastCRLs(inForce, earlier, root, root)
+		require.NoError(t, err)
+		require.Equal(t, earlier, kept, "a CRL file put back to an earlier CRL of the intermediate must take effect")
+	})
+
+	t.Run("only the newest CRL of an intermediate is kept", func(t *testing.T) {
+		crls := inForce
+		for number := int64(3); number < 23; number++ {
+			crls = append(crls, crlsThatRevokeNothing(t, certs.ClientCA, number)...)
+			crls, err = KeepLastCRLs(crls, fresh, root, root)
+			require.Error(t, err)
+		}
+		require.Len(t, crls, 2, "the CRL file's CRL and the newest CRL of the intermediate, not every CRL of it")
+	})
+
+	t.Run("nothing is kept by a process that does not reload its files", func(t *testing.T) {
+		SetFilesReloadedForTest(t, false)
+		kept, err := KeepLastCRLs(inForce, fresh, root, root)
+		require.NoError(t, err)
+		require.Equal(t, fresh, kept, "a process that does not reload its files must take the CRL file as it is")
+	})
+}
+
+// TestKeepLastCRLsAcrossPartitions checks how the last CRL of a CA is kept when
+// the CA partitions its CRLs by distribution point. A complete CRL covers every
+// certificate of the CA, so it replaces every partition that was kept, and a
+// CA that stops partitioning its CRLs stops having one kept. A CRL file that
+// holds another partition of the CA alone keeps the partition it lost, and the
+// error names that partition.
+func TestKeepLastCRLsAcrossPartitions(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	ca := fileContents(t, certs.ClientCA)
+	// The URIs that partitionCRL gives the distribution points 0 and 1.
+	const first, second = "http://crl.example.com/0", "http://crl.example.com/1"
+
+	t.Run("a complete CRL replaces the partitions kept", func(t *testing.T) {
+		inForce := []*x509.RevocationList{partitionOf(t, certs.ClientCA, 3, 0), partitionOf(t, certs.ClientCA, 3, 1)}
+		fresh := crlsThatRevokeNothing(t, certs.ClientCA, 4)
+		kept, err := KeepLastCRLs(inForce, fresh, ca, ca)
+		require.NoError(t, err, "a complete CRL of the CA leaves nothing of it missing")
+		require.Equal(t, fresh, kept, "a complete CRL of the CA must replace every partition kept")
+	})
+
+	t.Run("a partition keeps the complete CRL it does not cover", func(t *testing.T) {
+		inForce := crlsThatRevokeNothing(t, certs.ClientCA, 3)
+		fresh := []*x509.RevocationList{partitionOf(t, certs.ClientCA, 4, 0)}
+		kept, err := KeepLastCRLs(inForce, fresh, ca, ca)
+		require.ErrorContains(t, err, "(complete)")
+		require.ErrorContains(t, err, "until the process restarts", "the error must say what clears a CRL that is kept")
+		require.Len(t, kept, 2)
+	})
+
+	t.Run("the error names the partition the CRL file lost", func(t *testing.T) {
+		inForce := []*x509.RevocationList{partitionOf(t, certs.ClientCA, 3, 0)}
+		fresh := []*x509.RevocationList{partitionOf(t, certs.ClientCA, 4, 1)}
+		kept, err := KeepLastCRLs(inForce, fresh, ca, ca)
+		require.ErrorContains(t, err, "distribution point "+first)
+		require.NotContains(t, err.Error(), second, "the partition the CRL file holds is not missing")
+		require.Len(t, kept, 2)
+	})
+}
+
+// partitionOf returns the CRL of the given number that the CA file ca signs,
+// lists no revocation, and covers the certificates of the distribution point of
+// the given index alone, see partitionCRL.
+func partitionOf(t *testing.T, ca string, number int64, distributionPoint int) *x509.RevocationList {
+	t.Helper()
+	keyPair, err := tls.LoadX509KeyPair(ca, strings.TrimSuffix(ca, "-cert.pem")+"-key.pem")
+	require.NoError(t, err)
+	der := partitionCRL(t, loadOneCert(t, ca), keyPair.PrivateKey.(crypto.Signer), number, distributionPoint)
+	crls, err := ParseCRLs(TLSFileContents{Path: ca, Contents: pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})})
+	require.NoError(t, err)
+	require.Len(t, crls, 1)
+	return crls[0]
+}
+
+// TestIncompletePEM checks that a file whose last PEM block is cut off is told
+// from a whole one, and from one whose last block is followed by other text.
+func TestIncompletePEM(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	whole := fileContents(t, certs.CombinedCRL)
+	require.NoError(t, IncompletePEM(whole))
+	require.NoError(t, IncompletePEM(TLSFileContents{Path: whole.Path, Contents: append(append([]byte(nil), whole.Contents...), "# a comment\n"...)}))
+	require.NoError(t, IncompletePEM(TLSFileContents{Path: whole.Path}), "an empty file has no block to be cut off")
+	cut := TLSFileContents{Path: whole.Path, Contents: whole.Contents[:len(whole.Contents)-40]}
+	require.ErrorContains(t, IncompletePEM(cut), "incomplete PEM block")
+	require.ErrorContains(t, IncompletePEM(cut), whole.Path)
 }
 
 // crlsThatRevokeNothing returns the CRL of the given number that the CA file ca

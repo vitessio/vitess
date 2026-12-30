@@ -32,3 +32,15 @@ func ResetCachedFilesForTest() {
 	watchedCRLs.Clear()
 	clientCRLsInForce.Clear()
 }
+
+// SetFilesReloadedForTest sets what FilesReloaded returns for the rest of
+// the test t, and puts back what it returned before once t ends. It panics
+// outside a test binary.
+func SetFilesReloadedForTest(t testing.TB, reloaded bool) {
+	if !testing.Testing() {
+		panic("vttls.SetFilesReloadedForTest called outside a test")
+	}
+	previous := FilesReloaded()
+	SetFilesReloaded(reloaded)
+	t.Cleanup(func() { SetFilesReloaded(previous) })
+}
