@@ -1165,6 +1165,78 @@ func TestPlannedReparenter_preflightChecks(t *testing.T) {
 			},
 			shouldErr: true,
 		},
+		{
+			// zone2-200 can acknowledge the writes of the in-cell primary elect.
+			name: "in-cell primary elect can make forward progress with a reachable cross-cell replica",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+					"zone2-0000000200": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+				},
+			},
+			ev: &events.Reparent{
+				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+					PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				}, nil),
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, Type: topodatapb.TabletType_REPLICA}},
+				"zone2-0000000200": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_REPLICA}},
+				"zone1-0000000500": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500}, Type: topodatapb.TabletType_PRIMARY}},
+			},
+			opts: &PlannedReparentOptions{
+				AvoidPrimaryAlias:       &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				AllowCrossCellPromotion: true,
+				durability:              getDurabilityPolicy(policy.DurabilityCrossCell),
+			},
+			expectedIsNoop: false,
+			expectedEvent: &events.Reparent{
+				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+					PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				}, nil),
+				NewPrimary: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, Type: topodatapb.TabletType_REPLICA},
+			},
+			shouldErr: false,
+		},
+		{
+			// The election ignores zone2-200, which is the only tablet that could acknowledge the primary
+			// elect's writes.
+			name: "primary elect can't make forward progress without the ignored cross-cell replica",
+			tmc: &testutil.TabletManagerClient{
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000100": {Position: &replicationdatapb.Status{Position: "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"}},
+					"zone2-0000000200": {Error: assert.AnError},
+				},
+			},
+			ev: &events.Reparent{
+				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+					PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				}, nil),
+			},
+			tabletMap: map[string]*topo.TabletInfo{
+				"zone1-0000000100": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100}, Type: topodatapb.TabletType_REPLICA}},
+				"zone2-0000000200": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone2", Uid: 200}, Type: topodatapb.TabletType_REPLICA}},
+				"zone1-0000000500": {Tablet: &topodatapb.Tablet{Alias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500}, Type: topodatapb.TabletType_PRIMARY}},
+			},
+			opts: &PlannedReparentOptions{
+				AvoidPrimaryAlias:       &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				AllowCrossCellPromotion: true,
+				durability:              getDurabilityPolicy(policy.DurabilityCrossCell),
+			},
+			expectedIsNoop: true,
+			expectedEvent: &events.Reparent{
+				ShardInfo: *topo.NewShardInfo("testkeyspace", "-", &topodatapb.Shard{
+					PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 500},
+				}, nil),
+			},
+			shouldErr: true,
+		},
 	}
 
 	logger := logutil.NewMemoryLogger()
