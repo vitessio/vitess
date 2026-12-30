@@ -574,6 +574,11 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// forwarding goroutine this replaced. Its heartbeats still report the
 	// throttler's state.
 	allowed := false
+	// readerErr holds a binlog read error that arrived while events read
+	// before it were still queued (with read-ahead): it is returned once they
+	// are processed, as the reader hands over every event before its error
+	// when nothing is queued.
+	var readerErr error
 
 	for {
 		if !retried {
@@ -629,11 +634,17 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				return vterrors.Wrapf(err, "failed to send grouped transactions")
 			}
 		}
+		if readerErr != nil && len(events) == 0 {
+			return readerErr
+		}
 
 		select {
 		case ev, ok := <-throttledEvents:
 			allowed = false
 			if !ok {
+				if readerErr != nil {
+					return readerErr
+				}
 				select {
 				case err := <-errs:
 					return err
@@ -673,16 +684,22 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		case vs.vschema = <-vs.vevents:
 			select {
 			case err := <-errs:
-				return err
+				if len(events) == 0 {
+					return err
+				}
+				readerErr = err
 			case <-ctx.Done():
 				return nil
 			default:
-				if err := vs.rebuildPlans(); err != nil {
-					return vterrors.Wrap(err, "failed to rebuild replication plans after vschema change notification")
-				}
+			}
+			if err := vs.rebuildPlans(); err != nil {
+				return vterrors.Wrap(err, "failed to rebuild replication plans after vschema change notification")
 			}
 		case err := <-errs:
-			return err
+			if len(events) == 0 {
+				return err
+			}
+			readerErr = err
 		case <-ctx.Done():
 			return nil
 		case <-throttleRetryC:

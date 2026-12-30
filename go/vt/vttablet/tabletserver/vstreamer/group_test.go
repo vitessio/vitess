@@ -18,6 +18,7 @@ package vstreamer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -724,6 +725,49 @@ func TestVStreamerGroupSplitThenThrottle(t *testing.T) {
 	for i, id := range ids {
 		require.Equal(t, strconv.Itoa(i), id, "rows out of order or repeated")
 	}
+}
+
+// TestVStreamerGroupDrainBeforeReaderError checks that, with read-ahead
+// queueing events, a binlog read error is returned only once the events
+// queued before it are processed: without read-ahead the reader hands over
+// every event before its error, and the transactions it read must not be
+// dropped.
+func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns = 20
+	execStatements(t, inserts("group_t1", 0, txns))
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == txns })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	gs := newGroupTestStream(ctx, t, pos, map[string]string{"vstream-catchup-batching": "true"}, nil)
+	start, err := replication.DecodePosition(pos)
+	require.NoError(t, err)
+	gs.vs.pos = start
+	events := make(chan mysql.BinlogEvent, len(evs))
+	for _, ev := range evs {
+		events <- ev
+	}
+	errs := make(chan error, 1)
+	errs <- errors.New("binlog read failed")
+	result := make(chan error, 1)
+	go func() { result <- gs.vs.parseEvents(ctx, events, errs, func(mysql.BinlogEvent) {}) }()
+	select {
+	case err := <-result:
+		require.ErrorContains(t, err, "binlog read failed")
+	case <-time.After(groupTestWait):
+		require.FailNow(t, "stream did not end at the reader error")
+	}
+	commits := 0
+	for len(gs.msgs) > 0 {
+		commits += countType((<-gs.msgs).evs, binlogdatapb.VEventType_COMMIT)
+	}
+	require.Equal(t, txns, commits, "queued transactions dropped at the reader error")
 }
 
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
