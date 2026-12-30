@@ -1007,7 +1007,7 @@ func TestBackupResumesPrimaryTerm(t *testing.T) {
 func TestBackupKeepsReplacedPrimaryDrainedWhenReadOnlyFails(t *testing.T) {
 	ctx, tm, fake, qsc, _ := newBackupTest(t, topodatapb.TabletType_PRIMARY)
 	useFakeBackupStorage(t)
-	readOnlyErr := errors.New("injected super_read_only failure")
+	readOnlyErr := sqlerror.NewSQLError(sqlerror.ERSpecifiedAccessDenied, sqlerror.SSUnknownSQLState, "injected super_read_only failure")
 	mysqlctl.BackupRestoreEngineMap[primaryDrainEngine] = &duringBackupEngine{
 		FakeBackupEngine: mysqlctl.BackupRestoreEngineMap[primaryDrainEngine].(*mysqlctl.FakeBackupEngine),
 		during: func() {
