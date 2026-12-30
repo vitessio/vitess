@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -53,24 +54,30 @@ func recordPeak(peak *atomic.Int32, current int32) {
 }
 
 // TestBuildTargetsReadsWorkflowsConcurrently verifies that BuildTargets reads
-// the workflow from every target primary at once.
+// the workflow from as many target primaries at once as
+// shardWorkflowReadConcurrency allows, and never from more.
 func TestBuildTargetsReadsWorkflowsConcurrently(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	shards := []string{"-40", "40-80", "80-c0", "c0-"}
+	shards, err := key.GenerateShardRanges(2*shardWorkflowReadConcurrency, 0)
+	require.NoError(t, err)
 	ts, _ := newRecordingTopo(t, ctx, defaultCellName)
 	createKeyspaceShardsAndPrimaries(t, ctx, ts, defaultCellName, "targetks", shards, 200, true)
 
-	var inFlight atomic.Int32
-	allInFlight := make(chan struct{})
+	var inFlight, peak atomic.Int32
+	atLimit := make(chan struct{})
+	closeAtLimit := sync.OnceFunc(func() { close(atLimit) })
 	tmc := &hookTMClient{
 		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-			if inFlight.Add(1) == int32(len(shards)) {
-				close(allInFlight)
+			current := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			recordPeak(&peak, current)
+			if current == shardWorkflowReadConcurrency {
+				closeAtLimit()
 			}
 			select {
-			case <-allInFlight:
+			case <-atLimit:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -81,6 +88,7 @@ func TestBuildTargetsReadsWorkflowsConcurrently(t *testing.T) {
 	tgtInfo, err := BuildTargets(ctx, ts, tmc, "targetks", "wf1")
 	require.NoError(t, err)
 	assert.Len(t, tgtInfo.Targets, len(shards))
+	assert.EqualValues(t, shardWorkflowReadConcurrency, peak.Load())
 }
 
 // TestBuildTargetsDeterministicAggregationAndErrors verifies that BuildTargets

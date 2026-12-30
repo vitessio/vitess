@@ -30,8 +30,14 @@ func GetFullStatus(ctx context.Context, r Request, api *API) *JSONResponse {
 	if err != nil {
 		return NewJSONResponse(nil, err)
 	}
+
+	clusterID, err := r.RequiredQueryParam("cluster_id")
+	if err != nil {
+		return NewJSONResponse(nil, err)
+	}
+
 	status, err := api.server.GetFullStatus(ctx, &vtadminpb.GetFullStatusRequest{
-		ClusterId: r.URL.Query()["cluster_id"][0],
+		ClusterId: clusterID,
 		Alias:     alias,
 	})
 

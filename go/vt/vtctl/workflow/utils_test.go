@@ -18,6 +18,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 	"vitess.io/vitess/go/race"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/testfiles"
+	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -42,10 +45,12 @@ import (
 	"vitess.io/vitess/go/vt/topo/etcd2topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vschema"
 	"vitess.io/vitess/go/vt/proto/vtctldata"
 )
@@ -495,4 +500,62 @@ func TestLegacyBuildTargets(t *testing.T) {
 	assert.Equal(t, "t2", t2.Sources[1].Filter.Rules[1].Match)
 	assert.Equal(t, "t3", t2.Sources[2].Filter.Rules[0].Match)
 	assert.Equal(t, "t4", t2.Sources[2].Filter.Rules[1].Match)
+}
+
+// failingReadTMClient fails the workflow read of one tablet once as many reads
+// are in flight as readShardWorkflows allows. The other reads wait until they
+// are canceled.
+type failingReadTMClient struct {
+	*testTMClient
+	failUID uint32
+	err     error
+
+	reads atomic.Int32
+	full  chan struct{} // Closed by the read that reaches the limit.
+}
+
+func (tmc *failingReadTMClient) ReadVReplicationWorkflow(
+	ctx context.Context, tablet *topodatapb.Tablet,
+	req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest,
+) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if tmc.reads.Add(1) == shardWorkflowReadConcurrency {
+		close(tmc.full)
+	}
+	if tablet.Alias.Uid == tmc.failUID {
+		select {
+		case <-tmc.full:
+			return nil, tmc.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestBuildTargetsStopsAtFirstFailure confirms that when one shard's read fails,
+// BuildTargets returns that error, and the shards still queued behind the
+// concurrency limit are neither read nor logged as errors.
+func TestBuildTargetsStopsAtFirstFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	shardNames, err := key.GenerateShardRanges(2*shardWorkflowReadConcurrency, 0)
+	require.NoError(t, err)
+	sourceKeyspace := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKeyspace := &testKeyspace{KeyspaceName: "targetks", ShardNames: shardNames}
+	env := newTestEnv(t, ctx, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+
+	tmc := &failingReadTMClient{
+		testTMClient: env.tmc,
+		failUID:      startingTargetTabletUID, // The first shard's primary.
+		err:          errors.New("read failed"),
+		full:         make(chan struct{}),
+	}
+	logs := logtest.Capture(t, slog.LevelError)
+	_, err = BuildTargets(ctx, env.ts, tmc, targetKeyspace.KeyspaceName, "wf1")
+	require.ErrorIs(t, vterrors.UnwrapAll(err), tmc.err)
+	assert.EqualValues(t, shardWorkflowReadConcurrency, tmc.reads.Load())
+	assert.Empty(t, logs.Records(t))
 }

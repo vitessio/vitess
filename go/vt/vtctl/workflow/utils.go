@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -61,6 +62,11 @@ import (
 )
 
 const reverseSuffix = "_reverse"
+
+// shardWorkflowReadConcurrency is how many shards readShardWorkflows reads at a
+// time. It isn't topo.DefaultReadConcurrency, which already limits the topo
+// reads, as a low value of that would slow the tablet RPCs down too.
+const shardWorkflowReadConcurrency = 32
 
 func getTablesInKeyspace(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, keyspace string) ([]string, error) {
 	shards, err := ts.GetServingShards(ctx, keyspace)
@@ -95,9 +101,23 @@ func getTablesInKeyspace(ctx context.Context, ts *topo.Server, tmc tmclient.Tabl
 	return sourceTables, nil
 }
 
-// validateNewWorkflow ensures that the specified workflow doesn't already exist
-// in the keyspace.
+// validateWorkflowName rejects an empty workflow name. The tablet manager
+// refuses to read or delete a workflow with an empty name, so the
+// vtctldclient commands cannot cancel or delete vreplication streams created
+// under it.
+func validateWorkflowName(workflow string) error {
+	if workflow == "" {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "workflow name cannot be empty")
+	}
+	return nil
+}
+
+// validateNewWorkflow ensures that the specified workflow has a usable name
+// and doesn't already exist in the keyspace.
 func validateNewWorkflow(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient, keyspace, workflow string) error {
+	if err := validateWorkflowName(workflow); err != nil {
+		return err
+	}
 	allshards, err := ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
 	if err != nil {
 		return err
@@ -244,8 +264,8 @@ func stripAutoIncrement(ddl string, parser *sqlparser.Parser, replace func(colum
 			if node.Type.Options.Autoincrement {
 				node.Type.Options.Autoincrement = false
 				if replace != nil {
-					if err := replace(sqlparser.String(node.Name)); err != nil {
-						return false, vterrors.Wrapf(err, "failed to replace auto_increment column %q in %q", sqlparser.String(node.Name), ddl)
+					if err := replace(node.Name.String()); err != nil {
+						return false, vterrors.Wrapf(err, "failed to replace auto_increment column %q in %q", node.Name.String(), ddl)
 					}
 				}
 			}
@@ -345,21 +365,6 @@ func shouldInclude(table string, excludes []string) bool {
 	return !slices.Contains(excludes, table)
 }
 
-// targetShardResult holds what BuildTargets read for one target shard.
-type targetShardResult struct {
-	// shardName is the name of the target shard.
-	shardName string
-
-	// shard is the target shard record.
-	shard *topo.ShardInfo
-
-	// primary is the primary tablet of the target shard.
-	primary *topo.TabletInfo
-
-	// workflow is the workflow as read from the primary tablet.
-	workflow *tabletmanagerdatapb.ReadVReplicationWorkflowResponse
-}
-
 // BuildTargets collects MigrationTargets and other metadata (see TargetInfo)
 // from a workflow in the target keyspace.
 //
@@ -370,87 +375,38 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		return nil, err
 	}
 
-	shardNames := slices.Sorted(maps.Keys(targetShards))
-	shards := make([]*topo.ShardInfo, len(shardNames))
-	for i, shardName := range shardNames {
-		targetShard := targetShards[shardName]
-		if targetShard.PrimaryAlias == nil {
-			// This can happen if bad inputs are given.
-			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "shard %s/%s doesn't have a primary set", targetKeyspace, shardName)
-		}
-		shards[i] = targetShard
-	}
-
-	primaries, err := ts.GetPrimaryTablets(ctx, shards)
-	if err != nil {
-		return nil, err
-	}
-
-	workflows := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, len(primaries))
-	eg, egCtx := errgroup.WithContext(ctx)
-	for i, primary := range primaries {
-		eg.Go(func() error {
-			wf, err := tmc.ReadVReplicationWorkflow(egCtx, primary.Tablet, &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{
-				Workflow: workflow,
-			})
-			if err != nil {
-				return vterrors.Wrapf(err, "failed to read workflow %s on primary %s of shard %s/%s",
-					workflow, topoproto.TabletAliasString(primary.Alias), targetKeyspace, primary.Shard)
-			}
-			workflows[i] = wf
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
-
-	results := make([]targetShardResult, len(shardNames))
-	targetPrimaries := make(map[string]*topo.TabletInfo, len(shardNames))
-	for i, shardName := range shardNames {
-		results[i] = targetShardResult{
-			shardName: shardName,
-			shard:     shards[i],
-			primary:   primaries[i],
-			workflow:  workflows[i],
-		}
-		targetPrimaries[shardName] = primaries[i]
-	}
-	tgtInfo, err := aggregateTargets(targetKeyspace, workflow, results)
-	if err != nil {
-		return nil, err
-	}
-	tgtInfo.shards = targetShards
-	tgtInfo.primaries = targetPrimaries
-	return tgtInfo, nil
-}
-
-// aggregateTargets folds per-shard workflow reads in deterministic order into TargetInfo.
-func aggregateTargets(targetKeyspace, workflow string, results []targetShardResult) (*TargetInfo, error) {
 	var (
 		frozen          bool
 		optCells        string
 		optTabletTypes  string
-		targets         = make(map[string]*MigrationTarget, len(results))
+		targets         = make(map[string]*MigrationTarget, len(targetShards))
 		workflowType    binlogdatapb.VReplicationWorkflowType
 		workflowSubType binlogdatapb.VReplicationWorkflowSubType
 		options         vtctldatapb.WorkflowOptions
 	)
 
+	shardWorkflows, err := readShardWorkflows(ctx, ts, tmc, targetKeyspace, workflow, targetShards)
+	if err != nil {
+		return nil, err
+	}
+
 	// We check all shards in the target keyspace. Not all of them may have a
 	// stream. For example, if we're splitting -80 to [-40,40-80], only those
 	// two target shards will have vreplication streams, and the other shards in
 	// the target keyspace will not.
-	for _, res := range results {
-		wf := res.workflow
+	primaries := make(map[string]*topo.TabletInfo, len(shardWorkflows))
+	for _, result := range shardWorkflows {
+		primaries[result.shard.ShardName()] = result.primary
+
+		wf := result.workflow
 		if wf == nil || len(wf.Streams) < 1 {
 			continue
 		}
 
 		target := &MigrationTarget{
-			si:      res.shard,
-			primary: res.primary,
-			Sources: make(map[int32]*binlogdatapb.BinlogSource, len(wf.Streams)),
+			si:      result.shard,
+			primary: result.primary,
+			Sources: make(map[int32]*binlogdatapb.BinlogSource),
 		}
 
 		optCells = wf.Cells
@@ -471,7 +427,7 @@ func aggregateTargets(targetKeyspace, workflow string, results []targetShardResu
 			target.Sources[stream.Id] = stream.Bls
 		}
 
-		targets[res.shardName] = target
+		targets[result.shard.ShardName()] = target
 	}
 
 	if len(targets) == 0 {
@@ -486,7 +442,67 @@ func aggregateTargets(targetKeyspace, workflow string, results []targetShardResu
 		WorkflowType:    workflowType,
 		WorkflowSubType: workflowSubType,
 		Options:         &options,
+		shards:          targetShards,
+		primaries:       primaries,
 	}, nil
+}
+
+// shardWorkflow is a workflow as the primary tablet of one shard reports it.
+type shardWorkflow struct {
+	shard    *topo.ShardInfo
+	primary  *topo.TabletInfo
+	workflow *tabletmanagerdatapb.ReadVReplicationWorkflowResponse
+}
+
+// readShardWorkflows reads the workflow from the primary tablet of each of the
+// keyspace's shards, and returns the results in the order of the shards' names.
+//
+// It reads the shards in parallel. SwitchTraffic calls it while it holds
+// keyspace locks that nothing renews, and reading a large keyspace's shards one
+// at a time could outlast them.
+func readShardWorkflows(
+	ctx context.Context, ts *topo.Server, tmc tmclient.TabletManagerClient,
+	keyspace, workflow string, shards map[string]*topo.ShardInfo,
+) ([]shardWorkflow, error) {
+	shardNames := slices.Sorted(maps.Keys(shards))
+	sortedShards := make([]*topo.ShardInfo, len(shardNames))
+	for i, shardName := range shardNames {
+		if shards[shardName].PrimaryAlias == nil {
+			// This can happen if bad inputs are given.
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+				"shard %s/%s doesn't have a primary set", keyspace, shardName)
+		}
+		sortedShards[i] = shards[shardName]
+	}
+	primaries, err := ts.GetPrimaryTablets(ctx, sortedShards)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]shardWorkflow, len(sortedShards))
+	eg, ctx := errgroup.WithContext(ctx)
+	eg.SetLimit(shardWorkflowReadConcurrency)
+	for i, primary := range primaries {
+		eg.Go(func() error {
+			// Once a shard fails, the ones still queued behind the limit run
+			// with a canceled context.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			wf, err := tmc.ReadVReplicationWorkflow(ctx, primary.Tablet,
+				&tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: workflow})
+			if err != nil {
+				return vterrors.Wrapf(err, "failed to read workflow %s on primary %s of shard %s/%s",
+					workflow, topoproto.TabletAliasString(primary.Alias), keyspace, primary.Shard)
+			}
+			results[i] = shardWorkflow{shard: sortedShards[i], primary: primary, workflow: wf}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func getSourceAndTargetKeyRanges(sourceShards, targetShards []string) (*topodatapb.KeyRange, *topodatapb.KeyRange, error) {
@@ -1117,4 +1133,177 @@ func processWorkflowActionOptions(opts []WorkflowActionOption) workflowActionOpt
 		o.apply(&options)
 	}
 	return options
+}
+
+// unlockKeyspace releases the lock on keyspace with unlock, for an action that
+// returns *actionErr. If the action succeeded but the release fails, as it does
+// when the lock was lost, it adds a warning to warnings rather than fail the
+// action: the action's work is done, and an error would keep a cancel from
+// deleting the workflow, or make a completed workflow look like it wasn't.
+func unlockKeyspace(
+	unlock func(*error), keyspace string, actionErr *error, warnings *[]string,
+) {
+	err := *actionErr
+	// unlock logs a failed release only if the action failed too.
+	unlock(&err)
+	if *actionErr != nil || err == nil {
+		return
+	}
+	log.Warn("failed to release the keyspace lock",
+		slog.String("keyspace", keyspace),
+		slog.Any("error", err))
+	*warnings = append(*warnings, fmt.Sprintf(
+		"failed to release the %s keyspace lock, which may have been lost while it was held, "+
+			"or may stay held until it expires: %v",
+		keyspace, err))
+}
+
+// keyspaceLockKeepAliveInterval is how often keepKeyspaceLocksAlive checks the
+// keyspace locks. It must be well below the lock's lease TTL, which with the
+// etcd topo is --topo-etcd-lease-ttl (30s by default). The locks that switchReads
+// and switchWrites take have their own TTL instead, and the shortest is a
+// --timeout of 1s for switchReads. The topo API doesn't expose the
+// lease's TTL, so the interval can't be derived from it. A fixed 1s still
+// tries to renew a lease about twice per TTL even at etcd's minimum: etcd
+// raises a shorter TTL to 1.5 times its election timeout, rounded up to whole
+// seconds, which is 2s with the default 1s election timeout. It is a variable
+// so that tests can shorten it.
+var keyspaceLockKeepAliveInterval = time.Second
+
+// lockTargetKeyspace locks the target keyspace for the actions that already hold
+// the source keyspace lock: dropSources, dropTargets, switchReads and
+// switchWrites. The wait for another action to release the target keyspace lock
+// can outlast the source keyspace lock's lease, so it keeps that lock alive while
+// it waits. A dry run holds no locks.
+//
+// Complete and a ReverseTraffic that uses the reverse workflow take the two locks
+// in opposite orders. If each holds one and waits for the other, neither lease
+// lapses, so the first to reach --lock-timeout fails, before it changes anything,
+// and releases its lock. If they reach it together, both fail.
+func lockTargetKeyspace(
+	ctx context.Context, sw iswitcher, ts *trafficSwitcher, action string, dryRun bool,
+	opts ...topo.LockOption,
+) (context.Context, func(*error), error) {
+	if !dryRun {
+		stopKeepAlive, err := keepKeyspaceLocksAlive(ctx, ts.SourceKeyspaceName())
+		if err != nil {
+			return nil, nil, err
+		}
+		defer stopKeepAlive()
+	}
+	return sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), action, opts...)
+}
+
+// keepWorkflowLocksAlive keeps the keyspace locks that dropSources and
+// dropTargets take, on the target keyspace and, unless ignoreSourceKeyspace is
+// set, the source keyspace, until the returned stop function is called. See
+// keepKeyspaceLocksAlive.
+func keepWorkflowLocksAlive(
+	ctx context.Context, ts *trafficSwitcher, ignoreSourceKeyspace bool,
+) (func(), error) {
+	keyspaces := []string{ts.TargetKeyspaceName()}
+	if !ignoreSourceKeyspace && ts.SourceKeyspaceName() != ts.TargetKeyspaceName() {
+		keyspaces = append(keyspaces, ts.SourceKeyspaceName())
+	}
+	return keepKeyspaceLocksAlive(ctx, keyspaces...)
+}
+
+// keepKeyspaceLocksAlive checks the locks that ctx holds on keyspaces every
+// keyspaceLockKeepAliveInterval, until the returned stop function is called or
+// ctx is done. With the etcd topo, a keyspace lock's lease is renewed only when
+// the lock is checked, so without this the lock is lost --topo-etcd-lease-ttl, or
+// the TTL that it was taken with, after it is acquired if the holder does slow
+// work, such as dropping tables, without updating the topo in between.
+//
+// It first checks each lock once, and returns the first failure without
+// starting the checks that follow, so that the caller can stop before it
+// changes anything. A lock can be lost before then, such as the source keyspace
+// lock when the checks fail for about a lease TTL while lockTargetKeyspace
+// waits. With the etcd topo, this first check also renews the leases that are
+// still alive.
+//
+// A failed check after that is logged but, on purpose, not acted on. With the
+// etcd topo, the checks continue, so a check that fails only because etcd is
+// briefly unavailable can still renew the lease once etcd is back, and the
+// lease is lost for good only once the checks have failed for about a lease
+// TTL. The action then carries on without the lock: the DROPs in flight, the
+// tables that each shard has still to drop, and its later steps up to the
+// first topo update that checks the lock, such as the denied tables update,
+// which fails. Some cleanups, such as a Reshard's and a Migrate's, make no
+// such update, and their unlock fails instead, which unlockKeyspace reports as
+// a warning.
+//
+// Carrying on isn't always safe. Complete and ReverseTraffic for the same
+// workflow lock different workflow names (<target>/<workflow> and
+// <source>/<workflow>_reverse), so only the keyspace locks keep them apart.
+// Once those are lost, ReverseTraffic can route traffic back to the source
+// while Complete is still dropping the tables there. Cancelling the action
+// once the lease is gone would make that less likely, but wouldn't stop the
+// DROPs in flight, and a Reshard's or a Migrate's cleanup can't be rerun once
+// it has deleted the source shards or the streams, so the action is left to
+// finish.
+//
+// The checks go on while the action waits for another topo lock, such as the
+// target keyspace lock or the routing rules lock, which can also outlast the
+// lease. That needs topo.KeyspaceLockChecker: topo.CheckKeyspaceLocked would
+// wait for that lock.
+//
+// The caller must call stop before it releases the locks. stop cancels an
+// in-flight check rather than wait for it, so that a topo that doesn't answer
+// can't hold up the unlocks, and then waits for the goroutine to return.
+func keepKeyspaceLocksAlive(ctx context.Context, keyspaces ...string) (func(), error) {
+	checks := make([]func(context.Context) error, len(keyspaces))
+	for i, keyspace := range keyspaces {
+		check, err := topo.KeyspaceLockChecker(ctx, keyspace)
+		if err == nil {
+			err = checkKeyspaceLock(ctx, check)
+		}
+		if err != nil {
+			return nil, vterrors.Wrapf(err, "failed to check the %s keyspace lock", keyspace)
+		}
+		checks[i] = check
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(keyspaceLockKeepAliveInterval)
+		defer ticker.Stop()
+		// Log a failure only when the previous check of that keyspace passed.
+		failing := make([]bool, len(keyspaces))
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			for i, keyspace := range keyspaces {
+				err := checkKeyspaceLock(ctx, checks[i])
+				if ctx.Err() != nil {
+					// stop was called, or the caller's ctx is done, so the check
+					// may have failed only because it was cancelled.
+					return
+				}
+				if err != nil && !failing[i] {
+					log.Warn("failed to check the keyspace lock",
+						slog.String("keyspace", keyspace),
+						slog.Any("error", err))
+				}
+				failing[i] = err != nil
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-stopped
+	}, nil
+}
+
+// checkKeyspaceLock runs check, which topo.KeyspaceLockChecker returned, within
+// topo.RemoteOperationTimeout. Without the timeout, the etcd topo's check waits
+// for etcd for as long as ctx lasts.
+func checkKeyspaceLock(ctx context.Context, check func(context.Context) error) error {
+	checkCtx, cancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
+	defer cancel()
+	return check(checkCtx)
 }

@@ -212,6 +212,12 @@ func (be *MySQLShellBackupEngine) ExecuteBackup(ctx context.Context, params Back
 	lockWaiterWriter.Close()
 	cmdWg.Wait()
 
+	// mysqlsh has exited, so nothing needs the global read lock any more. If
+	// releaseReadLock didn't see mysqlsh release its own lock, ours is still held,
+	// so release it now: the deferred release runs only after the MANIFEST upload
+	// below has been waited for.
+	_ = params.Mysqld.ReleaseGlobalReadLock(context.Background())
+
 	if err != nil {
 		return BackupUnusable, vterrors.Wrap(err, mysqlShellBackupEngineName+" failed")
 	}
@@ -227,7 +233,17 @@ func (be *MySQLShellBackupEngine) ExecuteBackup(ctx context.Context, params Back
 	if err != nil {
 		return BackupUnusable, vterrors.Wrapf(err, "cannot add %v to backup", backupManifestFileName)
 	}
-	defer closeFile(mwc, backupManifestFileName, params.Logger, &finalErr)
+	defer func() {
+		closeFile(mwc, backupManifestFileName, params.Logger, &finalErr)
+		bh.Wait()
+		if finalErr == nil {
+			finalErr = vterrors.Wrapf(bh.Error(), "cannot upload %v", backupManifestFileName)
+		}
+		// A MANIFEST that failed to close or finish uploading is not usable.
+		if finalErr != nil {
+			result = BackupUnusable
+		}
+	}()
 
 	// Get the hostname
 	hostname, err := netutil.FullyQualifiedHostname()

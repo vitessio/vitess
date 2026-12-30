@@ -21,9 +21,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql"
@@ -189,6 +192,76 @@ func TestConsolidatorEnabledReplicasWithDirective(t *testing.T) {
 			`select /*vt+ CONSOLIDATOR=enabled_replicas */ id2 from t1 where sleep(2) = 0 order by id1 asc limit 1`,
 			true,
 		},
+	})
+}
+
+// TestConsolidatorWithConnectionSettings checks that reads that run with different session settings aren't
+// consolidated, and that reads with the same settings still are. VTGate can't put time_zone in a SET_VAR hint, so it
+// sends these reads with the session's settings, and vttablet runs them on a pool connection with those settings.
+// A read that joined another one with a different time zone would get the other one's result.
+func TestConsolidatorWithConnectionSettings(t *testing.T) {
+	const query = `select id2, from_unixtime(0) from t1 where sleep(2) = 0 order by id1 asc limit 1`
+	primary := clusterInstance.Keyspaces[0].Shards[0].PrimaryTablet().VttabletProcess
+	// settingsConsolidations counts the consolidations of this query with connection settings, whose keys start
+	// with the settings.
+	settingsConsolidations := func(t *testing.T) int {
+		consolidations, err := primary.GetConsolidations()
+		require.NoError(t, err)
+		total := 0
+		for key, count := range consolidations {
+			if strings.HasPrefix(key, "/* settings ") && strings.Contains(key, "from_unixtime") {
+				total += count
+			}
+		}
+		return total
+	}
+	// readConcurrently runs the query at once on a connection for each time zone, and returns the value of
+	// from_unixtime(0) that each connection got.
+	readConcurrently := func(t *testing.T, workload string, timeZones ...string) []string {
+		conns := make([]*mysql.Conn, len(timeZones))
+		for i, timeZone := range timeZones {
+			conn, err := mysql.Connect(t.Context(), &vtParams)
+			require.NoError(t, err)
+			t.Cleanup(conn.Close)
+			utils.Exec(t, conn, "use @primary")
+			utils.Exec(t, conn, "set workload = "+workload)
+			utils.Exec(t, conn, fmt.Sprintf("set time_zone = '%s'", timeZone))
+			conns[i] = conn
+		}
+		values := make([]string, len(conns))
+		errs := make(chan error, len(conns))
+		var wg sync.WaitGroup
+		for i, conn := range conns {
+			wg.Go(func() {
+				qr, err := conn.ExecuteFetch(query, 1000, true)
+				if err == nil && len(qr.Rows) == 1 {
+					values[i] = qr.Rows[0][1].ToString()
+				}
+				errs <- err
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		return values
+	}
+
+	t.Run("different time zones", func(t *testing.T) {
+		values := readConcurrently(t, "oltp", "+00:00", "+05:00")
+		assert.Equal(t, []string{"1970-01-01 00:00:00", "1970-01-01 05:00:00"}, values)
+	})
+	t.Run("same time zone", func(t *testing.T) {
+		before := settingsConsolidations(t)
+		values := readConcurrently(t, "oltp", "+05:00", "+05:00")
+		assert.Equal(t, []string{"1970-01-01 05:00:00", "1970-01-01 05:00:00"}, values)
+		assert.Greater(t, settingsConsolidations(t), before, "the reads with the same time zone weren't consolidated")
+	})
+	// The stream consolidator doesn't record on the consolidations page, so only the values are checked.
+	t.Run("different time zones, olap", func(t *testing.T) {
+		values := readConcurrently(t, "olap", "+00:00", "+05:00")
+		assert.Equal(t, []string{"1970-01-01 00:00:00", "1970-01-01 05:00:00"}, values)
 	})
 }
 
