@@ -34,8 +34,6 @@ type Condition struct {
 
 // PlanSwitcher chooses between a baseline and an optimized plan based on conditions
 type PlanSwitcher struct {
-	noTxNeeded
-
 	// Conditions lists the conditions that need to be true for the optimized plan to be used
 	Conditions  []Condition
 	Baseline    Primitive
@@ -88,6 +86,11 @@ func (s *PlanSwitcher) TryStreamExecute(
 		return s.BaselineErr
 	}
 	return s.Baseline.TryStreamExecute(ctx, vcursor, bindVars, wantfields, callback)
+}
+
+// NeedsTransaction implements the Primitive interface
+func (s *PlanSwitcher) NeedsTransaction() bool {
+	return s.Optimized.NeedsTransaction() || (s.Baseline != nil && s.Baseline.NeedsTransaction())
 }
 
 func (s *PlanSwitcher) Inputs() ([]Primitive, []map[string]any) {
