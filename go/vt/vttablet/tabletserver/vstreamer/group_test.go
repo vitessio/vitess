@@ -19,6 +19,7 @@ package vstreamer
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -151,11 +152,14 @@ func xidsSeen(evs []mysql.BinlogEvent) int {
 
 // replayGroupStream runs a batching stream at pos on evs, all queued before
 // it starts: every event but the last finds the next one waiting. If
-// throttled is set, the stream is throttled while it returns true.
-func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, throttled func() bool) *groupTestStream {
+// throttled is set, the stream is throttled while it returns true. overrides
+// adds config overrides.
+func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, throttled func() bool, overrides map[string]string) *groupTestStream {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	gs := newGroupTestStream(ctx, t, pos, map[string]string{"vstream-catchup-batching": "true"}, throttled)
+	opts := map[string]string{"vstream-catchup-batching": "true"}
+	maps.Copy(opts, overrides)
+	gs := newGroupTestStream(ctx, t, pos, opts, throttled)
 	start, err := replication.DecodePosition(pos)
 	require.NoError(t, err)
 	gs.vs.pos = start
@@ -563,7 +567,7 @@ func TestVStreamerGroupFlushWhenQueueDrains(t *testing.T) {
 	// Each commit, the last one too, finds the next event waiting and is
 	// held: only the queue draining can send them.
 	base := engine.vstreamerGroupedCommits.Get()
-	gs := replayGroupStream(t, pos, evs, nil)
+	gs := replayGroupStream(t, pos, evs, nil, nil)
 	deadline := time.After(groupTestWait)
 	for {
 		select {
@@ -599,7 +603,7 @@ func TestVStreamerGroupFlushOnError(t *testing.T) {
 	evs = append(evs, mysql.NewInvalidEvent())
 
 	base := engine.vstreamerGroupedCommits.Get()
-	gs := replayGroupStream(t, pos, evs, nil)
+	gs := replayGroupStream(t, pos, evs, nil, nil)
 	select {
 	case <-gs.ended:
 	case <-time.After(groupTestWait):
@@ -612,6 +616,42 @@ func TestVStreamerGroupFlushOnError(t *testing.T) {
 		commits += countType((<-gs.msgs).evs, binlogdatapb.VEventType_COMMIT)
 	}
 	require.Equal(t, txns, commits, "held commits dropped at the error")
+}
+
+// TestVStreamerGroupFlushDuringLargeTxn checks that held commits do not wait
+// for the end of a large transaction whose rows are all filtered out: such a
+// transaction adds nothing to the message, and the next binlog event is
+// always waiting, so only the binlog bytes read can tell that time passes.
+func TestVStreamerGroupFlushDuringLargeTxn(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	const txns, noiseRows, packetSize = 3, 10000, 16000
+	vals := make([]string, noiseRows)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("(%d)", i)
+	}
+	execStatements(t, append(inserts("group_t1", 0, txns), "insert into group_noise values "+strings.Join(vals, ", ")))
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool { return xidsSeen(evs) == txns+1 })
+
+	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-packet-size": strconv.Itoa(packetSize)})
+	var perMsg []int
+	deadline := time.After(groupTestWait)
+	for got := 0; got < txns+1; {
+		select {
+		case m := <-gs.msgs:
+			if n := countType(m.evs, binlogdatapb.VEventType_COMMIT); n > 0 {
+				perMsg = append(perMsg, n)
+				got += n
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for commits", "got %v", perMsg)
+		}
+	}
+	require.Equal(t, []int{txns, 1}, perMsg, "held commits waited for the large transaction")
 }
 
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
@@ -650,7 +690,7 @@ func TestVStreamerGroupJournalAfterFlush(t *testing.T) {
 	var checks atomic.Int64
 	gs := replayGroupStream(t, pos, evs, func() bool {
 		return checks.Add(1) == int64(xids[1]+1)
-	})
+	}, nil)
 	got, journals := 0, 0
 	deadline := time.After(groupTestWait)
 	for got < len(xids) {

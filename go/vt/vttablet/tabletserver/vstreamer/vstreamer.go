@@ -318,9 +318,13 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 		// group, so it is cleared only when the transaction ends: held
 		// commits can be sent, or a packet split, in the middle of it.
 		txnHasJournal bool
+		// readSinceHold counts the binlog bytes read since a commit was last
+		// held. A large transaction whose rows are all filtered out adds
+		// nothing to the message, so this bounds how long held commits wait.
+		readSinceHold int
 	)
 	resetGroup := func() {
-		groupedTxns, groupEnd, groupEndSize = 0, 0, 0
+		groupedTxns, groupEnd, groupEndSize, readSinceHold = 0, 0, 0, 0
 	}
 	// groupedEventSize is what a non-row event adds toward the packet size
 	// while grouping, so that a run of filtered-out transactions (BEGIN, GTID,
@@ -454,6 +458,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 					groupedTxns++
 					groupEnd = len(bufferedEvents)
 					groupEndSize = curSize
+					readSinceHold = 0
 					vs.vse.vstreamerGroupedCommits.Add(1)
 					return nil
 				}
@@ -638,6 +643,18 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "unexpected server EOF while parsing events")
 			}
 			eventReceived()
+			if groupedTxns > 0 {
+				readSinceHold += len(ev.Bytes())
+				if readSinceHold > vs.config.VStreamPacketSize {
+					if err := flushGroup(); err != nil {
+						if err == io.EOF {
+							return nil
+						}
+						vs.vse.errorCounts.Add("Send", 1)
+						return vterrors.Wrapf(err, "failed to send grouped transactions")
+					}
+				}
+			}
 			vevents, err := vs.parseEvent(ev, bufferAndTransmit)
 			if err != nil {
 				vs.vse.errorCounts.Add("ParseEvent", 1)
