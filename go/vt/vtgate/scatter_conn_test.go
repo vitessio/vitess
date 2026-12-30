@@ -2352,25 +2352,36 @@ func TestUnlockTablesRunsAfterRefusedCatchUp(t *testing.T) {
 	assert.Zero(t, other.SettingsVersion)
 }
 
-// TestTargetedReleaseLockRunsAfterRefusedCatchUp: a shard-targeted SELECT
-// goes to the shard's reserved connection, where a targeted get_lock() took
-// the lock. A SELECT of lock functions only doesn't depend on the settings,
-// so it reaches a connection whose catch-up MySQL refuses and releases the
-// lock there.
-func TestTargetedReleaseLockRunsAfterRefusedCatchUp(t *testing.T) {
-	env := newSettingsEnv(t)
-	session, _, other := twoShardSession(t, env, false)
-	otherSbc := env.primaries["40-60"]
-	session.SetSystemVariable("time_zone", "'No/Such_Zone'")
-	failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
+// TestTargetedLockReleaseRunsAfterRefusedCatchUp: a shard-targeted
+// statement goes to the shard's reserved connection, where a targeted
+// get_lock() or LOCK TABLES took the lock. A SELECT of lock functions only
+// and UNLOCK TABLES don't depend on the settings, so they reach a connection
+// whose catch-up MySQL refuses and release the lock there, whether they
+// stream or not.
+func TestTargetedLockReleaseRunsAfterRefusedCatchUp(t *testing.T) {
+	for _, tc := range []struct{ sql, sent string }{
+		{"select release_lock('a')", "select release_lock('a') from dual"},
+		{"unlock tables", "unlock tables"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.sql, stream), func(t *testing.T) {
+				env := newSettingsEnv(t)
+				session, _, other := twoShardSession(t, env, false)
+				otherSbc := env.primaries["40-60"]
+				session.SetSystemVariable("time_zone", "'No/Such_Zone'")
+				failSQL(otherSbc, "set time_zone = 'No/Such_Zone'", noSuchZone)
 
-	session.TargetString = KsTestSharded + ":40-60"
-	env.exec(t, session, "select release_lock('a')")
-	assertSent(t, otherSbc,
-		sentQuery{sql: "set time_zone = 'No/Such_Zone'", reservedID: other.ReservedId},
-		sentQuery{sql: "select release_lock('a') from dual", reservedID: other.ReservedId},
-	)
-	assert.Zero(t, other.SettingsVersion)
+				session.TargetString = KsTestSharded + ":40-60"
+				if stream {
+					env.streamExec(t, session, tc.sql)
+				} else {
+					env.exec(t, session, tc.sql)
+				}
+				assert.Equal(t, []string{"set time_zone = 'No/Such_Zone'", tc.sent}, sqls(sent(otherSbc)))
+				assert.Zero(t, other.SettingsVersion)
+			})
+		}
+	}
 }
 
 // TestSetOfUnversionedValueSends:an older vtgate keeps no versions, and a

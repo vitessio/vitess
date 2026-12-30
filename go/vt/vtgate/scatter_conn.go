@@ -577,8 +577,11 @@ func (stc *ScatterConn) StreamExecuteMulti(
 
 			switch info.actionNeeded {
 			case nothing:
-				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
-				if err == nil {
+				use := settingsUseOf(query, session)
+				if use != ignoresSettings {
+					err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
+				}
+				if use.runs(err) {
 					err = qs.StreamExecute(ctx, session, rs.Target, query, bindVars[i], transactionID, reservedID, opts, observedCallback)
 				}
 				if err != nil {
@@ -594,7 +597,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 				}
 			case begin:
 				err = catchUpSettings(ctx, primitive, qs, session, rs, info, opts)
-				if err == nil {
+				if settingsUseOf(query, session).runs(err) {
 					var state queryservice.TransactionState
 					state, err = qs.BeginStreamExecute(ctx, session, rs.Target, session.SavePoints(), query, bindVars[i], reservedID, opts, observedCallback)
 					transactionID = state.TransactionID

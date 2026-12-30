@@ -170,6 +170,10 @@ func (s *Send) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars m
 		}
 		multiBindVars[i] = bv
 	}
+	if s.LockFunctionsOnly {
+		vcursor.Session().SetRunsAfterRefusedCatchUp(true)
+		defer vcursor.Session().SetRunsAfterRefusedCatchUp(false)
+	}
 	errors := vcursor.StreamExecuteMulti(ctx, s, s.Query, rss, multiBindVars, s.IsDML, s.canAutoCommit(vcursor, rss), false, callback)
 	return vterrors.Aggregate(errors)
 }
