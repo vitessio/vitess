@@ -421,3 +421,35 @@ func TestCachedConnClient_evictions(t *testing.T) {
 	err = client.Ping(dialCtx, tablets[4]) // this will enter the poll loop and evict a connection
 	assert.NoError(t, err, "should have evicted a conn and succeeded to dial")
 }
+
+// TestCachedConnClient_evictionQueueEmpty verifies that a dial waits when other
+// dials in progress hold every slot of the pool and no connection is cached yet,
+// and that it uses a slot that a failed dial frees.
+func TestCachedConnClient_evictionQueueEmpty(t *testing.T) {
+	addr, shutdown := grpcTestServer(t, tmrpctest.NewFakeRPCTM(t))
+	defer shutdown()
+	tablet := &topodatapb.Tablet{
+		Hostname: addr.IP.String(),
+		PortMap:  map[string]int32{"grpc": int32(addr.Port)},
+	}
+
+	client := NewCachedConnClient(1)
+	dialer := client.dialer.(*cachedConnDialer)
+	require.True(t, dialer.connWaitSema.TryAcquire(1))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := dialer.dial(ctx, tablet)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	_, _, found, err := dialer.pollOnce(t.Context(), getTabletAddr(tablet))
+	require.NoError(t, err)
+	require.False(t, found)
+
+	dialer.connWaitSema.Release(1)
+	_, closer, found, err := dialer.pollOnce(t.Context(), getTabletAddr(tablet))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NoError(t, closer.Close())
+	client.Close()
+}
