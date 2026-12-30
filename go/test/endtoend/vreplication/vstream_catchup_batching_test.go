@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
@@ -150,6 +151,12 @@ func TestVStreamCatchupBatchingVTGate(t *testing.T) {
 	_, err = source.QueryTablet(fmt.Sprintf("call catchup_backlog(%d, %d, %d)", txns, rowsPerTxn, every), catchupSourceKs, true)
 	require.NoError(t, err)
 	wantRows := txns / every * rowsPerTxn
+	// The backlog ends with transactions that the stream filters out: read
+	// through the last of them too.
+	qr, err = source.QueryTablet("select @@global.gtid_executed", catchupSourceKs, false)
+	require.NoError(t, err)
+	end, err := replication.DecodePosition("MySQL56/" + qr.Rows[0][0].ToString())
+	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
@@ -163,8 +170,8 @@ func TestVStreamCatchupBatchingVTGate(t *testing.T) {
 	require.NoError(t, err)
 
 	var lastID int64
-	rows := 0
-	for rows < wantRows {
+	rows, reachedEnd := 0, false
+	for rows < wantRows || !reachedEnd {
 		evs, err := reader.Recv()
 		if err == io.EOF {
 			break
@@ -173,6 +180,10 @@ func TestVStreamCatchupBatchingVTGate(t *testing.T) {
 		commits := 0
 		for _, ev := range evs {
 			switch ev.Type {
+			case binlogdatapb.VEventType_VGTID:
+				pos, err := replication.DecodePosition(ev.Vgtid.ShardGtids[0].Gtid)
+				require.NoError(t, err)
+				reachedEnd = pos.AtLeast(end)
 			case binlogdatapb.VEventType_COMMIT:
 				commits++
 			case binlogdatapb.VEventType_ROW:
@@ -188,5 +199,6 @@ func TestVStreamCatchupBatchingVTGate(t *testing.T) {
 		require.LessOrEqual(t, commits, 1, "VTGate sent several transactions in one response")
 	}
 	require.Equal(t, wantRows, rows)
+	require.True(t, reachedEnd, "the stream ended before the backlog's last transaction")
 	require.Greater(t, groupedCommits(t, source), before, "the source grouped no transactions")
 }
