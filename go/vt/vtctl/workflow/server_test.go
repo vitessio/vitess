@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -42,6 +43,7 @@ import (
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -3662,169 +3664,6 @@ func TestMaterializeAddTables(t *testing.T) {
 		})
 	}
 }
-<<<<<<< HEAD
-||||||| parent of be539bc1e6 (vtctl/workflow: report a failed state reload after a multi-tenant switch (#22584))
-
-func TestMoveTablesPreventsSourceEqualsTarget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-
-	_, err := NewServer(vtenv.NewTestEnv(), ts, nil).MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks1",
-		Workflow:       "wf1",
-	})
-
-	require.ErrorContains(t, err, "source and target keyspace must be different for MoveTables workflows")
-}
-
-// TestCreateRejectsEmptyWorkflowName ensures that every workflow create
-// refuses an empty workflow name. The tablet manager rejects an empty name
-// when a workflow is read or deleted, so the vtctldclient commands cannot
-// cancel or delete streams created under it.
-func TestCreateRejectsEmptyWorkflowName(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-	ws := NewServer(vtenv.NewTestEnv(), ts, nil)
-
-	_, err := ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		AllTables:      true,
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "MoveTables")
-
-	_, err = ws.MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		MountName:      "ext1",
-		AllTables:      true,
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Migrate")
-
-	_, err = ws.ReshardCreate(ctx, &vtctldatapb.ReshardCreateRequest{
-		Keyspace:     "ks1",
-		SourceShards: []string{"0"},
-		TargetShards: []string{"-80", "80-"},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Reshard")
-
-	err = ws.Materialize(ctx, &vtctldatapb.MaterializeSettings{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
-			TargetTable:      "t1",
-			SourceExpression: "select * from t1",
-		}},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Materialize")
-
-	_, err = ws.LookupVindexCreate(ctx, &vtctldatapb.LookupVindexCreateRequest{
-		Keyspace: "ks1",
-		Vindex:   &vschemapb.Keyspace{},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "LookupVindex")
-}
-
-func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-
-	_, err := NewServer(vtenv.NewTestEnv(), ts, nil).MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks1",
-		Workflow:       "wf1",
-		MountName:      "ext1",
-	})
-	require.NotContains(t, err.Error(), "source and target keyspace must be different for MoveTables workflows")
-}
-=======
-
-func TestMoveTablesPreventsSourceEqualsTarget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-
-	_, err := NewServer(vtenv.NewTestEnv(), ts, nil).MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks1",
-		Workflow:       "wf1",
-	})
-
-	require.ErrorContains(t, err, "source and target keyspace must be different for MoveTables workflows")
-}
-
-// TestCreateRejectsEmptyWorkflowName ensures that every workflow create
-// refuses an empty workflow name. The tablet manager rejects an empty name
-// when a workflow is read or deleted, so the vtctldclient commands cannot
-// cancel or delete streams created under it.
-func TestCreateRejectsEmptyWorkflowName(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-	ws := NewServer(vtenv.NewTestEnv(), ts, nil)
-
-	_, err := ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		AllTables:      true,
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "MoveTables")
-
-	_, err = ws.MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		MountName:      "ext1",
-		AllTables:      true,
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Migrate")
-
-	_, err = ws.ReshardCreate(ctx, &vtctldatapb.ReshardCreateRequest{
-		Keyspace:     "ks1",
-		SourceShards: []string{"0"},
-		TargetShards: []string{"-80", "80-"},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Reshard")
-
-	err = ws.Materialize(ctx, &vtctldatapb.MaterializeSettings{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks2",
-		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
-			TargetTable:      "t1",
-			SourceExpression: "select * from t1",
-		}},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "Materialize")
-
-	_, err = ws.LookupVindexCreate(ctx, &vtctldatapb.LookupVindexCreateRequest{
-		Keyspace: "ks1",
-		Vindex:   &vschemapb.Keyspace{},
-	})
-	require.ErrorContains(t, err, "workflow name cannot be empty", "LookupVindex")
-}
-
-func TestMigrateAllowsSourceEqualsTarget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	ts := memorytopo.NewServer(ctx, "cell1")
-
-	_, err := NewServer(vtenv.NewTestEnv(), ts, nil).MigrateCreate(ctx, &vtctldatapb.MigrateCreateRequest{
-		SourceKeyspace: "ks1",
-		TargetKeyspace: "ks1",
-		Workflow:       "wf1",
-		MountName:      "ext1",
-	})
-	require.NotContains(t, err.Error(), "source and target keyspace must be different for MoveTables workflows")
-}
 
 // TestWorkflowSwitchTrafficReportsMultiTenantReloadError verifies that when
 // reloading the state of a multi-tenant migration fails after its traffic has
@@ -3858,7 +3697,7 @@ func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
 			lastSwitchStep := strings.Contains(query, "message = 'FROZEN'")
 			if lastSwitchStep {
-				env.topoFactory.AddOperationError(memorytopo.Get, topo.MirrorRulesFile, errors.New("injected mirror rules reload error"))
+				env.topoFactory.AddOperationError(memorytopo.Get, path.Join(topo.KeyspacesPath, "sourceks", topo.VSchemaFile), errors.New("injected source vschema reload error"))
 			}
 			return &querypb.QueryResult{}, nil
 		},
@@ -3874,6 +3713,5 @@ func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Contains(t, resp.CurrentState, "Error reloading workflow state after switching traffic:")
-	assert.Contains(t, resp.CurrentState, "injected mirror rules reload error")
+	assert.Contains(t, resp.CurrentState, "injected source vschema reload error")
 }
->>>>>>> be539bc1e6 (vtctl/workflow: report a failed state reload after a multi-tenant switch (#22584))
