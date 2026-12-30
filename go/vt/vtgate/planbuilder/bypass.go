@@ -72,10 +72,16 @@ func buildPlanForBypass(stmt sqlparser.Statement, _ *sqlparser.ReservedVars, vsc
 }
 
 // lockFunctionsOnly reports whether stmt selects only lock functions, such
-// as release_lock(), from dual.
+// as release_lock(), from dual. A LIMIT doesn't change that, and the
+// normalizer turns its value into a bind variable, which isOnlyDual refuses.
 func lockFunctionsOnly(stmt sqlparser.Statement) bool {
 	sel, ok := stmt.(*sqlparser.Select)
-	if !ok || !isOnlyDual(sel) {
+	if !ok {
+		return false
+	}
+	unlimited := *sel
+	unlimited.Limit = nil
+	if !isOnlyDual(&unlimited) {
 		return false
 	}
 	for _, e := range sel.GetColumns() {
