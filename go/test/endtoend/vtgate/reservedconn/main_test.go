@@ -147,6 +147,11 @@ func TestMain(m *testing.M) {
 		vtgate80 := clusterInstance.NewVtgateInstance()
 		clusterInstance.VtGateExtraArgs, clusterInstance.VtgateGrpcPort, clusterInstance.VtgateMySQLPort = extraArgs, grpcPort, mysqlPort
 		vtgate80.MySQLServerSocketPath = path.Join(clusterInstance.TmpDirectory, "mysql80.sock")
+		vtgate80.LogDir = path.Join(clusterInstance.TmpDirectory, "vtgate80")
+		vtgate80.FileToLogQueries = path.Join(vtgate80.LogDir, "vtgate_querylog.txt")
+		if err := os.MkdirAll(vtgate80.LogDir, 0o700); err != nil {
+			return 1
+		}
 		if err := vtgate80.Setup(); err != nil {
 			return 1
 		}
