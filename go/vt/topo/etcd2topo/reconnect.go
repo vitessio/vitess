@@ -21,11 +21,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
-	"net"
-	"net/http"
 	"net/url"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,46 +31,53 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"vitess.io/vitess/go/vt/log"
 )
 
-// minStallDuration is how long a call must have gone unanswered before its
-// caller giving up on it counts as a sign of a stalled member.
-const minStallDuration = 3 * time.Second
+const (
+	// minStallDuration is how long a call must go unanswered before the client checks the
+	// member.
+	minStallDuration = 3 * time.Second
 
-// maxCallWait is how long calls in flight can delay a reconnect. It is
-// how long etcd itself works on a write, or tries to confirm a batch of reads with
-// its leader, before it gives up, by default.
-const maxCallWait = 7 * time.Second
+	// headStart is how long the member has to answer the check before the client tries a new
+	// connection. A member that works can need that long if it is slow, or if the answer has
+	// to wait for a large one on a slow connection. It may also have no leader for only a
+	// moment.
+	headStart = 3 * time.Second
 
-// maxWriteWait is how long the writes that don't move can go on using the previous
-// connection after a reconnect. etcd itself gives up on them sooner, unless its election
-// timeout is long, but if the connection is dead, the client doesn't hear about that.
-const maxWriteWait = 30 * time.Second
+	// maxAnswerWait is how long a new connection has to answer.
+	maxAnswerWait = 4 * time.Second
 
-// maxStreamWait is the longest that a connection must have been of no use before a
-// failed stream makes the client reconnect.
-const maxStreamWait = 48 * time.Second
+	// recoveryWait is how long the member still has to answer once a new connection has done
+	// so. When a cluster elects a leader, both answer at about the same time.
+	recoveryWait = 250 * time.Millisecond
 
-// streamWaitExpiry is how old a connection must be to end the backoff even if it
-// never served a call. While a member keeps refusing the client's streams, no
-// connection stays open this long. So the streams worked for a while, or the client
-// had none, or it couldn't reach etcd.
-const streamWaitExpiry = 2 * maxStreamWait
+	// The client can try quickDials new connections in a row about as fast as they can fail
+	// to answer, because a load balancer can choose the same member again. If none of those
+	// helps, another one may not either, so it then waits longer. It adds a random wait each
+	// time, up to minRetryWait or maxRetryWait, so that clients spread out.
+	quickDials   = 4
+	minRetryWait = time.Second
+	maxRetryWait = 15 * time.Second
 
-// reconnectPrefix starts the scheme of the names that reconnectEndpoint returns.
-const reconnectPrefix = "reconnect-"
+	// maxWriteWait is how long writes in flight can go on using the previous connection
+	// after a reconnect. etcd itself gives up on them sooner, unless its election timeout
+	// is long, but if the connection is dead, the client doesn't hear about that.
+	maxWriteWait = 30 * time.Second
+)
 
 // errReconnect ends the streams, and the calls that movesOnReconnect selects, in flight
 // when the client reconnects. The etcd client retries those calls, and resumes streams,
-// that fail with code Unavailable.
+// that fail with code Unavailable. It doesn't retry other writes that do.
 var errReconnect = status.Error(codes.Unavailable, "reconnecting to etcd")
 
+// errUnanswered is the reason for a check while the call is still in flight.
+var errUnanswered = errors.New("no answer yet")
+
 // connResetter makes the etcd client reconnect when the member it is connected to has
-// stopped serving requests.
+// stopped serving requests, but a new connection leads to one that serves them.
 //
 // An etcd member that has lost its leader still accepts connections and answers
 // gRPC keepalives, but any request that needs the leader hangs until it times
@@ -83,100 +86,87 @@ var errReconnect = status.Error(codes.Unavailable, "reconnecting to etcd")
 // on that member for as long as the member has no leader. A new connection gives
 // the load balancer the chance to choose another member.
 //
+// A call that hangs or fails doesn't show whether a new connection would help: the member
+// may only be slow, or no member may have a leader. So the resetter then sends a small read
+// that needs the leader to the member and, if it doesn't answer in time, on a new connection
+// too. It only moves to that if it answers first, and the current connection hasn't served
+// any other call in the meantime: an overloaded etcd can take a different time for each read.
+//
+// The etcd client has no way to replace its connection. So the resetter makes the
+// connections, and its interceptors send each call on the current one instead of the etcd
+// client's own, which is never used and so never dialed.
+//
 // Reads, watches and lease grants, revokes and keepalives in flight move to the new
 // connection. The etcd client doesn't retry other writes that fail with code Unavailable,
-// because etcd may already have made them, so they finish on the previous connection,
-// which gRPC then closes.
-//
-// The client doesn't check whether a new connection is any better. If no member has
-// a leader, or if the address always leads to the same leaderless member, it isn't.
-// While no member has a leader, a client that has ever tried to take a lock also keeps
-// reconnecting, because the etcd client keeps reopening its lease keepalive stream,
-// even after the lock is released. Many clients can do so at once, so these reconnects
-// back off.
+// because etcd may already have made them, so they finish on the previous connection.
 type connResetter struct {
-	minStall time.Duration
+	// newClient returns a client for a new connection. The resetter only uses its gRPC
+	// connection, which then has the same settings as the etcd client's own.
+	newClient func() (*clientv3.Client, error)
+	// checkKey is the key that checks read. It needn't exist.
+	checkKey string
 
-	// host is the host and port of the endpoint.
-	host string
+	// closed ends, by a call to cancel, when the etcd client closes. It is a context so
+	// that it can end the checks.
+	closed context.Context
+	cancel context.CancelFunc
 
-	mu sync.Mutex
-	// setEndpoints replaces the etcd client's endpoints. It does nothing until there is
-	// a client.
-	setEndpoints func(endpoints ...string)
-	// reconnects is how often the client has reconnected.
-	reconnects int
-	// current ends, by a call to endCurrent, when the client reconnects. It is a context
-	// so that context.AfterFunc can end the calls and streams in flight that move.
-	current    context.Context
-	endCurrent context.CancelFunc
-	// calls is the number of unary calls in flight that started since the client last
-	// reconnected.
-	calls int
-	// conns holds the latest connection to each endpoint address. There is at most
-	// one, because dialOptions installs the resetter only for a single endpoint.
-	conns map[string]*trackedConn
-	// streamWaits holds how long the connection to an endpoint address must have
-	// been of no use before a failed stream makes the client reconnect, if that is
-	// longer than minStall. It grows each time a connection is replaced that never
-	// served a call that needs the leader. It is removed when a connection does serve
-	// one, or ends after streamWaitExpiry.
-	streamWaits map[string]time.Duration
+	mu      sync.Mutex
+	current *etcdConn
+	// checking is whether a check of the current connection is running.
+	checking bool
+	// dials is how many new connections the resetter has tried without a long pause, and
+	// nextDial is when it can try another. They outlive a check, because the next call can
+	// soon start another.
+	dials    int
+	nextDial time.Time
 }
 
-type trackedConn struct {
-	net.Conn
-	dialed time.Time
+// etcdConn is a connection to an etcd member.
+type etcdConn struct {
+	client *clientv3.Client
+	// replaced ends, by a call to replace, when the client reconnects. It is a context so
+	// that context.AfterFunc can end the calls and streams in flight that move.
+	replaced context.Context
+	replace  context.CancelFunc
+	// connResetter.mu protects the fields below.
+
 	// lastServed is when a call that needs the leader last succeeded.
 	lastServed time.Time
-	// stall is why the connection is to be replaced once no calls are in flight,
-	// or nil if it isn't.
-	stall *stall
+	// suspectSince is when the latest call started that gave a reason for a check.
+	suspectSince time.Time
 }
 
-// stall describes a call or stream that failed because the member is stalled.
-type stall struct {
-	method string
-	// elapsed is how long the call took or, for a stream, how long the connection
-	// had not served a call.
-	elapsed time.Duration
-	err     error
-}
-
-func newConnResetter() *connResetter {
-	current, endCurrent := context.WithCancel(context.Background())
-	return &connResetter{
-		minStall:     minStallDuration,
-		setEndpoints: func(...string) {},
-		current:      current,
-		endCurrent:   endCurrent,
-		conns:        make(map[string]*trackedConn),
-		streamWaits:  make(map[string]time.Duration),
+// newConnResetter returns a resetter for clients with the given config, which must have a
+// single endpoint. It doesn't connect yet.
+func newConnResetter(config clientv3.Config, checkKey string) (*connResetter, error) {
+	closed, cancel := context.WithCancel(context.Background())
+	cr := &connResetter{
+		newClient: func() (*clientv3.Client, error) { return clientv3.New(config) },
+		checkKey:  checkKey,
+		closed:    closed,
+		cancel:    cancel,
 	}
+	var err error
+	cr.current, err = cr.newConn()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return cr, nil
 }
 
-// setClient sets the etcd client that uses the resetter's dial options.
-func (cr *connResetter) setClient(cli *clientv3.Client) {
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	cr.setEndpoints = cli.SetEndpoints
-}
-
-// dialOptions returns the gRPC options that install the resetter in a client of
-// the given endpoints. There are none if there are several endpoints: they are
-// usually the members themselves, so a new connection leads to the same member, and
-// the etcd client already spreads its calls over them. There are also none if the
-// endpoint is a unix socket, which always leads to the same member, or is reached
-// through an HTTP proxy, which gRPC only supports with its own dialer. The same goes for
-// an endpoint whose name from reconnectEndpoint isn't a valid URL, because it has an IPv6
-// zone or a named port.
-func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
+// canReconnect returns whether a new connection to the endpoints can lead to another
+// member. It can't if there are several endpoints: they are usually the members themselves,
+// and the etcd client already spreads its calls over them. Nor can it if the endpoint is a
+// unix socket.
+func canReconnect(endpoints []string) bool {
 	var host string
 	for _, endpoint := range endpoints {
 		endpoint = strings.TrimSpace(endpoint)
 		lower := strings.ToLower(endpoint)
 		if strings.HasPrefix(lower, "unix:") || strings.HasPrefix(lower, "unixs:") {
-			return nil
+			return false
 		}
 		// Like the etcd client, use only the host and port of a URL.
 		if strings.Contains(endpoint, "://") {
@@ -190,24 +180,16 @@ func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
 			continue
 		}
 		if host != "" {
-			return nil
+			return false
 		}
 		host = endpoint
 	}
-	if host == "" {
-		return nil
-	}
-	// This is how gRPC decides whether to use a proxy.
-	req := &http.Request{URL: &url.URL{Scheme: "https", Host: host}}
-	if proxy, err := http.ProxyFromEnvironment(req); proxy != nil || err != nil {
-		return nil
-	}
-	if u, err := url.Parse(reconnectEndpoint(1, host)); err != nil || u.Host != host {
-		return nil
-	}
-	cr.host = host
+	return host != ""
+}
+
+// dialOptions returns the gRPC options that install the resetter in an etcd client.
+func (cr *connResetter) dialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
-		grpc.WithContextDialer(cr.dial),
 		// The etcd client's own interceptor, which retries reads and some writes,
 		// runs outside this one, so a retry can use the new connection.
 		grpc.WithChainUnaryInterceptor(cr.intercept),
@@ -215,85 +197,82 @@ func (cr *connResetter) dialOptions(endpoints []string) []grpc.DialOption {
 	}
 }
 
-// reconnectEndpoint returns another name for the endpoint at host. For a URL with a
-// scheme that it doesn't know, the etcd client uses the whole URL as the address and
-// its host as the server name, for TLS.
-func reconnectEndpoint(reconnects int, host string) string {
-	return reconnectPrefix + strconv.Itoa(reconnects) + "://" + host
+// close closes the connections.
+func (cr *connResetter) close() {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.cancel()
+	cr.current.client.Close()
 }
 
-// dial connects to addr and tracks the connection. It returns the connection
-// unwrapped because gRPC sets TCP_USER_TIMEOUT only on a *net.TCPConn.
-func (cr *connResetter) dial(ctx context.Context, addr string) (net.Conn, error) {
-	name := addr
-	if strings.HasPrefix(name, reconnectPrefix) {
-		addr = cr.host
-	}
-	// Like gRPC's own dialer, enable TCP keepalives with the OS's settings.
-	dialer := net.Dialer{
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: -1, Interval: -1, Count: -1},
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+func (cr *connResetter) newConn() (*etcdConn, error) {
+	client, err := cr.newClient()
 	if err != nil {
 		return nil, err
 	}
-
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	if cr.reconnects > 0 && name != reconnectEndpoint(cr.reconnects, cr.host) {
-		// The client has reconnected in the meantime, so it won't use this connection.
-		return conn, nil
-	}
-	// There is a previous connection only if it was lost, rather than replaced.
-	if previous := cr.conns[addr]; previous != nil && time.Since(previous.dialed) > streamWaitExpiry {
-		delete(cr.streamWaits, addr)
-	}
-	cr.conns[addr] = &trackedConn{Conn: conn, dialed: time.Now()}
-	return conn, nil
+	replaced, replace := context.WithCancel(context.Background())
+	return &etcdConn{client: client, replaced: replaced, replace: replace}, nil
 }
 
-// intercept makes a unary call, and makes the client reconnect if the call failed
-// because the member is stalled.
-func (cr *connResetter) intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+func (cr *connResetter) currentConn() *etcdConn {
 	cr.mu.Lock()
-	reconnects := cr.reconnects
-	cr.calls++
-	cr.mu.Unlock()
+	defer cr.mu.Unlock()
+	return cr.current
+}
 
+// intercept makes a unary call on the current connection, and checks the member if the call
+// goes unanswered for minStallDuration or the member reports that it can't serve it.
+func (cr *connResetter) intercept(ctx context.Context, method string, req, reply any, _ *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	conn := cr.currentConn()
 	callCtx := ctx
 	if movesOnReconnect(req) {
 		var cancel context.CancelCauseFunc
-		callCtx, cancel = cr.endOnReconnect(ctx)
+		callCtx, cancel = conn.endOnReconnect(ctx)
 		defer cancel(nil)
 	}
-	var p peer.Peer
 	start := time.Now()
-	err := invoker(callCtx, method, req, reply, cc, append(slices.Clip(opts), grpc.Peer(&p))...)
-	if err != nil && context.Cause(callCtx) == errReconnect {
-		return errReconnect
-	}
-
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	if cr.reconnects == reconnects {
-		cr.calls--
-	}
+	stalled := time.AfterFunc(minStallDuration, func() {
+		cr.startCheck(conn, start, method, errUnanswered)
+	})
+	err := invoker(callCtx, method, req, reply, conn.client.ActiveConnection(), opts...)
+	stalled.Stop()
 	switch {
-	case p.LocalAddr == nil:
-		// The call never got a connection.
 	case err == nil:
 		// A member answers serializable reads without its leader.
-		read, isRead := req.(*etcdserverpb.RangeRequest)
-		if !isRead || !read.Serializable {
-			cr.markServed(&p)
+		if read, ok := req.(*etcdserverpb.RangeRequest); !ok || !read.Serializable {
+			cr.markServed(conn)
 		}
-	default:
-		cr.reconnectIfStalled(&p, start, callerGaveUp(ctx), method, err)
-	}
-	if cr.calls == 0 {
-		cr.reconnectStalled()
+	case conn.ended(err) && ctx.Err() == nil && cr.closed.Err() == nil:
+		// The etcd client would retry any call after this error, but etcd may already
+		// have made a write.
+		return errReconnect
+	case memberGaveUp(err), time.Since(start) >= minStallDuration:
+		// If the call took that long, it has already given a reason for a check, but the
+		// member may have stalled since it passed that.
+		cr.startCheck(conn, start, method, err)
 	}
 	return err
+}
+
+// ended returns whether err can be the result of a reconnect: it ended the call at once, or
+// closed the connection after maxWriteWait. gRPC reports both with code Canceled.
+func (ec *etcdConn) ended(err error) bool {
+	return ec.replaced.Err() != nil && status.Code(err) == codes.Canceled
+}
+
+// markServed records that conn has served a call that needs the leader.
+func (cr *connResetter) markServed(conn *etcdConn) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	conn.lastServed = time.Now()
+}
+
+// stillServes returns whether conn has served a call that needs the leader since the latest
+// call started that gave a reason for a check.
+func (cr *connResetter) stillServes(conn *etcdConn) bool {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	return conn.lastServed.After(conn.suspectSince)
 }
 
 // movesOnReconnect returns whether a unary call that is in flight when the client
@@ -313,41 +292,23 @@ func movesOnReconnect(req any) bool {
 	return false
 }
 
-// endOnReconnect returns a context for a call or stream that moves to the new connection.
-// It is canceled with errReconnect as its cause when the client reconnects. This also ends
-// a call that is only just starting: if it has already chosen the previous connection, gRPC
-// would let it wait until that is closed. Another write can still wait like that, but no
-// longer than the writes that are already in flight, and gRPC then sends it on the new
-// connection. The caller must cancel the context after use.
-func (cr *connResetter) endOnReconnect(ctx context.Context) (context.Context, context.CancelCauseFunc) {
-	cr.mu.Lock()
-	current := cr.current
-	cr.mu.Unlock()
-
+// endOnReconnect returns a context for a call or stream on the connection that moves when
+// the client reconnects. It is then canceled with errReconnect as its cause. The caller
+// must cancel the context after use.
+func (ec *etcdConn) endOnReconnect(ctx context.Context) (context.Context, context.CancelCauseFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(current, func() { cancel(errReconnect) })
+	stop := context.AfterFunc(ec.replaced, func() { cancel(errReconnect) })
 	context.AfterFunc(ctx, func() { stop() })
 	return ctx, cancel
 }
 
-// callerGaveUp returns whether the caller of a call that has just failed ran out
-// of time or canceled it. If not, the member gave up.
-func callerGaveUp(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		return true
-	}
-	// The member also enforces the caller's deadline, and its answer can arrive
-	// just before the context reports that the deadline has passed.
-	deadline, ok := ctx.Deadline()
-	return ok && !time.Now().Before(deadline)
-}
-
-// interceptStream opens a stream, and makes the client reconnect if the member ends the
-// stream because it is stalled. A member ends lease keepalives, which keep locks alive
-// and check them, but not the watches that Vitess opens.
-func (cr *connResetter) interceptStream(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	ctx, cancel := cr.endOnReconnect(ctx)
-	stream, err := streamer(ctx, desc, cc, method, opts...)
+// interceptStream opens a stream on the current connection, and checks the member if it
+// ends the stream because it can't serve it. A member ends lease keepalives, which keep
+// locks alive and check them, but not the watches that Vitess opens.
+func (cr *connResetter) interceptStream(ctx context.Context, desc *grpc.StreamDesc, _ *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	conn := cr.currentConn()
+	ctx, cancel := conn.endOnReconnect(ctx)
+	stream, err := streamer(ctx, desc, conn.client.ActiveConnection(), method, opts...)
 	if err != nil {
 		if context.Cause(ctx) == errReconnect {
 			err = errReconnect
@@ -355,12 +316,13 @@ func (cr *connResetter) interceptStream(ctx context.Context, desc *grpc.StreamDe
 		cancel(nil)
 		return nil, err
 	}
-	return &resettingStream{ClientStream: stream, resetter: cr, method: method, cancel: cancel}, nil
+	return &resettingStream{ClientStream: stream, resetter: cr, conn: conn, method: method, cancel: cancel}, nil
 }
 
 type resettingStream struct {
 	grpc.ClientStream
 	resetter *connResetter
+	conn     *etcdConn
 	method   string
 	// cancel ends the stream.
 	cancel context.CancelCauseFunc
@@ -386,61 +348,11 @@ func (rs *resettingStream) RecvMsg(m any) error {
 		return errReconnect
 	}
 	if memberGaveUp(err) {
-		if p, ok := peer.FromContext(rs.Context()); ok {
-			rs.resetter.streamStalled(p, rs.method, err)
-		}
+		rs.resetter.startCheck(rs.conn, time.Now(), rs.method, err)
 	}
 	// The stream has ended, but the caller's context may live on.
 	rs.cancel(nil)
 	return err
-}
-
-// streamStalled makes the client reconnect after the member ended a stream with err, on
-// the connection that p describes, because it is stalled. Calls in flight get up to
-// maxCallWait to finish first: if one succeeds, the member is working, and a long read
-// would have to start over. This also delays keeping locks alive, but by much less than
-// the default lease.
-func (cr *connResetter) streamStalled(p *peer.Peer, method string, err error) {
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	addr, conn := cr.find(p)
-	if conn == nil {
-		return
-	}
-	// A member refuses a new keepalive stream as soon as it has no leader, which
-	// may be only for a moment, and the etcd client soon opens another. So wait
-	// until the connection has been of no use for a while. This also limits how
-	// often the client dials. The wait grows while reconnecting doesn't help.
-	since := conn.dialed
-	if conn.lastServed.After(since) {
-		since = conn.lastServed
-	}
-	elapsed := time.Since(since)
-	if elapsed < max(cr.minStall, cr.streamWaits[addr]) {
-		return
-	}
-	reason := &stall{method: method, elapsed: elapsed, err: err}
-	if cr.calls > 0 {
-		cr.reconnectAfterCalls(addr, conn, reason)
-		return
-	}
-	cr.reconnect(addr, conn, reason)
-}
-
-// isStalled returns whether err, from a call that took elapsed, suggests that
-// the member cannot serve requests.
-func isStalled(err error, elapsed, minStall time.Duration) bool {
-	switch status.Code(err) {
-	case codes.DeadlineExceeded, codes.Canceled:
-		// The caller gave up. It may do so for its own reasons, or after a
-		// deadline too short to say anything about the member.
-		//
-		// A member also reports DeadlineExceeded, after more than 5s, when it has
-		// no leader to pass a write to. The etcd client then retries the write if
-		// the caller still has time left.
-		return elapsed >= minStall
-	}
-	return memberGaveUp(err)
 }
 
 // notPrimaryLessor is how a member that believes it is the leader, but can't
@@ -463,118 +375,194 @@ func memberGaveUp(err error) bool {
 	return false
 }
 
-// find returns the tracked connection that p describes, and its endpoint
-// address. The caller must hold cr.mu.
-func (cr *connResetter) find(p *peer.Peer) (string, *trackedConn) {
-	for addr, conn := range cr.conns {
-		if conn.LocalAddr().String() == p.LocalAddr.String() && conn.RemoteAddr().String() == p.Addr.String() {
-			return addr, conn
-		}
-	}
-	return "", nil
-}
-
-// markServed records that the connection that p describes has served a call that
-// needs the leader, so the member is working. The caller must hold cr.mu.
-func (cr *connResetter) markServed(p *peer.Peer) {
-	if addr, conn := cr.find(p); conn != nil {
-		conn.lastServed = time.Now()
-		conn.stall = nil
-		delete(cr.streamWaits, addr)
-	}
-}
-
-// reconnectIfStalled makes the client reconnect if err, from a call made at start on the
-// connection that p describes, shows that the member is stalled. If the connection has
-// served another call since then, the member is working and only the one call was slow.
-//
-// If the caller gave up, the member may only be slow. Reconnecting would then make the
-// etcd client start longer reads over, perhaps again and again. So calls in flight get up
-// to maxCallWait to finish first. If the member gave up, they could also still succeed,
-// if the member recovers soon. But if it doesn't, waiting makes more calls hang,
-// including retries, that might succeed on a new connection. So the client reconnects at
-// once. The caller must hold cr.mu.
-func (cr *connResetter) reconnectIfStalled(p *peer.Peer, start time.Time, gaveUp bool, method string, err error) {
-	addr, conn := cr.find(p)
-	if conn == nil || conn.lastServed.After(start) {
+// startCheck starts to check whether conn still leads to a member that serves requests,
+// unless the client no longer uses conn. The reason for the check is that a call or stream
+// of the given method has had err as its result, or no answer, since start. If a check is
+// already running, that takes the new reason into account.
+func (cr *connResetter) startCheck(conn *etcdConn, start time.Time, method string, err error) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.current != conn || cr.closed.Err() != nil {
 		return
 	}
-	// Don't blame the member for time the call spent waiting for a connection.
-	if conn.dialed.After(start) {
-		start = conn.dialed
+	if start.After(conn.suspectSince) {
+		conn.suspectSince = start
 	}
-	elapsed := time.Since(start)
-	if !isStalled(err, elapsed, cr.minStall) {
+	if cr.checking {
 		return
 	}
-	reason := &stall{method: method, elapsed: elapsed, err: err}
-	if gaveUp && cr.calls > 0 {
-		cr.reconnectAfterCalls(addr, conn, reason)
-		return
-	}
-	cr.reconnect(addr, conn, reason)
-}
-
-// reconnectAfterCalls makes the client reconnect once no calls are in flight, or after
-// maxCallWait, unless conn serves a call before then. New calls still use conn in the
-// meantime. The caller must hold cr.mu.
-func (cr *connResetter) reconnectAfterCalls(addr string, conn *trackedConn, reason *stall) {
-	if conn.stall != nil {
-		return
-	}
-	conn.stall = reason
-	time.AfterFunc(maxCallWait, func() {
+	cr.checking = true
+	go func() {
+		next := cr.check(conn)
 		cr.mu.Lock()
 		defer cr.mu.Unlock()
-		// Do nothing if the connection has served a call or been replaced since.
-		if cr.conns[addr] == conn && conn.stall == reason {
-			cr.reconnect(addr, conn, reason)
+		cr.checking = false
+		if next != nil {
+			cr.reconnect(next, method, err)
 		}
-	})
+	}()
 }
 
-// reconnectStalled replaces the connections that were waiting for calls to finish. The
-// caller must hold cr.mu.
-func (cr *connResetter) reconnectStalled() {
-	for addr, conn := range cr.conns {
-		if conn.stall != nil {
-			cr.reconnect(addr, conn, conn.stall)
+// check returns a new connection that leads to a member that serves requests, or nil if
+// conn still leads to one or the client closes. While neither connection serves any, it
+// keeps trying other new ones.
+func (cr *connResetter) check(conn *etcdConn) *etcdConn {
+	for {
+		select {
+		case <-time.After(cr.untilNextDial() - headStart):
+		case <-cr.closed.Done():
+			return nil
+		}
+		next, done := cr.compare(conn)
+		if done {
+			return next
 		}
 	}
 }
 
-// reconnect makes the etcd client use a new connection instead of conn, except for the
-// calls in flight that movesOnReconnect doesn't select. The caller must hold cr.mu.
-func (cr *connResetter) reconnect(addr string, conn *trackedConn, reason *stall) {
-	delete(cr.conns, addr)
-	cr.backOff(addr, conn)
-	log.Warn("Reconnecting to etcd because the current member is not serving requests",
-		slog.String("endpoint", addr),
-		slog.String("method", reason.method),
-		slog.Duration("elapsed", reason.elapsed),
-		slog.Any("error", reason.err))
-
-	// gRPC has no way to ask for this. But when an endpoint is gone, it lets the calls in
-	// flight on that connection finish and then closes it, and it doesn't know that the
-	// new endpoint is the same one.
-	cr.reconnects++
-	cr.calls = 0
-	cr.setEndpoints(reconnectEndpoint(cr.reconnects, cr.host))
-	cr.endCurrent()
-	cr.current, cr.endCurrent = context.WithCancel(context.Background())
-	time.AfterFunc(maxWriteWait, func() { conn.Close() })
+// untilNextDial returns how long the resetter has to wait before it can try another new
+// connection.
+func (cr *connResetter) untilNextDial() time.Duration {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	return max(time.Until(cr.nextDial), 0)
 }
 
-// backOff sets how long the next connection to addr must have been of no use
-// before a failed stream makes the client reconnect, now that conn is being replaced.
-// The caller must hold cr.mu.
-func (cr *connResetter) backOff(addr string, conn *trackedConn) {
-	if !conn.lastServed.IsZero() || time.Since(conn.dialed) > streamWaitExpiry {
-		delete(cr.streamWaits, addr)
+// countDial records that the resetter tries a new connection now, and sets when it can try
+// another.
+func (cr *connResetter) countDial() {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if time.Since(cr.nextDial) > 2*maxRetryWait {
+		cr.dials = 0
+	}
+	cr.dials++
+	wait := minRetryWait
+	if cr.dials >= quickDials {
+		wait = maxRetryWait
+	}
+	cr.nextDial = time.Now().Add(headStart + maxAnswerWait + rand.N(wait))
+}
+
+// compare asks the member that conn leads to and, if it doesn't answer within headStart, one
+// that a new connection leads to. It returns the new connection if only that one answers,
+// and conn hasn't served another call in the meantime. done is false if neither of them is of
+// use.
+func (cr *connResetter) compare(conn *etcdConn) (next *etcdConn, done bool) {
+	ctx, cancel := context.WithTimeout(cr.closed, headStart+maxAnswerWait)
+	defer cancel()
+
+	currentAnswer := make(chan answer, 1)
+	go func() { currentAnswer <- cr.ask(ctx, conn) }()
+	select {
+	case a := <-currentAnswer:
+		if a != noAnswer {
+			return nil, true
+		}
+		currentAnswer = nil
+	case <-time.After(headStart):
+	}
+	if cr.stillServes(conn) {
+		return nil, true
+	}
+
+	// A member that refuses the read does so before its headStart is over.
+	select {
+	case <-time.After(cr.untilNextDial()):
+	case <-ctx.Done():
+		return nil, false
+	}
+	cr.countDial()
+	next, err := cr.newConn()
+	if err != nil {
+		log.Warn("Failed to create another etcd connection", slog.Any("error", err))
+		return nil, false
+	}
+	nextAnswer := make(chan answer, 1)
+	go func() { nextAnswer <- cr.ask(ctx, next) }()
+	var recovery <-chan time.Time
+	for currentAnswer != nil || nextAnswer != nil || recovery != nil {
+		select {
+		case a := <-currentAnswer:
+			if a != noAnswer {
+				next.client.Close()
+				return nil, true
+			}
+			currentAnswer = nil
+		case a := <-nextAnswer:
+			nextAnswer = nil
+			if a == served {
+				recovery = time.After(recoveryWait)
+			} else {
+				next.client.Close()
+			}
+		case <-recovery:
+			if cr.stillServes(conn) {
+				next.client.Close()
+				return nil, true
+			}
+			return next, true
+		}
+	}
+	return nil, false
+}
+
+// answer is the result of asking a member whether it serves requests.
+type answer int
+
+const (
+	// noAnswer means that the member doesn't serve requests, or not in time.
+	noAnswer answer = iota
+	// served means that the member serves requests.
+	served
+	// disconnected means that the connection to the member was lost. gRPC then makes a new
+	// one by itself.
+	disconnected
+)
+
+// ask sends a read that needs the leader to the member that conn leads to. It doesn't use
+// the etcd client's own methods, because they hide a lost connection by retrying.
+func (cr *connResetter) ask(ctx context.Context, conn *etcdConn) answer {
+	kv := etcdserverpb.NewKVClient(conn.client.ActiveConnection())
+	_, err := kv.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(cr.checkKey)})
+	err = rpctypes.Error(err)
+	switch etcdErr, fromMember := errors.AsType[rpctypes.EtcdError](err); {
+	case errors.Is(err, rpctypes.ErrLeaderChanged):
+		// The member has a new leader.
+		return served
+	case rpctypes.ErrorDesc(err) == rpctypes.ErrorDesc(rpctypes.ErrGRPCNotSupportedForLearner):
+		// A learner never serves such reads.
+		return noAnswer
+	case fromMember && etcdErr.Code() == codes.Unavailable:
+		return noAnswer
+	case status.Code(err) == codes.Unavailable:
+		return disconnected
+	case status.Code(err) == codes.DeadlineExceeded, status.Code(err) == codes.Canceled:
+		return noAnswer
+	}
+	// With any other error, such as for a lack of permission, the member still works. It
+	// confirms the read with its leader first.
+	return served
+}
+
+// reconnect makes the client use next instead of the current connection, except for the
+// calls in flight that movesOnReconnect doesn't select. The caller must hold cr.mu.
+func (cr *connResetter) reconnect(next *etcdConn, method string, err error) {
+	if cr.closed.Err() != nil {
+		next.client.Close()
 		return
 	}
-	// Double the wait on average. Clients that lost their leader at the same time
-	// then don't keep reconnecting at the same time.
-	wait := max(cr.minStall, cr.streamWaits[addr])
-	cr.streamWaits[addr] = min(wait*3/2+rand.N(wait+1), maxStreamWait)
+	log.Warn("Reconnected to etcd because the previous member was not serving requests",
+		slog.Any("endpoints", next.client.Endpoints()),
+		slog.String("method", method),
+		slog.Any("error", err))
+
+	previous := cr.current
+	cr.current = next
+	previous.replace()
+	ctx, cancel := context.WithTimeout(cr.closed, maxWriteWait)
+	context.AfterFunc(ctx, func() {
+		cancel()
+		previous.client.Close()
+	})
 }

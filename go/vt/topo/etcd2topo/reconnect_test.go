@@ -21,12 +21,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
-	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -41,72 +39,150 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"vitess.io/vitess/go/vt/topo"
 )
 
-// fakeLeaseID is the lease that fakeEtcd grants.
-const fakeLeaseID = 42
+const (
+	// fakeLeaseID is the lease that fakeEtcd grants.
+	fakeLeaseID = 42
 
-// fakeEtcd stands in for a load balancer in front of an etcd cluster. The first
-// connection leads to a member without a leader, and later ones to a healthy
-// member.
+	// checkKey is the key that the client under test reads to check a member.
+	checkKey = "/check"
+
+	// dialDelay is how long after the start of a call that hangs the client tries a new
+	// connection, and reconnectDelay is when it moves to that.
+	dialDelay      = minStallDuration + headStart
+	reconnectDelay = dialDelay + recoveryWait
+)
+
+// fakeEtcd stands in for a load balancer in front of an etcd cluster. The first connection
+// leads to a member that can have problems, and later ones to other members. It uses no
+// network, so tests can run it with a fake clock.
 type fakeEtcd struct {
 	etcdserverpb.UnimplementedKVServer
 	etcdserverpb.UnimplementedLeaseServer
 
-	addr string
+	// Each of these handles a kind of call. If nil, the call succeeds. The calls to first
+	// are the linearizable reads on the first connection, and those to later the ones on
+	// later connections.
+	first, later func(ctx context.Context, key string) error
+	// write and lease handle transactions, and lease grants and revokes, on the first
+	// connection.
+	write, lease func(ctx context.Context) error
+	// keepAlive handles lease keepalives on the first connection.
+	keepAlive func() error
+	// refuse returns whether the connection with the given number can't be made. If nil,
+	// they all can.
+	refuse func(number int) bool
 
-	// stalled handles a linearizable read on the member without a leader.
-	stalled func(ctx context.Context, key string) error
-
-	// write handles a write on the member without a leader. If nil, the write
-	// succeeds.
-	write func(ctx context.Context) error
-
-	// lease handles a lease grant or revoke on the member without a leader. If nil,
-	// it succeeds.
-	lease func(ctx context.Context) error
-
-	// keepAliveErr is how the member without a leader ends a lease keepalive. If
-	// nil, the keepalive succeeds.
-	keepAliveErr error
-
-	grpcServer *grpc.Server
+	listener *bufconn.Listener
 
 	mu sync.Mutex
-	// clients holds the address of each connection, in order of first use.
-	clients []string
+	// dialed holds when the client dialed each connection.
+	dialed []time.Time
+	// conns holds the members' side of each connection.
+	conns []net.Conn
 	// revoked holds the leases that have been revoked.
 	revoked []int64
 }
 
-func newFakeEtcd(t *testing.T, stalled func(ctx context.Context, key string) error) *fakeEtcd {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+// newFakeClient returns a client of the fake etcd, which it starts.
+func newFakeClient(t *testing.T, etcd *fakeEtcd) *Server {
+	etcd.listener = bufconn.Listen(1 << 20)
+	grpcServer := grpc.NewServer()
+	etcdserverpb.RegisterKVServer(grpcServer, etcd)
+	etcdserverpb.RegisterLeaseServer(grpcServer, etcd)
+	go grpcServer.Serve(numberingListener{etcd})
+	t.Cleanup(grpcServer.Stop)
+
+	cli, resetter, err := newClient(clientv3.Config{
+		Endpoints: []string{"etcd:2379"},
+		// This also limits the wait for a lease's first keepalive response.
+		DialTimeout: 30 * time.Second,
+		DialOptions: []grpc.DialOption{grpc.WithContextDialer(etcd.dial)},
+	}, checkKey)
 	require.NoError(t, err)
-	f := &fakeEtcd{addr: listener.Addr().String(), stalled: stalled, grpcServer: grpc.NewServer()}
-	etcdserverpb.RegisterKVServer(f.grpcServer, f)
-	etcdserverpb.RegisterLeaseServer(f.grpcServer, f)
-	go f.grpcServer.Serve(listener)
-	t.Cleanup(f.grpcServer.Stop)
-	return f
+	require.NotNil(t, resetter)
+	server := &Server{cli: cli, resetter: resetter, root: "/", running: make(chan struct{})}
+	t.Cleanup(func() {
+		cli.Close()
+		resetter.close()
+	})
+	return server
 }
 
-// onStalled returns whether a call reached the member without a leader.
-func (f *fakeEtcd) onStalled(ctx context.Context) bool {
-	p, _ := peer.FromContext(ctx)
+func (f *fakeEtcd) dial(ctx context.Context, _ string) (net.Conn, error) {
+	f.mu.Lock()
+	f.dialed = append(f.dialed, time.Now())
+	number := len(f.dialed)
+	f.mu.Unlock()
+	if f.refuse != nil && f.refuse(number) {
+		return nil, errors.New("connection refused")
+	}
+	return f.listener.DialContext(ctx)
+}
+
+// dials returns how often the client has dialed.
+func (f *fakeEtcd) dials() int {
+	return len(f.dialTimes())
+}
+
+// dialTimes returns when the client dialed each connection.
+func (f *fakeEtcd) dialTimes() []time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !slices.Contains(f.clients, p.Addr.String()) {
-		f.clients = append(f.clients, p.Addr.String())
+	return slices.Clone(f.dialed)
+}
+
+// numberingListener makes the address of each connection its number.
+type numberingListener struct {
+	etcd *fakeEtcd
+}
+
+type numberedConn struct {
+	net.Conn
+	number numberAddr
+}
+
+type numberAddr int
+
+func (nl numberingListener) Accept() (net.Conn, error) {
+	conn, err := nl.etcd.listener.Accept()
+	if err != nil {
+		return nil, err
 	}
-	return f.clients[0] == p.Addr.String()
+	nl.etcd.mu.Lock()
+	defer nl.etcd.mu.Unlock()
+	nl.etcd.conns = append(nl.etcd.conns, conn)
+	return numberedConn{Conn: conn, number: numberAddr(len(nl.etcd.conns))}, nil
+}
+
+func (nl numberingListener) Close() error { return nl.etcd.listener.Close() }
+
+func (nl numberingListener) Addr() net.Addr { return nl.etcd.listener.Addr() }
+
+func (nc numberedConn) RemoteAddr() net.Addr { return nc.number }
+
+func (numberAddr) Network() string { return "fake" }
+
+func (na numberAddr) String() string { return strconv.Itoa(int(na)) }
+
+func onFirst(ctx context.Context) bool {
+	p, _ := peer.FromContext(ctx)
+	return p.Addr.String() == "1"
 }
 
 func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
-	if f.onStalled(ctx) && !req.Serializable {
-		if err := f.stalled(ctx, string(req.Key)); err != nil {
+	handle := f.later
+	if onFirst(ctx) {
+		handle = f.first
+	}
+	if handle != nil && !req.Serializable {
+		if err := handle(ctx, string(req.Key)); err != nil {
 			return nil, err
 		}
 	}
@@ -118,7 +194,7 @@ func (f *fakeEtcd) Range(ctx context.Context, req *etcdserverpb.RangeRequest) (*
 }
 
 func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
-	if f.onStalled(ctx) && f.write != nil {
+	if onFirst(ctx) && f.write != nil {
 		if err := f.write(ctx); err != nil {
 			return nil, err
 		}
@@ -127,7 +203,7 @@ func (f *fakeEtcd) Txn(ctx context.Context, req *etcdserverpb.TxnRequest) (*etcd
 }
 
 func (f *fakeEtcd) LeaseGrant(ctx context.Context, req *etcdserverpb.LeaseGrantRequest) (*etcdserverpb.LeaseGrantResponse, error) {
-	if f.onStalled(ctx) && f.lease != nil {
+	if onFirst(ctx) && f.lease != nil {
 		if err := f.lease(ctx); err != nil {
 			return nil, err
 		}
@@ -136,7 +212,7 @@ func (f *fakeEtcd) LeaseGrant(ctx context.Context, req *etcdserverpb.LeaseGrantR
 }
 
 func (f *fakeEtcd) LeaseRevoke(ctx context.Context, req *etcdserverpb.LeaseRevokeRequest) (*etcdserverpb.LeaseRevokeResponse, error) {
-	if f.onStalled(ctx) && f.lease != nil {
+	if onFirst(ctx) && f.lease != nil {
 		if err := f.lease(ctx); err != nil {
 			return nil, err
 		}
@@ -152,8 +228,10 @@ func (f *fakeEtcd) LeaseKeepAlive(stream etcdserverpb.Lease_LeaseKeepAliveServer
 	if err != nil {
 		return err
 	}
-	if f.onStalled(stream.Context()) && f.keepAliveErr != nil {
-		return f.keepAliveErr
+	if onFirst(stream.Context()) && f.keepAlive != nil {
+		if err := f.keepAlive(); err != nil {
+			return err
+		}
 	}
 	return stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
 		Header: &etcdserverpb.ResponseHeader{},
@@ -162,689 +240,873 @@ func (f *fakeEtcd) LeaseKeepAlive(stream etcdserverpb.Lease_LeaseKeepAliveServer
 	})
 }
 
-func (f *fakeEtcd) connections() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.clients)
-}
-
 // hang behaves like a member that has not yet given up on finding its leader.
-func hang(ctx context.Context, key string) error {
+func hang(ctx context.Context, _ string) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
 
-// TestReconnectWhenMemberReportsTimeout checks that a read succeeds within a
-// single call when the member it first reaches gives up on finding its leader.
-func TestReconnectWhenMemberReportsTimeout(t *testing.T) {
-	for _, memberErr := range []error{
-		rpctypes.ErrGRPCNoLeader,
-		rpctypes.ErrGRPCTimeout,
-		rpctypes.ErrGRPCTimeoutDueToLeaderFail,
-		rpctypes.ErrGRPCTimeoutDueToConnectionLost,
-	} {
-		t.Run(memberErr.Error(), func(t *testing.T) {
-			etcd := newFakeEtcd(t, func(context.Context, string) error { return memberErr })
-			server, err := NewServer(etcd.addr, "/vitess")
-			require.NoError(t, err)
-			t.Cleanup(server.Close)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			contents, _, err := server.Get(ctx, "key")
-			require.NoError(t, err)
-			assert.Equal(t, "value", string(contents))
-			assert.Equal(t, 2, etcd.connections())
-		})
-	}
-}
-
-// TestNoReconnectWithSeveralEndpoints checks that a client that lists several
-// members keeps its connections when they report timeouts.
-func TestNoReconnectWithSeveralEndpoints(t *testing.T) {
-	// Each member fails its first linearizable read, so the read below only succeeds
-	// once a member that has failed one serves another.
-	newMember := func() *fakeEtcd {
-		var reads atomic.Int64
-		return newFakeEtcd(t, func(context.Context, string) error {
-			if reads.Add(1) == 1 {
-				return rpctypes.ErrGRPCTimeout
-			}
+// hangFor returns a handler that answers calls once the given time has passed.
+func hangFor(d time.Duration) func(ctx context.Context, key string) error {
+	recovered := time.Now().Add(d)
+	return func(ctx context.Context, _ string) error {
+		select {
+		case <-time.After(time.Until(recovered)):
 			return nil
-		})
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	first, second := newMember(), newMember()
-	server, err := NewServer(first.addr+","+second.addr, "/vitess")
-	require.NoError(t, err)
-	t.Cleanup(server.Close)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	_, _, err = server.Get(ctx, "key")
-	require.NoError(t, err)
-	assert.LessOrEqual(t, first.connections(), 1)
-	assert.LessOrEqual(t, second.connections(), 1)
 }
 
-// TestReconnectWhenMemberTimesOutWrite checks that a write succeeds within a
-// single call when the member it first reaches has no leader to pass it to. That
-// member reports the same error as when the caller's deadline passes.
-func TestReconnectWhenMemberTimesOutWrite(t *testing.T) {
-	etcd := newFakeEtcd(t, nil)
-	etcd.write = func(context.Context) error {
-		return context.DeadlineExceeded
+// TestReconnect checks that a call succeeds, on a new connection, when the member it first
+// reaches doesn't serve requests.
+func TestReconnect(t *testing.T) {
+	read := func(ctx context.Context, server *Server) error {
+		_, _, err := server.Get(ctx, "key")
+		return err
 	}
-	server := newResettingClient(t, etcd, 0)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	_, err := server.Create(ctx, "new", nil)
-	require.NoError(t, err)
-	assert.Equal(t, 2, etcd.connections())
-}
-
-// newResettingClient returns a client that treats a call as stalled after
-// minStall.
-func newResettingClient(t *testing.T, etcd *fakeEtcd, minStall time.Duration) *Server {
-	resetter := newConnResetter()
-	resetter.minStall = minStall
-	endpoints := []string{etcd.addr}
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints: endpoints,
-		// This also limits the wait for a lease's first keepalive response.
-		DialTimeout: 30 * time.Second,
-		DialOptions: resetter.dialOptions(endpoints),
-	})
-	require.NoError(t, err)
-	resetter.setClient(cli)
-	t.Cleanup(func() { cli.Close() })
-	return &Server{cli: cli, root: "/", running: make(chan struct{})}
-}
-
-// connect makes the client connect to the member without a leader, so that the
-// time this takes doesn't count against a later call's deadline. It uses a
-// serializable read, which a member answers without its leader.
-func connect(t *testing.T, server *Server) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	_, err := server.cli.Get(ctx, "/key", clientv3.WithSerializable())
-	require.NoError(t, err)
-}
-
-// TestReconnectWhenCallerGivesUp checks that a call the member never answers
-// makes the next call use a new connection, whether the caller's deadline
-// passes or the caller cancels the call.
-func TestReconnectWhenCallerGivesUp(t *testing.T) {
-	// The wait is much longer than the stall, to leave a slow test runner time to
-	// send the call.
-	const (
-		wait     = 500 * time.Millisecond
-		minStall = time.Millisecond
-	)
+	fail := func(err error) func(context.Context, string) error {
+		return func(context.Context, string) error { return err }
+	}
+	// refuseCheck returns a handler for a member that refuses the check with the given error.
+	refuseCheck := func(err error) func(context.Context, string) error {
+		return func(ctx context.Context, key string) error {
+			if key == checkKey {
+				return err
+			}
+			return hang(ctx, key)
+		}
+	}
 	testcases := []struct {
-		name    string
-		giveUp  func(ctx context.Context) (context.Context, context.CancelFunc)
-		errCode topo.ErrorCode
+		name string
+		etcd *fakeEtcd
+		call func(ctx context.Context, server *Server) error
+		want time.Duration
 	}{{
-		name: "deadline",
-		giveUp: func(ctx context.Context) (context.Context, context.CancelFunc) {
-			return context.WithTimeout(ctx, wait)
-		},
-		errCode: topo.Timeout,
+		name: "member hangs",
+		etcd: &fakeEtcd{first: hang},
+		call: read,
+		want: reconnectDelay,
 	}, {
-		name: "cancel",
-		giveUp: func(ctx context.Context) (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithCancel(ctx)
-			time.AfterFunc(wait, cancel)
-			return ctx, cancel
+		// It answers those without its leader.
+		name: "member still serves serializable reads",
+		etcd: &fakeEtcd{first: hang},
+		call: func(ctx context.Context, server *Server) error {
+			for i := range 7 {
+				time.AfterFunc(time.Duration(i)*time.Second, func() {
+					_, _ = server.cli.Get(ctx, "/other", clientv3.WithSerializable())
+				})
+			}
+			return read(ctx, server)
 		},
-		errCode: topo.Interrupted,
+		want: reconnectDelay,
+	}, {
+		name: "no leader",
+		etcd: &fakeEtcd{first: fail(rpctypes.ErrGRPCNoLeader)},
+		call: read,
+	}, {
+		name: "timeout",
+		etcd: &fakeEtcd{first: fail(rpctypes.ErrGRPCTimeout)},
+		call: read,
+	}, {
+		name: "leader failed",
+		etcd: &fakeEtcd{first: fail(rpctypes.ErrGRPCTimeoutDueToLeaderFail)},
+		call: read,
+	}, {
+		name: "leader lost",
+		etcd: &fakeEtcd{first: fail(rpctypes.ErrGRPCTimeoutDueToConnectionLost)},
+		call: read,
+	}, {
+		// A member that has no leader to pass a write to reports the same error as when
+		// the caller's deadline passes. The etcd client then retries the write.
+		name: "member times out write",
+		etcd: &fakeEtcd{first: hang, write: func(context.Context) error {
+			time.Sleep(7 * time.Second)
+			return context.DeadlineExceeded
+		}},
+		call: func(ctx context.Context, server *Server) error {
+			_, err := server.Create(ctx, "new", nil)
+			return err
+		},
+		want: 7 * time.Second,
+	}, {
+		name: "member refuses the check",
+		etcd: &fakeEtcd{first: refuseCheck(rpctypes.ErrGRPCUnhealthy)},
+		call: read,
+		want: minStallDuration + recoveryWait,
+	}, {
+		name: "member is a learner",
+		etcd: &fakeEtcd{first: refuseCheck(rpctypes.ErrGRPCNotSupportedForLearner)},
+		call: read,
+		want: minStallDuration + recoveryWait,
+	}, {
+		name: "member refuses keepalive",
+		etcd: &fakeEtcd{first: hang, keepAlive: func() error { return rpctypes.ErrGRPCNoLeader }},
+		call: func(ctx context.Context, server *Server) error {
+			responses, err := server.cli.KeepAlive(ctx, 1)
+			if err == nil && <-responses == nil {
+				return errors.New("no response")
+			}
+			return err
+		},
+		want: headStart + recoveryWait,
 	}}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			etcd := newFakeEtcd(t, hang)
-			server := newResettingClient(t, etcd, minStall)
-
-			connect(t, server)
-
-			ctx, cancel := tc.giveUp(t.Context())
-			defer cancel()
-			_, _, err := server.Get(ctx, "key")
-			require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
-
-			ctx, cancel = context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			_, _, err = server.Get(ctx, "key")
-			require.NoError(t, err)
-			assert.Equal(t, 2, etcd.connections())
+			synctest.Test(t, func(t *testing.T) {
+				server := newFakeClient(t, tc.etcd)
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				start := time.Now()
+				require.NoError(t, tc.call(ctx, server))
+				// The etcd client waits up to a second before it retries.
+				assert.GreaterOrEqual(t, time.Since(start), tc.want)
+				assert.LessOrEqual(t, time.Since(start), tc.want+time.Second)
+				assert.Equal(t, 2, tc.etcd.dials())
+			})
 		})
 	}
 }
 
-// TestReconnectIgnoresSerializableReads checks that a member without a leader
-// still counts as stalled when it answers a serializable read in the meantime.
-func TestReconnectIgnoresSerializableReads(t *testing.T) {
-	var stalledCalls atomic.Int64
-	reached := make(chan struct{})
-	release := make(chan struct{})
-	etcd := newFakeEtcd(t, func(context.Context, string) error {
-		if stalledCalls.Add(1) == 1 {
-			close(reached)
-		}
-		<-release
-		return rpctypes.ErrGRPCTimeout
-	})
-	server := newResettingClient(t, etcd, time.Hour)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := server.Get(ctx, "key")
-		done <- err
-	}()
-	<-reached
-	_, err := server.cli.Get(ctx, "/other", clientv3.WithSerializable())
-	close(release)
-	require.NoError(t, err)
-	require.NoError(t, <-done)
-	assert.Equal(t, 2, etcd.connections())
-	// The etcd client retries the read, so there would also be two connections if
-	// only a second failure made it reconnect.
-	assert.EqualValues(t, 1, stalledCalls.Load())
-}
-
-// TestNoReconnect checks that a call that fails for reasons other than a stalled
-// member leaves the connection alone.
-func TestNoReconnect(t *testing.T) {
-	const wait = 200 * time.Millisecond
-
-	t.Run("deadline too short", func(t *testing.T) {
-		etcd := newFakeEtcd(t, hang)
-		server := newResettingClient(t, etcd, time.Hour)
-		connect(t, server)
-
-		for range 2 {
-			ctx, cancel := context.WithTimeout(t.Context(), wait)
+// TestReconnectAfterCall checks that a call that the member never answers, or that it can't
+// serve, makes the client reconnect even if nothing calls etcd afterwards.
+func TestReconnectAfterCall(t *testing.T) {
+	testcases := []struct {
+		name string
+		etcd *fakeEtcd
+		call func(ctx context.Context, server *Server) error
+		// want is the number of times that the client dials.
+		want int
+	}{{
+		// The member passes the check while the call is in flight, but then stalls.
+		name: "member stalls later",
+		etcd: &fakeEtcd{first: func() func(context.Context, string) error {
+			checks := 0
+			return func(ctx context.Context, key string) error {
+				if key == checkKey {
+					if checks++; checks == 1 {
+						return nil
+					}
+				}
+				return hang(ctx, key)
+			}
+		}()},
+		call: func(ctx context.Context, server *Server) error {
+			ctx, cancel := context.WithTimeout(ctx, minStallDuration+time.Second)
+			defer cancel()
 			_, _, err := server.Get(ctx, "key")
-			cancel()
-			require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
-		}
-		assert.Equal(t, 1, etcd.connections())
-	})
-
-	t.Run("etcd error", func(t *testing.T) {
-		etcd := newFakeEtcd(t, func(context.Context, string) error {
+			return err
+		},
+		want: 2,
+	}, {
+		name: "no leader for lock check",
+		etcd: &fakeEtcd{first: hang, keepAlive: func() error { return rpctypes.ErrGRPCNoLeader }},
+		call: func(ctx context.Context, server *Server) error {
+			return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Check(ctx)
+		},
+		want: 2,
+	}, {
+		name: "stuck leader for lock check",
+		etcd: &fakeEtcd{first: hang, keepAlive: func() error {
+			return status.Error(codes.Unknown, "not a primary lessor")
+		}},
+		call: func(ctx context.Context, server *Server) error {
+			return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Check(ctx)
+		},
+		want: 2,
+	}, {
+		name: "other error for lock check",
+		etcd: &fakeEtcd{first: hang, keepAlive: func() error {
 			return rpctypes.ErrGRPCPermissionDenied
-		})
-		// Without a minimum, only the kind of error can prevent the reconnect.
-		server := newResettingClient(t, etcd, 0)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		for range 2 {
-			_, _, err := server.Get(ctx, "key")
-			require.ErrorIs(t, err, rpctypes.ErrPermissionDenied)
-		}
-		assert.Equal(t, 1, etcd.connections())
-	})
-
-	t.Run("other calls succeed", func(t *testing.T) {
-		reached := make(chan struct{}, 1)
-		etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
-			if key != "/slow" {
-				return nil
+		}},
+		call: func(ctx context.Context, server *Server) error {
+			return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Check(ctx)
+		},
+		want: 1,
+	}, {
+		name: "other error for read",
+		etcd: &fakeEtcd{first: func(ctx context.Context, key string) error {
+			if key == checkKey {
+				return hang(ctx, key)
 			}
-			reached <- struct{}{}
-			return hang(ctx, key)
-		})
-		server := newResettingClient(t, etcd, wait/2)
-
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() {
-			_, _, err := server.Get(ctx, "slow")
-			done <- err
-		}()
-		<-reached
-		_, _, err := server.Get(t.Context(), "fast")
-		require.NoError(t, err)
-		time.AfterFunc(wait, cancel)
-		require.True(t, topo.IsErrType(<-done, topo.Interrupted))
-
-		_, _, err = server.Get(t.Context(), "fast")
-		require.NoError(t, err)
-		assert.Equal(t, 1, etcd.connections())
-	})
-}
-
-// TestReconnectCountsTimeSinceConnecting checks that the time a call waited for a
-// connection does not count against that connection, but the time after that does.
-func TestReconnectCountsTimeSinceConnecting(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { listener.Close() })
-
-	resetter := newConnResetter()
-	conn, err := resetter.dial(t.Context(), listener.Addr().String())
-	require.NoError(t, err)
-	t.Cleanup(func() { conn.Close() })
-
-	p := &peer.Peer{Addr: conn.RemoteAddr(), LocalAddr: conn.LocalAddr()}
-	callErr := status.FromContextError(context.DeadlineExceeded).Err()
-	resetter.reconnectIfStalled(p, time.Now().Add(-time.Hour), true, "method", callErr)
-	require.Equal(t, 0, resetter.reconnects)
-
-	resetter.conns[listener.Addr().String()].dialed = time.Now().Add(-time.Minute)
-	resetter.reconnectIfStalled(p, time.Now().Add(-time.Hour), true, "method", callErr)
-	require.Equal(t, 1, resetter.reconnects)
-}
-
-// TestConnResetterDialOptions checks which endpoints keep gRPC's own dialer, and
-// that this depends on the number of different endpoints in the topo address.
-func TestConnResetterDialOptions(t *testing.T) {
-	const proxyEnv = "ETCD2TOPO_TEST_PROXY"
-	if os.Getenv(proxyEnv) != "" {
-		assert.Empty(t, newConnResetter().dialOptions([]string{"etcd.example.com:2379"}))
-		for _, endpoint := range []string{"direct.example.com:2379", "https://direct.example.com:2379/"} {
-			assert.NotEmpty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
-		}
-		return
-	}
-
-	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379", "https://localhost:2379", "unix-etcd:2379", "http:2379", "[::1]:2379"} {
-		assert.NotEmpty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
-	}
-	// The names that a reconnect would give these aren't valid, or lead elsewhere.
-	for _, endpoint := range []string{"[fe80::1%eth0]:2379", "localhost:etcd-client", "user@localhost:2379"} {
-		assert.Empty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
-	}
-	for _, endpoint := range []string{"unix:///tmp/etcd.sock", "unixs:///tmp/etcd.sock", "unix:etcd.sock", "unixs:etcd.sock", "UNIX:/tmp/etcd.sock"} {
-		assert.Empty(t, newConnResetter().dialOptions([]string{endpoint}), endpoint)
-	}
-	for _, address := range []string{
-		"localhost:2379,",
-		",localhost:2379",
-		"localhost:2379, ",
-		"localhost:2379,localhost:2379",
-		"http://localhost:2379/, localhost:2379",
-		"https://localhost:2379,localhost:2379",
-	} {
-		assert.NotEmpty(t, newConnResetter().dialOptions(strings.Split(address, ",")), address)
-	}
-	for _, address := range []string{
-		"",
-		"localhost:2379,localhost:22379",
-		"http:2379,localhost:2379",
-		"localhost:2379,localhost:22379,localhost:2379",
-		"localhost:2379,unix:etcd.sock",
-	} {
-		assert.Empty(t, newConnResetter().dialOptions(strings.Split(address, ",")), address)
-	}
-
-	// Go reads the proxy settings once per process, so check them in another one.
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestConnResetterDialOptions$")
-	cmd.Env = append(os.Environ(), proxyEnv+"=1",
-		"HTTPS_PROXY=http://proxy.example.com:3128", "NO_PROXY=direct.example.com")
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, "%s", output)
-}
-
-// TestReconnectWhenLockCheckFails checks that a lock check, which uses a stream,
-// makes the next call use a new connection when the member has no leader or
-// can't confirm that it is the leader, but not when it fails for another reason.
-func TestReconnectWhenLockCheckFails(t *testing.T) {
-	testcases := []struct {
-		name            string
-		memberErr       error
-		wantConnections int
-	}{
-		{name: "no leader", memberErr: rpctypes.ErrGRPCNoLeader, wantConnections: 2},
-		{name: "stuck leader", memberErr: status.Error(codes.Unknown, "not a primary lessor"), wantConnections: 2},
-		{name: "other error", memberErr: rpctypes.ErrGRPCPermissionDenied, wantConnections: 1},
-	}
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
-			etcd := newFakeEtcd(t, func(context.Context, string) error { return nil })
-			etcd.keepAliveErr = tc.memberErr
-			server := newResettingClient(t, etcd, 0)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			return rpctypes.ErrGRPCPermissionDenied
+		}},
+		call: func(ctx context.Context, server *Server) error {
+			_, _, err := server.Get(ctx, "key")
+			return err
+		},
+		want: 1,
+	}, {
+		// Such a deadline says nothing about the member.
+		name: "deadline too short",
+		etcd: &fakeEtcd{first: hang},
+		call: func(ctx context.Context, server *Server) error {
+			ctx, cancel := context.WithTimeout(ctx, minStallDuration-time.Millisecond)
 			defer cancel()
-			lock := &etcdLockDescriptor{s: server, leaseID: 1}
-			require.Error(t, lock.Check(ctx))
 			_, _, err := server.Get(ctx, "key")
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantConnections, etcd.connections())
-		})
-	}
-}
-
-// TestReconnectWhenKeepAliveFails checks that the client can keep a lease alive in
-// the background when the member it first reaches has no leader.
-func TestReconnectWhenKeepAliveFails(t *testing.T) {
-	etcd := newFakeEtcd(t, nil)
-	etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
-	server := newResettingClient(t, etcd, 100*time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	responses, err := server.cli.KeepAlive(ctx, 1)
-	require.NoError(t, err)
-	require.NotNil(t, <-responses)
-	assert.Equal(t, 2, etcd.connections())
-}
-
-// TestStreamStalled checks how long a connection must have been of no use before
-// the member ending a stream makes the client replace it.
-func TestStreamStalled(t *testing.T) {
-	now := time.Now()
-	testcases := []struct {
-		name       string
-		dialed     time.Time
-		lastServed time.Time
-		wantKept   bool
-	}{
-		{name: "just dialed", dialed: now, wantKept: true},
-		{name: "just served", dialed: now.Add(-time.Hour), lastServed: now, wantKept: true},
-		{name: "never served", dialed: now.Add(-time.Minute)},
-		{name: "served long ago", dialed: now.Add(-time.Hour), lastServed: now.Add(-time.Minute)},
-	}
+			return err
+		},
+		want: 1,
+	}}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			client, member := net.Pipe()
-			defer client.Close()
-			defer member.Close()
-			resetter := newConnResetter()
-			resetter.minStall = 30 * time.Second
-			resetter.conns["etcd"] = &trackedConn{Conn: client, dialed: tc.dialed, lastServed: tc.lastServed}
-			p := &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
-			resetter.streamStalled(p, "method", rpctypes.ErrGRPCNoLeader)
-			assert.Equal(t, tc.wantKept, resetter.conns["etcd"] != nil)
+			synctest.Test(t, func(t *testing.T) {
+				server := newFakeClient(t, tc.etcd)
+				require.Error(t, tc.call(t.Context(), server))
+				require.Equal(t, 1, tc.etcd.dials())
+				time.Sleep(time.Minute)
+				assert.Equal(t, tc.want, tc.etcd.dials())
+			})
 		})
 	}
 }
 
-// TestStreamStalledBackoff checks how often a client reconnects when the member
-// keeps refusing its lease keepalive stream: less and less often, until a
-// connection turns out to be of use.
-func TestStreamStalledBackoff(t *testing.T) {
-	const (
-		addr = "etcd"
-		// retryInterval is how often the client reopens the stream. The waits aren't
-		// multiples of it, so a connection lasts a bit longer than its wait.
-		retryInterval = 700 * time.Millisecond
-	)
-	// dial tracks a new connection. The peer has the addresses that a call on it
-	// would report.
-	dial := func(t *testing.T, resetter *connResetter) *peer.Peer {
-		client, member := net.Pipe()
-		t.Cleanup(func() {
-			client.Close()
-			member.Close()
-		})
-		resetter.conns[addr] = &trackedConn{Conn: client, dialed: time.Now()}
-		return &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
-	}
-	// refuse refuses the stream until the client replaces the connection, and returns how
-	// long that took.
-	refuse := func(t *testing.T, resetter *connResetter, p *peer.Peer) time.Duration {
-		start := time.Now()
-		for time.Since(start) <= time.Hour {
-			resetter.streamStalled(p, "method", rpctypes.ErrGRPCNoLeader)
-			if resetter.conns[addr] == nil {
-				return time.Since(start)
+// TestNoReconnect checks that a slow call, or a member that has no leader for a moment,
+// doesn't make the client reconnect, and doesn't interrupt a longer read.
+func TestNoReconnect(t *testing.T) {
+	const longRead = 20 * time.Second
+	// slow returns a handler for a member that needs a long time for some reads.
+	slow := func(check func(ctx context.Context, key string) error) func(context.Context, string) error {
+		return func(ctx context.Context, key string) error {
+			switch key {
+			case checkKey:
+				return check(ctx, key)
+			case "/long":
+				return hangFor(longRead)(ctx, key)
+			case "/slow":
+				return hang(ctx, key)
 			}
-			time.Sleep(retryInterval)
+			return nil
 		}
-		require.Fail(t, "the connection was never replaced")
-		return 0
 	}
-	// assertWait checks that a connection was replaced at the first refusal after wait.
-	assertWait := func(t *testing.T, wait, lasted time.Duration) {
-		assert.GreaterOrEqual(t, lasted, wait)
-		assert.Less(t, lasted, wait+retryInterval)
+	delay := func(d time.Duration) func(context.Context, string) error {
+		return func(ctx context.Context, key string) error { return hangFor(d)(ctx, key) }
 	}
-	// backOff refuses the stream on new connections until the wait has reached its
-	// limit, and returns how long each of them lasted.
-	backOff := func(t *testing.T, resetter *connResetter) []time.Duration {
-		var lasted []time.Duration
-		for range 10 {
-			lasted = append(lasted, refuse(t, resetter, dial(t, resetter)))
-		}
-		assertWait(t, maxStreamWait, lasted[9])
-		return lasted
+	fail := func(err error) func(context.Context, string) error {
+		return func(context.Context, string) error { return err }
+	}
+	testcases := []struct {
+		name string
+		etcd *fakeEtcd
+		// other is another call that the member serves at the given time, if not nil.
+		other   func(ctx context.Context, server *Server) error
+		otherAt time.Duration
+		// want is the number of times that the client dials.
+		want int
+	}{{
+		name: "member passes the check",
+		etcd: &fakeEtcd{first: slow(delay(0))},
+		want: 1,
+	}, {
+		name: "member can't read the key",
+		etcd: &fakeEtcd{first: slow(fail(rpctypes.ErrGRPCPermissionDenied))},
+		want: 1,
+	}, {
+		name: "member has a new leader",
+		etcd: &fakeEtcd{first: slow(fail(rpctypes.ErrGRPCLeaderChanged))},
+		want: 1,
+	}, {
+		// A new connection would answer first.
+		name: "member is slow",
+		etcd: &fakeEtcd{first: slow(delay(headStart - time.Millisecond))},
+		want: 1,
+	}, {
+		name: "etcd is very slow",
+		etcd: &fakeEtcd{first: slow(delay(4 * time.Second)), later: delay(4 * time.Second)},
+		want: 2,
+	}, {
+		name: "both answer at about the same time",
+		etcd: &fakeEtcd{
+			first: slow(delay(headStart + time.Second + recoveryWait/2)),
+			later: delay(time.Second),
+		},
+		want: 2,
+	}, {
+		name: "member answers after a new connection is refused",
+		etcd: &fakeEtcd{
+			first:  slow(delay(4 * time.Second)),
+			refuse: func(number int) bool { return number > 1 },
+		},
+		want: 2,
+	}, {
+		name: "member serves a later read",
+		etcd: &fakeEtcd{first: slow(hang)},
+		other: func(ctx context.Context, server *Server) error {
+			_, _, err := server.Get(ctx, "key")
+			return err
+		},
+		otherAt: dialDelay - time.Millisecond,
+		want:    1,
+	}, {
+		name: "member serves a write before the new connection answers",
+		etcd: &fakeEtcd{first: slow(hang), later: delay(time.Second)},
+		other: func(ctx context.Context, server *Server) error {
+			_, err := server.Create(ctx, "new", nil)
+			return err
+		},
+		otherAt: dialDelay + time.Millisecond,
+		want:    2,
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newFakeClient(t, tc.etcd)
+				conn := server.resetter.currentConn()
+				start := time.Now()
+				done := make(chan error, 2)
+				go func() {
+					_, _, err := server.Get(t.Context(), "long")
+					done <- err
+				}()
+				go func() {
+					if tc.other == nil {
+						done <- nil
+						return
+					}
+					time.Sleep(tc.otherAt)
+					done <- tc.other(t.Context(), server)
+				}()
+				time.Sleep(time.Second)
+				slowCtx, slowCancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer slowCancel()
+				_, _, err := server.Get(slowCtx, "slow")
+				require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
+				require.NoError(t, <-done)
+				require.NoError(t, <-done)
+				assert.Equal(t, longRead, time.Since(start))
+				assert.False(t, isChecking(server.resetter))
+				assert.Equal(t, tc.want, tc.etcd.dials())
+				assert.Same(t, conn, server.resetter.currentConn())
+			})
+		})
 	}
 
-	t.Run("wait grows up to a limit", func(t *testing.T) {
+	t.Run("short election", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			lasted := backOff(t, newConnResetter())
-			// The first connection is replaced as early as it would be without a backoff.
-			assertWait(t, minStallDuration, lasted[0])
-			for i, previous := range lasted[:9] {
-				assert.GreaterOrEqual(t, lasted[i+1], min((previous-retryInterval)*3/2, maxStreamWait))
-				assert.LessOrEqual(t, lasted[i+1], min(previous*5/2, maxStreamWait)+retryInterval)
-			}
-		})
-	})
-
-	t.Run("clients spread out", func(t *testing.T) {
-		waits := make(map[time.Duration]bool)
-		for range 10 {
-			resetter := newConnResetter()
-			resetter.backOff(addr, &trackedConn{dialed: time.Now()})
-			waits[resetter.streamWaits[addr]] = true
-		}
-		assert.Greater(t, len(waits), 1)
-	})
-
-	t.Run("served call ends the backoff", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			resetter := newConnResetter()
-			backOff(t, resetter)
-			p := dial(t, resetter)
-			resetter.markServed(p)
-			assertWait(t, minStallDuration, refuse(t, resetter, p))
-			// The replaced connection was of use, so the next one starts afresh too.
-			assertWait(t, minStallDuration, refuse(t, resetter, dial(t, resetter)))
-		})
-	})
-
-	t.Run("idle connection ends the backoff", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			resetter := newConnResetter()
-			backOff(t, resetter)
-			p := dial(t, resetter)
-			time.Sleep(time.Hour)
-			assert.Zero(t, refuse(t, resetter, p))
-			assertWait(t, minStallDuration, refuse(t, resetter, dial(t, resetter)))
-		})
-	})
-
-	// The client also dials when a connection is lost for another reason.
-	t.Run("lost connection", func(t *testing.T) {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		t.Cleanup(func() { listener.Close() })
-		addr := listener.Addr().String()
-
-		resetter := newConnResetter()
-		resetter.streamWaits[addr] = maxStreamWait
-		for _, tc := range []struct {
-			age  time.Duration
-			want time.Duration
-		}{
-			{age: streamWaitExpiry / 2, want: maxStreamWait},
-			{age: streamWaitExpiry + time.Second, want: 0},
-		} {
-			resetter.conns[addr] = &trackedConn{dialed: time.Now().Add(-tc.age)}
-			conn, err := resetter.dial(t.Context(), addr)
+			recovers := hangFor(headStart - time.Millisecond)
+			elected := time.Now().Add(headStart - time.Millisecond)
+			etcd := &fakeEtcd{first: recovers, keepAlive: func() error {
+				if time.Now().Before(elected) {
+					return rpctypes.ErrGRPCNoLeader
+				}
+				return nil
+			}}
+			server := newFakeClient(t, etcd)
+			responses, err := server.cli.KeepAlive(t.Context(), 1)
 			require.NoError(t, err)
-			conn.Close()
-			assert.Equal(t, tc.want, resetter.streamWaits[addr], "after %v", tc.age)
-		}
+			require.NotNil(t, <-responses)
+			time.Sleep(time.Minute)
+			assert.Equal(t, 1, etcd.dials())
+		})
 	})
 }
 
-// TestReconnectWithCallInFlight checks what a stalled call does to a write or a
-// longer read in flight. If the reader gave up, the member may only be slow, so the
-// call in flight gets to finish, and its success keeps the connection. The same goes for
-// a failed lock check. If the member itself reports that a read timed out, the client
-// reconnects at once. A longer read, a lease grant or an unlock then moves to the new
-// connection, but another write can still succeed on the previous one.
+// TestReconnectWithCallInFlight checks what a reconnect does to a call in flight. The etcd
+// client retries a read, a lease grant and an unlock, so they move to the new connection.
+// Another write can still succeed on the previous one, for up to maxWriteWait.
 func TestReconnectWithCallInFlight(t *testing.T) {
 	write := func(ctx context.Context, server *Server) error {
 		_, err := server.Create(ctx, "new", nil)
 		return err
 	}
-	longRead := func(ctx context.Context, server *Server) error {
-		_, _, err := server.Get(ctx, "long")
-		return err
-	}
-	grant := func(ctx context.Context, server *Server) error {
-		_, err := server.cli.Grant(ctx, 30)
-		return err
-	}
-	unlock := func(ctx context.Context, server *Server) error {
-		return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Unlock(ctx)
-	}
+	const never = 24 * time.Hour
 	testcases := []struct {
-		name            string
-		memberErr       error
-		lockCheck       bool
-		inFlight        func(ctx context.Context, server *Server) error
-		moves           bool
-		inFlightErr     error
-		wantConnections int
+		name string
+		call func(ctx context.Context, server *Server) error
+		// recovery is when the member answers.
+		recovery time.Duration
+		want     time.Duration
+		wantErr  bool
+		errCode  topo.ErrorCode
 	}{{
-		name:            "reader gives up and write succeeds",
-		inFlight:        write,
-		wantConnections: 1,
+		name: "read",
+		call: func(ctx context.Context, server *Server) error {
+			_, _, err := server.Get(ctx, "key")
+			return err
+		},
+		recovery: never,
+		want:     reconnectDelay,
 	}, {
-		name:            "reader gives up and longer read succeeds",
-		inFlight:        longRead,
-		wantConnections: 1,
+		name: "lease grant",
+		call: func(ctx context.Context, server *Server) error {
+			_, err := server.cli.Grant(ctx, 30)
+			return err
+		},
+		recovery: never,
+		want:     reconnectDelay,
 	}, {
-		// This error doesn't show a stall by itself.
-		name:            "reader gives up and write fails",
-		inFlight:        write,
-		inFlightErr:     rpctypes.ErrGRPCNoSpace,
-		wantConnections: 2,
+		name: "unlock",
+		call: func(ctx context.Context, server *Server) error {
+			return (&etcdLockDescriptor{s: server, leaseID: fakeLeaseID}).Unlock(ctx)
+		},
+		recovery: never,
+		want:     reconnectDelay,
 	}, {
-		name:            "lock check fails and write succeeds",
-		lockCheck:       true,
-		inFlight:        write,
-		wantConnections: 1,
+		name:     "write",
+		call:     write,
+		recovery: 10 * time.Second,
+		want:     10 * time.Second,
 	}, {
-		name:            "member times out during write",
-		memberErr:       rpctypes.ErrGRPCTimeout,
-		inFlight:        write,
-		wantConnections: 2,
+		name:     "write that never ends",
+		call:     write,
+		recovery: never,
+		want:     reconnectDelay + maxWriteWait,
+		// The etcd client must not retry it, since etcd may have made it.
+		wantErr: true,
+		errCode: topo.Timeout,
 	}, {
-		name:            "member times out during longer read",
-		memberErr:       rpctypes.ErrGRPCTimeout,
-		inFlight:        longRead,
-		moves:           true,
-		wantConnections: 2,
-	}, {
-		name:            "member times out during lease grant",
-		memberErr:       rpctypes.ErrGRPCTimeout,
-		inFlight:        grant,
-		moves:           true,
-		wantConnections: 2,
-	}, {
-		name:            "member times out during unlock",
-		memberErr:       rpctypes.ErrGRPCTimeout,
-		inFlight:        unlock,
-		moves:           true,
-		wantConnections: 2,
-	}, {
-		name:            "member reports deadline exceeded",
-		memberErr:       context.DeadlineExceeded,
-		inFlight:        write,
-		wantConnections: 2,
+		name: "write that the caller cancels",
+		call: func(ctx context.Context, server *Server) error {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			time.AfterFunc(10*time.Second, cancel)
+			return write(ctx, server)
+		},
+		recovery: never,
+		want:     10 * time.Second,
+		wantErr:  true,
+		errCode:  topo.Interrupted,
 	}}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			readCtx, readCancel := context.WithCancel(ctx)
-			defer readCancel()
-			reached := make(chan struct{})
-			release := make(chan struct{})
-			inFlight := func(ctx context.Context) error {
-				close(reached)
-				select {
-				case <-release:
-				case <-ctx.Done():
+			synctest.Test(t, func(t *testing.T) {
+				recovers := hangFor(tc.recovery)
+				handle := func(ctx context.Context) error { return recovers(ctx, "") }
+				etcd := &fakeEtcd{first: hang, write: handle, lease: handle}
+				server := newFakeClient(t, etcd)
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() { done <- tc.call(t.Context(), server) }()
+
+				time.Sleep(reconnectDelay + time.Millisecond)
+				require.Equal(t, 2, etcd.dials())
+				later := time.Now()
+				require.NoError(t, write(t.Context(), server))
+				assert.Equal(t, later, time.Now(), "a later write waited for the one in flight")
+
+				err := <-done
+				// The etcd client waits for a moment before it retries.
+				assert.InDelta(t, tc.want, time.Since(start), float64(100*time.Millisecond))
+				if tc.wantErr {
+					require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
+				} else {
+					require.NoError(t, err)
 				}
-				return tc.inFlightErr
-			}
-			etcd := newFakeEtcd(t, func(ctx context.Context, key string) error {
-				if key == "/long" {
-					return inFlight(ctx)
-				}
-				if key != "/slow" {
-					return nil
-				}
-				if tc.memberErr != nil {
-					return tc.memberErr
-				}
-				readCancel()
-				return hang(ctx, key)
+				assert.Equal(t, 2, etcd.dials())
 			})
-			etcd.keepAliveErr = rpctypes.ErrGRPCNoLeader
-			etcd.write = inFlight
-			etcd.lease = inFlight
-			server := newResettingClient(t, etcd, 0)
-
-			done := make(chan error, 1)
-			go func() { done <- tc.inFlight(ctx, server) }()
-			select {
-			case <-reached:
-			case <-ctx.Done():
-				require.Fail(t, "the call in flight did not reach etcd")
-			}
-			var err error
-			wantCode := topo.Interrupted
-			if tc.lockCheck {
-				lock := &etcdLockDescriptor{s: server, leaseID: 1}
-				err = lock.Check(ctx)
-				wantCode = topo.Timeout
-			} else {
-				_, _, err = server.Get(readCtx, "slow")
-			}
-			if tc.memberErr != nil {
-				// The read was retried on the new connection.
-				require.NoError(t, err)
-				if tc.moves {
-					// So is the call in flight, without waiting for the member.
-					require.NoError(t, <-done)
-				} else {
-					// A new write doesn't wait for the one in flight.
-					_, err = server.Create(ctx, "later", nil)
-					require.NoError(t, err)
-					require.Empty(t, done)
-					close(release)
-					require.NoError(t, <-done)
-				}
-			} else {
-				require.True(t, topo.IsErrType(err, wantCode), "unexpected error: %v", err)
-				close(release)
-				if err := <-done; tc.inFlightErr == nil {
-					require.NoError(t, err)
-				} else {
-					require.True(t, topo.IsErrType(err, topo.ResourceExhausted), "unexpected error: %v", err)
-				}
-			}
-
-			_, _, err = server.Get(ctx, "fast")
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantConnections, etcd.connections())
 		})
+	}
+}
+
+// TestCheckBackoff checks how often a client tries a new connection while no member serves
+// requests, that this ends once one does, and which connection it uses then.
+func TestCheckBackoff(t *testing.T) {
+	const outage = 10 * time.Minute
+	// run makes a read during the outage, and returns when the client dialed.
+	run := func(t *testing.T, etcd *fakeEtcd, wantMoved bool) []time.Time {
+		server := newFakeClient(t, etcd)
+		conn := server.resetter.currentConn()
+		start := time.Now()
+		_, _, err := server.Get(t.Context(), "key")
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, time.Since(start), outage)
+		time.Sleep(time.Hour)
+		dialed := etcd.dialTimes()
+		assert.Less(t, dialed[len(dialed)-1].Sub(start), outage+headStart+maxAnswerWait+maxRetryWait)
+		assert.Equal(t, wantMoved, conn != server.resetter.currentConn())
+		return dialed
+	}
+	testcases := []struct {
+		name      string
+		etcd      func() *fakeEtcd
+		firstDial time.Duration
+		wantMoved bool
+	}{{
+		name:      "current member recovers",
+		etcd:      func() *fakeEtcd { return &fakeEtcd{first: hangFor(outage), later: hang} },
+		firstDial: dialDelay,
+	}, {
+		name:      "another member recovers",
+		etcd:      func() *fakeEtcd { return &fakeEtcd{first: hang, later: hangFor(outage)} },
+		firstDial: dialDelay,
+		wantMoved: true,
+	}, {
+		name: "members refuse the check",
+		etcd: func() *fakeEtcd {
+			start := time.Now()
+			refuse := func(ctx context.Context, key string) error {
+				if key == checkKey {
+					return rpctypes.ErrGRPCUnhealthy
+				}
+				return hang(ctx, key)
+			}
+			return &fakeEtcd{first: refuse, later: func(ctx context.Context, key string) error {
+				if time.Since(start) < outage {
+					return refuse(ctx, key)
+				}
+				return nil
+			}}
+		},
+		firstDial: minStallDuration,
+		wantMoved: true,
+	}, {
+		name: "another member becomes reachable",
+		etcd: func() *fakeEtcd {
+			start := time.Now()
+			return &fakeEtcd{first: hang, refuse: func(number int) bool {
+				return number > 1 && time.Since(start) < outage
+			}}
+		},
+		firstDial: dialDelay,
+		wantMoved: true,
+	}}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dialed := run(t, tc.etcd(), tc.wantMoved)
+				require.Greater(t, len(dialed), 10)
+				assert.Equal(t, tc.firstDial, dialed[1].Sub(dialed[0]))
+				for i := 2; i < len(dialed); i++ {
+					wait := minRetryWait
+					if i > quickDials {
+						wait = maxRetryWait
+					}
+					gap := dialed[i].Sub(dialed[i-1])
+					assert.GreaterOrEqual(t, gap, headStart+maxAnswerWait)
+					assert.Less(t, gap, headStart+maxAnswerWait+wait)
+				}
+			})
+		})
+	}
+
+	// Each read starts another check.
+	t.Run("etcd is slow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			slow := func(ctx context.Context, key string) error {
+				d := headStart + time.Second
+				if key != checkKey {
+					d += minStallDuration
+				}
+				return hangFor(d)(ctx, key)
+			}
+			etcd := &fakeEtcd{first: slow, later: slow}
+			server := newFakeClient(t, etcd)
+			for start := time.Now(); time.Since(start) < outage; {
+				_, _, err := server.Get(t.Context(), "key")
+				require.NoError(t, err)
+			}
+			dialed := etcd.dialTimes()
+			require.Greater(t, len(dialed), 10)
+			// The average wait is about half of maxRetryWait longer than the shortest.
+			average := dialed[len(dialed)-1].Sub(dialed[0]) / time.Duration(len(dialed)-1)
+			assert.Greater(t, average, headStart+maxAnswerWait+maxRetryWait/4)
+		})
+	})
+
+	t.Run("first new connection fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetter := newFakeClient(t, &fakeEtcd{first: hang}).resetter
+			newClient := resetter.newClient
+			resetter.newClient = func() (*clientv3.Client, error) {
+				resetter.newClient = newClient
+				return nil, assert.AnError
+			}
+			next := resetter.check(resetter.currentConn())
+			require.NotNil(t, next)
+			next.client.Close()
+		})
+	})
+
+	t.Run("quick dials end", func(t *testing.T) {
+		// The waits are random, so take the longest of many.
+		var longest time.Duration
+		for range 50 {
+			resetter := newIdleResetter(t)
+			for range quickDials {
+				resetter.countDial()
+			}
+			longest = max(longest, resetter.untilNextDial())
+		}
+		assert.Greater(t, longest, headStart+maxAnswerWait+minRetryWait)
+	})
+
+	t.Run("backoff ends", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetter := newIdleResetter(t)
+			for range quickDials {
+				resetter.countDial()
+			}
+			time.Sleep(resetter.untilNextDial() + 2*maxRetryWait)
+			resetter.countDial()
+			assert.Equal(t, quickDials+1, resetter.dials)
+			time.Sleep(resetter.untilNextDial() + 2*maxRetryWait + 1)
+			resetter.countDial()
+			assert.Equal(t, 1, resetter.dials)
+		})
+	})
+
+	t.Run("clients spread out", func(t *testing.T) {
+		seconds := make(map[time.Duration]bool)
+		for range 5 {
+			synctest.Test(t, func(t *testing.T) {
+				dialed := run(t, &fakeEtcd{first: hangFor(outage), later: hang}, false)
+				seconds[dialed[2].Sub(dialed[1])] = true
+			})
+		}
+		assert.Greater(t, len(seconds), 1)
+	})
+}
+
+// TestCheckWithoutConnection checks that the client leaves it to gRPC to reconnect when it
+// loses the connection, and that a call then times out.
+func TestCheckWithoutConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		etcd := &fakeEtcd{refuse: func(number int) bool { return number > 1 }}
+		server := newFakeClient(t, etcd)
+		conn := server.resetter.currentConn()
+		_, _, err := server.Get(t.Context(), "key")
+		require.NoError(t, err)
+
+		etcd.mu.Lock()
+		etcd.conns[0].Close()
+		etcd.mu.Unlock()
+		grpcConn := conn.client.ActiveConnection()
+		require.True(t, grpcConn.WaitForStateChange(t.Context(), connectivity.Ready))
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		_, _, err = server.Get(ctx, "key")
+		require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
+		synctest.Wait()
+		next, done := server.resetter.compare(conn)
+		assert.Nil(t, next)
+		assert.True(t, done)
+	})
+}
+
+// TestCloseDuringCheck checks that closing the client ends a check, whether it is waiting
+// for an answer or for its next attempt, and closes every connection.
+func TestCloseDuringCheck(t *testing.T) {
+	refuse := func(ctx context.Context, key string) error {
+		if key == checkKey {
+			return rpctypes.ErrGRPCUnhealthy
+		}
+		return hang(ctx, key)
+	}
+	testcases := []struct {
+		name       string
+		member     func(ctx context.Context, key string) error
+		closeAfter time.Duration
+	}{
+		{name: "asking the member", member: hang, closeAfter: minStallDuration + headStart/2},
+		{name: "asking a new connection", member: hang, closeAfter: dialDelay + maxAnswerWait/2},
+		{name: "asking the member again", member: hang, closeAfter: dialDelay + maxAnswerWait + headStart/2},
+		{name: "waiting", member: hang, closeAfter: 2 * time.Minute},
+		// The first new connection comes after minStallDuration.
+		{name: "refused", member: refuse, closeAfter: minStallDuration + maxAnswerWait + minRetryWait + headStart/2},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				etcd := &fakeEtcd{first: tc.member, later: tc.member}
+				server := newFakeClient(t, etcd)
+				go func() {
+					time.Sleep(tc.closeAfter)
+					server.Close()
+				}()
+				_, _, err := server.Get(t.Context(), "key")
+				require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
+				synctest.Wait()
+				assert.False(t, isChecking(server.resetter))
+				assertClosed(t, etcd)
+				dials := etcd.dials()
+				time.Sleep(time.Minute)
+				assert.Equal(t, dials, etcd.dials())
+			})
+		})
+	}
+}
+
+// TestCloseAfterReconnect checks that closing the client also closes a connection that it no
+// longer uses, and that the client can't reconnect after that.
+func TestCloseAfterReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		etcd := &fakeEtcd{first: hang, write: func(ctx context.Context) error { return hang(ctx, "") }}
+		server := newFakeClient(t, etcd)
+		resetter := server.resetter
+		go func() {
+			time.Sleep(reconnectDelay + time.Second)
+			assert.Equal(t, 2, etcd.dials())
+			server.Close()
+		}()
+		_, err := server.Create(t.Context(), "new", nil)
+		require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
+		synctest.Wait()
+		assertClosed(t, etcd)
+
+		// A check can end, or a call can fail, while the client closes.
+		conn := resetter.currentConn()
+		resetter.startCheck(conn, time.Now(), "method", rpctypes.ErrGRPCNoLeader)
+		assert.False(t, isChecking(resetter))
+		next, err := resetter.newConn()
+		require.NoError(t, err)
+		resetter.mu.Lock()
+		resetter.reconnect(next, "method", rpctypes.ErrGRPCNoLeader)
+		resetter.mu.Unlock()
+		assert.Same(t, conn, resetter.currentConn())
+		assert.Equal(t, connectivity.Shutdown, next.client.ActiveConnection().GetState())
+	})
+}
+
+func isChecking(resetter *connResetter) bool {
+	resetter.mu.Lock()
+	defer resetter.mu.Unlock()
+	return resetter.checking
+}
+
+// connEnds reports when a connection to a gRPC server ends.
+type connEnds chan struct{}
+
+func (connEnds) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+
+func (connEnds) HandleRPC(context.Context, stats.RPCStats) {}
+
+func (connEnds) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+
+func (ce connEnds) HandleConn(_ context.Context, event stats.ConnStats) {
+	if _, ok := event.(*stats.ConnEnd); ok {
+		close(ce)
+	}
+}
+
+// TestFailedStart checks that a client that can't use etcd when it starts closes its
+// connection.
+func TestFailedStart(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ends := make(connEnds)
+	// It serves no reads.
+	grpcServer := grpc.NewServer(grpc.StatsHandler(ends))
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+
+	_, err = NewServer(listener.Addr().String(), "/")
+	require.ErrorContains(t, err, "unable to connect to etcd")
+	select {
+	case <-ends:
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "the connection is still open")
+	}
+}
+
+// TestStallDuringCheck checks that the client reconnects when the member stalls while a check
+// that an earlier call started waits to try a new connection.
+func TestStallDuringCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const nextDial = 20 * time.Second
+		slowRead := hangFor(minStallDuration + time.Second)
+		checked := make(chan time.Time, 10)
+		etcd := &fakeEtcd{first: func(ctx context.Context, key string) error {
+			switch key {
+			case "/slow":
+				return slowRead(ctx, key)
+			case checkKey:
+				checked <- time.Now()
+			}
+			return hang(ctx, key)
+		}}
+		server := newFakeClient(t, etcd)
+		start := time.Now()
+		server.resetter.mu.Lock()
+		server.resetter.nextDial = start.Add(nextDial)
+		server.resetter.mu.Unlock()
+
+		// This call fails later than the next one stalls, but says nothing new.
+		ctx, cancel := context.WithTimeout(t.Context(), nextDial/2)
+		defer cancel()
+		go server.Get(ctx, "key")
+		_, _, err := server.Get(t.Context(), "slow")
+		require.NoError(t, err)
+		require.True(t, isChecking(server.resetter))
+		_, _, err = server.Get(t.Context(), "key")
+		require.NoError(t, err)
+		// The etcd client waits a moment before it retries the read.
+		assert.InDelta(t, nextDial+recoveryWait, time.Since(start), float64(time.Second))
+		// It doesn't ask the member before the answer can matter.
+		assert.Equal(t, nextDial-headStart, (<-checked).Sub(start))
+	})
+}
+
+// assertClosed checks that the client has closed all its connections. It must run on a fake
+// clock: a read from an open connection then takes time.
+func assertClosed(t *testing.T, etcd *fakeEtcd) {
+	t.Helper()
+	etcd.mu.Lock()
+	defer etcd.mu.Unlock()
+	start := time.Now()
+	for _, conn := range etcd.conns {
+		_, err := conn.Read(make([]byte, 1))
+		require.Error(t, err)
+	}
+	assert.Zero(t, time.Since(start), "a connection was still open")
+}
+
+// TestStartCheck checks that a late result on a connection that the client has replaced
+// says nothing about the new one, and that only one check runs at a time.
+func TestStartCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		etcd := &fakeEtcd{first: hang}
+		server := newFakeClient(t, etcd)
+		previous := server.resetter.currentConn()
+		for range 2 {
+			server.resetter.startCheck(previous, time.Now(), "method", rpctypes.ErrGRPCNoLeader)
+		}
+		time.Sleep(time.Minute)
+		require.NotSame(t, previous, server.resetter.currentConn())
+		require.Equal(t, 2, etcd.dials())
+		server.resetter.startCheck(previous, time.Now(), "method", rpctypes.ErrGRPCNoLeader)
+		assert.False(t, isChecking(server.resetter))
+	})
+}
+
+// TestCanReconnect checks for which topo addresses a new connection can lead to another
+// member, and that this depends on the number of different endpoints.
+func TestCanReconnect(t *testing.T) {
+	testcases := []struct {
+		address string
+		want    bool
+	}{
+		{address: "localhost:2379", want: true},
+		{address: "http://localhost:2379", want: true},
+		{address: "https://localhost:2379", want: true},
+		{address: "unix-etcd:2379", want: true},
+		{address: "http:2379", want: true},
+		{address: "[::1]:2379", want: true},
+		{address: "localhost:etcd-client", want: true},
+		{address: "localhost:2379,", want: true},
+		{address: ",localhost:2379", want: true},
+		{address: "localhost:2379, ", want: true},
+		{address: "localhost:2379,localhost:2379", want: true},
+		{address: "http://localhost:2379/, localhost:2379", want: true},
+		{address: "https://localhost:2379,localhost:2379", want: true},
+		{address: ""},
+		{address: "localhost:2379,localhost:22379"},
+		{address: "http:2379,localhost:2379"},
+		{address: "localhost:2379,localhost:22379,localhost:2379"},
+		{address: "localhost:2379,unix:etcd.sock"},
+		{address: "unix:///tmp/etcd.sock"},
+		{address: "unixs:///tmp/etcd.sock"},
+		{address: "unix:etcd.sock"},
+		{address: "unixs:etcd.sock"},
+		{address: "UNIX:/tmp/etcd.sock"},
+	}
+	for _, tc := range testcases {
+		endpoints := strings.Split(tc.address, ",")
+		assert.Equal(t, tc.want, canReconnect(endpoints), tc.address)
+		cli, resetter, err := newClient(clientv3.Config{Endpoints: endpoints}, checkKey)
+		require.NoError(t, err, tc.address)
+		assert.Equal(t, tc.want, resetter != nil, tc.address)
+		(&Server{cli: cli, resetter: resetter, running: make(chan struct{})}).Close()
 	}
 }
 
@@ -855,16 +1117,13 @@ func TestReconnectMovesStreams(t *testing.T) {
 	address, certs := startEtcdWithTLS(t)
 	tlsConfig, err := newTLSConfig(address, certs.ClientCert, certs.ClientKey, certs.ServerCA)
 	require.NoError(t, err)
-	resetter := newConnResetter()
-	cli, err := clientv3.New(clientv3.Config{
+	cli, resetter, err := newClient(clientv3.Config{
 		Endpoints:   []string{address},
 		DialTimeout: 30 * time.Second,
-		DialOptions: resetter.dialOptions([]string{address}),
 		TLS:         tlsConfig,
-	})
+	}, checkKey)
 	require.NoError(t, err)
-	resetter.setClient(cli)
-	server := &Server{cli: cli, root: "/", running: make(chan struct{})}
+	server := &Server{cli: cli, resetter: resetter, root: "/", running: make(chan struct{})}
 	defer server.Close()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -878,10 +1137,11 @@ func TestReconnectMovesStreams(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, contents := range []string{"1", "2"} {
+		next, err := resetter.newConn()
+		require.NoError(t, err)
+		require.Equal(t, served, resetter.ask(ctx, next))
 		resetter.mu.Lock()
-		previous := resetter.conns[resetter.host]
-		require.NotNil(t, previous)
-		resetter.reconnect(resetter.host, previous, &stall{err: rpctypes.ErrGRPCNoLeader})
+		resetter.reconnect(next, "method", rpctypes.ErrGRPCNoLeader)
 		resetter.mu.Unlock()
 
 		_, err = server.Update(ctx, "file", []byte(contents), nil)
@@ -894,15 +1154,10 @@ func TestReconnectMovesStreams(t *testing.T) {
 			require.Fail(t, "the watch did not move to the new connection")
 		}
 		require.NoError(t, lock.Check(ctx))
-		// gRPC closes the previous connection because nothing uses it any longer.
-		assert.Eventually(t, func() bool {
-			return errors.Is(previous.SetDeadline(time.Time{}), net.ErrClosed)
-		}, maxWriteWait/2, time.Millisecond)
-		resetter.mu.Lock()
-		assert.NotNil(t, resetter.conns[resetter.host])
-		resetter.mu.Unlock()
 	}
 	require.NoError(t, lock.Unlock(ctx))
+	// The etcd client's own connection has never been used.
+	assert.Equal(t, connectivity.Idle, cli.ActiveConnection().GetState())
 }
 
 // TestFailedLockRevokesLease checks that a lock that fails while etcd creates its
@@ -919,42 +1174,28 @@ func TestFailedLockRevokesLease(t *testing.T) {
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			etcd := newFakeEtcd(t, nil)
-			reached := make(chan struct{})
-			etcd.write = func(ctx context.Context) error {
-				close(reached)
-				if !tc.giveUp {
-					// This is what gRPC reports for a lost connection.
-					return status.Error(codes.Unavailable, "error reading from server: EOF")
+			synctest.Test(t, func(t *testing.T) {
+				etcd := &fakeEtcd{write: func(ctx context.Context) error {
+					if !tc.giveUp {
+						// This is what gRPC reports for a lost connection.
+						return status.Error(codes.Unavailable, "error reading from server: EOF")
+					}
+					<-ctx.Done()
+					return nil
+				}}
+				server := newFakeClient(t, etcd)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.giveUp {
+					time.AfterFunc(time.Second, cancel)
 				}
-				<-ctx.Done()
-				return nil
-			}
-			server := newResettingClient(t, etcd, 0)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			lockCtx, lockCancel := context.WithCancel(ctx)
-			defer lockCancel()
-			done := make(chan error, 1)
-			go func() {
-				_, err := server.LockName(lockCtx, "name", "contents")
-				done <- err
-			}()
-			select {
-			case <-reached:
-			case <-ctx.Done():
-				require.Fail(t, "the write did not reach etcd")
-			}
-			if tc.giveUp {
-				lockCancel()
-			}
-			err := <-done
-			require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
-
-			etcd.mu.Lock()
-			defer etcd.mu.Unlock()
-			assert.Equal(t, []int64{fakeLeaseID}, etcd.revoked)
+				_, err := server.LockName(ctx, "name", "contents")
+				require.True(t, topo.IsErrType(err, tc.errCode), "unexpected error: %v", err)
+				synctest.Wait()
+				etcd.mu.Lock()
+				defer etcd.mu.Unlock()
+				assert.Equal(t, []int64{fakeLeaseID}, etcd.revoked)
+			})
 		})
 	}
 }
@@ -962,98 +1203,20 @@ func TestFailedLockRevokesLease(t *testing.T) {
 // TestCloseDuringLock checks that a lock fails, rather than panics, when the
 // server is closed while etcd creates the lock's file.
 func TestCloseDuringLock(t *testing.T) {
-	etcd := newFakeEtcd(t, nil)
-	reached := make(chan struct{})
-	etcd.write = func(ctx context.Context) error {
-		close(reached)
-		<-ctx.Done()
-		return nil
-	}
-	server, err := NewServer(etcd.addr, "/")
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := server.LockName(ctx, "name", "contents")
-		done <- err
-	}()
-	select {
-	case <-reached:
-	case <-ctx.Done():
-		require.Fail(t, "the write did not reach etcd")
-	}
-	server.Close()
-	err = <-done
-	require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
-}
-
-// TestMaxCallWait checks that a call that never ends delays replacing a stalled
-// connection only for so long, and that the wait starts again when the connection
-// serves a call and stalls later.
-func TestMaxCallWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client, member := net.Pipe()
-		defer client.Close()
-		defer member.Close()
-		resetter := newConnResetter()
-		resetter.calls = 1
-		resetter.conns["etcd"] = &trackedConn{Conn: client, dialed: time.Now()}
-		p := &peer.Peer{Addr: client.RemoteAddr(), LocalAddr: client.LocalAddr()}
-		giveUp := func() {
-			time.Sleep(minStallDuration)
-			callErr := status.FromContextError(context.DeadlineExceeded).Err()
-			resetter.mu.Lock()
-			defer resetter.mu.Unlock()
-			resetter.reconnectIfStalled(p, time.Now().Add(-minStallDuration), true, "method", callErr)
-		}
-		isKept := func() bool {
-			synctest.Wait()
-			resetter.mu.Lock()
-			defer resetter.mu.Unlock()
-			return resetter.conns["etcd"] != nil
-		}
-
-		giveUp()
-		resetter.mu.Lock()
-		resetter.markServed(p)
-		resetter.mu.Unlock()
-		giveUp()
-		// Another call that gives up doesn't extend the wait.
-		giveUp()
-		time.Sleep(maxCallWait - minStallDuration - time.Second)
-		assert.True(t, isKept())
-		time.Sleep(time.Second)
-		assert.False(t, isKept())
-	})
-}
-
-// TestMaxWriteWait checks that a write that never ends keeps the previous connection
-// open only for so long.
-func TestMaxWriteWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		client, member := net.Pipe()
-		defer client.Close()
-		defer member.Close()
-		resetter := newConnResetter()
-		resetter.mu.Lock()
-		resetter.reconnect("etcd", &trackedConn{Conn: client, dialed: time.Now()}, &stall{})
-		resetter.mu.Unlock()
-
-		time.Sleep(maxWriteWait - time.Second)
-		synctest.Wait()
-		require.NoError(t, client.SetDeadline(time.Time{}))
-		time.Sleep(time.Second)
-		synctest.Wait()
-		require.ErrorIs(t, client.SetDeadline(time.Time{}), io.ErrClosedPipe)
+		server := newFakeClient(t, &fakeEtcd{write: func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		}})
+		time.AfterFunc(time.Second, server.Close)
+		_, err := server.LockName(t.Context(), "name", "contents")
+		require.True(t, topo.IsErrType(err, topo.Interrupted), "unexpected error: %v", err)
 	})
 }
 
 // TestCallDuringReconnect checks that a reconnect ends a read, or a lease grant or revoke,
 // even one that hasn't reached the member yet, with an error that makes the etcd client
-// retry it, unless the answer has just arrived, and that it doesn't end another write. It
-// also checks that only calls that start later delay the next reconnect.
+// retry it, unless the answer has just arrived, and that it doesn't end another write.
 func TestCallDuringReconnect(t *testing.T) {
 	testcases := []struct {
 		name     string
@@ -1072,10 +1235,7 @@ func TestCallDuringReconnect(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				client, member := net.Pipe()
-				defer client.Close()
-				defer member.Close()
-				resetter := newConnResetter()
+				resetter := newIdleResetter(t)
 				invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
 					select {
 					case <-time.After(time.Second):
@@ -1090,16 +1250,38 @@ func TestCallDuringReconnect(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- resetter.intercept(t.Context(), "method", tc.req, nil, nil, invoker) }()
 				synctest.Wait()
-				resetter.mu.Lock()
-				require.Equal(t, 1, resetter.calls)
-				resetter.reconnect("etcd", &trackedConn{Conn: client, dialed: time.Now()}, &stall{})
-				require.Equal(t, 0, resetter.calls)
-				resetter.mu.Unlock()
+				replaceConn(t, resetter)
 				assert.Equal(t, tc.wantErr, <-done)
-				assert.Equal(t, 0, resetter.calls)
 			})
 		})
 	}
+
+	t.Run("canceled without a reconnect", func(t *testing.T) {
+		canceled := status.Error(codes.Canceled, "canceled")
+		invoker := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			return canceled
+		}
+		resetter := newIdleResetter(t)
+		err := resetter.intercept(t.Context(), "method", &etcdserverpb.TxnRequest{}, nil, nil, invoker)
+		assert.Equal(t, canceled, err)
+	})
+}
+
+// newIdleResetter returns a resetter whose connections are never dialed.
+func newIdleResetter(t *testing.T) *connResetter {
+	resetter, err := newConnResetter(clientv3.Config{Endpoints: []string{"etcd:2379"}}, checkKey)
+	require.NoError(t, err)
+	t.Cleanup(resetter.close)
+	return resetter
+}
+
+// replaceConn makes the client reconnect.
+func replaceConn(t *testing.T, resetter *connResetter) {
+	next, err := resetter.newConn()
+	require.NoError(t, err)
+	resetter.mu.Lock()
+	defer resetter.mu.Unlock()
+	resetter.reconnect(next, "method", rpctypes.ErrGRPCNoLeader)
 }
 
 // fakeStream is a stream on which the member sends nothing, but can end it with err.
@@ -1194,15 +1376,8 @@ func TestStreamDuringReconnect(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				client, member := net.Pipe()
-				defer client.Close()
-				defer member.Close()
-				resetter := newConnResetter()
-				reconnect := func() {
-					resetter.mu.Lock()
-					defer resetter.mu.Unlock()
-					resetter.reconnect("etcd", &trackedConn{Conn: client, dialed: time.Now()}, &stall{})
-				}
+				resetter := newIdleResetter(t)
+				reconnect := func() { replaceConn(t, resetter) }
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var streamCtx context.Context
@@ -1242,9 +1417,10 @@ func TestStreamDuringReconnect(t *testing.T) {
 	t.Run("ended reads and streams are forgotten", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			current := &countingContext{Context: t.Context(), done: make(chan struct{})}
-			resetter := newConnResetter()
-			resetter.current = current
-			_, cancel := resetter.endOnReconnect(t.Context())
+			resetter := newIdleResetter(t)
+			conn := resetter.currentConn()
+			conn.replaced = current
+			_, cancel := conn.endOnReconnect(t.Context())
 			assert.Equal(t, 1, current.waiting)
 			cancel(nil)
 			synctest.Wait()
@@ -1259,146 +1435,4 @@ func TestStreamDuringReconnect(t *testing.T) {
 			assert.Equal(t, 0, current.waiting)
 		})
 	})
-}
-
-// TestDial checks that the client can dial the name that a reconnect gives the endpoint,
-// but no other address with a scheme that the etcd client doesn't know. It must not
-// connect without TLS because of a typo in "https". It also checks that a connection
-// that was dialed under an earlier name doesn't replace the current one.
-func TestDial(t *testing.T) {
-	etcd := newFakeEtcd(t, nil)
-	resetter := newConnResetter()
-	require.NotEmpty(t, resetter.dialOptions([]string{etcd.addr}))
-	dial := func(addr string) net.Conn {
-		conn, err := resetter.dial(t.Context(), addr)
-		require.NoError(t, err)
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
-	assert.Equal(t, dial(etcd.addr), resetter.conns[etcd.addr].Conn)
-	resetter.reconnects = 2
-	current := dial(reconnectEndpoint(2, etcd.addr))
-	assert.Equal(t, current, resetter.conns[etcd.addr].Conn)
-	dial(etcd.addr)
-	dial(reconnectEndpoint(1, etcd.addr))
-	assert.Equal(t, current, resetter.conns[etcd.addr].Conn)
-
-	resetter.reconnects = 0
-	_, err := resetter.dial(t.Context(), "htps://"+etcd.addr)
-	require.Error(t, err)
-}
-
-// TestReconnectAfterClose checks that a call that outlives the client can't make it panic
-// or hang when it ends.
-func TestReconnectAfterClose(t *testing.T) {
-	etcd := newFakeEtcd(t, nil)
-	resetter := newConnResetter()
-	resetter.minStall = 0
-	endpoints := []string{etcd.addr}
-	cli, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialOptions: resetter.dialOptions(endpoints)})
-	require.NoError(t, err)
-	resetter.setClient(cli)
-	server := &Server{cli: cli}
-	connect(t, server)
-	resetter.mu.Lock()
-	defer resetter.mu.Unlock()
-	conn := resetter.conns[etcd.addr]
-	require.NotNil(t, conn)
-	require.NoError(t, cli.Close())
-	resetter.reconnect(etcd.addr, conn, &stall{})
-}
-
-// TestReplacedConnection checks that the late result of a call or stream on a
-// connection that has since been replaced leaves the new connection to the same
-// endpoint alone.
-func TestReplacedConnection(t *testing.T) {
-	t.Run("late result", func(t *testing.T) {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		t.Cleanup(func() { listener.Close() })
-
-		resetter := newConnResetter()
-		resetter.minStall = 0
-		dial := func() *peer.Peer {
-			conn, err := resetter.dial(t.Context(), listener.Addr().String())
-			require.NoError(t, err)
-			t.Cleanup(func() { conn.Close() })
-			return &peer.Peer{Addr: conn.RemoteAddr(), LocalAddr: conn.LocalAddr()}
-		}
-		previous := dial()
-		current := dial()
-
-		resetter.markServed(previous)
-		resetter.streamStalled(previous, "method", rpctypes.ErrGRPCNoLeader)
-		otherEndpoint := &peer.Peer{Addr: previous.LocalAddr, LocalAddr: current.LocalAddr}
-		resetter.streamStalled(otherEndpoint, "method", rpctypes.ErrGRPCNoLeader)
-		require.Equal(t, 0, resetter.reconnects)
-		resetter.streamStalled(current, "method", rpctypes.ErrGRPCNoLeader)
-		require.Equal(t, 1, resetter.reconnects)
-	})
-
-	t.Run("waiting for calls", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			client, member := net.Pipe()
-			defer client.Close()
-			defer member.Close()
-			resetter := newConnResetter()
-			previous := &trackedConn{Conn: client}
-			resetter.conns["etcd"] = previous
-			resetter.mu.Lock()
-			resetter.reconnectAfterCalls("etcd", previous, &stall{})
-			current := &trackedConn{}
-			resetter.conns["etcd"] = current
-			resetter.mu.Unlock()
-
-			time.Sleep(maxCallWait)
-			synctest.Wait()
-			resetter.mu.Lock()
-			defer resetter.mu.Unlock()
-			// The resetter can only replace a connection that it still tracks.
-			assert.Same(t, current, resetter.conns["etcd"])
-		})
-	})
-}
-
-// lateContext is a context that hasn't noticed yet that its deadline has passed.
-type lateContext struct {
-	context.Context
-}
-
-func (lateContext) Err() error { return nil }
-
-// TestCallerGaveUp checks how the end of the caller's context is told apart from
-// the member giving up.
-func TestCallerGaveUp(t *testing.T) {
-	assert.False(t, callerGaveUp(t.Context()))
-
-	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-	assert.False(t, callerGaveUp(ctx))
-	cancel()
-	assert.True(t, callerGaveUp(ctx))
-
-	ctx, cancel = context.WithDeadline(t.Context(), time.Now())
-	defer cancel()
-	assert.True(t, callerGaveUp(lateContext{ctx}))
-}
-
-// TestCallWithoutConnection checks that a call times out, rather than panics, when
-// etcd has become unreachable and the call can't get a connection.
-func TestCallWithoutConnection(t *testing.T) {
-	etcd := newFakeEtcd(t, func(context.Context, string) error { return nil })
-	server := newResettingClient(t, etcd, time.Hour)
-	// Without an earlier connection, there is nothing to compare the call with.
-	connect(t, server)
-
-	etcd.grpcServer.Stop()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	// Until the client notices, a call can still start on the old connection.
-	require.True(t, server.cli.ActiveConnection().WaitForStateChange(ctx, connectivity.Ready))
-
-	ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	_, _, err := server.Get(ctx, "key")
-	require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
 }
