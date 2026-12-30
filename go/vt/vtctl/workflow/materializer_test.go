@@ -3878,7 +3878,7 @@ func TestCheckIfPreviousJournalExists(t *testing.T) {
 		env := newTestEnv(t, t.Context(), defaultCellName,
 			&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"-80", "80-"}},
 			&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}})
-		defer env.close()
+		t.Cleanup(env.close)
 		env.ws.tmc = &journalTMClient{TabletManagerClient: env.tmc, journalUID: startingSourceTabletUID}
 
 		shards, err := env.ts.FindAllShardsInKeyspace(t.Context(), "sourceks", nil)
