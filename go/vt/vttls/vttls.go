@@ -591,6 +591,37 @@ func carriedCRLs(last, freshOfIssuer []*x509.RevocationList) []*x509.RevocationL
 	return carried
 }
 
+// newKeptCRLChecker builds the checker of inForce, the CRLs that keepLastCRLs
+// returned for fresh, under issuers. A CRL that was kept can be one that
+// issuers refuse: one that names no key, kept for an issuer that the CA file
+// has since gained a re-keyed certificate of, does not verify against the new
+// key. The CRL file no longer holds it, and the same files load after a
+// restart, so when fresh alone is not refused, the error names the CRLs that
+// were kept, and says what clears them.
+func newKeptCRLChecker(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate) (*crlChecker, error) {
+	checker, err := newCRLCheckerFrom(inForce, issuers)
+	if err == nil || len(inForce) == len(fresh) {
+		return checker, err
+	}
+	if _, freshErr := newCRLCheckerFrom(fresh, issuers); freshErr != nil {
+		return nil, err
+	}
+	inFresh := make(map[string]struct{}, len(fresh))
+	for _, crl := range fresh {
+		inFresh[string(crl.Raw)] = struct{}{}
+	}
+	var kept []string
+	for _, crl := range inForce {
+		if _, found := inFresh[string(crl.Raw)]; !found {
+			kept = append(kept, fmt.Sprintf("%s (%s)", crl.Issuer.String(), describeCRLScope(crl)))
+		}
+	}
+	return nil, vterrors.Wrapf(err,
+		"the CA file refuses a CRL kept in force from an earlier CRL file, which the CRL file no longer holds, of %s: put a CRL of that issuer, signed by the same key and naming it as its authority, in the CRL file. "+
+			"Otherwise only a CA file that no longer holds that issuer's certificate, or for an intermediate CA one that loses a certificate it held, or a restart, clears it",
+		strings.Join(kept, "; "))
+}
+
 // holdsCertificates reports whether certs holds every certificate of held.
 func holdsCertificates(certs, held []*x509.Certificate) bool {
 	set := make(map[string]struct{}, len(certs))
@@ -610,10 +641,13 @@ func holdsCertificates(certs, held []*x509.Certificate) bool {
 // the certificates of ca. The certificate, key and CA of config stay as they
 // are: a server reloads its CRL alone with it.
 //
-// crls are what a caller read with ParseCRLs, with the CRLs that
-// KeepLastCRLs keeps in force for the issuers that the CRL file has no CRL of. Of two CRLs of one issuer the newest is the one that applies.
-func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls []*x509.RevocationList) (*tls.Config, error) {
-	checker, err := newCRLCheckerFrom(crls, parseX509Certificates(ca.Contents))
+// crls are what KeepLastCRLs returned for fresh, the CRLs that a caller read
+// from the CRL file with ParseCRLs: those, with the CRLs kept in force for the
+// issuers that the CRL file has no CRL of. Of two CRLs of one issuer the
+// newest is the one that applies. When a CRL that was kept is what ca refuses,
+// the error says so, see newKeptCRLChecker.
+func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls, fresh []*x509.RevocationList) (*tls.Config, error) {
+	checker, err := newKeptCRLChecker(crls, fresh, parseX509Certificates(ca.Contents))
 	if err != nil {
 		return nil, err
 	}

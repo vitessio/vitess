@@ -270,7 +270,7 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// can reach, so read them off the contents again: one more parse of a CRL
 	// file that was just parsed, and only when a config is built. The reloader
 	// keeps them because the next reload applies its CRL file with them.
-	crls, err := vttls.ParseCRLs(contents.CRL)
+	fresh, err := vttls.ParseCRLs(contents.CRL)
 	if err != nil {
 		return err
 	}
@@ -278,9 +278,9 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// holds none of it: the CRL file can land before the rest of a rotation to
 	// another CA, and a config that the old certificate, key and CA still make
 	// would otherwise admit the clients the old CA's CRL revokes.
-	crls, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, contents.CA)
+	crls, missing := vttls.KeepLastCRLs(r.crls, fresh, r.ca, contents.CA)
 	if missing != nil {
-		if config, err = vttls.ServerConfigWithCRL(config, contents.CA, crls); err != nil {
+		if config, err = vttls.ServerConfigWithCRL(config, contents.CA, crls, fresh); err != nil {
 			return err
 		}
 	}
@@ -390,7 +390,7 @@ func (r *TLSReloader) reloadCRL() error {
 		return err
 	}
 	inForce, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, r.ca)
-	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce)
+	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce, crls)
 	if err != nil {
 		return err
 	}

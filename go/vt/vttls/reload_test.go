@@ -17,11 +17,14 @@ limitations under the License.
 package vttls
 
 import (
+	"crypto/ecdsa"
 	"crypto/tls"
+	"encoding/pem"
 	"fmt"
 	"log/slog"
 	"os"
 	"path"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -681,8 +684,9 @@ func TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs(t *testing.T) {
 // CRL of the intermediate that issued its server's certificate, which only the
 // server's chain holds, when its CRL file holds another CA's CRL alone, both in
 // the configs ClientConfig builds before a reload and in those it builds
-// after one, and still once its CA file gains the other CA's root. Once the CA
-// file loses the root, the CRL is dropped.
+// after one, and still once its CA file gains the other CA's root, in a config
+// built from that CA file before a reload read the CRL file under it. Once the
+// CA file loses the root, the CRL is dropped.
 func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
 	t.Cleanup(ResetCachedFilesForTest)
@@ -712,7 +716,17 @@ func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 	require.ErrorContains(t, err, intermediate, "a CRL file that holds no CRL of an intermediate still trusted must be reported, naming it")
 	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a client must keep the last CRL of an intermediate after a reload")
 
+	// The reload that picks up the CA file that gained the root finds the CRL
+	// file cut off, so a config is built under that CA file before a reload
+	// reads the CRL file under it.
 	writeConcatenated(t, ca, root, otherRoot)
+	anotherCAs, err := os.ReadFile(other.ServerCRL)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(crl, anotherCAs[:len(anotherCAs)-10], 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, "incomplete PEM block")
+	copyFile(t, crl, other.ServerCRL)
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a config built under a CA file that only gained a root must keep the last CRL of an intermediate")
 	_, err = ReloadCachedFiles()
 	require.ErrorContains(t, err, intermediate, "a CA file that only gains a root must not clear the report of the intermediate's CRL")
 	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a CA file that only gains a root must keep the last CRL of an intermediate")
@@ -723,6 +737,47 @@ func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 	s, ok := clientCRLsInForce.Load(crlWatch{crl: crl, files: clientFilesKey{ca: ca}})
 	require.True(t, ok)
 	require.Len(t, s.(*clientCRLState).crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
+}
+
+// TestClientConfigSaysWhenAKeptCRLIsRefused checks that when a client's CA
+// file comes to refuse a CRL that the client kept, ReloadCachedFiles and the
+// configs ClientConfig builds say that it was kept, and that a CRL of its
+// issuer that names its key, put in the CRL file, clears it. A CRL that names
+// no key, kept for an intermediate whose re-keyed certificate the CA file then
+// gains, does not verify against the new key.
+func TestClientConfigSaysWhenAKeptCRLIsRefused(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	intermediate := loadOneCert(t, certs.ServerCA)
+	keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
+	require.NoError(t, err)
+	reKeyed, _ := selfSignedCA(t, 2, "", intermediate.RawSubject)
+	root := path.Join(path.Dir(certs.ServerCA), "ca-cert.pem")
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	copyFile(t, ca, root)
+	namesNoKey := crlWithoutExtensions(t, intermediate, keyPair.PrivateKey.(*ecdsa.PrivateKey))
+	require.NoError(t, os.WriteFile(crl, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: namesNoKey}), 0o600))
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	const kept = "the CA file refuses a CRL kept in force from an earlier CRL file"
+
+	copyFile(t, crl, other.ServerCRL)
+	rootPEM, err := os.ReadFile(root)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ca, append(rootPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: reKeyed.Raw})...), 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, kept, "a reload must say that the CRL the CA file refuses is one that was kept")
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.ErrorContains(t, err, kept, "a config must say that the CRL the CA file refuses is one that was kept")
+
+	copyFile(t, crl, certs.ServerCRL)
+	_, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err, "a CRL of the issuer that names its key, put in the CRL file, must clear the CRL kept")
 }
 
 // TestClientConfigWarnsOncePerCutOffOfItsCRLFile checks that a client warns

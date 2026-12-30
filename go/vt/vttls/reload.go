@@ -367,7 +367,7 @@ func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, e
 	// was before, and ReloadCachedFiles reports the CRL file; it is logged
 	// here whenever what is kept changes.
 	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
-	checker, err := newCRLCheckerFrom(inForce, issuers)
+	checker, err := newKeptCRLChecker(inForce, crls, issuers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -530,7 +530,7 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 		issuers = f.(*clientFiles).caCertificates
 	}
 	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
-	if _, err = newCRLCheckerFrom(inForce, issuers); err != nil {
+	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
 		return false, nil, err
 	}
 	state := &clientCRLState{crls: inForce, ca: issuers, digest: digest}
