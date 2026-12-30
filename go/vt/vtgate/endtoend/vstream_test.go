@@ -706,6 +706,8 @@ func TestVStreamCopyResumeSeveralTables(t *testing.T) {
 			for !reachedInterruption() {
 				recv()
 			}
+			// Without TablePKs, the resumed stream would never complete the copy, and we would wait until ctx expires.
+			require.NotEmpty(t, lastVGtid.ShardGtids[0].TablePKs)
 			if !tc.secondTableStarted {
 				require.Empty(t, clientRows[secondTable])
 			}
