@@ -104,7 +104,7 @@ func AddPredicate(
 // This is based on the paper "Canonical Abstraction for Outerjoin Optimization" by J Rao et al.
 func canConvertToInner(ctx *plancontext.PlanningContext, expr sqlparser.Expr, rhs semantics.TableSet) bool {
 	isColNameFromRHS := func(e sqlparser.Expr) bool {
-		return sqlparser.IsColName(e) && ctx.SemTable.RecursiveDeps(e).IsSolvedBy(rhs)
+		return sqlparser.IsColName(e) && joinSideDeps(ctx, e).IsSolvedBy(rhs)
 	}
 	switch expr := expr.(type) {
 	case *sqlparser.ComparisonExpr:

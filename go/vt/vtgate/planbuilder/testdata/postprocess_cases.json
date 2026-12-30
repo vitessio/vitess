@@ -1582,6 +1582,56 @@
     }
   },
   {
+    "comment": "ordering on a literal column of a derived table on the right side of the join",
+    "query": "select u.id, t.c from user u join (select 42 as c, user_id from music) t on u.col = t.user_id order by t.c",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.id, t.c from user u join (select 42 as c, user_id from music) t on u.col = t.user_id order by t.c",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "1 ASC",
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "Join",
+            "JoinColumnIndexes": "L:0,R:0",
+            "JoinVars": {
+              "u_col": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.id, u.col from `user` as u where 1 != 1",
+                "Query": "select u.id, u.col from `user` as u"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select t.c from (select 42 as c, user_id from music where 1 != 1) as t where 1 != 1",
+                "Query": "select t.c from (select 42 as c, user_id from music where user_id = :u_col /* INT16 */) as t"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "aggregation and non-aggregations column without group by",
     "query": "select count(id), num from user",
     "plan": {

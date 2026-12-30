@@ -52,6 +52,10 @@ type (
 		// this field will contain the conditions under which this route is valid
 		Conditions []engine.Condition
 
+		// Pinned is set on a UNION whose sources all run on one shard without the join predicates pushed into them:
+		// the routing that says so. The route itself is routed by Routing, which may depend on those predicates.
+		Pinned *ShardedRouting
+
 		ResultColumns int
 	}
 
@@ -194,6 +198,9 @@ func (r *Route) Clone(inputs []Operator) Operator {
 	cloneRoute := *r
 	cloneRoute.Source = inputs[0]
 	cloneRoute.Routing = r.Routing.Clone()
+	if r.Pinned != nil {
+		cloneRoute.Pinned = r.Pinned.Clone().(*ShardedRouting)
+	}
 	return &cloneRoute
 }
 

@@ -29,6 +29,10 @@ type (
 	Tracker struct {
 		lastID      ID
 		expressions map[ID]sqlparser.Expr
+
+		// copies holds the predicates that were pushed into the sources of a UNION,
+		// where each source keeps its own copy that cannot be restored to column form.
+		copies map[ID][]ID
 	}
 
 	// ID is a unique key that references the current expression a join predicate represents.
@@ -38,6 +42,7 @@ type (
 func NewTracker() *Tracker {
 	return &Tracker{
 		expressions: make(map[ID]sqlparser.Expr),
+		copies:      make(map[ID][]ID),
 	}
 }
 
@@ -48,6 +53,28 @@ func (t *Tracker) NewJoinPredicate(org sqlparser.Expr) *JoinPredicate {
 		ID:      nextID,
 		tracker: t,
 	}
+}
+
+// NewCopy creates a new JoinPredicate for one source of a UNION and records it as a copy of the parent.
+func (t *Tracker) NewCopy(parent *JoinPredicate) *JoinPredicate {
+	jp := t.NewJoinPredicate(parent.Current())
+	t.copies[parent.ID] = append(t.copies[parent.ID], jp.ID)
+	return jp
+}
+
+// HasCopies reports whether the predicate was pushed into the sources of a UNION.
+func (t *Tracker) HasCopies(id ID) bool {
+	return len(t.copies[id]) > 0
+}
+
+// Copies returns the copies of the predicate, including the copies that a nested UNION made of them.
+func (t *Tracker) Copies(id ID) []ID {
+	ids := make([]ID, 0, len(t.copies[id]))
+	for _, copied := range t.copies[id] {
+		ids = append(ids, copied)
+		ids = append(ids, t.Copies(copied)...)
+	}
+	return ids
 }
 
 func (t *Tracker) nextID() ID {
