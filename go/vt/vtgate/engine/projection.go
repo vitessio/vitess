@@ -41,12 +41,13 @@ type Projection struct {
 
 // TryExecute implements the Primitive interface
 func (p *Projection) TryExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool) (*sqltypes.Result, error) {
-	result, err := vcursor.ExecutePrimitive(ctx, p.Input, bindVars, wantfields)
+	result, err := vcursor.ExecutePrimitive(ctx, p.Input, bindVars, wantfields || readsFields(p.Exprs...))
 	if err != nil {
 		return nil, err
 	}
 
 	env := evalengine.NewExpressionEnv(ctx, bindVars, vcursor)
+	env.Fields = result.Fields
 	var resultRows []sqltypes.Row
 	for _, row := range result.Rows {
 		resultRow := make(sqltypes.Row, 0, len(p.Exprs))
@@ -65,6 +66,9 @@ func (p *Projection) TryExecute(ctx context.Context, vcursor VCursor, bindVars m
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		// The fields of the input do not describe the projected rows.
+		result.Fields = nil
 	}
 	result.Rows = resultRows
 	return result, nil
@@ -76,10 +80,13 @@ func (p *Projection) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 	var once sync.Once
 	var fields []*querypb.Field
 	var mu sync.Mutex
-	return vcursor.StreamExecutePrimitive(ctx, p.Input, bindVars, wantfields, func(qr *sqltypes.Result) error {
+	return vcursor.StreamExecutePrimitive(ctx, p.Input, bindVars, wantfields || readsFields(p.Exprs...), func(qr *sqltypes.Result) error {
 		var err error
 		mu.Lock()
 		defer mu.Unlock()
+		if env.Fields == nil {
+			env.Fields = qr.Fields
+		}
 		if wantfields {
 			once.Do(func() {
 				fields, err = p.evalFields(env, qr.Fields, vcursor.ConnCollation())
@@ -92,6 +99,9 @@ func (p *Projection) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 				}
 			})
 			qr.Fields = fields
+		} else {
+			// The fields of the input do not describe the projected rows.
+			qr.Fields = nil
 		}
 		if err != nil {
 			return err
@@ -112,6 +122,17 @@ func (p *Projection) TryStreamExecute(ctx context.Context, vcursor VCursor, bind
 		qr.Rows = resultRows
 		return callback(qr)
 	})
+}
+
+// readsFields reports whether an expression reads the declared types of its
+// columns from the fields of its input, which the input then has to return.
+func readsFields(exprs ...evalengine.Expr) bool {
+	for _, expr := range exprs {
+		if untyped, ok := expr.(*evalengine.UntypedExpr); ok && untyped.ReadsFields() {
+			return true
+		}
+	}
+	return false
 }
 
 // GetFields implements the Primitive interface
