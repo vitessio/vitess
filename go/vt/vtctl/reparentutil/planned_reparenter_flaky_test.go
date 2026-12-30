@@ -3369,8 +3369,9 @@ func restoreTestDemoteResults(aliases ...string) map[string]struct {
 
 // currentPrimaryRepairTMC returns a TMC that can complete PlannedReparentShard with
 // --new-primary naming the current primary (partial promotion recovery), reporting
-// the given replication status for that primary. The caller's replication status
-// would fail election if PRS read it.
+// the given replication status for that primary. A backup-running or unknown-lag
+// status would fail election if PRS read it; mysql.ErrNotReplica would not, because
+// election treats it as zero lag with no backup state.
 func currentPrimaryRepairTMC(status *replicationdatapb.Status, statusErr error) *callRecordingTMC {
 	return newCallRecordingTMC(&testutil.TabletManagerClient{
 		ReplicationStatusResults: map[string]struct {
@@ -3646,6 +3647,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 		{
 			// A primary whose replication is stopped reports unknown replication
 			// lag. It is still the primary, so repairing the replicas must succeed.
+			// A non-zero tolerable lag makes unknown lag fail election if the
+			// current-primary skip is bypassed or limited to zero tolerance.
 			name: "success: current primary reports unknown replication lag",
 			tmc: currentPrimaryRepairTMC(&replicationdatapb.Status{
 				Position:              "MySQL56/3E11FA47-71CA-11E1-9E33-C80AA9429562:1-10",
@@ -3659,7 +3662,8 @@ func TestPlannedReparenter_reparentShardLocked(t *testing.T) {
 			keyspace: "testkeyspace",
 			shard:    "-",
 			opts: PlannedReparentOptions{
-				NewPrimaryAlias: restoreTestAlias(100),
+				NewPrimaryAlias:  restoreTestAlias(100),
+				TolerableReplLag: time.Second,
 			},
 			assertTMC: assertNoPrimaryChangingCalls,
 		},
