@@ -126,6 +126,7 @@ func TestCleanupShards(t *testing.T) {
 		{name: "delete, subset, unsharded source", unsharded: true, streamShards: all, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, only shard with streams", streamShards: []string{"80-"}, shards: []string{"80-"}, wantChanged: []string{"sourceks/80-", "targetks/80-"}},
 		{name: "delete, retry with a shard that has no streams left", streamShards: []string{"80-"}, shards: all, wantChanged: []string{"sourceks/80-", "targetks/-80", "targetks/80-"}},
+		{name: "delete, only a shard that has no streams left", streamShards: []string{"80-"}, shards: []string{"-80"}, wantCode: vtrpcpb.Code_FAILED_PRECONDITION, wantErr: missingErr},
 		{name: "delete, subset of a LookupVindex", workflowType: &lookup, streamShards: all, shards: []string{"-80"}, wantChanged: []string{"targetks/-80"}},
 		{name: "complete, no shards", complete: true, streamShards: all, wantChanged: everything},
 		{name: "complete, all shards", complete: true, streamShards: all, shards: all, wantChanged: everything},
