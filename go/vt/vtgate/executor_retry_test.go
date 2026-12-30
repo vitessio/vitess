@@ -710,13 +710,19 @@ func TestDeniedTablesRetryAfterLookupWrite(t *testing.T) {
 			}()
 
 			// otherShard committed its row in the first attempt. Both shards deny
-			// the others, which start when a new vschema arrives.
-			for range MaxBufferingRetries - 1 {
-				time.Sleep(vschemaWaitTimeout / 10)
+			// the others, which start when a new vschema arrives. The limit is
+			// shorter than the time after which they start without one.
+			for attempt := range int64(MaxBufferingRetries) {
+				if attempt > 0 {
+					conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+					conns[otherShard].EphemeralShardErr = newDeniedTablesError()
+					time.Sleep(time.Millisecond) // time is faked, and the new vschema must be newer
+					saveOrdersVSchema(t, executor, lookup)
+				}
+				require.Eventually(t, func() bool {
+					return conns[deniedShard].ExecCount.Load() == attempt+1 && conns[otherShard].ExecCount.Load() == attempt+1
+				}, vschemaWaitTimeout/2, time.Millisecond, "lookup write of attempt %d", attempt+1)
 				synctest.Wait()
-				conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
-				conns[otherShard].EphemeralShardErr = newDeniedTablesError()
-				saveOrdersVSchema(t, executor, lookup)
 			}
 			<-done
 
