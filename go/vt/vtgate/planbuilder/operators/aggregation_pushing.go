@@ -98,6 +98,11 @@ func pushAggregationThroughSubquery(
 	pushedAggr := rootAggr.SplitAggregatorBelowOperators(ctx, []Operator{src.Outer})
 	for _, subQuery := range src.Inner {
 		lhsCols := subQuery.OuterExpressionsNeeded(ctx, src.Outer)
+		if len(lhsCols) > 0 && hasJSONObjectAgg(rootAggr.Aggregations) {
+			// The shards would aggregate rows that the subquery then filters out, and
+			// JSON_OBJECTAGG fails on one with a NULL key.
+			return nil, nil
+		}
 		for _, colName := range lhsCols {
 			findColName := func(ae *sqlparser.AliasedExpr) bool {
 				return ctx.SemTable.EqualsExpr(ae.Expr, colName)
@@ -140,6 +145,16 @@ func aggregateTheAggregate(a *Aggregator, i int) {
 		// All count variations turn into SUM above the Route. This is also applied for Sum distinct when it is pushed down.
 		// Think of it as we are SUMming together a bunch of distributed COUNTs.
 		aggr.OriginalOpCode, aggr.OpCode = aggr.OpCode, opcode.AggregateSum
+		a.Aggregations[i] = aggr
+	case opcode.AggregateJSONArrayAgg:
+		// Each shard produces a complete JSON array for its rows. Above the Route we
+		// merge the per-shard arrays by concatenating their elements.
+		aggr.OpCode = opcode.AggregateJSONArrayMerge
+		a.Aggregations[i] = aggr
+	case opcode.AggregateJSONObjectAgg:
+		// Each shard produces a complete JSON object for its rows. Above the Route we
+		// merge the per-shard objects, later duplicate keys overwriting earlier ones.
+		aggr.OpCode = opcode.AggregateJSONObjectMerge
 		a.Aggregations[i] = aggr
 	}
 }
@@ -585,6 +600,12 @@ func initColReUse(size int) []int {
 }
 
 func extractExpr(expr *sqlparser.AliasedExpr) sqlparser.Expr { return expr.Expr }
+
+func hasJSONObjectAgg(aggrs []Aggr) bool {
+	return slices.ContainsFunc(aggrs, func(aggr Aggr) bool {
+		return aggr.OpCode == opcode.AggregateJSONObjectAgg
+	})
+}
 
 func needAvgBreaking(aggrs []Aggr) bool {
 	for _, aggr := range aggrs {

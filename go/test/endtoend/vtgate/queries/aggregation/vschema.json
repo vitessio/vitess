@@ -88,6 +88,14 @@
         }
       ]
     },
+    "aggr_test_doubles": {
+      "column_vindexes": [
+        {
+          "column": "id",
+          "name": "hash"
+        }
+      ]
+    },
     "t7_xxhash": {
       "column_vindexes": [
         {

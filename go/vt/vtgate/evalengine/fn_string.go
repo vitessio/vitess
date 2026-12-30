@@ -419,7 +419,7 @@ func (call *builtinElt) compile(c *compiler) (ctype, error) {
 		var err error
 		args[i], err = arg.compile(c)
 		if err != nil {
-			return ctype{}, nil
+			return ctype{}, err
 		}
 
 		if i == 0 {
