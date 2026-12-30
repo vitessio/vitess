@@ -45,11 +45,14 @@ type relayLog struct {
 	// mu controls all variables below and is shared by canAccept and hasItems.
 	// Broadcasting must be done while holding mu. This is mainly necessary because both
 	// conditions depend on ctx.Done(), which can change state asynchronously.
-	mu       sync.Mutex
-	curSize  int
+	mu      sync.Mutex
+	curSize int
+	// curItems counts the transactions in items, toward maxItems: see
+	// relayLogItems.
+	curItems int
 	items    [][]*binlogdatapb.VEvent
 	timedout bool
-	// canAccept is true if: curSize<=maxSize, len(items)<maxItems, and ctx is not Done.
+	// canAccept is true if: curSize<=maxSize, curItems<maxItems, and ctx is not Done.
 	canAccept sync.Cond
 	// hasItems is true if len(items)>0, ctx is not Done, and interuptFetch is false.
 	hasItems sync.Cond
@@ -86,7 +89,7 @@ func (rl *relayLog) Send(events []*binlogdatapb.VEvent) error {
 	}
 	cancelTimer := rl.startSendTimer()
 	defer cancelTimer()
-	for rl.curSize > rl.maxSize || len(rl.items) >= rl.maxItems {
+	for rl.curSize > rl.maxSize || rl.curItems >= rl.maxItems {
 		rl.canAccept.Wait()
 		if rl.timedout {
 			return vterrors.Wrap(errVPlayerStalled, relayLogIOStalledMsg)
@@ -98,6 +101,7 @@ func (rl *relayLog) Send(events []*binlogdatapb.VEvent) error {
 	rl.timedout = false
 	rl.items = append(rl.items, events)
 	rl.curSize += eventsSize(events)
+	rl.curItems += relayLogItems(events)
 	rl.hasItems.Broadcast()
 	return nil
 }
@@ -122,6 +126,7 @@ func (rl *relayLog) Fetch() ([][]*binlogdatapb.VEvent, error) {
 	items := rl.items
 	rl.items = nil
 	rl.curSize = 0
+	rl.curItems = 0
 	rl.canAccept.Broadcast()
 	return items, nil
 }
@@ -233,4 +238,21 @@ func eventsSize(events []*binlogdatapb.VEvent) int {
 		}
 	}
 	return size
+}
+
+// relayLogItems is what a message counts toward the relay log's maxItems:
+// the transactions it ends, and at least one. A source sends at most one
+// transaction per message unless it groups transactions while catching up
+// (--vstream-catchup-batching); counting transactions keeps the bound the
+// same either way, which matters most for transactions whose rows are all
+// filtered out, as eventsSize does not count them.
+func relayLogItems(events []*binlogdatapb.VEvent) int {
+	n := 0
+	for _, event := range events {
+		switch event.Type {
+		case binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER:
+			n++
+		}
+	}
+	return max(n, 1)
 }
