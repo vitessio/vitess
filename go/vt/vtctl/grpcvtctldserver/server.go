@@ -3370,6 +3370,7 @@ func (s *VtctldServer) MoveTablesComplete(ctx context.Context, req *vtctldatapb.
 	span.Annotate("keep_data", req.KeepData)
 	span.Annotate("keep_routing_rules", req.KeepRoutingRules)
 	span.Annotate("dry_run", req.DryRun)
+	span.Annotate("shards", req.Shards)
 
 	resp, err = s.ws.MoveTablesComplete(ctx, req)
 	return resp, err

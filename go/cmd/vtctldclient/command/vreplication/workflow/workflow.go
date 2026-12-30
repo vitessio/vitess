@@ -61,7 +61,7 @@ func registerCommands(root *cobra.Command) {
 	delete.Flags().BoolVar(&deleteOptions.KeepRoutingRules, "keep-routing-rules", false, "Keep the routing rules created for the workflow.")
 	delete.Flags().Int64Var(&deleteOptions.DeleteBatchSize, "delete-batch-size", movetables.DefaultDeleteBatchSize, "When cleaning up the migrated data in tables moved as part of a multi-tenant MoveTables workflow, delete the records in batches of this size.")
 	delete.Flags().BoolVar(&deleteOptions.IgnoreSourceKeyspace, "ignore-source-keyspace", false, "WARNING: This option should only be used when absolutely necessary. Ignore the source keyspace as the workflow is deleted and cleaned up. This allows the workflow to be deleted if the source keyspace has been deleted or is not currently available. NOTE: this is only used with MoveTables.")
-	common.AddShardSubsetFlag(delete, &baseOptions.Shards)
+	delete.Flags().StringSliceVar(&baseOptions.Shards, "shards", nil, "(Optional) Specifies a comma-separated list of shards. The whole workflow is cleaned up, so the list must include every shard that has streams for it. The exception is a LookupVindex workflow, where only the streams on the listed shards are deleted.")
 	base.AddCommand(delete)
 
 	common.AddShardSubsetFlag(workflowList, &baseOptions.Shards)

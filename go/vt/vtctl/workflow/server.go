@@ -1500,6 +1500,9 @@ func (s *Server) MoveTablesComplete(ctx context.Context, req *vtctldatapb.MoveTa
 	if err := validateMigrationWorkflowType(ts, "Complete"); err != nil {
 		return nil, err
 	}
+	if err := s.validateCleanupShards(ctx, ts, req.GetShards()); err != nil {
+		return nil, err
+	}
 
 	// Lock the workflow while we complete it.
 	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
@@ -1654,7 +1657,12 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 		return nil, err
 	}
 
+	// Deleting a LookupVindex workflow only deletes its streams, which can be
+	// done for a subset of the shards.
 	if ts.workflowType != binlogdatapb.VReplicationWorkflowType_CreateLookupIndex {
+		if err = s.validateCleanupShards(ctx, ts, req.GetShards()); err != nil {
+			return nil, err
+		}
 		// Return an error if the write workflow traffic is switched.
 		if state.WritesSwitched {
 			err = ErrWorkflowDeleteWritesSwitched
@@ -1749,6 +1757,44 @@ func (s *Server) WorkflowDelete(ctx context.Context, req *vtctldatapb.WorkflowDe
 	})
 	response.Details = details
 	return response, nil
+}
+
+// validateCleanupShards returns an error if shards, when specified, has a shard
+// that is not in the target keyspace or leaves out a target shard that has
+// streams for the workflow. Cancel and Complete clean up the whole workflow:
+// the table routing rules, for example, are not per shard. A workflow that was
+// only removed from some of its shards can also look like a partial MoveTables.
+func (s *Server) validateCleanupShards(ctx context.Context, ts *trafficSwitcher, shards []string) error {
+	if len(shards) == 0 {
+		return nil
+	}
+	for _, shard := range shards {
+		if _, ok := ts.targets[shard]; ok {
+			continue
+		}
+		if _, _, err := topo.ValidateShardName(shard); err != nil {
+			return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid shard name %q: %v", shard, err)
+		}
+		if _, err := s.ts.GetShard(ctx, ts.TargetKeyspaceName(), shard); err != nil {
+			if topo.IsErrType(err, topo.NoNode) {
+				return vterrors.Errorf(vtrpcpb.Code_NOT_FOUND, "shard %s not found in keyspace %s", shard, ts.TargetKeyspaceName())
+			}
+			return vterrors.Wrapf(err, "failed to read shard %s/%s", ts.TargetKeyspaceName(), shard)
+		}
+	}
+	var missing []string
+	for shard := range ts.targets {
+		if !slices.Contains(shards, shard) {
+			missing = append(missing, shard)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+		"the specified shards (%s) do not include all of the shards that have streams for the %s workflow in the %s keyspace (missing: %s); this operation cleans up the workflow on all of its shards, so either include them or do not specify any shards",
+		strings.Join(shards, ","), ts.WorkflowName(), ts.TargetKeyspaceName(), strings.Join(missing, ","))
 }
 
 // ensurePartialWorkflowDeleteAllowed refuses deleting a switched partial workflow
