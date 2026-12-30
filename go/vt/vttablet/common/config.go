@@ -63,6 +63,8 @@ type VReplicationConfig struct {
 	VStreamBinlogRotationThresholdOverride bool
 	VStreamMemoryBounds                    bool
 	VStreamMemoryBoundsOverride            bool
+	VStreamCatchupBatching                 bool
+	VStreamCatchupBatchingOverride         bool
 
 	// Overrides is a map of user-provided configuration values that override the default configuration.
 	Overrides map[string]string
@@ -107,6 +109,8 @@ func GetVReplicationConfigDefaults(useCached bool) *VReplicationConfig {
 		VStreamBinlogRotationThreshold:         VStreamerBinlogRotationThreshold,
 		VStreamMemoryBoundsOverride:            false,
 		VStreamMemoryBounds:                    VStreamerMemoryBounds,
+		VStreamCatchupBatchingOverride:         false,
+		VStreamCatchupBatching:                 VStreamerCatchupBatching,
 
 		Overrides: make(map[string]string),
 	}
@@ -256,6 +260,14 @@ func NewVReplicationConfig(overrides map[string]string) (*VReplicationConfig, er
 				c.VStreamMemoryBoundsOverride = true
 				c.VStreamMemoryBounds = value
 			}
+		case "vstream-catchup-batching", "vstream_catchup_batching":
+			value, err := strconv.ParseBool(v)
+			if err != nil {
+				errors = append(errors, getError(k, v))
+			} else {
+				c.VStreamCatchupBatchingOverride = true
+				c.VStreamCatchupBatching = value
+			}
 		case "max-row-json-bytes":
 			value, err := strconv.ParseInt(v, 10, 64)
 			if err != nil || value < 0 {
@@ -299,6 +311,8 @@ func (c VReplicationConfig) Map() map[string]string {
 		"vstream_binlog_rotation_threshold":       strconv.FormatInt(c.VStreamBinlogRotationThreshold, 10),
 		"vstream-memory-bounds":                   strconv.FormatBool(c.VStreamMemoryBounds),
 		"vstream_memory_bounds":                   strconv.FormatBool(c.VStreamMemoryBounds),
+		"vstream-catchup-batching":                strconv.FormatBool(c.VStreamCatchupBatching),
+		"vstream_catchup_batching":                strconv.FormatBool(c.VStreamCatchupBatching),
 		"max-row-json-bytes":                      strconv.FormatInt(c.MaxRowJSONBytes, 10),
 	}
 }

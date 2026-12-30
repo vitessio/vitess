@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -90,4 +91,52 @@ func TestRelayLogSendStallDeferredWhileThrottled(t *testing.T) {
 	// message, as the rest of the stall handling does.
 	require.ErrorContains(t, sendErr, errVPlayerStalled.Error())
 	require.ErrorContains(t, sendErr, relayLogIOStalledMsg)
+}
+
+// TestRelayLogCountsTransactions checks that the relay log's item bound
+// counts transactions, not messages: a source that groups several
+// transactions into one message must not let the log hold that many times
+// more of them.
+func TestRelayLogCountsTransactions(t *testing.T) {
+	txn := func() []*binlogdatapb.VEvent {
+		return []*binlogdatapb.VEvent{
+			{Type: binlogdatapb.VEventType_BEGIN},
+			{Type: binlogdatapb.VEventType_GTID},
+			{Type: binlogdatapb.VEventType_COMMIT},
+		}
+	}
+	var grouped []*binlogdatapb.VEvent
+	for range 32 {
+		grouped = append(grouped, txn()...)
+	}
+	assert.Equal(t, 32, relayLogItems(grouped))
+	assert.Equal(t, 1, relayLogItems(txn()))
+	assert.Equal(t, 1, relayLogItems([]*binlogdatapb.VEvent{{Type: binlogdatapb.VEventType_HEARTBEAT}}), "a message without a transaction end still counts")
+	assert.Equal(t, 2, relayLogItems([]*binlogdatapb.VEvent{
+		{Type: binlogdatapb.VEventType_GTID},
+		{Type: binlogdatapb.VEventType_DDL},
+		{Type: binlogdatapb.VEventType_GTID},
+		{Type: binlogdatapb.VEventType_OTHER},
+	}))
+
+	rl := newRelayLog(t.Context(), 5, 1<<20, nil)
+	// An empty log takes any message, so a source can't block on one that
+	// is over the bound alone.
+	require.NoError(t, rl.Send(grouped))
+	sent := make(chan error, 1)
+	go func() { sent <- rl.Send(txn()) }()
+	select {
+	case err := <-sent:
+		require.Failf(t, "Send did not wait", "the log already held 32 transactions against a bound of 5 (err: %v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	items, err := rl.Fetch()
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	select {
+	case err := <-sent:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "Send not unblocked by Fetch")
+	}
 }

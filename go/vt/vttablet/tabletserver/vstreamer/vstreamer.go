@@ -130,6 +130,25 @@ type vstreamer struct {
 	// throttleCheckForTest, if set, replaces the throttler check, so a test
 	// can throttle and release a running stream.
 	throttleCheckForTest func() (*throttle.CheckResult, bool)
+
+	// payloadEventRead, set by parseEvents while it groups transactions, is
+	// called with the size of each internal event of a compressed
+	// transaction as parseEvent reads it: a small payload event can expand to
+	// a very large transaction, which must count toward the bytes read since
+	// a commit was held. If it returns io.EOF, the consumer stopped the
+	// stream: parseEvent then returns errStreamStopped.
+	payloadEventRead func(size int) error
+
+	// flushHeld, set by parseEvents while it groups transactions, sends the
+	// transactions it holds. parseEvent calls it before it reloads the
+	// schema at a DDL, which waits for MySQL to commit the DDL and can take
+	// a while. If it returns io.EOF, the consumer stopped the stream:
+	// parseEvent then returns errStreamStopped.
+	flushHeld func() error
+
+	// schemaReloadForTest, if set, is called as parseEvent starts to reload
+	// the schema at a DDL.
+	schemaReloadForTest func()
 }
 
 // streamerPlan extends the original plan to also include
@@ -265,11 +284,15 @@ func (vs *vstreamer) replicate(ctx context.Context) error {
 	}
 	defer conn.Close()
 
+	if vs.config.VStreamCatchupBatching {
+		conn.EnableReadAhead(catchupReadAheadBytes)
+	}
+
 	events, errs, err := conn.StartBinlogDumpFromPosition(vs.ctx, "", vs.pos)
 	if err != nil {
 		return wrapError(err, vs.pos, vs.vse)
 	}
-	err = vs.parseEvents(vs.ctx, events, errs)
+	err = vs.parseEvents(vs.ctx, events, errs, conn.EventReceived)
 	return wrapError(err, vs.pos, vs.vse)
 }
 
@@ -292,12 +315,81 @@ func (vs *vstreamer) refreshHistorianForStartup(ctx context.Context) error {
 }
 
 // parseEvents parses and sends events.
-func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error) error {
+// eventReceived is called with each event taken from events: with binlog
+// read-ahead on, it frees the event's room, so a binlog reader waiting for
+// room can go on.
+func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.BinlogEvent, errs <-chan error, eventReceived func(mysql.BinlogEvent)) (err error) {
 	// bufferAndTransmit uses bufferedEvents and curSize to buffer events.
 	var (
 		bufferedEvents []*binlogdatapb.VEvent
 		curSize        int
+
+		// Grouping: while catching up, a COMMIT is not sent at once if the
+		// next binlog event is already waiting; the next transactions are
+		// appended to the same message, up to maxGroup transactions or the
+		// packet size. groupedTxns counts the completed transactions held in
+		// bufferedEvents[:groupEnd], whose size is groupEndSize.
+		maxGroup     = vs.groupTransactions()
+		groupedTxns  int
+		groupEnd     int
+		groupEndSize int
+		// txnHasJournal stops grouping after a journal transaction: vtgate
+		// ends its stream there. It belongs to the transaction, not the
+		// group, so it is cleared only when the transaction ends: held
+		// commits can be sent, or a packet split, in the middle of it.
+		txnHasJournal bool
+		// readSinceHold counts the binlog bytes read since a commit was last
+		// held. A large transaction whose rows are all filtered out adds
+		// nothing to the message, so this bounds how long held commits wait.
+		readSinceHold int
 	)
+	resetGroup := func() {
+		groupedTxns, groupEnd, groupEndSize, readSinceHold = 0, 0, 0, 0
+	}
+	// groupedEventSize is what a non-row event adds toward the packet size
+	// while grouping, so that a run of filtered-out transactions (BEGIN, GTID,
+	// COMMIT, no rows) is bounded too. A ROWS_QUERY event carries its
+	// statement, streamed even when the filter drops the rows, so that counts
+	// in full, as does a DDL; FIELD and JOURNAL events are rare enough to size
+	// exactly.
+	groupedEventSize := func(vevent *binlogdatapb.VEvent) int {
+		switch vevent.Type {
+		case binlogdatapb.VEventType_ROWS_QUERY, binlogdatapb.VEventType_DDL:
+			return groupedEventOverhead + len(vevent.Statement)
+		case binlogdatapb.VEventType_FIELD, binlogdatapb.VEventType_JOURNAL:
+			return vevent.SizeVT()
+		default:
+			return groupedEventOverhead + len(vevent.Gtid)
+		}
+	}
+	// flushGroup sends the completed transactions held back by grouping, and
+	// keeps any partial transaction that follows them.
+	flushGroup := func() error {
+		if groupedTxns == 0 {
+			return nil
+		}
+		vevents := bufferedEvents[:groupEnd:groupEnd]
+		bufferedEvents = append([]*binlogdatapb.VEvent(nil), bufferedEvents[groupEnd:]...)
+		curSize -= groupEndSize
+		resetGroup()
+		if len(vevents) == 0 {
+			return nil
+		}
+		return vs.send(vevents)
+	}
+	// A stream that ends with an error first sends the complete transactions
+	// it holds. Without grouping they would have been sent already, and the
+	// error's position includes them: a retry would hold and drop them
+	// again, and moving the workflow past the failed event would skip them.
+	defer func() {
+		if err == nil || groupedTxns == 0 {
+			return
+		}
+		if flushErr := flushGroup(); flushErr != nil && flushErr != io.EOF {
+			log.Warn("failed to send grouped transactions before ending the stream",
+				slog.Any("error", flushErr), slog.Any("stream_error", err))
+		}
+	}()
 
 	// Only the following patterns are possible:
 	// BEGIN->ROWs or Statements->GTID->COMMIT. In the case of large transactions, this can be broken into chunks.
@@ -335,7 +427,21 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			// A JOURNAL event is always preceded by a BEGIN and followed by a COMMIT.
 			// A ROWS_QUERY event always precedes the ROW events it describes.
 			// So, we don't have to send it right away.
+			if vevent.Type == binlogdatapb.VEventType_JOURNAL {
+				txnHasJournal = true
+			}
 			if shouldBuffer(vevent) {
+				if maxGroup > 1 {
+					size := groupedEventSize(vevent)
+					// Send the held transactions first if this event would
+					// take the message over the packet size.
+					if groupedTxns > 0 && curSize+size > vs.config.VStreamPacketSize {
+						if err := flushGroup(); err != nil {
+							return err
+						}
+					}
+					curSize += size
+				}
 				bufferedEvents = append(bufferedEvents, vevent)
 			}
 		case binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER,
@@ -351,11 +457,40 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			// GTID+DDL stream) would remain buffered until a later heartbeat and
 			// could grow without bound on a busy stream.
 			if shouldBuffer(vevent) {
+				// A large DDL goes without the held transactions if together
+				// they would go over the packet size.
+				if vevent.Type == binlogdatapb.VEventType_DDL && groupedTxns > 0 &&
+					curSize+groupedEventSize(vevent) > vs.config.VStreamPacketSize {
+					if err := flushGroup(); err != nil {
+						return err
+					}
+				}
 				bufferedEvents = append(bufferedEvents, vevent)
+			}
+			if vevent.Type == binlogdatapb.VEventType_COMMIT && maxGroup > 1 {
+				if shouldBuffer(vevent) {
+					curSize += groupedEventSize(vevent)
+				}
+				// Hold the commit back only if another binlog event is already
+				// waiting, so a caught-up stream sends each commit at once.
+				if !txnHasJournal && len(events) > 0 && groupedTxns+1 < maxGroup &&
+					curSize < vs.config.VStreamPacketSize {
+					groupedTxns++
+					groupEnd = len(bufferedEvents)
+					groupEndSize = curSize
+					readSinceHold = 0
+					vs.vse.vstreamerGroupedCommits.Add(1)
+					return nil
+				}
 			}
 			vevents := bufferedEvents
 			bufferedEvents = nil
 			curSize = 0
+			resetGroup()
+			switch vevent.Type {
+			case binlogdatapb.VEventType_COMMIT, binlogdatapb.VEventType_DDL, binlogdatapb.VEventType_OTHER:
+				txnHasJournal = false // The transaction has ended.
+			}
 			if len(vevents) == 0 {
 				return nil
 			}
@@ -370,6 +505,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
+				resetGroup()
 				return vs.send(vevents)
 			}
 			curSize += newSize
@@ -384,9 +520,15 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			for _, rowChange := range vevent.RowEvent.RowChanges {
 				if rowChange.Before != nil {
 					newSize += len(rowChange.Before.Values)
+					if maxGroup > 1 {
+						newSize += groupedRowSize(rowChange.Before)
+					}
 				}
 				if rowChange.After != nil {
 					newSize += len(rowChange.After.Values)
+					if maxGroup > 1 {
+						newSize += groupedRowSize(rowChange.After)
+					}
 				}
 			}
 			if curSize+newSize > vs.config.VStreamPacketSize {
@@ -394,6 +536,7 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				vevents := bufferedEvents
 				bufferedEvents = []*binlogdatapb.VEvent{vevent}
 				curSize = newSize
+				resetGroup()
 				return vs.send(vevents)
 			}
 			curSize += newSize
@@ -450,6 +593,44 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// forwarding goroutine this replaced. Its heartbeats still report the
 	// throttler's state.
 	allowed := false
+	// sendHeld sends the held commits. An io.EOF (the consumer stopped the
+	// stream) is returned as is.
+	sendHeld := func() error {
+		if err := flushGroup(); err != nil {
+			if err == io.EOF {
+				return err
+			}
+			vs.vse.errorCounts.Add("Send", 1)
+			return vterrors.Wrapf(err, "failed to send grouped transactions")
+		}
+		return nil
+	}
+	// countRead counts binlog bytes read while commits are held, and sends
+	// them once more than the packet size has been read since the last one
+	// was held.
+	countRead := func(size int) error {
+		if groupedTxns == 0 {
+			return nil
+		}
+		readSinceHold += size
+		if readSinceHold <= vs.config.VStreamPacketSize {
+			return nil
+		}
+		return sendHeld()
+	}
+	if maxGroup > 1 {
+		vs.payloadEventRead = countRead
+		vs.flushHeld = sendHeld
+		defer func() { vs.payloadEventRead, vs.flushHeld = nil, nil }()
+	}
+
+	// readerErr holds a binlog read error that arrived while events read
+	// before it were still queued (with read-ahead): it is returned once they
+	// are processed, as the reader hands over every event before its error
+	// when nothing is queued. The reader sends at most one error and then
+	// closes errs, so readerErrs stops being selected once it is received.
+	var readerErr error
+	readerErrs := errs
 
 	for {
 		if !retried {
@@ -480,15 +661,42 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				attrs := append([]slog.Attr{slog.String("workflow", vs.filter.GetWorkflowName())}, checkResult.LogAttrs()...)
 				logger.Info("vstreamer throttled", attrs...)
 				throttledEvents = nil // Don't take events until the throttler allows it.
+				// Don't hold grouped commits while throttled.
+				if err := flushGroup(); err != nil {
+					if err == io.EOF {
+						return nil
+					}
+					vs.vse.errorCounts.Add("Send", 1)
+					return vterrors.Wrapf(err, "failed to send grouped transactions")
+				}
 				throttleRetry.Reset(throttleRetryInterval)
 				throttleRetryC = throttleRetry.C
 			}
+		}
+		// Commits are held only while more binlog events are queued. If those
+		// events ended no transaction (for example a binlog rotation), send
+		// the held commits now rather than wait for the next transaction or
+		// heartbeat.
+		if groupedTxns > 0 && len(events) == 0 {
+			if err := flushGroup(); err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				vs.vse.errorCounts.Add("Send", 1)
+				return vterrors.Wrapf(err, "failed to send grouped transactions")
+			}
+		}
+		if readerErr != nil && len(events) == 0 {
+			return readerErr
 		}
 
 		select {
 		case ev, ok := <-throttledEvents:
 			allowed = false
 			if !ok {
+				if readerErr != nil {
+					return readerErr
+				}
 				select {
 				case err := <-errs:
 					return err
@@ -498,8 +706,18 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				}
 				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "unexpected server EOF while parsing events")
 			}
+			eventReceived(ev)
+			if err := countRead(len(ev.Bytes())); err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				return err
+			}
 			vevents, err := vs.parseEvent(ev, bufferAndTransmit)
 			if err != nil {
+				if err == errStreamStopped {
+					return nil
+				}
 				vs.vse.errorCounts.Add("ParseEvent", 1)
 				return err
 			}
@@ -514,17 +732,29 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			}
 		case vs.vschema = <-vs.vevents:
 			select {
-			case err := <-errs:
-				return err
+			case err, ok := <-readerErrs:
+				readerErrs = nil
+				if ok {
+					readerErr = err
+				}
+				if len(events) == 0 {
+					return readerErr
+				}
 			case <-ctx.Done():
 				return nil
 			default:
-				if err := vs.rebuildPlans(); err != nil {
-					return vterrors.Wrap(err, "failed to rebuild replication plans after vschema change notification")
-				}
 			}
-		case err := <-errs:
-			return err
+			if err := vs.rebuildPlans(); err != nil {
+				return vterrors.Wrap(err, "failed to rebuild replication plans after vschema change notification")
+			}
+		case err, ok := <-readerErrs:
+			readerErrs = nil
+			if ok {
+				readerErr = err
+			}
+			if len(events) == 0 {
+				return readerErr
+			}
 		case <-ctx.Done():
 			return nil
 		case <-throttleRetryC:
@@ -549,6 +779,50 @@ func (vs *vstreamer) filterMatcher() *tableRuleMatcher {
 		vs.tableMatcher = newTableRuleMatcher(vs.filter)
 	}
 	return vs.tableMatcher
+}
+
+// Catch-up batching (--vstream-catchup-batching): a stream that is behind
+// reads the binlog ahead of processing it, and groups transactions into one
+// message while the next binlog event is already waiting.
+const (
+	// catchupMaxGroupedTxns is the most transactions in one message.
+	catchupMaxGroupedTxns = 32
+	// groupedEventOverhead is what a non-row event counts toward the packet
+	// size while transactions are grouped.
+	groupedEventOverhead = 64
+	// groupedRowOverhead is what a row image counts toward the packet size,
+	// besides its values and lengths, while transactions are grouped.
+	groupedRowOverhead = 8
+)
+
+// groupedRowSize is what a row image counts toward the packet size, besides
+// its values, while transactions are grouped: its lengths take one or two
+// bytes per column on the wire, so a row of NULLs, with next to no values,
+// still counts. It is cheaper than the row's serialized size, which would
+// walk every row on the hot path.
+func groupedRowSize(row *querypb.Row) int {
+	return groupedRowOverhead + 2*len(row.Lengths)
+}
+
+// errStreamStopped is returned by parseEvent when the consumer stopped the
+// stream (its send returned io.EOF) while parseEvent was reading a compressed
+// transaction or at a DDL, as it sent held transactions or streamed a large
+// transaction's internal events: parseEvents then ends the stream without an
+// error.
+var errStreamStopped = errors.New("stream stopped by its consumer")
+
+// catchupReadAheadBytes bounds the binlog events the reader may queue ahead
+// of the stream. A variable for tests.
+var catchupReadAheadBytes = 256 * 1024
+
+// groupTransactions returns the most transactions this stream may put in one
+// message, or 0 when grouping is off. Fast-forward never groups: its caller
+// must stop exactly at a position, and checks it once per message.
+func (vs *vstreamer) groupTransactions() int {
+	if vs.phase == "fastforward" || vs.config == nil || !vs.config.VStreamCatchupBatching {
+		return 0
+	}
+	return catchupMaxGroupedTxns
 }
 
 // throttleCheckOK checks the throttler for this stream, without waiting.
@@ -736,6 +1010,18 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				})
 			}
 			if schema.MustReloadSchemaOnDDL(q.SQL, vs.cp.DBName(), vs.vse.env.Environment().Parser()) {
+				// Don't make held commits wait for the reload.
+				if vs.flushHeld != nil {
+					if err := vs.flushHeld(); err != nil {
+						if err == io.EOF {
+							return nil, errStreamStopped
+						}
+						return nil, err
+					}
+				}
+				if vs.schemaReloadForTest != nil {
+					vs.schemaReloadForTest()
+				}
 				if err := vs.se.ReloadAtDDL(vs.ctx, vs.pos, vs.gtid); err != nil {
 					return nil, vterrors.Wrap(err, "failed to reload schema after DDL encountered in stream")
 				}
@@ -911,6 +1197,14 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 				}
 				return nil, err
 			}
+			if vs.payloadEventRead != nil {
+				if err := vs.payloadEventRead(len(tpevent.Bytes())); err != nil {
+					if err == io.EOF {
+						return nil, errStreamStopped
+					}
+					return nil, err
+				}
+			}
 			tpvevents, err := vs.parseEvent(tpevent, nil) // Parse the internal event
 			if err != nil {
 				return nil, vterrors.Wrap(err, "failed to parse transaction payload's internal event")
@@ -927,7 +1221,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 					tpvevent.CurrentTime = timeNowUnixNano
 					if err := bufferAndTransmit(tpvevent); err != nil {
 						if err == io.EOF {
-							return nil, nil
+							return nil, errStreamStopped
 						}
 						vs.vse.errorCounts.Add("TransactionPayloadBufferAndTransmit", 1)
 						return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL, "error sending compressed transaction payload's internal event: %v", err)

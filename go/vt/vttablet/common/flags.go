@@ -93,6 +93,9 @@ var (
 	// (vitessio/vitess#20954): the reused row pools on both ends are dropped when they retain more than about
 	// four times the live packet, and dynamic packet sizing stops growing at 16 times VStreamerDefaultPacketSize.
 	VStreamerMemoryBounds = true
+	// VStreamerCatchupBatching lets a vstreamer that is behind read the binlog ahead of processing it (bounded
+	// in bytes) and put several transactions in one message, instead of sending one message per transaction.
+	VStreamerCatchupBatching = false
 )
 
 func GetVReplicationNetReadTimeout() int {

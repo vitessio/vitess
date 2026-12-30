@@ -44,6 +44,7 @@
         - [VStream: `before_data_columns` bitmap for partial before images](#vstream-before-data-columns)
         - [Copied tables whose statistics aren't recalculated automatically are analyzed](#vreplication-analyze-stats-auto-recalc)
         - [Bounded memory for VStreamRows streams](#vreplication-vstream-memory-bounds)
+        - [Optional batching for VStreams that are catching up](#vreplication-vstream-catchup-batching)
     - **[VTGate](#minor-changes-vtgate)**
         - [Ingress bytes in query LogStats](#vtgate-logstats-ingress-bytes)
         - [New controls for cross-keyspace reads](#vtgate-cross-keyspace-reads)
@@ -600,6 +601,16 @@ The row streams behind VReplication copies and VDiffs (`VStreamRows`, `VStreamTa
 This is controlled by the new `vttablet` flag `--vstream-memory-bounds`, on by default. `--vstream-memory-bounds=false` restores the previous behavior. On the source side it can also be set per workflow with `Workflow update --config-overrides vstream-memory-bounds=false`; a workflow that benefited from packets above 16 times the base can instead raise `vstream-packet-size` the same way. A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the copy or the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-memory-bounds` only once every source and target tablet runs a release that has it. A VDiff does not carry the workflow's overrides: its streams follow the tablets' `--vstream-memory-bounds` and `--vstream-packet-size` alone. The same goes for the copy phase of a VTGate `VStream`, which copies each table through the same row streamer and so also gets the sender's trim and the cap; VTGate sends no config overrides, so only the source tablets' flags apply to it.
 
 See [#20954](https://github.com/vitessio/vitess/issues/20954) for details.
+
+#### <a id="vreplication-vstream-catchup-batching"/>Optional batching for VStreams that are catching up</a>
+
+A VStream that is behind the binlog, such as a VReplication workflow catching up after it was stopped or throttled, or a VTGate `VStream` client resuming from an old position, can now read and send the backlog in larger batches. The source tablet reads binlog events ahead of processing them, up to 16 events and 256 KiB, so reading overlaps with processing. While the next binlog event is already waiting, it also puts several transactions in one message, up to 32 transactions or `--vstream-packet-size`. A stream that is caught up finds nothing waiting and sends each transaction at once, as before. Held transactions are sent before the stream is throttled, before it ends with an error, and once more than `--vstream-packet-size` bytes of binlog events have been read since the last one was held. A journal event always ends its message. Fast-forward never batches.
+
+This is off by default. Turn it on for every stream from a tablet with the new `vttablet` flag `--vstream-catchup-batching`, or per workflow with `Workflow update --config-overrides vstream-catchup-batching=true` (or `--config-overrides` when the workflow is created). VTGate sends no config overrides, so a VTGate `VStream` follows the source tablets' flag alone. The new `VStreamerGroupedCommits` counter on the source tablet counts the transactions held to share a message.
+
+A workflow's config overrides are sent to every tablet it streams from and to, and a tablet rejects a key it does not know: a source on an earlier release fails the replication with an error naming the key (on v24 and earlier that surfaces as an "uncaught panic" error from the nil streamer). So set `vstream-catchup-batching` only once every source and target tablet runs a release that has it. Target tablets on this release also count each transaction toward `--relay-log-max-items`, rather than each message, so that grouped messages keep the relay log's bound unchanged; a target on an earlier release counts messages, so its relay log can hold up to 32 times as many small transactions from a batching source.
+
+See [#22737](https://github.com/vitessio/vitess/issues/22737) for details.
 
 ### <a id="minor-changes-vtgate"/>VTGate</a>
 

@@ -2353,6 +2353,25 @@
         "binlog-compression"
       ]
     },
+    "vstream_catchup_batching": {
+      "File": "unused.go",
+      "Packages": [
+        "vitess.io/vitess/go/test/endtoend/vreplication"
+      ],
+      "Args": [
+        "-run",
+        "TestVStreamCatchupBatching"
+      ],
+      "Command": [],
+      "Manual": false,
+      "Shard": "vreplication_basic",
+      "Tags": [],
+      "Needs": [
+        "larger-runner",
+        "limit-resources",
+        "binlog-compression"
+      ]
+    },
     "multi_vstreams_keyspace_reshard": {
       "File": "unused.go",
       "Packages": [
