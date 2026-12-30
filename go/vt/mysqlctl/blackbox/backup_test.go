@@ -295,9 +295,9 @@ func TestExecuteBackupUndoTablespaces(t *testing.T) {
 			}
 
 			fakedb := fakesqldb.New(t)
-			defer fakedb.Close()
+			t.Cleanup(fakedb.Close)
 			mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
-			defer mysqld.Close()
+			t.Cleanup(mysqld.Close)
 			mysqld.Replicating = tc.queryErr != nil
 			mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 			mysqld.FetchSuperQueryCallback = func(query string) (*sqltypes.Result, error) {
