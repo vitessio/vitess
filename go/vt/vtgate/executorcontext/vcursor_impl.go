@@ -1089,6 +1089,19 @@ func (vc *VCursorImpl) AutocommitApproval() bool {
 	return vc.SafeSession.AutocommitApproval()
 }
 
+// provesNotRun returns true if err is the denied-tables error of a tablet, which
+// proves that the shard did not run the query. The text alone is no proof: a
+// tablet adds the query, with its values, to an error from MySQL, and MySQL can
+// fail a query after it kept a part of its effects. Such an error has the MySQL
+// error number, which the denied-tables error never has. If the tablet cut the
+// error, the number can be missing, so that is no proof either.
+func provesNotRun(err error) bool {
+	return vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION &&
+		IsDeniedTablesError(err) &&
+		!strings.Contains(err.Error(), "(errno ") &&
+		!strings.Contains(err.Error(), "[TRUNCATED]")
+}
+
 // recordLastingEffects records whether a shard may have kept the effects of a
 // query. Only a denied-tables error proves that a shard did not run it: after
 // any other error, such as a timeout, the shard may still have committed.
@@ -1096,7 +1109,7 @@ func (vc *VCursorImpl) AutocommitApproval() bool {
 // session was in a transaction before the query.
 func (vc *VCursorImpl) recordLastingEffects(noOfShards int, errs []error, autocommit, inTx bool) {
 	mayHaveRun := len(errs) < noOfShards || slices.ContainsFunc(errs, func(err error) bool {
-		return !IsDeniedTablesError(err)
+		return !provesNotRun(err)
 	})
 	if !mayHaveRun {
 		return

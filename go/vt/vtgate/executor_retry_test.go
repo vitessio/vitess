@@ -117,6 +117,13 @@ func TestDeniedTablesRetry(t *testing.T) {
 		wantRuns: 1,
 		wantErrs: []string{"enforce denied tables", "DEADLINE_EXCEEDED"},
 	}, {
+		// The error code of the denied-tables error is no proof on its own.
+		name:     "autocommit with a failed precondition on the other shards",
+		sql:      multiShardAutocommitUpdate,
+		otherErr: vtrpcpb.Code_FAILED_PRECONDITION,
+		wantRuns: 1,
+		wantErrs: []string{"enforce denied tables", "FAILED_PRECONDITION"},
+	}, {
 		// This error makes VTGate roll back, which resets the session's autocommit state.
 		name:     "autocommit aborted on the other shards",
 		sql:      multiShardAutocommitUpdate,
@@ -210,6 +217,86 @@ func TestDeniedTablesRetry(t *testing.T) {
 				assert.False(t, session.InTransaction())
 			})
 		})
+	}
+}
+
+// TestDeniedTablesRetryQueryText checks that an error that only repeats the text
+// of the denied-tables rule, for example because the query has it in a value,
+// doesn't count as proof that the shard didn't run the write.
+func TestDeniedTablesRetryQueryText(t *testing.T) {
+	const (
+		oneShard = KsTestSharded + ":" + otherShard
+		update   = "update `user` set a = '%s', n = n + 1 where id in (1, 2)"
+	)
+	testCases := []struct {
+		name   string
+		target string
+		sql    string // with verbs for the text
+		code   vtrpcpb.Code
+		// errText is the error of the shards, as a tablet writes it, with verbs
+		// for the query and the text.
+		errText string
+		// truncateLen is the length to which the tablet cuts the error, if set.
+		truncateLen int
+		// denied is whether one shard denies the table.
+		denied bool
+	}{{
+		name:    "lost connection and a denied shard",
+		target:  KsTestSharded,
+		sql:     "update /*vt+ MULTI_SHARD_AUTOCOMMIT=1 */ `user` set a = '%s'",
+		code:    vtrpcpb.Code_CANCELED,
+		errText: "EOF (errno 2013) (sqlstate HY000): Sql: %[1]q, BindVars: {}",
+		denied:  true,
+	}, {
+		name:    "lost connection on a single shard",
+		target:  oneShard,
+		sql:     update,
+		code:    vtrpcpb.Code_CANCELED,
+		errText: "EOF (errno 2013) (sqlstate HY000): Sql: %[1]q, BindVars: {}",
+	}, {
+		// Without transactions, as in MyISAM, the rows before the failed one stay
+		// changed. This error has the code of the denied-tables error.
+		name:    "failure after a part of the rows",
+		target:  oneShard,
+		sql:     update,
+		code:    vtrpcpb.Code_FAILED_PRECONDITION,
+		errText: "Out of range value for column 'n' at row 2 (errno 1264) (sqlstate 22003): Sql: %[1]q, BindVars: {}",
+	}, {
+		// The same error with the text in a column name, cut before the error number.
+		name:        "truncated failure after a part of the rows",
+		target:      oneShard,
+		sql:         "update `user` set `%[1]s` = `%[1]s` + 1 where id in (1, 2)",
+		code:        vtrpcpb.Code_FAILED_PRECONDITION,
+		errText:     "Out of range value for column '%[2]s' at row 2 (errno 1264) (sqlstate 22003): Sql: %[1]q, BindVars: {}",
+		truncateLen: 70,
+	}, {
+		// An error that isn't from MySQL has no error number.
+		name:    "timeout with the text in the caller's name",
+		target:  oneShard,
+		sql:     update,
+		code:    vtrpcpb.Code_DEADLINE_EXCEEDED,
+		errText: "context deadline exceeded (CallerID: %[2]s)",
+	}}
+	for _, tc := range testCases {
+		for _, text := range []string{"enforce denied tables", "other text"} {
+			t.Run(tc.name+"/"+text, func(t *testing.T) {
+				runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
+					sql := fmt.Sprintf(tc.sql, text)
+					shardErr := vterrors.TruncateError(vterrors.Errorf(tc.code, tc.errText, sql, text), tc.truncateLen)
+					for _, conn := range conns {
+						conn.EphemeralShardErr = shardErr
+					}
+					if tc.denied {
+						conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
+					}
+
+					session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: tc.target})
+					_, err := executorExecSession(ctx, executor, session, sql, nil)
+					require.ErrorContains(t, err, shardErr.Error())
+					assert.Equal(t, 1, countRuns(conns[otherShard]), "runs on the other shard")
+				})
+			})
+		}
 	}
 }
 
