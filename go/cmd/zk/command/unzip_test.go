@@ -24,7 +24,8 @@ import (
 
 // TestUnzipArgs checks that unzip accepts the documented form with a
 // destination path, still accepts the archive alone, and rejects calls
-// with no archive or with extra arguments.
+// with no archive or with extra arguments. It also rejects a second argument
+// that doesn't start with "/", such as an empty destination.
 func TestUnzipArgs(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -36,6 +37,8 @@ func TestUnzipArgs(t *testing.T) {
 		{name: "archive and prefix", args: []string{"zktree.zip", "/zk/prefix"}},
 		{name: "no arguments", args: []string{}, wantErr: true},
 		{name: "too many arguments", args: []string{"zktree.zip", "/", "extra"}, wantErr: true},
+		{name: "empty destination", args: []string{"zktree.zip", ""}, wantErr: true},
+		{name: "relative destination", args: []string{"zktree.zip", "zk/prefix"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

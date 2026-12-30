@@ -35,7 +35,18 @@ var Unzip = &cobra.Command{
 zk unzip zktree.zip /zk/prefix`,
 	// The destination path is optional. With only the archive, the tree is
 	// restored at its original paths.
-	Args: cobra.RangeArgs(1, 2),
+	Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.RangeArgs(1, 2)(cmd, args); err != nil {
+			return err
+		}
+		// An explicit destination has to be an absolute ZooKeeper path. This
+		// rejects an empty destination, for example from an unset variable,
+		// which would otherwise restore the tree at its original paths.
+		if len(args) == 2 && !strings.HasPrefix(args[1], "/") {
+			return fmt.Errorf("unzip: destination path must start with /: %q", args[1])
+		}
+		return nil
+	},
 	RunE: commandUnzip,
 }
 
