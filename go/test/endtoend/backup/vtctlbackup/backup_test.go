@@ -140,6 +140,17 @@ func TestBuiltinBackupChunkedRestoreNonChunked(t *testing.T) {
 	t.Run("TestChunkedRestoreNonChunked", chunkedRestoreNonChunkedBackup)
 }
 
+// TestBuiltinBackupUndoTablespaces verifies that a transaction which was prepared, but not committed, when the backup
+// was taken is still only prepared after a restore. That requires the InnoDB undo tablespaces to be in the backup.
+func TestBuiltinBackupUndoTablespaces(t *testing.T) {
+	defer setDefaultCommonArgs()
+	code, err := LaunchCluster(BuiltinBackup, "xbstream", 0, nil)
+	require.NoErrorf(t, err, "setup failed with status code %d", code)
+	defer TearDownCluster()
+
+	t.Run("TestRestorePreparedTransaction", restorePreparedTransaction)
+}
+
 func setDefaultCompressionFlag() {
 	mysqlctl.CompressionEngineName = "pgzip"
 	mysqlctl.ExternalCompressorCmd = ""

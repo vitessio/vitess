@@ -600,6 +600,7 @@ func TestBackupRestoreWithBinlogsDirect(t *testing.T) {
 		binlogLocationQuery: sqltypes.MakeTestResult(
 			sqltypes.MakeTestFields("log_bin_basename|log_bin_index", "varchar|varchar"),
 			srcBase+"|"+srcBase+".index"),
+		undoFilesQuery: {},
 	}
 	be := &BuiltinBackupEngine{}
 	backupResult, err := be.ExecuteBackup(t.Context(), BackupParams{

@@ -1180,6 +1180,49 @@ func chunkedRestoreNonChunkedBackup(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// restorePreparedTransaction backs up replica1 while it has a prepared XA transaction, restores that backup on
+// replica2, and verifies that the transaction is only visible on replica2 once the primary commits it.
+func restorePreparedTransaction(t *testing.T) {
+	const preparedXAs = "XA RECOVER"
+
+	verifyInitialReplication(t)
+
+	err := primary.VttabletProcess.QueryTabletMultiple([]string{
+		"XA START 'backup'",
+		"insert into vt_insert_test (msg) values ('prepared')",
+		"XA END 'backup'",
+		"XA PREPARE 'backup'",
+	}, keyspaceName, true)
+	require.NoError(t, err)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		qr, err := replica1.VttabletProcess.QueryTablet(preparedXAs, keyspaceName, true)
+		require.NoError(c, err)
+		assert.Len(c, qr.Rows, 1)
+	}, 30*time.Second, 100*time.Millisecond, "the prepared transaction was not replicated to replica1")
+
+	err = localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+	require.NoError(t, err)
+	backups := localCluster.VerifyBackupCount(t, shardKsName, 1)
+
+	err = localCluster.VtctldClientProcess.ExecuteCommand("RestoreFromBackup", replica2.Alias)
+	require.NoError(t, err)
+
+	qr, err := replica2.VttabletProcess.QueryTablet(preparedXAs, keyspaceName, true)
+	require.NoError(t, err)
+	assert.Len(t, qr.Rows, 1)
+	assert.Equal(t, []string{"test1"}, ReadRowsFromTablet(t, replica2))
+
+	_, err = primary.VttabletProcess.QueryTablet("XA COMMIT 'backup'", keyspaceName, true)
+	require.NoError(t, err)
+	cluster.VerifyRowsInTablet(t, replica2, keyspaceName, 2)
+	assert.Equal(t, []string{"test1", "prepared"}, ReadRowsFromTablet(t, replica2))
+
+	verifyAfterRemovingBackupNoBackupShouldBePresent(t, backups)
+	_, err = primary.VttabletProcess.QueryTablet("DROP TABLE vt_insert_test", keyspaceName, true)
+	require.NoError(t, err)
+}
+
 func verifyBackupChunking(t *testing.T, expectChunked bool, chunkSizeBytes int64) {
 	verifyInitialReplication(t)
 	chunkedTableChecksum := createChunkedTestTable(t)

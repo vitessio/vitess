@@ -94,6 +94,7 @@
     - **[Backup/Restore](#minor-changes-backup)**
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
+        - [Builtin backups include InnoDB undo tablespaces](#backup-undo-tablespaces)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
         - [AWS SDK retry changes in S3 backups and restores](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
@@ -1213,6 +1214,20 @@ See [#20167](https://github.com/vitessio/vitess/pull/20167) for details.
 The builtin backup engine's shutdown deadline (`--builtinbackup-mysqld-timeout`) is now raised to the backup request's mysqld shutdown timeout (e.g. vtbackup's `--mysql-shutdown-timeout`) plus a 30 second grace period whenever that is larger, so the two settings can no longer silently conflict. The same grace period now pads the shutdown contexts of `mysqlctl`, `mysqlctld` and `vtbackup`, which moves `mysqlctld`'s derived `--onterm-timeout` default from `5m10s` to `5m30s`.
 
 In addition, when `mysqladmin` gives up waiting for mysqld to stop, the shutdown is no longer failed immediately: the `SHUTDOWN` command has already been delivered at that point, so Vitess keeps waiting on the pid/socket files until the caller's deadline expires (or for a 30 second grace period, when the caller has no deadline). Slow-but-clean shutdowns, such as upgrade-safe backups running with `innodb_fast_shutdown=0` on large databases, previously failed with `Aborted waiting on pid file` even though mysqld was stopping normally.
+
+#### <a id="backup-undo-tablespaces"/>Builtin backups include InnoDB undo tablespaces</a>
+
+Full `builtin` backups now include the InnoDB undo tablespaces. Without them, a restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
+
+- Backups can grow by up to the size of the undo tablespaces.
+- Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
+- The restored tablet must use the same `innodb_undo_directory`, relative to its data directory, and the same keyring if undo is encrypted.
+- If an undo tablespace is outside of the data and InnoDB directories, the backup leaves all of them out and logs a warning. Empty `innodb_undo_directory` before restoring such a backup in place.
+- `XA PREPARE` transactions are restored as prepared and keep their locks until they are committed or rolled back.
+
+Older Vitess versions can restore these backups.
+
+See [#22652](https://github.com/vitessio/vitess/issues/22652) for details.
 
 #### <a id="backup-lz4-v4"/>lz4 engine: library upgrade and `--compression-level` mapping</a>
 

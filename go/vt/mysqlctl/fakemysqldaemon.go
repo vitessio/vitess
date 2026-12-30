@@ -259,6 +259,9 @@ func NewFakeMysqlDaemon(db *fakesqldb.DB) *FakeMysqlDaemon {
 		Running:         true,
 		IOThreadRunning: true,
 		Version:         "8.0.32",
+		FetchSuperQueryMap: map[string]*sqltypes.Result{
+			undoFilesQuery: {},
+		},
 	}
 	if db != nil {
 		result.appPool = dbconnpool.NewConnectionPool("AppConnPool", nil, 5, time.Minute, 0, 0)
