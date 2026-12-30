@@ -631,9 +631,10 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 //
 // If no target column copies the field, the target has no copy of the old
 // document, and a target column with the field's name, if there is one, holds
-// something else. Applying the diff to it would give a wrong value without any
-// error, so an error is returned instead. Without a table plan builder, the
-// field's name is used, as before.
+// something else. If a column that the partial UPDATE assigns uses the field,
+// applying the diff to it would give a wrong value without any error, so an
+// error is returned instead. If none does, the diff isn't used, and the
+// field's name is returned, as it is without a table plan builder.
 //
 // When more than one target column copies the field, as in
 // "select id, a, a as c", they share the diff, and MySQL applies an UPDATE's
@@ -647,11 +648,20 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 		return field.Name, nil
 	}
 	base := ""
+	used := false
 	for _, cexpr := range tp.TablePlanBuilder.colExprs {
 		// The partial UPDATE doesn't assign these columns (see
 		// createPartialUpdateQuery).
 		if cexpr.operation != opExpr || cexpr.isPK || cexpr.isGrouped || cexpr.isGenerated {
 			continue
+		}
+		if !used {
+			_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+				if col, ok := node.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+					used = true
+				}
+				return !used, nil
+			}, cexpr.expr)
 		}
 		expr := cexpr.expr
 		for {
@@ -666,6 +676,9 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 		}
 	}
 	if base == "" {
+		if !used {
+			return field.Name, nil
+		}
 		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
 			"cannot apply the partial JSON value of column %s to table %s: no target column copies it", field.Name, tp.TargetName)
 	}

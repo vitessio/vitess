@@ -2370,6 +2370,14 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
 			{colName: sqlparser.NewIdentifierCI("g"), expr: sqlparser.NewColName("a"), isGenerated: true},
 		}}, field: "a", want: "c"},
+		{name: "used only by columns the UPDATE doesn't assign", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id"), isPK: true},
+			{colName: sqlparser.NewIdentifierCI("total"), expr: sqlparser.NewColName("a"), operation: opSum, isGrouped: true},
+			{colName: sqlparser.NewIdentifierCI("g"), expr: parse("json_length(a)"), isGenerated: true},
+		}}, field: "a", want: "a"},
+		{name: "not used at all", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("b")},
+		}}, field: "a", want: "a"},
 		{name: "no table plan builder", field: "b", want: "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
