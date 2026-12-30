@@ -1,4 +1,8 @@
 ## v23.0
+* **[23.0.9](23.0.9)**
+	* [Changelog](23.0.9/changelog.md)
+	* [Release Notes](23.0.9/release_notes.md)
+
 * **[23.0.8](23.0.8)**
 	* [Changelog](23.0.8/changelog.md)
 	* [Release Notes](23.0.8/release_notes.md)
