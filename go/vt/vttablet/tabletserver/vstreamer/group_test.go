@@ -774,6 +774,59 @@ func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
 	require.Equal(t, txns, commits, "queued transactions dropped at the reader error")
 }
 
+// TestVStreamerGroupFlushDuringCompressedTxn checks the same for a compressed
+// transaction whose rows are all filtered out: its internal events, about
+// 2 MB here, not its small compressed payload event, count toward the bytes
+// read since a commit was held.
+func TestVStreamerGroupFlushDuringCompressedTxn(t *testing.T) {
+	if !checkIfOptionIsSupported(t, "binlog_transaction_compression") {
+		t.Skip("binlog_transaction_compression not supported")
+	}
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	groupTestTable(t)
+	// Rows of one repeated value compress to almost nothing.
+	execStatements(t, []string{"create table group_bulk(id int, val varbinary(1024), primary key(id))"})
+	t.Cleanup(func() { execStatements(t, []string{"drop table group_bulk"}) })
+	pos := primaryPosition(t)
+	const txns, bulkRows, packetSize = 3, 2000, 16000
+	vals := make([]string, bulkRows)
+	for i := range vals {
+		vals[i] = fmt.Sprintf("(%d, repeat('x', 1000))", i)
+	}
+	stmts := append(inserts("group_t1", 0, txns),
+		"set session binlog_transaction_compression = 1",
+		"insert into group_bulk values "+strings.Join(vals, ", "),
+		// The connection goes back to a pool: leave the setting off for the
+		// tests that use it next.
+		"set session binlog_transaction_compression = 0")
+	execStatements(t, stmts)
+	// The compressed transaction is one payload event, much smaller than
+	// the packet size, with its commit inside.
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
+		return xidsSeen(evs) == txns && evs[len(evs)-1].IsTransactionPayload()
+	})
+	require.Less(t, len(evs[len(evs)-1].Bytes()), packetSize, "the compressed transaction is not small")
+
+	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-packet-size": strconv.Itoa(packetSize)})
+	var perMsg []int
+	deadline := time.After(groupTestWait)
+	for got := 0; got < txns+1; {
+		select {
+		case m := <-gs.msgs:
+			if n := countType(m.evs, binlogdatapb.VEventType_COMMIT); n > 0 {
+				perMsg = append(perMsg, n)
+				got += n
+			}
+		case <-deadline:
+			require.FailNow(t, "timed out waiting for commits", "got %v", perMsg)
+		}
+	}
+	require.Equal(t, []int{txns, 1}, perMsg, "held commits waited for the compressed transaction")
+}
+
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends
 // its message even when held commits were sent in the middle of it: vtgate
 // ends its stream at a journal.

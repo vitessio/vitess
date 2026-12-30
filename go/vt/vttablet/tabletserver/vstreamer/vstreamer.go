@@ -130,6 +130,13 @@ type vstreamer struct {
 	// throttleCheckForTest, if set, replaces the throttler check, so a test
 	// can throttle and release a running stream.
 	throttleCheckForTest func() (*throttle.CheckResult, bool)
+
+	// payloadEventRead, set by parseEvents while it groups transactions, is
+	// called with the size of each internal event of a compressed
+	// transaction as parseEvent reads it: a small payload event can expand to
+	// a very large transaction, which must count toward the bytes read since
+	// a commit was held.
+	payloadEventRead func(size int) error
 }
 
 // streamerPlan extends the original plan to also include
@@ -574,6 +581,31 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	// forwarding goroutine this replaced. Its heartbeats still report the
 	// throttler's state.
 	allowed := false
+	// countRead counts binlog bytes read while commits are held, and sends
+	// them once more than the packet size has been read since the last one
+	// was held.
+	countRead := func(size int) error {
+		if groupedTxns == 0 {
+			return nil
+		}
+		readSinceHold += size
+		if readSinceHold <= vs.config.VStreamPacketSize {
+			return nil
+		}
+		if err := flushGroup(); err != nil {
+			if err == io.EOF {
+				return err
+			}
+			vs.vse.errorCounts.Add("Send", 1)
+			return vterrors.Wrapf(err, "failed to send grouped transactions")
+		}
+		return nil
+	}
+	if maxGroup > 1 {
+		vs.payloadEventRead = countRead
+		defer func() { vs.payloadEventRead = nil }()
+	}
+
 	// readerErr holds a binlog read error that arrived while events read
 	// before it were still queued (with read-ahead): it is returned once they
 	// are processed, as the reader hands over every event before its error
@@ -657,17 +689,11 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 				return vterrors.Errorf(vtrpcpb.Code_ABORTED, "unexpected server EOF while parsing events")
 			}
 			eventReceived(ev)
-			if groupedTxns > 0 {
-				readSinceHold += len(ev.Bytes())
-				if readSinceHold > vs.config.VStreamPacketSize {
-					if err := flushGroup(); err != nil {
-						if err == io.EOF {
-							return nil
-						}
-						vs.vse.errorCounts.Add("Send", 1)
-						return vterrors.Wrapf(err, "failed to send grouped transactions")
-					}
+			if err := countRead(len(ev.Bytes())); err != nil {
+				if err == io.EOF {
+					return nil
 				}
+				return err
 			}
 			vevents, err := vs.parseEvent(ev, bufferAndTransmit)
 			if err != nil {
@@ -1130,6 +1156,14 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 					break
 				}
 				return nil, err
+			}
+			if vs.payloadEventRead != nil {
+				if err := vs.payloadEventRead(len(tpevent.Bytes())); err != nil {
+					if err == io.EOF {
+						return nil, nil
+					}
+					return nil, err
+				}
 			}
 			tpvevents, err := vs.parseEvent(tpevent, nil) // Parse the internal event
 			if err != nil {
