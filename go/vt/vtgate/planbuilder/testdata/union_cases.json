@@ -2909,5 +2909,30 @@
       ]
     },
     "skip_e2e": true
+  },
+  {
+    "comment": "a union keeps the tables of a subquery merged into its left side in TablesUsed",
+    "query": "select id from music where user_id = 5 and exists (select 1 from user where id = 5) union all select id from user_extra",
+    "plan": {
+      "Type": "Scatter",
+      "QueryType": "SELECT",
+      "Original": "select id from music where user_id = 5 and exists (select 1 from user where id = 5) union all select id from user_extra",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Scatter",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select id from music where 1 != 1 union all select id from user_extra where 1 != 1",
+        "Query": "select id from music where user_id = 5 and exists (select 1 from `user` where id = 5) union all select id from user_extra"
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    },
+    "skip_e2e": true
   }
 ]
