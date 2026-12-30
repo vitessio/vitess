@@ -48,8 +48,10 @@ mysqld or restoring the tablet's type, the command exits non-zero, and the objec
 printed only if the backup was stored. A failure to re-point replication afterwards does
 not change the exit code. If vtctld or this client has a lower --grpc-max-message-size
 than vttablet, a large MANIFEST can fail the command before the object is printed, even
-for a stored backup. The status is "UNKNOWN" if the vtctld or tablet predates this
-output. Without --json, log events are written to stdout.`
+for a stored backup. The object is also not printed if the command times out
+(--action-timeout) or is canceled before the backup's later steps finish. The status is
+"UNKNOWN" if the vtctld or tablet predates this output, and then a stored backup whose
+later step fails may not be printed. Without --json, log events are written to stdout.`
 
 // backupJSONFlagHelp is the --json flag usage, shared by Backup and BackupShard.
 const backupJSONFlagHelp = "Output, on completion, the backup's outcome status, name and MANIFEST as JSON on stdout (log events go to stderr)."
@@ -314,7 +316,7 @@ func printBackupResult(out, errOut io.Writer, outputJSON bool, manifest, backupN
 	if json.Valid([]byte(manifest)) {
 		raw = json.RawMessage(manifest)
 	} else if manifest != "" {
-		fmt.Fprintf(errOut, "warning: backup MANIFEST is not valid JSON; reporting status only\n")
+		fmt.Fprintf(errOut, "warning: backup MANIFEST is not valid JSON; reporting the status and name without it\n")
 	}
 	data, err := json.MarshalIndent(backupJSONOutput{
 		Status:     backupStatusString(status),

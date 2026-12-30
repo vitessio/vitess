@@ -714,7 +714,7 @@ func (s *server) Backup(request *tabletmanagerdatapb.BackupRequest, stream table
 	// the manifest instead; the name and status still identify the backup, and
 	// the warning tells the caller why the manifest is missing.
 	if maxSize := grpccommon.MaxMessageSize(); resp.SizeVT() > maxSize {
-		log.Warn("backup MANIFEST exceeds --grpc-max-message-size; sending the terminal Backup message without it",
+		log.Warn("backup terminal message exceeds --grpc-max-message-size; sending it without the MANIFEST",
 			slog.String("backup_name", resp.BackupName),
 			slog.Int("manifest_bytes", len(resp.Manifest)),
 			slog.Int("max_message_size", maxSize),
