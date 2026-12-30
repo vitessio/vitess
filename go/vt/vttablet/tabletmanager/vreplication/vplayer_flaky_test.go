@@ -4697,65 +4697,126 @@ func TestPlayerNoStallWhileThrottled(t *testing.T) {
 	require.NotContains(t, logs.String(), relayLogIOStalledMsg)
 }
 
-// TestPlayerPartialJSONRenamedColumns replicates PARTIAL_JSON updates through
-// a filter that swaps two JSON columns. Each diff must be applied to the
-// target column's own document, not to the one named like the source column.
+// TestPlayerPartialJSONRenamedColumns tests that a partial JSON diff is applied
+// to the document of the target column that copies the source column, when a
+// filter renames or copies JSON columns.
 func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 	if !runPartialJSONTest {
 		t.Skip("Skipping test as binlog_row_value_options=PARTIAL_JSON is not enabled")
 	}
 
 	defer deleteTablet(addTablet(100))
-	execStatements(t, []string{
-		"create table src_pjr (id int, a json, b json, primary key(id))",
-		fmt.Sprintf("create table %s.dst_pjr (id int, a json, b json, primary key(id))", vrepldb),
-	})
-	defer execStatements(t, []string{
-		"drop table src_pjr",
-		fmt.Sprintf("drop table %s.dst_pjr", vrepldb),
-	})
 
-	filter := &binlogdatapb.Filter{
-		Rules: []*binlogdatapb.Rule{{
-			Match:  "dst_pjr",
-			Filter: "select id, b as a, a as b from src_pjr",
-		}},
-	}
-	bls := &binlogdatapb.BinlogSource{
-		Keyspace: env.KeyspaceName,
-		Shard:    env.ShardName,
-		Filter:   filter,
-		OnDdl:    binlogdatapb.OnDDLAction_IGNORE,
-	}
-	cancel, _ := startVReplication(t, bls, "")
-	defer cancel()
-
-	// MySQL logs a diff only when it is smaller than the whole document, so
-	// each document has a value that the diffs leave alone.
-	for _, tc := range []struct {
+	type step struct {
 		input string
 		query string
 		data  []string
+	}
+	// MySQL logs a diff only when it is smaller than the whole document, so
+	// each document has a value that the diffs leave alone.
+	for _, tc := range []struct {
+		name   string
+		src    string
+		dst    string
+		filter string
+		steps  []step
 	}{{
-		input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}', '{"y": "bbbbbbbbbbbbbbbbbbbb", "k": 2}')`,
-		query: "/insert into dst_pjr",
-		data:  []string{"1", `{"k": 2, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		name:   "swapped",
+		src:    "id int, a json, b json, primary key(id)",
+		dst:    "id int, a json, b json, primary key(id)",
+		filter: "select id, b as a, a as b from src_pjr",
+		steps: []step{{
+			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}', '{"y": "bbbbbbbbbbbbbbbbbbbb", "k": 2}')`,
+			query: "/insert into dst_pjr",
+			data:  []string{"1", `{"k": 2, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}, {
+			// A change to the source's b, which is the target's a.
+			input: `update src_pjr set b = json_replace(b, '$.k', 20) where id = 1`,
+			query: "/update dst_pjr set a=JSON_REPLACE\\(`a`, ",
+			data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}, {
+			// A change to the source's a, which is the target's b.
+			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			query: "/update dst_pjr set b=JSON_REPLACE\\(`b`, ",
+			data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}},
 	}, {
-		// A change to the source's b, which is the target's a.
-		input: `update src_pjr set b = json_replace(b, '$.k', 20) where id = 1`,
-		query: "/update dst_pjr set a=JSON_REPLACE\\(`a`, ",
-		data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		// The filter that Online DDL writes for "CHANGE a c JSON".
+		name:   "renamed by Online DDL",
+		src:    "id int, a json, primary key(id)",
+		dst:    "id int, c json, primary key(id)",
+		filter: "select id, convert(a using utf8mb4) as c from src_pjr",
+		steps: []step{{
+			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
+			query: "/insert into dst_pjr",
+			data:  []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}, {
+			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			query: "/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, ",
+			data:  []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}},
 	}, {
-		// A change to the source's a, which is the target's b.
-		input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
-		query: "/update dst_pjr set b=JSON_REPLACE\\(`b`, ",
-		data:  []string{"1", `{"k": 20, "y": "bbbbbbbbbbbbbbbbbbbb"}`, `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		// The filter that Online DDL writes for "CHANGE a c JSON, ADD COLUMN a JSON".
+		name:   "renamed by Online DDL, with a new column of the old name",
+		src:    "id int, a json, primary key(id)",
+		dst:    "id int, c json, a json, primary key(id)",
+		filter: "select id, convert(a using utf8mb4) as c from src_pjr",
+		steps: []step{{
+			input: `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "k": 1}')`,
+			query: "/insert into dst_pjr",
+			data:  []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
+		}, {
+			input: `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			query: "/update dst_pjr set c=convert\\(JSON_REPLACE\\(`c`, ",
+			data:  []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`, ""},
+		}},
+	}, {
+		// Both copies share the diff, and the second copy reads the bit of
+		// the source's b, which is set because an unchanged JSON column is
+		// sent as an empty diff (see #21158).
+		name:   "copied twice",
+		src:    "id int, a json, b json, primary key(id)",
+		dst:    "id int, a json, c json, primary key(id)",
+		filter: "select id, a, a as c from src_pjr",
+		steps: []step{{
+			input: `insert into src_pjr values (1, '["aaaaaaaaaaaaaaaaaaaa", 2, 3]', '{"y": 1}')`,
+			query: "/insert into dst_pjr",
+			data:  []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`, `["aaaaaaaaaaaaaaaaaaaa", 2, 3]`},
+		}, {
+			input: `update src_pjr set a = json_remove(a, '$[1]') where id = 1`,
+			query: "/update dst_pjr set a=JSON_REMOVE\\(`c`, .*, c=JSON_REMOVE\\(`c`, ",
+			data:  []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 3]`, `["aaaaaaaaaaaaaaaaaaaa", 3]`},
+		}},
 	}} {
-		execStatements(t, []string{tc.input})
-		expectDBClientQueries(t, qh.Expect("begin", tc.query).Then(qh.Immediately(
-			"/update _vt.vreplication set pos=",
-			"commit",
-		)))
-		expectData(t, "dst_pjr", [][]string{tc.data})
+		t.Run(tc.name, func(t *testing.T) {
+			execStatements(t, []string{
+				fmt.Sprintf("create table src_pjr (%s)", tc.src),
+				fmt.Sprintf("create table %s.dst_pjr (%s)", vrepldb, tc.dst),
+			})
+			defer execStatements(t, []string{
+				"drop table src_pjr",
+				fmt.Sprintf("drop table %s.dst_pjr", vrepldb),
+			})
+
+			bls := &binlogdatapb.BinlogSource{
+				Keyspace: env.KeyspaceName,
+				Shard:    env.ShardName,
+				Filter: &binlogdatapb.Filter{
+					Rules: []*binlogdatapb.Rule{{Match: "dst_pjr", Filter: tc.filter}},
+				},
+				OnDdl: binlogdatapb.OnDDLAction_IGNORE,
+			}
+			cancel, _ := startVReplication(t, bls, "")
+			defer cancel()
+
+			for _, st := range tc.steps {
+				execStatements(t, []string{st.input})
+				expectDBClientQueries(t, qh.Expect("begin", st.query).Then(qh.Immediately(
+					"/update _vt.vreplication set pos=",
+					"commit",
+				)))
+				expectData(t, "dst_pjr", [][]string{st.data})
+			}
+		})
 	}
 }

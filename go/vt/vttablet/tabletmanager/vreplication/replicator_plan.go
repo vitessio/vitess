@@ -624,33 +624,52 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 // partialJSONBaseColumn returns the name of the target column whose document
 // a partial JSON diff in the streamed field applies to. The UPDATE sets the
 // target columns that the filter maps the field to, so the diff has to start
-// from one of their documents. Their names can differ from the field's, which
-// is the source column's name, when the filter renames columns, as in
-// "select id, b as a, a as b". If no target column copies the field as is,
-// the field's name is used, as before.
+// from the document of a target column that copies the field. Its name can
+// differ from the field's, which is the source column's name, when the filter
+// renames columns, as in "select id, b as a, a as b". Online DDL copies JSON
+// columns as convert(a using utf8mb4), which counts as a copy too.
+//
+// If no target column copies the field, the target has no copy of the old
+// document, and a target column with the field's name, if there is one, holds
+// something else. Applying the diff to it would give a wrong value without any
+// error, so an error is returned instead. Without a table plan builder, the
+// field's name is used, as before.
 //
 // When more than one target column copies the field, as in
 // "select id, a, a as c", they share the diff, and MySQL applies an UPDATE's
 // assignments from left to right, each one seeing the ones before it. The
 // partial UPDATE assigns the columns in the order of colExprs, so the last
-// assigned copy is the only one that still holds the old document when every
-// assignment that uses it runs.
-func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) string {
-	base := field.Name
+// assigned copy is the one that still holds the old document when the copies
+// are assigned. An expression on the field that is assigned after it, as in
+// "select id, a, json_length(a) as n", still sees the new document.
+func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error) {
 	if tp.TablePlanBuilder == nil {
-		return base
+		return field.Name, nil
 	}
+	base := ""
 	for _, cexpr := range tp.TablePlanBuilder.colExprs {
 		// The partial UPDATE doesn't assign these columns (see
 		// createPartialUpdateQuery).
 		if cexpr.operation != opExpr || cexpr.isPK || cexpr.isGrouped || cexpr.isGenerated {
 			continue
 		}
-		if col, ok := cexpr.expr.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+		expr := cexpr.expr
+		for {
+			convert, ok := expr.(*sqlparser.ConvertUsingExpr)
+			if !ok {
+				break
+			}
+			expr = convert.Expr
+		}
+		if col, ok := expr.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
 			base = cexpr.colName.String()
 		}
 	}
-	return base
+	if base == "" {
+		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot apply the partial JSON value of column %s to table %s: no target column copies it", field.Name, tp.TargetName)
+	}
+	return base, nil
 }
 
 func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable) error {
@@ -689,8 +708,12 @@ func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, a
 				tp.clearEmptyPartialJSONDataColumns(rowChange, afterVals)
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, nil))
 			} else {
+				var base string
+				if base, err = tp.partialJSONBaseColumn(field); err != nil {
+					return err
+				}
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
-					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(tp.partialJSONBaseColumn(field)))))
+					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(base))))
 			}
 		default: // A JSON value (which may be a JSON null literal value)
 			newVal, err = vjson.MarshalSQLValue(afterVals[i].Raw())
