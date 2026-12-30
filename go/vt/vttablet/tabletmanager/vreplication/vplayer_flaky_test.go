@@ -891,6 +891,120 @@ func TestPlayerTargetAutoIncrement(t *testing.T) {
 	assert.Equal(t, map[any]any{"auto_target": writesetReasonAutoIncrement}, reasons)
 }
 
+// TestPlayerParallelApplyAfterColumnDDL checks that the parallel applier compares
+// the streamed columns with the target's columns as they are after a DDL. If it
+// kept the ones from the start of the stream, it would run the transactions of a
+// table alone although both sides have the same column types again, or run them in
+// parallel although only the target's collation has changed.
+func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+
+	const createTable = "(id int, email varchar(64) collate utf8mb4_bin, primary key(id), " +
+		"unique key uk_email(email)) default charset=utf8mb4 collate="
+	changeCollation := "modify email varchar(64) collate utf8mb4_general_ci"
+	testCases := []struct {
+		name  string
+		onDDL binlogdatapb.OnDDLAction
+		// targetFirst is an ALTER that something else runs on the target before
+		// the source runs alter.
+		targetFirst string
+		alter       string
+		// wantReason is why the table's transactions must run alone, or "".
+		wantReason string
+	}{{
+		name:  "key type changed on both sides",
+		onDDL: binlogdatapb.OnDDLAction_EXEC,
+		alter: "modify id bigint not null",
+	}, {
+		name:  "unique key collation changed on both sides",
+		onDDL: binlogdatapb.OnDDLAction_EXEC_IGNORE,
+		alter: changeCollation,
+	}, {
+		name:        "unique key collation changed on the target first",
+		onDDL:       binlogdatapb.OnDDLAction_IGNORE,
+		targetFirst: changeCollation,
+		alter:       changeCollation,
+	}, {
+		// The column takes each table's default collation, which is a new one
+		// only on the target.
+		name:       "unique key collation changed on the target only",
+		onDDL:      binlogdatapb.OnDDLAction_EXEC,
+		alter:      "modify email varchar(64)",
+		wantReason: writesetReasonUniqueKeyCollation,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				execStatements(t, []string{
+					"drop table if exists column_ddl",
+					fmt.Sprintf("drop table if exists %s.column_ddl", vrepldb),
+				})
+			})
+			execStatements(t, []string{
+				"create table column_ddl" + createTable + "utf8mb4_bin",
+				fmt.Sprintf("create table %s.column_ddl", vrepldb) + createTable + "utf8mb4_general_ci",
+			})
+			// The mock doesn't see the DDLs that the stream runs, so let the
+			// stream read the real information_schema.
+			deleteMockTable(vrepldb, "column_ddl")
+			cancel, _ := startVReplication(t, &binlogdatapb.BinlogSource{
+				Keyspace: env.KeyspaceName,
+				Shard:    env.ShardName,
+				Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "column_ddl"}}},
+				OnDdl:    tc.onDDL,
+			}, "")
+			defer cancel()
+			var want [][]string
+			// insertRow waits for the row, so that each one is in its own fetch.
+			insertRow := func() {
+				id := strconv.Itoa(len(want) + 1)
+				execStatements(t, []string{
+					fmt.Sprintf("insert into column_ddl values (%s, 'email%s')", id, id),
+				})
+				want = append(want, []string{id, "email" + id})
+				expectData(t, "column_ddl", want)
+			}
+			insertRow()
+
+			logs := logtest.Capture(t, slog.LevelInfo)
+			if tc.targetFirst != "" {
+				_, err := env.Mysqld.FetchSuperQuery(t.Context(),
+					fmt.Sprintf("alter table %s.column_ddl %s", vrepldb, tc.targetFirst))
+				require.NoError(t, err)
+			}
+			execStatements(t, []string{"alter table column_ddl " + tc.alter})
+			// The first row comes with a FIELD event. FLUSH TABLES gives the
+			// table a new id without a DDL, so the second one comes with a FIELD
+			// event that hasn't changed. The table's plan is logged at the start
+			// of the next fetch.
+			insertRow()
+			insertRow()
+			execStatements(t, []string{"flush tables column_ddl"})
+			insertRow()
+			insertRow()
+
+			reasons := []any{}
+			for _, record := range logs.Records(t) {
+				if record["msg"] == "Parallel apply: transactions on this table will serialize" {
+					reasons = append(reasons, record["reason"])
+				}
+			}
+			wantReasons := []any{}
+			if tc.wantReason != "" {
+				wantReasons = append(wantReasons, tc.wantReason)
+			}
+			assert.Equal(t, wantReasons, reasons)
+		})
+	}
+}
+
 // TestPlayerFieldEventWithoutRows checks that the parallel applier doesn't
 // replace a table's plan while an earlier transaction still applies rows with
 // it. When a source DDL that the target ignores is followed by a transaction

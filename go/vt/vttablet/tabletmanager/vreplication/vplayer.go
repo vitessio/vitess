@@ -176,11 +176,11 @@ type vplayer struct {
 	postDDLConservative bool
 	// targetSchemaVersion counts the DDLs that the parallel applier ran on the
 	// target, including those that EXEC_IGNORE skipped after an error. A DDL
-	// can change the unique keys behind a table's name without a barrier entry
-	// for its plan, as when a new table is renamed onto a dropped table's name,
-	// and a skipped one can mean that the target had already changed. So a
-	// FIELD event only reuses the unique-key analysis of the table's last plan
-	// if no DDL ran since (see TablePlan.targetSchemaVersion). serialMu guards
+	// can change the columns and unique keys behind a table's name without a
+	// barrier entry for its plan, as when a new table is renamed onto a dropped
+	// table's name, and a skipped one can mean that the target had already
+	// changed. So a FIELD event only reuses the writeset analysis of the table's
+	// last plan if no DDL ran since (see TablePlan.targetSchemaVersion). serialMu guards
 	// it, and each worker's view gets a copy per transaction. That copy stays
 	// current, because a DDL runs alone.
 	targetSchemaVersion int64
@@ -1088,7 +1088,7 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 		if err != nil {
 			return err
 		}
-		// HasExtraUniqueSecondary only matters to the parallel applier's
+		// The writeset analysis only matters to the parallel applier's
 		// writeset scheduling, which runs only in the replication phase
 		// (fetchAndApply requires len(copyState) == 0). During copy-phase
 		// catchup/fastforward this vplayer is serial and its table plans
@@ -1109,18 +1109,9 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 			if cachedPlan != nil && cachedPlan.TargetName == tplan.TargetName &&
 				cachedPlan.targetSchemaVersion == tplan.targetSchemaVersion &&
 				writesetFieldsMatch(cachedPlan.Fields, tplan.Fields) {
-				tplan.HasExtraUniqueSecondary = cachedPlan.HasExtraUniqueSecondary
-				tplan.ExtraUniqueSecondaryReason = cachedPlan.ExtraUniqueSecondaryReason
-				tplan.UniqueKeyColumns = cachedPlan.UniqueKeyColumns
-			} else {
-				uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(
-					ctx, tplan.TargetName, tplan)
-				if err != nil {
-					return err
-				}
-				tplan.UniqueKeyColumns = uniqueKeys
-				tplan.HasExtraUniqueSecondary = serializeReason != ""
-				tplan.ExtraUniqueSecondaryReason = serializeReason
+				tplan.copyWritesetAnalysis(cachedPlan)
+			} else if err := vp.vr.analyzeWriteset(ctx, tplan); err != nil {
+				return err
 			}
 		}
 		fieldTableName := event.FieldEvent.TableName

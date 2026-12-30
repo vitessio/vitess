@@ -5414,8 +5414,49 @@ func TestApplyEvent_FIELDAfterExecutedDDLRefreshesUniqueSecondaryLookup(t *testi
 	require.NoError(t, vp.dbClient.Rollback())
 	require.True(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
 
-	// Same for a column that only becomes nullable: the target generates a
-	// value for a NULL in its AUTO_INCREMENT column.
+	// After a DDL, a FIELD event compares the fields with the target's columns
+	// as they are now, and a later one reuses the result. The mock of
+	// information_schema only knows one collation, so read the real one.
+	vp.vr.mysqld = env.Mysqld
+	generalCollation := collations.MySQL8().LookupByName("utf8mb4_general_ci")
+	require.NotEqual(t, collations.Unknown, generalCollation)
+	alterColumns := "modify id bigint not null, " +
+		"modify email varchar(64) collate utf8mb4_general_ci not null"
+	execStatements(t, []string{"alter table " + qualifiedTableName + " " + alterColumns})
+	publishExecutedDDLBarrier(t, vp, "alter table "+tableName+" "+alterColumns)
+	alteredFieldEvent := &binlogdatapb.VEvent{
+		Type: binlogdatapb.VEventType_FIELD,
+		FieldEvent: &binlogdatapb.FieldEvent{
+			TableName: tableName,
+			Fields: []*querypb.Field{
+				{Name: "id", Type: querypb.Type_INT64, ColumnType: "bigint"},
+				{
+					Name: "email", Type: querypb.Type_VARCHAR,
+					Charset: uint32(generalCollation), ColumnType: "varchar(64)",
+				},
+			},
+		},
+	}
+	var analyzedPlan *TablePlan
+	for _, mysqld := range []mysqlctl.MysqlDaemon{env.Mysqld, nil} {
+		vp.vr.mysqld = mysqld
+		require.NoError(t, vp.applyEvent(ctx, alteredFieldEvent, false))
+		require.NoError(t, vp.dbClient.Rollback())
+		require.NotSame(t, analyzedPlan, vp.tablePlans[tableName])
+		analyzedPlan = vp.tablePlans[tableName]
+		require.Empty(t, analyzedPlan.WritesetCollationMismatchColumns)
+		require.Empty(t, analyzedPlan.WritesetTypeMismatchColumns)
+		require.False(t, analyzedPlan.HasUnsupportedWritesetMapping)
+		require.Empty(t, analyzedPlan.UnsupportedWritesetMappingReason)
+		require.False(t, analyzedPlan.HasExtraUniqueSecondary)
+		require.Empty(t, analyzedPlan.ExtraUniqueSecondaryReason)
+		require.Equal(t, [][]string{{"email"}}, analyzedPlan.UniqueKeyColumns)
+	}
+	vp.vr.mysqld = savedMysqld
+
+	// A FIELD event in which only a column's nullability changed doesn't reuse
+	// the analysis: the target generates a value for a NULL in its
+	// AUTO_INCREMENT column.
 	addSequence := "add column seq bigint not null auto_increment, add key k_seq(seq)"
 	execStatements(t, []string{"alter table " + qualifiedTableName + " " + addSequence})
 	publishExecutedDDLBarrier(t, vp, "alter table "+tableName+" "+addSequence)
@@ -8575,13 +8616,8 @@ func TestCommitLoop_PostDDLRebuildsInPlaceTablePlans(t *testing.T) {
 			}
 
 			// The table's next FIELD event, with its fields unchanged, leaves
-			// the plan with the target's unique-key analysis. It doesn't read
-			// the target again when the last DDL's commit already did.
-			if tc.rebuilt {
-				vp.vr.mysqld = &stubMysqld{}
-			}
+			// the plan with the target's unique-key analysis.
 			applyField(tableName)
-			vp.vr.mysqld = mysqld
 			plan := vp.tablePlans[tableName]
 			uniqueKeys, serializeReason, err := vp.vr.writesetUniqueKeys(ctx, tableName, plan)
 			require.NoError(t, err)

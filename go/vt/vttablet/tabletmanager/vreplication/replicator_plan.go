@@ -90,11 +90,7 @@ func (rp *ReplicatorPlan) buildExecutionPlan(fieldEvent *binlogdatapb.FieldEvent
 			trimmed.Name = strings.Trim(trimmed.Name, "`")
 			tplanv.Fields = append(tplanv.Fields, trimmed)
 		}
-		tplanv.WritesetCollationMismatchColumns = writesetCollationMismatchColumns(tplanv.Fields, rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
-		tplanv.WritesetTypeMismatchColumns = writesetTypeMismatchColumns(tplanv.Fields, rp.ColInfoMap[prelim.TargetName])
-		tplanv.UnsupportedWritesetMappingReason = unsupportedWritesetMappingReason(
-			&tplanv, tplanv.Fields)
-		tplanv.HasUnsupportedWritesetMapping = tplanv.UnsupportedWritesetMappingReason != ""
+		tplanv.compareTargetColumns(rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
 		return &tplanv, nil
 	}
 	// select * construct was used. We need to use the field names.
@@ -103,11 +99,34 @@ func (rp *ReplicatorPlan) buildExecutionPlan(fieldEvent *binlogdatapb.FieldEvent
 		return nil, vterrors.Wrapf(err, "failed to build replication plan for %s table", fieldEvent.TableName)
 	}
 	tplan.Fields = fieldEvent.Fields
-	tplan.WritesetCollationMismatchColumns = writesetCollationMismatchColumns(tplan.Fields, rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
-	tplan.WritesetTypeMismatchColumns = writesetTypeMismatchColumns(tplan.Fields, rp.ColInfoMap[prelim.TargetName])
-	tplan.UnsupportedWritesetMappingReason = unsupportedWritesetMappingReason(tplan, tplan.Fields)
-	tplan.HasUnsupportedWritesetMapping = tplan.UnsupportedWritesetMappingReason != ""
+	tplan.compareTargetColumns(rp.ColInfoMap[prelim.TargetName], rp.collationEnv)
 	return tplan, nil
+}
+
+// compareTargetColumns compares the plan's streamed fields with the target
+// table's columns, to find what the parallel applier's writeset hasher can't
+// reason about: columns whose collation or type differs, and a mapping of the
+// columns that it doesn't support.
+func (tp *TablePlan) compareTargetColumns(
+	columns []*ColumnInfo, collationEnv *collations.Environment,
+) {
+	tp.WritesetCollationMismatchColumns = writesetCollationMismatchColumns(
+		tp.Fields, columns, collationEnv)
+	tp.WritesetTypeMismatchColumns = writesetTypeMismatchColumns(tp.Fields, columns)
+	tp.UnsupportedWritesetMappingReason = unsupportedWritesetMappingReason(tp, tp.Fields)
+	tp.HasUnsupportedWritesetMapping = tp.UnsupportedWritesetMappingReason != ""
+}
+
+// copyWritesetAnalysis copies what vreplicator.analyzeWriteset filled in for
+// another plan of the same table, whose streamed fields are the same.
+func (tp *TablePlan) copyWritesetAnalysis(from *TablePlan) {
+	tp.WritesetCollationMismatchColumns = from.WritesetCollationMismatchColumns
+	tp.WritesetTypeMismatchColumns = from.WritesetTypeMismatchColumns
+	tp.UnsupportedWritesetMappingReason = from.UnsupportedWritesetMappingReason
+	tp.HasUnsupportedWritesetMapping = from.HasUnsupportedWritesetMapping
+	tp.UniqueKeyColumns = from.UniqueKeyColumns
+	tp.HasExtraUniqueSecondary = from.HasExtraUniqueSecondary
+	tp.ExtraUniqueSecondaryReason = from.ExtraUniqueSecondaryReason
 }
 
 // The reasons that unsupportedWritesetMappingReason returns.
@@ -211,7 +230,7 @@ func writesetCollationMismatchColumns(streamedFields []*querypb.Field, colInfos 
 		}
 		// Mirror writesetDigestAddFieldValue: text fields with a charset are
 		// digested under that (streamed) collation, everything else as raw
-		// bytes. buildColInfoMap records a collation only for target text
+		// bytes. readColumnInfo records a collation only for target text
 		// columns, so an empty target collation means raw target semantics.
 		var mismatch bool
 		if sqltypes.IsText(field.Type) && field.Charset != 0 {
@@ -417,8 +436,8 @@ type TablePlan struct {
 	// column names whose values get extra writeset keys (MySQL-WRITESET-style)
 	// so cross-row unique-value conflicts serialize against each other.
 	UniqueKeyColumns [][]string
-	// targetSchemaVersion is the vplayer's targetSchemaVersion when the target
-	// schema behind HasExtraUniqueSecondary and UniqueKeyColumns was read.
+	// targetSchemaVersion is the vplayer's targetSchemaVersion when a FIELD event
+	// read the target's schema for the plan (see vreplicator.analyzeWriteset).
 	targetSchemaVersion int64
 	// HasUnsupportedWritesetMapping means the streamed FIELD layout cannot be
 	// mapped positionally back to target PK/FK columns for safe writeset hashing.

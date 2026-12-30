@@ -497,11 +497,9 @@ func (vr *vreplicator) buildColInfoMap(ctx context.Context) (map[string][]*Colum
 	if err != nil {
 		return nil, err
 	}
-	queryTemplate := "select character_set_name, collation_name, column_name, data_type, column_type, extra from information_schema.columns where table_schema=%s and table_name=%s;"
 	colInfoMap := make(map[string][]*ColumnInfo)
 	for _, td := range schema.TableDefinitions {
-		query := fmt.Sprintf(queryTemplate, encodeString(vr.dbClient.DBName()), encodeString(td.Name))
-		qr, err := vr.fetchInfoSchemaColumns(ctx, query, td.Name)
+		colInfo, err := vr.readColumnInfo(ctx, td)
 		if err != nil {
 			return nil, err
 		}
@@ -524,56 +522,62 @@ func (vr *vreplicator) buildColInfoMap(ctx context.Context) (map[string][]*Colum
 				pks = td.Columns
 			}
 		}
-		var colInfo []*ColumnInfo
-		for _, row := range qr.Rows {
-			charSet := ""
-			collation := ""
-			columnName := ""
-			isPK := false
-			isGenerated := false
-			var dataType, columnType string
-			columnName = row[2].ToString()
-			var currentField *querypb.Field
-			for _, field := range td.Fields {
-				if field.Name == columnName {
-					currentField = field
-					break
-				}
-			}
-			if currentField == nil {
-				continue
-			}
-			dataType = row[3].ToString()
-			columnType = row[4].ToString()
-			if sqltypes.IsText(currentField.Type) {
-				charSet = row[0].ToString()
-				collation = row[1].ToString()
-			}
-			if dataType == "" || columnType == "" {
-				return nil, fmt.Errorf("no dataType/columnType found in information_schema.columns for table %s, column %s", td.Name, columnName)
-			}
-			for _, pk := range pks {
-				if columnName == pk {
-					isPK = true
-				}
-			}
-			extra := strings.ToLower(row[5].ToString())
-			if strings.Contains(extra, "stored generated") || strings.Contains(extra, "virtual generated") {
-				isGenerated = true
-			}
-			colInfo = append(colInfo, &ColumnInfo{
-				Name:        columnName,
-				CharSet:     charSet,
-				Collation:   collation,
-				DataType:    dataType,
-				ColumnType:  columnType,
-				IsPK:        isPK,
-				IsGenerated: isGenerated,
-			})
+		for _, column := range colInfo {
+			column.IsPK = slices.Contains(pks, column.Name)
 		}
 		colInfoMap[td.Name] = colInfo
 	}
 	return colInfoMap, nil
+}
+
+// readColumnInfo reads the columns of a target table, as the target has them now.
+// It leaves out IsPK, which depends on more than the columns.
+func (vr *vreplicator) readColumnInfo(
+	ctx context.Context, td *tabletmanagerdatapb.TableDefinition,
+) ([]*ColumnInfo, error) {
+	queryTemplate := "select character_set_name, collation_name, column_name, data_type, column_type, extra from information_schema.columns where table_schema=%s and table_name=%s;"
+	query := fmt.Sprintf(queryTemplate, encodeString(vr.dbClient.DBName()), encodeString(td.Name))
+	qr, err := vr.fetchInfoSchemaColumns(ctx, query, td.Name)
+	if err != nil {
+		return nil, err
+	}
+	var colInfo []*ColumnInfo
+	for _, row := range qr.Rows {
+		charSet := ""
+		collation := ""
+		columnName := row[2].ToString()
+		var currentField *querypb.Field
+		for _, field := range td.Fields {
+			if field.Name == columnName {
+				currentField = field
+				break
+			}
+		}
+		if currentField == nil {
+			continue
+		}
+		dataType := row[3].ToString()
+		columnType := row[4].ToString()
+		if sqltypes.IsText(currentField.Type) {
+			charSet = row[0].ToString()
+			collation = row[1].ToString()
+		}
+		if dataType == "" || columnType == "" {
+			return nil, fmt.Errorf("no dataType/columnType found in information_schema.columns for table %s, column %s", td.Name, columnName)
+		}
+		extra := strings.ToLower(row[5].ToString())
+		isGenerated := strings.Contains(extra, "stored generated") ||
+			strings.Contains(extra, "virtual generated")
+		colInfo = append(colInfo, &ColumnInfo{
+			Name:        columnName,
+			CharSet:     charSet,
+			Collation:   collation,
+			DataType:    dataType,
+			ColumnType:  columnType,
+			IsGenerated: isGenerated,
+		})
+	}
+	return colInfo, nil
 }
 
 // fetchInfoSchemaColumns runs the information_schema.columns query with
@@ -1181,6 +1185,17 @@ func extractSecondaryKeys(tableSpec *sqlparser.TableSpec) []*sqlparser.IndexDefi
 // e.g. detecting extra unique secondary indexes that affect the
 // parallel applier's conflict detection.
 func (vr *vreplicator) getTargetTableSpec(ctx context.Context, tableName string) (*sqlparser.TableSpec, error) {
+	definition, err := vr.getTargetTableDefinition(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	return vr.parseTableSpec(definition)
+}
+
+// getTargetTableDefinition reads the named table's definition on the target.
+func (vr *vreplicator) getTargetTableDefinition(
+	ctx context.Context, tableName string,
+) (*tabletmanagerdatapb.TableDefinition, error) {
 	if vr.mysqld == nil || vr.vre == nil || vr.vre.env == nil {
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "missing schema lookup dependencies for %s", tableName)
 	}
@@ -1194,7 +1209,14 @@ func (vr *vreplicator) getTargetTableSpec(ctx context.Context, tableName string)
 		return nil, fmt.Errorf("unexpected number of table definitions returned from GetSchema call for table %q: %d",
 			tableName, len(schema.TableDefinitions))
 	}
-	tableSchema := schema.TableDefinitions[0].Schema
+	return schema.TableDefinitions[0], nil
+}
+
+// parseTableSpec parses the CREATE TABLE statement of a table's definition.
+func (vr *vreplicator) parseTableSpec(
+	definition *tabletmanagerdatapb.TableDefinition,
+) (*sqlparser.TableSpec, error) {
+	tableSchema := definition.Schema
 	parsedDDL, err := vr.vre.env.Parser().ParseStrictDDL(tableSchema)
 	if err != nil {
 		return nil, err
@@ -1208,6 +1230,31 @@ func (vr *vreplicator) getTargetTableSpec(ctx context.Context, tableName string)
 	return createTable.GetTableSpec(), nil
 }
 
+// analyzeWriteset fills in what the parallel applier needs from the target's
+// table to build writesets for a new plan: how the streamed columns compare to
+// the table's, and its unique keys. It reads the columns now, because a DDL can
+// have changed their types and collations since the stream started, which is when
+// the ones in colInfoMap were read.
+func (vr *vreplicator) analyzeWriteset(ctx context.Context, plan *TablePlan) error {
+	definition, err := vr.getTargetTableDefinition(ctx, plan.TargetName)
+	if err != nil {
+		return err
+	}
+	columns, err := vr.readColumnInfo(ctx, definition)
+	if err != nil {
+		return err
+	}
+	plan.compareTargetColumns(columns, vr.vre.env.CollationEnv())
+	uniqueKeys, serializeReason, err := vr.writesetUniqueKeysFromDefinition(ctx, definition, plan)
+	if err != nil {
+		return err
+	}
+	plan.UniqueKeyColumns = uniqueKeys
+	plan.HasExtraUniqueSecondary = serializeReason != ""
+	plan.ExtraUniqueSecondaryReason = serializeReason
+	return nil
+}
+
 // writesetUniqueKeys analyzes the target table's unique secondary indexes, and
 // the ones that a copy phase has dropped for now, for parallel-apply writeset
 // hashing. nil plan -> (nil, "", nil).
@@ -1217,7 +1264,19 @@ func (vr *vreplicator) writesetUniqueKeys(
 	if plan == nil {
 		return nil, "", nil
 	}
-	tableSpec, err := vr.getTargetTableSpec(ctx, tableName)
+	definition, err := vr.getTargetTableDefinition(ctx, tableName)
+	if err != nil {
+		return nil, "", err
+	}
+	return vr.writesetUniqueKeysFromDefinition(ctx, definition, plan)
+}
+
+// writesetUniqueKeysFromDefinition is writesetUniqueKeys for a table definition
+// that was just read.
+func (vr *vreplicator) writesetUniqueKeysFromDefinition(
+	ctx context.Context, definition *tabletmanagerdatapb.TableDefinition, plan *TablePlan,
+) (uniqueKeys [][]string, serializeReason string, err error) {
+	tableSpec, err := vr.parseTableSpec(definition)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1228,7 +1287,7 @@ func (vr *vreplicator) writesetUniqueKeys(
 	// was deleted, and nothing adds the key again.) The other way around, a key
 	// that is dropped in between would be missed until the end of that stream's
 	// copy.
-	deferredKeys, err := vr.deferredSecondaryKeys(ctx, tableName)
+	deferredKeys, err := vr.deferredSecondaryKeys(ctx, definition.Name)
 	if err != nil {
 		return nil, "", err
 	}

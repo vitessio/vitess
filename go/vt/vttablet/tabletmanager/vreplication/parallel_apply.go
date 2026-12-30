@@ -586,14 +586,15 @@ func shouldPublishExecIgnoreDDLBarrier(ctx context.Context, vp *vplayer, stateme
 // next FIELD event, which comes only with its next row event and so can take a
 // long time for a table that is rarely written.
 //
-// The target's live schema enters a table plan only through the unique-key
-// analysis. The rest of the plan comes from the source's fields and from the
-// plan and column info built when the stream started, which the DDL does not
-// change. If the
-// DDL changed the source table's fields, the source sends a FIELD event with
-// its next row event for the table, and that event rebuilds the plan from the
-// new fields. So the current plan with its unique-key analysis redone is the
-// plan that a FIELD event with unchanged fields would build.
+// Only the plan's unique-key analysis is redone here. A DDL that can change the
+// table's columns gives the source's table a new table id, even if it changes
+// nothing there, so the source sends a FIELD event before its next row event for
+// the table. That event builds the plan from the source's new fields and reads
+// the target's columns again (the rebuilt plan keeps its targetSchemaVersion, so
+// that it does). No row of the table is applied before that, so nothing needs the
+// new columns yet. Comparing them with the source's old fields here could find
+// differences that the FIELD event clears, and until then serialize the
+// transactions on the tables whose foreign keys reference this one.
 //
 // These tables keep the barrier until their FIELD event arrives:
 //   - a renamed table, as only the source's fields can build the plan for its
@@ -634,7 +635,6 @@ func (vp *vplayer) rebuildPostDDLTablePlans(ctx context.Context) {
 		rebuilt.UniqueKeyColumns = uniqueKeys
 		rebuilt.HasExtraUniqueSecondary = serializeReason != ""
 		rebuilt.ExtraUniqueSecondaryReason = serializeReason
-		rebuilt.targetSchemaVersion = vp.targetSchemaVersion
 		vp.tablePlansMu.Lock()
 		replaced := vp.tablePlans[name] == plan
 		if replaced {
