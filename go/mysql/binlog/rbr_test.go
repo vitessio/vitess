@@ -25,6 +25,7 @@ import (
 	querypb "vitess.io/vitess/go/vt/proto/query"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCellLengthAndData(t *testing.T) {
@@ -623,4 +624,35 @@ func TestPrintTimestamp(t *testing.T) {
 
 	result := printTimestamp(timestamp).String()
 	assert.Equal(t, "2025-03-12 15:49:04", result)
+}
+
+// TestCellValueJSONErrors checks that CellValue returns an error, rather than
+// panicking, when a JSON value or a partial JSON diff can't be parsed.
+func TestCellValueJSONErrors(t *testing.T) {
+	testcases := []struct {
+		name        string
+		data        []byte
+		partialJSON bool
+	}{
+		{
+			name:        "JSON diff whose path overruns the data",
+			data:        []byte{byte(jsonDiffOpRemove), 5, '$'},
+			partialJSON: true,
+		},
+		{
+			name: "JSON document with an unknown type",
+			data: []byte{0x7f},
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			// A JSON column's value is a blob with a 4-byte length.
+			data := append([]byte{byte(len(tc.data)), 0, 0, 0}, tc.data...)
+			var err error
+			require.NotPanics(t, func() {
+				_, _, err = CellValue(data, 0, TypeJSON, 4, &querypb.Field{Type: querypb.Type_JSON}, tc.partialJSON)
+			})
+			require.Error(t, err)
+		})
+	}
 }
