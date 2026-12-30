@@ -67,8 +67,8 @@ type (
 		execReadQuery bool
 
 		// runsAfterRefusedCatchUp is set while a SET runs the queries that
-		// evaluate its value, which run after a refused catch-up as the SET
-		// does.
+		// evaluate its value, or while a SELECT of only lock functions runs.
+		// Those queries run after a refused catch-up, as a SET does.
 		runsAfterRefusedCatchUp bool
 
 		logging *ExecuteLogger
@@ -284,7 +284,8 @@ func (session *SafeSession) SetExecReadQuery(value bool) {
 }
 
 // SetRunsAfterRefusedCatchUp sets whether the queries that follow belong to
-// a SET, so they run after MySQL refuses their connection's catch-up.
+// a SET or select only lock functions, so they run after MySQL refuses their
+// connection's catch-up.
 func (session *SafeSession) SetRunsAfterRefusedCatchUp(value bool) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -292,7 +293,7 @@ func (session *SafeSession) SetRunsAfterRefusedCatchUp(value bool) {
 }
 
 // RunsAfterRefusedCatchUp reports whether the queries that run now belong
-// to a SET.
+// to a SET or select only lock functions.
 func (session *SafeSession) RunsAfterRefusedCatchUp() bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
