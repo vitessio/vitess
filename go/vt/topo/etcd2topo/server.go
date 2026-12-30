@@ -176,12 +176,15 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 	}
 
 	config.TLS = tlscfg
-	config.DialOptions = newConnResetter().dialOptions(config.Endpoints)
+	resetter := newConnResetter()
+	config.DialOptions = resetter.dialOptions(config.Endpoints)
 
 	cli, err := clientv3.New(config)
 	if err != nil {
 		return nil, err
 	}
+
+	resetter.setClient(cli)
 
 	// The client connects lazily, so verify with a bounded RPC that an etcd
 	// endpoint is actually reachable. This way a misconfigured or unreachable
