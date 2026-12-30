@@ -64,6 +64,7 @@
         - [`EmergencyReparentShard` can explicitly recover from split brain](#ers-allow-split-brain-promotion)
         - [Reparent candidate ordering now respects partially ordered GTID histories](#reparent-gtid-candidate-ordering)
         - [`EmergencyReparentShard` can require a position on the new primary](#ers-required-position)
+        - [`PlannedReparentShard` checks a sole or named candidate for backups](#prs-sole-candidate-backup-check)
     - **[VTOrc](#minor-changes-vtorc)**
         - [VTOrc can require the last known primary position in an emergency reparent](#vtorc-emergency-reparent-require-primary-position)
         - [Consistent hash ring to partition shard monitoring across instances](#vtorc-consistent-hash-ring)
@@ -845,6 +846,16 @@ The check supports MySQL GTID sets on MySQL GTID shards only. A position of anot
 The check runs in vtctld. An older vtctld ignores `--required-position` and runs ERS without it. Upgrade vtctld before relying on the flag.
 
 See [#21109](https://github.com/vitessio/vitess/issues/21109).
+
+#### <a id="prs-sole-candidate-backup-check"/>`PlannedReparentShard` checks a sole or named candidate for backups</a>
+
+`PlannedReparentShard` (PRS) used to return a sole eligible candidate immediately when `--tolerable-replication-lag` was `0`, the default, without reading its replication status. It therefore promoted a tablet that was taking an online backup, and did the same for a tablet named with `--new-primary`. PRS now reads the replication status of a sole or named candidate at zero tolerable lag as it does for any other candidate, and refuses a candidate taking a backup. A numeric replication lag continues to be ignored when zero is specified. When `--new-primary` names the tablet that is already the current primary, PRS only repairs the replicas and skips these candidate checks, so a primary taking a backup is not refused. A tablet with no replication configured does not report backup state to the election, so a backup on it is not refused (see [#22729](https://github.com/vitessio/vitess/issues/22729)).
+
+`PlannedReparentShard` also reports a shard whose recorded primary is in `RESTORE` before running the election, so the error directing the operator to `EmergencyReparentShard` is returned even when an election check would also fail.
+
+**Impact**: a default `PlannedReparentShard` can now be refused where it previously succeeded when the sole or named candidate is taking an online backup, including VTOrc's `IncapacitatedPrimary` recovery, which then falls back to `EmergencyReparentShard` when enabled. Unlike PRS, ERS does not wait for the old primary, so the fallback can promote a replica that is behind the old primary; on a shard without semi-sync, writes acknowledged by the old primary can then be lost. This was already possible when several candidates were refused. `EmergencyReparentShard` still promotes a candidate taking a backup when it is the only valid candidate. VTOrc allows cross-cell failovers by default, so when there is a healthy replica in another cell the fallback can also promote that replica and move the primary to its cell, while PRS without `--allow-cross-cell-promotion` keeps the primary in the current primary's cell. ERS can also promote the old primary again when it answers the demotion before the slowest replica: it becomes a candidate too, and ERS prefers candidates that are not taking a backup, so VTOrc can record the recovery as successful while the shard stays on the same primary. This part of the fallback isn't new: v24 also does it when PRS fails for another reason. See [#22728](https://github.com/vitessio/vitess/issues/22728).
+
+See [#22402](https://github.com/vitessio/vitess/issues/22402).
 
 ### <a id="minor-changes-vtorc"/>VTOrc</a>
 

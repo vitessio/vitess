@@ -435,6 +435,14 @@ func TestPlannedReparentShardSlow(t *testing.T) {
 						Error:    nil,
 					},
 				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{},
+					},
+				},
 				PopulateReparentJournalResults: map[string]error{
 					"zone1-0000000200": nil,
 				},
@@ -555,6 +563,14 @@ func TestPlannedReparentShardSlow(t *testing.T) {
 					"zone1-0000000100": {
 						Position: "doesn't matter",
 						Error:    nil,
+					},
+				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{},
 					},
 				},
 				PopulateReparentJournalResults: map[string]error{

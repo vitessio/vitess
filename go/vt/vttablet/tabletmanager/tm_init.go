@@ -45,6 +45,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -245,8 +246,13 @@ type TabletManager struct {
 	// _lockTablesConnection is used to get and release the table read locks to pause replication
 	_lockTablesConnection *dbconnpool.DBConnection
 	_lockTablesTimer      *time.Timer
-	// _isBackupRunning tells us whether there is a backup that is currently running
-	_isBackupRunning bool
+	// _backupMu serializes backup state transitions and the running-backup metric.
+	// It is separate from tm.mutex so slow tablet operations never delay them.
+	_backupMu sync.Mutex
+	// _isBackupRunning tells us whether there is a backup that is currently running.
+	// It is atomic so status RPCs can read it without taking a lock; tm.mutex can be
+	// held for a long time while waiting for table locks.
+	_isBackupRunning atomic.Bool
 
 	// mysqlVersion caches the MySQL server version string. It has its own lock
 	// (not tm.mutex) so reads never contend with unrelated TabletManager

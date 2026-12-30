@@ -858,9 +858,7 @@ func backupPromotedWhileWaiting(ctx context.Context, t *testing.T, tm *TabletMan
 		returned <- tm.Backup(ctx, logutil.NewMemoryLogger(), &tabletmanagerdatapb.BackupRequest{AllowPrimary: allowPrimary, BackupEngine: new(primaryDrainEngine)})
 	}()
 	assert.Eventually(t, func() bool {
-		tm.mutex.Lock()
-		defer tm.mutex.Unlock()
-		return tm._isBackupRunning
+		return tm._isBackupRunning.Load()
 	}, 30*time.Second, 10*time.Millisecond, "Backup did not start")
 
 	promote(ctx, t, tm)

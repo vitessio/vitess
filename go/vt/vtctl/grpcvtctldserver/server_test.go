@@ -10600,6 +10600,14 @@ func TestPlannedReparentShard(t *testing.T) {
 						Error:    nil,
 					},
 				},
+				ReplicationStatusResults: map[string]struct {
+					Position *replicationdatapb.Status
+					Error    error
+				}{
+					"zone1-0000000200": {
+						Position: &replicationdatapb.Status{},
+					},
+				},
 				PopulateReparentJournalResults: map[string]error{
 					"zone1-0000000200": nil,
 				},
