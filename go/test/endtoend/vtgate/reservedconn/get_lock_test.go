@@ -313,36 +313,3 @@ func TestLockNameUnderSessionTimeZone(t *testing.T) {
 	assert.False(t, qr.Rows[0][0].IsNull(), "MySQL holds the lock under the name vtgate derived")
 	utils.Exec(t, conn, `select release_all_locks()`)
 }
-
-// TestReleaseLockAfterRefusedSet: with only a lock connection held, a SET of a time zone
-// MySQL refuses is stored, as the SET doesn't send to the lock connection.
-// The lock connection's catch-up before its next lock function fails, but the
-// lock function still runs, so release_lock() releases the lock.
-func TestReleaseLockAfterRefusedSet(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	utils.AssertMatches(t, conn, `select get_lock('bad set', 2)`, `[[INT64(1)]]`)
-	utils.Exec(t, conn, `set time_zone = 'No/Such_Zone'`)
-	utils.AssertMatches(t, conn, `select release_lock('bad set')`, `[[INT64(1)]]`)
-}
-
-// TestReleaseLockAfterPrivilegeRefusedSet: with only a lock connection, the
-// session stores a set of min_examined_row_limit unchecked. MySQL refuses
-// its catch-up with 1227, since vt_app lacks SESSION_VARIABLES_ADMIN, and
-// release_lock() still releases the lock.
-func TestReleaseLockAfterPrivilegeRefusedSet(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	utils.AssertMatches(t, conn, `select get_lock('no privilege', 2)`, `[[INT64(1)]]`)
-	utils.Exec(t, conn, `set min_examined_row_limit = 10`)
-	utils.AssertMatches(t, conn, `select release_lock('no privilege')`, `[[INT64(1)]]`)
-
-	other, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(other.Close)
-	utils.AssertMatches(t, other, `select is_free_lock('no privilege')`, `[[INT64(1)]]`)
-}

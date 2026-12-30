@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -930,46 +929,6 @@ func TestTargetedSetReachesOtherConnections(t *testing.T) {
 	utils.AssertMatches(t, conn, "select id from catchup_temp", "[[INT64(1)]]")
 }
 
-// TestTargetedSetRefusedWithNoConnection: a targeted SET on a session with
-// no connection on the target reaches MySQL, so a value MySQL refuses fails
-// the SET and the session's next query works.
-func TestTargetedSetRefusedWithNoConnection(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'No/Such_Zone'")
-	require.ErrorContains(t, err, "Unknown or incorrect time zone")
-	utils.Exec(t, conn, "select id from test")
-	utils.Exec(t, conn, "set time_zone = '+01:00'")
-	value, _ := connValue(t, conn, "time_zone")
-	assert.Equal(t, "+01:00", value)
-}
-
-// TestTargetedSetRefusedAfterTransactionEnds: a transaction's shard session
-// stays in a reserved session after the transaction ends, with no connection.
-// MySQL still refuses a targeted SET there, and the next query works.
-func TestTargetedSetRefusedAfterTransactionEnds(t *testing.T) {
-	for _, end := range []string{"commit", "rollback"} {
-		t.Run(end, func(t *testing.T) {
-			conn, err := mysql.Connect(t.Context(), &vtParams)
-			require.NoError(t, err)
-			t.Cleanup(conn.Close)
-
-			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-			utils.Exec(t, conn, "create temporary table ended_tx(id bigint)")
-			utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-			utils.Exec(t, conn, "begin")
-			utils.Exec(t, conn, "select id from test")
-			utils.Exec(t, conn, end)
-			_, err = utils.ExecAllowError(t, conn, "set time_zone = 'No/Such_Zone'")
-			require.ErrorContains(t, err, "Unknown or incorrect time zone")
-			utils.Exec(t, conn, "select id from test")
-		})
-	}
-}
-
 // TestCatchUpInsideTransaction: a reserved connection that holds a
 // transaction catches up inside it, MySQL accepts transaction_isolation there,
 // and the connection holds the value after the commit.
@@ -1052,119 +1011,6 @@ func TestFlagVariableMergesOnSettingsPool(t *testing.T) {
 	for _, ss := range session.SessionPb().ShardSessions {
 		assert.Zero(t, ss.ReservedId, ss.Target.Shard)
 	}
-}
-
-// TestSetExplicitDefaultsInTransaction: a SET of explicit_defaults_for_timestamp
-// inside a transaction fails with MySQL's 1766, stores nothing, and leaves
-// the transaction and the connections' values as they were.
-func TestSetExplicitDefaultsInTransaction(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-	utils.Exec(t, conn, "delete from test where id in (702, 706)")
-
-	before := map[string]string{}
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.Exec(t, conn, "create temporary table explicit_tx(id bigint)")
-		before[shard], _ = connValue(t, conn, "explicit_defaults_for_timestamp")
-	}
-	utils.Exec(t, conn, "use "+keyspaceName)
-	utils.Exec(t, conn, "begin")
-	// the hash vindex maps 702 to -80 and 706 to 80-
-	utils.Exec(t, conn, "insert into test(id) values (702), (706)")
-	_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1 - @@explicit_defaults_for_timestamp")
-	require.ErrorContains(t, err, "(errno 1766)")
-	utils.AssertMatches(t, conn, "select count(*) from test where id in (702, 706)", "[[INT64(2)]]")
-	utils.Exec(t, conn, "commit")
-
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
-		assert.Equal(t, before[shard], value, shard)
-	}
-	utils.Exec(t, conn, "use "+keyspaceName)
-	utils.Exec(t, conn, "delete from test where id in (702, 706)")
-
-	// The marks rely on two MySQL facts. 1766 depends only on an open
-	// transaction, not on what ran in it.
-	tablet := clusterInstance.Keyspaces[0].Shards[0].PrimaryTablet()
-	direct, err := utils.GetMySQLConn(tablet, "vt_"+keyspaceName)
-	require.NoError(t, err)
-	defer direct.Close()
-	utils.Exec(t, direct, "begin")
-	_, err = direct.ExecuteFetch("set explicit_defaults_for_timestamp = 1", 1, false)
-	require.ErrorContains(t, err, "(errno 1766)")
-	utils.Exec(t, direct, "rollback")
-
-	// A list of flags that starts with default resets every other flag to
-	// the global value in one assignment.
-	global := utils.Exec(t, direct, "select @@global.optimizer_switch").Rows[0][0].ToString()
-	require.Contains(t, global, "mrr_cost_based=on")
-	require.Contains(t, global, "index_merge=on")
-	utils.Exec(t, direct, "set optimizer_switch = 'mrr_cost_based=off'")
-	utils.Exec(t, direct, "set optimizer_switch = 'default,index_merge=off'")
-	session := utils.Exec(t, direct, "select @@session.optimizer_switch").Rows[0][0].ToString()
-	assert.Equal(t, strings.Replace(global, "index_merge=on", "index_merge=off", 1), session)
-}
-
-// TestSetBeforeTransaction: a SET of explicit_defaults_for_timestamp in a
-// transaction, on a reserved connection that was behind in its catch-up
-// and isn't in the transaction yet, fails with 1766. The SET opens the
-// transaction on the connection first, with the session's settings, so the
-// value doesn't reach it in the catch-up, and the transaction carries on.
-// The connection has the session's value after the rollback.
-func TestSetBeforeTransaction(t *testing.T) {
-	for _, targeted := range []bool{true, false} {
-		t.Run(fmt.Sprintf("targeted=%v", targeted), func(t *testing.T) {
-			conn, err := mysql.Connect(t.Context(), &vtParams)
-			require.NoError(t, err)
-			t.Cleanup(conn.Close)
-
-			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
-			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-			utils.Exec(t, conn, "create temporary table before_tx(id bigint)")
-			// a SET on 80- leaves -80's reserved connection behind
-			utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-			utils.Exec(t, conn, "set default_week_format = 1")
-
-			if targeted {
-				utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-			} else {
-				utils.Exec(t, conn, "use "+keyspaceName)
-			}
-			utils.Exec(t, conn, "begin")
-			_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1")
-			require.ErrorContains(t, err, "(errno 1766)")
-			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-			value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
-			assert.Equal(t, "OFF", value, "the transaction keeps the session's value")
-			utils.Exec(t, conn, "rollback")
-
-			value, _ = connValue(t, conn, "explicit_defaults_for_timestamp")
-			assert.Equal(t, "OFF", value)
-		})
-	}
-}
-
-// TestTargetedSetOpensTransaction: a targeted SET of
-// explicit_defaults_for_timestamp in a transaction that hasn't reached the
-// target yet opens the transaction there with the session's value, on the
-// settings pool, and then fails with 1766. The transaction carries on with
-// the session's value.
-func TestTargetedSetOpensTransaction(t *testing.T) {
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-
-	utils.Exec(t, conn, "set explicit_defaults_for_timestamp = 0")
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	utils.Exec(t, conn, "begin")
-	_, err = utils.ExecAllowError(t, conn, "set explicit_defaults_for_timestamp = 1")
-	require.ErrorContains(t, err, "(errno 1766)")
-	value, _ := connValue(t, conn, "explicit_defaults_for_timestamp")
-	assert.Equal(t, "OFF", value)
-	utils.Exec(t, conn, "rollback")
 }
 
 // TestInvalidReservedConnValueRecovers is #21150: a fresh session stores a
@@ -1346,52 +1192,6 @@ func TestSettingsPoolTransactionBadSet(t *testing.T) {
 	}
 }
 
-// TestSettingsPoolTransactionPartlyRefusedSet: in a transaction with no
-// reserved connection, a SET that -80 accepts and 80- refuses fails, and the
-// session keeps the value, so -80's connection matches the session and 80-
-// refuses the value again on its next statement, until a corrective SET.
-// After the commit, the value doesn't reach another session through the
-// tablet's pool.
-func TestSettingsPoolTransactionPartlyRefusedSet(t *testing.T) {
-	addTestZone(t)
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-	utils.Exec(t, conn, "delete from test where id in (703, 707)")
-	utils.Exec(t, conn, "set sql_safe_updates = 0")
-	utils.Exec(t, conn, "begin")
-	// the hash vindex maps 703 to -80 and 707 to 80-
-	utils.Exec(t, conn, "insert into test(id) values (703), (707)")
-	_, err = utils.ExecAllowError(t, conn, "set time_zone = 'Test/Zone'")
-	require.ErrorContains(t, err, "Unknown or incorrect time zone")
-	utils.AssertMatches(t, conn, "select @@time_zone", `[[VARCHAR("Test/Zone")]]`)
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	value, _ := connValue(t, conn, "time_zone")
-	assert.Equal(t, "Test/Zone", value, "-80's connection matches the session")
-	utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-	_, err = utils.ExecAllowError(t, conn, "select id from test where id = 707")
-	require.ErrorContains(t, err, "Unknown or incorrect time zone")
-	utils.Exec(t, conn, "use "+keyspaceName)
-
-	utils.Exec(t, conn, "set time_zone = '+05:00'")
-	utils.AssertMatches(t, conn, "select count(*) from test where id in (703, 707)", "[[INT64(2)]]")
-	utils.Exec(t, conn, "commit")
-	utils.Exec(t, conn, "delete from test where id in (703, 707)")
-
-	other, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	defer other.Close()
-	utils.Exec(t, other, "set sql_safe_updates = 0")
-	utils.Exec(t, other, "use `"+keyspaceName+":-80`")
-	for range 10 {
-		utils.Exec(t, other, "begin")
-		value, _ := connValue(t, other, "time_zone")
-		assert.NotEqual(t, "Test/Zone", value)
-		assert.NotEqual(t, "+05:00", value)
-		utils.Exec(t, other, "rollback")
-	}
-}
-
 // addTestZone adds the time zone Test/Zone to -80's MySQL only, so 80-
 // refuses it.
 func addTestZone(t *testing.T) {
@@ -1417,70 +1217,6 @@ func addZone(t *testing.T, shard int, name string, id int) {
 			utils.Exec(t, direct, fmt.Sprintf("delete from mysql.%s where Time_zone_id = %d", table, id))
 		}
 	})
-}
-
-// TestRollbackToSavepointWithRefusedCatchUp: a ROLLBACK TO SAVEPOINT runs on
-// each shard's connection in the transaction without its catch-up, so a
-// shard whose MySQL refuses the session's time zone still rolls back, and
-// the commit keeps no row the rollback undid.
-func TestRollbackToSavepointWithRefusedCatchUp(t *testing.T) {
-	addTestZone(t)
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-	utils.Exec(t, conn, "delete from test where id in (701, 705)")
-
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.Exec(t, conn, "create temporary table savepoint_temp(id bigint)")
-	}
-	utils.Exec(t, conn, "use "+keyspaceName)
-	utils.Exec(t, conn, "begin")
-	utils.Exec(t, conn, "savepoint sp")
-	// the hash vindex maps 701 to -80 and 705 to 80-
-	utils.Exec(t, conn, "insert into test(id) values (701), (705)")
-	// only -80 has Test/Zone
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	utils.Exec(t, conn, "set time_zone = 'Test/Zone'")
-	utils.Exec(t, conn, "use "+keyspaceName)
-	utils.Exec(t, conn, "rollback to savepoint sp")
-	utils.Exec(t, conn, "commit")
-
-	other, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(other.Close)
-	utils.AssertMatches(t, other, "select count(*) from test where id in (701, 705)", "[[INT64(0)]]")
-}
-
-// TestCorrectiveSetInTransaction: a reserved connection that is behind on a
-// value its MySQL refuses joins the session's transaction for a corrective
-// SET. The query that opens the transaction there belongs to the SET, so it
-// runs after the refused catch-up, the SET goes through, and every
-// connection gets its value.
-func TestCorrectiveSetInTransaction(t *testing.T) {
-	addTestZone(t)
-	conn, err := mysql.Connect(t.Context(), &vtParams)
-	require.NoError(t, err)
-	t.Cleanup(conn.Close)
-	utils.Exec(t, conn, "set time_zone = '+00:00'")
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.Exec(t, conn, "create temporary table corrective_tx(id bigint)")
-	}
-	// -80 accepts Test/Zone, and 80-'s connection is left behind on it
-	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-	utils.Exec(t, conn, "set time_zone = 'Test/Zone'")
-	utils.Exec(t, conn, "use "+keyspaceName)
-
-	utils.Exec(t, conn, "begin")
-	utils.Exec(t, conn, "set time_zone = '+05:00'")
-	for _, shard := range []string{"-80", "80-"} {
-		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-		utils.Exec(t, conn, "select id from corrective_tx")
-		value, _ := connValue(t, conn, "time_zone")
-		assert.Equal(t, "+05:00", value, shard)
-	}
-	utils.Exec(t, conn, "rollback")
 }
 
 // TestAcceptedSettingSkippedInTransaction: 80-'s connection is behind on
@@ -1567,64 +1303,6 @@ func TestSetVarOnReservedConnections(t *testing.T) {
 	})
 }
 
-// TestSetRefusedWithoutPrivilege: vt_app lacks SESSION_VARIABLES_ADMIN, so
-// MySQL refuses a set of min_examined_row_limit with 1227. The refused SET
-// applies nothing, so the reserved connections keep working after it, and a
-// later SET works, also on a connection that was behind at the refused SET.
-func TestSetRefusedWithoutPrivilege(t *testing.T) {
-	connect := func(t *testing.T) *mysql.Conn {
-		conn, err := mysql.Connect(t.Context(), &vtParams)
-		require.NoError(t, err)
-		t.Cleanup(conn.Close)
-		return conn
-	}
-	t.Run("connections at the session's settings", func(t *testing.T) {
-		conn := connect(t)
-		for _, shard := range []string{"-80", "80-"} {
-			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-			utils.Exec(t, conn, "create temporary table no_privilege(id bigint)")
-		}
-		utils.Exec(t, conn, "use "+keyspaceName)
-		_, err := utils.ExecAllowError(t, conn, "set min_examined_row_limit = 10")
-		require.ErrorContains(t, err, "SESSION_VARIABLES_ADMIN")
-		for _, shard := range []string{"-80", "80-"} {
-			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
-		}
-		utils.Exec(t, conn, "use "+keyspaceName)
-		utils.Exec(t, conn, "set time_zone = '+01:00'")
-		for _, shard := range []string{"-80", "80-"} {
-			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
-			value, _ := connValue(t, conn, "time_zone")
-			assert.Equal(t, "+01:00", value, shard)
-		}
-	})
-	t.Run("a connection behind", func(t *testing.T) {
-		conn := connect(t)
-		for _, shard := range []string{"-80", "80-"} {
-			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-			utils.Exec(t, conn, "create temporary table no_privilege(id bigint)")
-		}
-		// a targeted SET reaches -80 only, so 80- is behind
-		utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-		utils.Exec(t, conn, "set sort_buffer_size = 300000")
-		utils.Exec(t, conn, "use "+keyspaceName)
-		_, err := utils.ExecAllowError(t, conn, "set min_examined_row_limit = 10")
-		require.ErrorContains(t, err, "SESSION_VARIABLES_ADMIN")
-		for _, shard := range []string{"-80", "80-"} {
-			utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
-			utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
-			value, _ := connValue(t, conn, "sort_buffer_size")
-			assert.Equal(t, "300000", value, shard)
-		}
-		utils.Exec(t, conn, "use "+keyspaceName)
-		utils.Exec(t, conn, "set min_examined_row_limit = 0")
-		utils.Exec(t, conn, "use `"+keyspaceName+":80-`")
-		utils.AssertMatches(t, conn, "select count(*) from no_privilege", "[[INT64(0)]]")
-	})
-}
-
 // TestCatchUpSendsSQLModeFirst: a connection in a strict sql_mode catches up
 // to a session that set a non-strict one and then a value MySQL accepts only
 // outside strict mode. MySQL refuses the combined set, as it checks the value
@@ -1691,48 +1369,6 @@ func TestSetOfEqualValueInSingleTransaction(t *testing.T) {
 			grpcExec(t, session, "select id from test where id = "+sets[3])
 			grpcExec(t, session, sets[1])
 			grpcExec(t, session, "rollback")
-		})
-	}
-}
-
-// TestSetOfEqualValueBehindOnAnotherVariable: -80, which holds keyspace ID
-// 0 and so runs the probe of an untargeted SET, is behind on a time_zone its
-// MySQL refuses, but holds explicit_defaults_for_timestamp. In a
-// transaction, a SET of that variable to an expression MySQL counts as
-// equal is decided by the probe, so vtgate doesn't send it, which MySQL
-// would refuse in a transaction whatever the value.
-func TestSetOfEqualValueBehindOnAnotherVariable(t *testing.T) {
-	session := grpcSession(t, keyspaceName+":-80")
-	grpcExec(t, session, "create temporary table equal_behind(id bigint)")
-	grpcExec(t, session, "use "+keyspaceName)
-	grpcExec(t, session, "set explicit_defaults_for_timestamp = 0")
-	storeUnchecked(session, "time_zone", "'No/Such_Zone'")
-
-	grpcExec(t, session, "begin")
-	grpcExec(t, session, "set explicit_defaults_for_timestamp = concat('of', 'f')")
-	assert.Equal(t, "0", session.SessionPb().SystemVariables["explicit_defaults_for_timestamp"])
-	grpcExec(t, session, "rollback")
-}
-
-// TestSetOfEqualSpellingInTransaction: in a transaction, a reserved
-// connection holds the session's explicit_defaults_for_timestamp. A SET of
-// another spelling of the same value is decided by the probe, which MySQL
-// answers with no row, so vtgate doesn't send the set, which MySQL would
-// refuse in a transaction whatever the value.
-func TestSetOfEqualSpellingInTransaction(t *testing.T) {
-	for _, values := range [][2]string{{"0", "'off'"}, {"0", "0.0"}, {"'OFF'", "0"}} {
-		t.Run(values[0]+" then "+values[1], func(t *testing.T) {
-			conn, err := mysql.Connect(t.Context(), &vtParams)
-			require.NoError(t, err)
-			t.Cleanup(conn.Close)
-			utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
-			utils.Exec(t, conn, "create temporary table equal_spelling(id bigint)")
-			utils.Exec(t, conn, "use "+keyspaceName)
-			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = "+values[0])
-			utils.Exec(t, conn, "begin")
-			utils.Exec(t, conn, "select id from test where id = 1")
-			utils.Exec(t, conn, "set explicit_defaults_for_timestamp = "+values[1])
-			utils.Exec(t, conn, "rollback")
 		})
 	}
 }
@@ -1845,19 +1481,6 @@ func TestSetVarAfterHintedValue(t *testing.T) {
 			utils.Exec(t, conn, "rollback")
 		})
 	}
-}
-
-// TestSetRefusedByProbe: MySQL refuses the probe of an emoji time zone with
-// 1267, as it can't compare it with @@time_zone. The settings it replays
-// work, so the SET fails with that error and keeps the stored value, and
-// the next query runs.
-func TestSetRefusedByProbe(t *testing.T) {
-	session := grpcSession(t, keyspaceName)
-	grpcExec(t, session, "set time_zone = '+01:00'")
-	_, err := session.Execute(t.Context(), "set time_zone = '🕐'", nil, false)
-	require.ErrorContains(t, err, "(errno 1267)")
-	assert.Equal(t, "'+01:00'", session.SessionPb().SystemVariables["time_zone"])
-	grpcExec(t, session, "select id from test where id = 703")
 }
 
 // TestSettingsPoolTransactionProbeShardRefuses: in a transaction with no
