@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +41,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
+	"vitess.io/vitess/go/vt/vttablet/tmclient"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -3850,4 +3852,43 @@ func TestValidateEmptyTables(t *testing.T) {
 	assert.NotContains(t, err.Error(), "table2")
 	// Check if the error message doesn't include duplicate tables
 	assert.Equal(t, 1, strings.Count(err.Error(), "table3"))
+}
+
+// journalTMClient reports a resharding journal entry on one tablet. The other
+// tablets answer that they have none after that tablet's check is done.
+type journalTMClient struct {
+	tmclient.TabletManagerClient
+
+	// journalUID is the tablet that holds the journal entry.
+	journalUID uint32
+}
+
+func (tmc *journalTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	if tablet.Alias.Uid != tmc.journalUID {
+		synctest.Wait()
+		return &querypb.QueryResult{}, nil
+	}
+	return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
+}
+
+// TestCheckIfPreviousJournalExists verifies that a resharding journal entry on
+// one source primary is found when a source primary without one answers last.
+func TestCheckIfPreviousJournalExists(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newTestEnv(t, t.Context(), defaultCellName,
+			&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"-80", "80-"}},
+			&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}})
+		defer env.close()
+		env.ws.tmc = &journalTMClient{TabletManagerClient: env.tmc, journalUID: startingSourceTabletUID}
+
+		shards, err := env.ts.FindAllShardsInKeyspace(t.Context(), "sourceks", nil)
+		require.NoError(t, err)
+
+		exists, tablets, err := env.ws.checkIfPreviousJournalExists(t.Context(), &materializer{
+			sourceShards: maps.Values(shards),
+		}, 1)
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.Equal(t, []string{"cell-0000000100"}, tablets)
+	})
 }
