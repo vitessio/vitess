@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"strconv"
 	"strings"
@@ -154,8 +155,9 @@ func xidsSeen(evs []mysql.BinlogEvent) int {
 // replayGroupStream runs a batching stream at pos on evs, all queued before
 // it starts: every event but the last finds the next one waiting. If
 // throttled is set, the stream is throttled while it returns true. overrides
-// adds config overrides.
-func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, throttled func() bool, overrides map[string]string) *groupTestStream {
+// adds config overrides. Each setup function is applied to the vstreamer
+// before it starts.
+func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, throttled func() bool, overrides map[string]string, setup ...func(*vstreamer)) *groupTestStream {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	opts := map[string]string{"vstream-catchup-batching": "true"}
@@ -164,6 +166,9 @@ func replayGroupStream(t *testing.T, pos string, evs []mysql.BinlogEvent, thrott
 	start, err := replication.DecodePosition(pos)
 	require.NoError(t, err)
 	gs.vs.pos = start
+	for _, f := range setup {
+		f(gs.vs)
+	}
 	events := make(chan mysql.BinlogEvent, len(evs))
 	for _, ev := range evs {
 		events <- ev
@@ -774,46 +779,59 @@ func TestVStreamerGroupDrainBeforeReaderError(t *testing.T) {
 	require.Equal(t, txns, commits, "queued transactions dropped at the reader error")
 }
 
-// TestVStreamerGroupFlushDuringCompressedTxn checks the same for a compressed
-// transaction whose rows are all filtered out: its internal events, about
-// 2 MB here, not its small compressed payload event, count toward the bytes
-// read since a commit was held.
-func TestVStreamerGroupFlushDuringCompressedTxn(t *testing.T) {
+// compressedTxnTxns and compressedTxnPacketSize are the commits held before
+// the compressed transaction of compressedTxnBinlog, and the packet size its
+// tests use.
+const compressedTxnTxns, compressedTxnPacketSize = 3, 16000
+
+// compressedTxnBinlog writes compressedTxnTxns transactions on group_t1 and
+// then a compressed transaction on another table, and returns the position
+// before them and their binlog events. The compressed transaction is one
+// payload event, smaller than compressedTxnPacketSize, whose internal events
+// are about 2 MB.
+func compressedTxnBinlog(t *testing.T) (string, []mysql.BinlogEvent) {
+	t.Helper()
 	if !checkIfOptionIsSupported(t, "binlog_transaction_compression") {
 		t.Skip("binlog_transaction_compression not supported")
 	}
-	origHeartbeatTime := HeartbeatTime
-	HeartbeatTime = time.Minute
-	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
-
 	groupTestTable(t)
 	// Rows of one repeated value compress to almost nothing.
 	execStatements(t, []string{"create table group_bulk(id int, val varbinary(1024), primary key(id))"})
 	t.Cleanup(func() { execStatements(t, []string{"drop table group_bulk"}) })
 	pos := primaryPosition(t)
-	const txns, bulkRows, packetSize = 3, 2000, 16000
+	const bulkRows = 2000
 	vals := make([]string, bulkRows)
 	for i := range vals {
 		vals[i] = fmt.Sprintf("(%d, repeat('x', 1000))", i)
 	}
-	stmts := append(inserts("group_t1", 0, txns),
+	stmts := append(inserts("group_t1", 0, compressedTxnTxns),
 		"set session binlog_transaction_compression = 1",
 		"insert into group_bulk values "+strings.Join(vals, ", "),
 		// The connection goes back to a pool: leave the setting off for the
 		// tests that use it next.
 		"set session binlog_transaction_compression = 0")
 	execStatements(t, stmts)
-	// The compressed transaction is one payload event, much smaller than
-	// the packet size, with its commit inside.
 	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
-		return xidsSeen(evs) == txns && evs[len(evs)-1].IsTransactionPayload()
+		return xidsSeen(evs) == compressedTxnTxns && evs[len(evs)-1].IsTransactionPayload()
 	})
-	require.Less(t, len(evs[len(evs)-1].Bytes()), packetSize, "the compressed transaction is not small")
+	require.Less(t, len(evs[len(evs)-1].Bytes()), compressedTxnPacketSize, "the compressed transaction is not small")
+	return pos, evs
+}
 
-	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-packet-size": strconv.Itoa(packetSize)})
+// TestVStreamerGroupFlushDuringCompressedTxn checks the same for a compressed
+// transaction whose rows are all filtered out: its internal events, not its
+// small compressed payload event, count toward the bytes read since a commit
+// was held.
+func TestVStreamerGroupFlushDuringCompressedTxn(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	pos, evs := compressedTxnBinlog(t)
+	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-packet-size": strconv.Itoa(compressedTxnPacketSize)})
 	var perMsg []int
 	deadline := time.After(groupTestWait)
-	for got := 0; got < txns+1; {
+	for got := 0; got < compressedTxnTxns+1; {
 		select {
 		case m := <-gs.msgs:
 			if n := countType(m.evs, binlogdatapb.VEventType_COMMIT); n > 0 {
@@ -824,7 +842,34 @@ func TestVStreamerGroupFlushDuringCompressedTxn(t *testing.T) {
 			require.FailNow(t, "timed out waiting for commits", "got %v", perMsg)
 		}
 	}
-	require.Equal(t, []int{txns, 1}, perMsg, "held commits waited for the compressed transaction")
+	require.Equal(t, []int{compressedTxnTxns, 1}, perMsg, "held commits waited for the compressed transaction")
+}
+
+// TestVStreamerGroupStopDuringCompressedTxn checks that when the consumer
+// stops the stream (its send returns io.EOF) as held commits are sent in the
+// middle of a compressed transaction, the stream ends there, successfully,
+// rather than reading on.
+func TestVStreamerGroupStopDuringCompressedTxn(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	pos, evs := compressedTxnBinlog(t)
+	var sends atomic.Int32
+	stop := func(vs *vstreamer) {
+		vs.send = func([]*binlogdatapb.VEvent) error {
+			sends.Add(1)
+			return io.EOF
+		}
+	}
+	gs := replayGroupStream(t, pos, evs, nil, map[string]string{"vstream-packet-size": strconv.Itoa(compressedTxnPacketSize)}, stop)
+	select {
+	case <-gs.ended:
+	case <-time.After(groupTestWait):
+		require.FailNow(t, "the stream did not end when its consumer stopped it")
+	}
+	require.NoError(t, gs.result)
+	require.EqualValues(t, 1, sends.Load(), "the stream sent after its consumer stopped it")
 }
 
 // TestVStreamerGroupJournalAfterFlush checks that a journal transaction ends

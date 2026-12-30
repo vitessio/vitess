@@ -135,7 +135,8 @@ type vstreamer struct {
 	// called with the size of each internal event of a compressed
 	// transaction as parseEvent reads it: a small payload event can expand to
 	// a very large transaction, which must count toward the bytes read since
-	// a commit was held.
+	// a commit was held. If it returns io.EOF, the consumer stopped the
+	// stream: parseEvent then returns errStreamStopped.
 	payloadEventRead func(size int) error
 }
 
@@ -697,6 +698,9 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			}
 			vevents, err := vs.parseEvent(ev, bufferAndTransmit)
 			if err != nil {
+				if err == errStreamStopped {
+					return nil
+				}
 				vs.vse.errorCounts.Add("ParseEvent", 1)
 				return err
 			}
@@ -782,6 +786,11 @@ const (
 func groupedRowSize(row *querypb.Row) int {
 	return groupedRowOverhead + 2*len(row.Lengths)
 }
+
+// errStreamStopped is returned by parseEvent when the consumer stopped the
+// stream (its send returned io.EOF) while parseEvent was reading a compressed
+// transaction: parseEvents then ends the stream without an error.
+var errStreamStopped = errors.New("stream stopped by its consumer")
 
 // catchupReadAheadBytes bounds the binlog events the reader may queue ahead
 // of the stream. A variable for tests.
@@ -1160,7 +1169,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			if vs.payloadEventRead != nil {
 				if err := vs.payloadEventRead(len(tpevent.Bytes())); err != nil {
 					if err == io.EOF {
-						return nil, nil
+						return nil, errStreamStopped
 					}
 					return nil, err
 				}
