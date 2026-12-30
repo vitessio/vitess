@@ -37,6 +37,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,6 +76,10 @@ type Server struct {
 	// cli is the v3 client.
 	cli *clientv3.Client
 
+	// resetter makes the client's connections. It is nil if a new connection can't lead to
+	// another member.
+	resetter *connResetter
+
 	// root is the root path for this client.
 	root string
 
@@ -110,6 +115,9 @@ func (s *Server) checkClosed() error {
 func (s *Server) Close() {
 	close(s.running)
 	s.cli.Close()
+	if s.resetter != nil {
+		s.resetter.close()
+	}
 	s.cli = nil
 }
 
@@ -176,11 +184,15 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 	}
 
 	config.TLS = tlscfg
-	config.DialOptions = newConnResetter().dialOptions(config.Endpoints)
-
-	cli, err := clientv3.New(config)
+	cli, resetter, err := newClient(config, root+"/")
 	if err != nil {
 		return nil, err
+	}
+	server := &Server{
+		cli:      cli,
+		resetter: resetter,
+		root:     root,
+		running:  make(chan struct{}),
 	}
 
 	// The client connects lazily, so verify with a bounded RPC that an etcd
@@ -193,15 +205,31 @@ func NewServerWithOpts(serverAddr, root, certPath, keyPath, caPath string) (*Ser
 	ctx, cancel := context.WithTimeout(context.Background(), config.DialTimeout)
 	defer cancel()
 	if _, err := cli.Get(ctx, root+"/", clientv3.WithSerializable()); err != nil {
-		cli.Close()
+		server.Close()
 		return nil, vterrors.Wrapf(err, "unable to connect to etcd at %v", serverAddr)
 	}
 
-	return &Server{
-		cli:     cli,
-		root:    root,
-		running: make(chan struct{}),
-	}, nil
+	return server, nil
+}
+
+// newClient creates an etcd client and, if a new connection can lead to another member, the
+// resetter that makes its connections. The resetter reads checkKey to check a member.
+func newClient(config clientv3.Config, checkKey string) (*clientv3.Client, *connResetter, error) {
+	if !canReconnect(config.Endpoints) {
+		cli, err := clientv3.New(config)
+		return cli, nil, err
+	}
+	resetter, err := newConnResetter(config, checkKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	config.DialOptions = append(slices.Clip(config.DialOptions), resetter.dialOptions()...)
+	cli, err := clientv3.New(config)
+	if err != nil {
+		resetter.close()
+		return nil, nil, err
+	}
+	return cli, resetter, nil
 }
 
 // NewServer returns a new etcdtopo.Server.
