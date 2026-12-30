@@ -366,7 +366,15 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// the value in their next catch-up.
 		restore := vcursor.Session().SetSysVarToSend(svs.Name, storedValue, rss[:1])
 		if restore == nil {
-			return nil
+			// A value the session already holds still goes to the target's
+			// reserved connection, as the targeted set always runs there,
+			// since a procedure can leave the connection with another value.
+			// In a transaction the target hasn't joined, it sends nothing,
+			// so the target doesn't join the transaction for it.
+			if !hasReservedConn(vcursor, target) || vcursor.Session().InTransaction() && !vcursor.Session().InTransactionOn(rss[:1]) {
+				return nil
+			}
+			restore = func() {}
 		}
 		// The expression was evaluated on rss[0] only, so the set runs only
 		// there.
@@ -417,10 +425,7 @@ func (svs *SysVarReservedConn) Execute(ctx context.Context, vcursor VCursor, env
 		// for a SINGLE transaction, as the probe does.
 		rss = vcursor.Session().ReservedConnShards()
 		if vcursor.Session().InTransaction() {
-			inTransaction := slices.DeleteFunc(slices.Clone(rss), func(rs *srvtopo.ResolvedShard) bool {
-				return !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs})
-			})
-			if len(inTransaction) > 0 {
+			if inTransaction := inTransaction(vcursor, rss); len(inTransaction) > 0 {
 				rss = inTransaction
 			} else if len(rss) > 0 {
 				rss = rss[:1]
@@ -471,14 +476,18 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	// first, with the session's settings, as the set would carry a value
 	// stored before it into the connection's catch-up ahead of the new
 	// transaction, where MySQL may refuse it until the transaction ends. In
-	// a reserved session, the stored text comes here only when the probe
-	// found that its connection holds another value, as a procedure can
-	// leave it, so the set goes too. Otherwise a value the session already
-	// holds sends nothing, so no connection joins the transaction for it.
-	// The probe compares a list of flags with the connection's whole list,
-	// so it finds a list that merges to the stored one different.
-	old, _ := vcursor.Session().GetSysVar(svs.Name)
-	send := svs.changesStored(vcursor, storedValue) || vcursor.Session().InReservedConn() && storedValue == old
+	// a reserved session, a value the session already holds comes here only
+	// when the probe found that its connection holds another value, as a
+	// procedure can leave it, so the set goes too. The probe compares a list
+	// of flags with the connection's whole list, so a list that merges to
+	// the stored one comes here too. In a transaction, such a set goes only
+	// to the connections in it, so none joins the transaction for it.
+	// Otherwise a value the session already holds sends nothing.
+	changes := svs.changesStored(vcursor, storedValue)
+	send := changes || vcursor.Session().InReservedConn()
+	if !changes && vcursor.Session().InTransaction() {
+		rss = inTransaction(vcursor, rss)
+	}
 	if send {
 		if err := openTransactions(ctx, vcursor, rss); err != nil {
 			return err
@@ -488,7 +497,7 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if needReservedConn {
 		vcursor.Session().NeedsReservedConn()
 	}
-	if restore == nil && !send {
+	if restore == nil && (!send || len(rss) == 0) {
 		return nil
 	}
 	shardErrs, errsByShard := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
@@ -561,14 +570,25 @@ func openTransactions(ctx context.Context, vcursor VCursor, rss []*srvtopo.Resol
 	return vterrors.Aggregate(errs)
 }
 
+// inTransaction returns the shard sessions on rss that have joined the
+// session's transaction.
+func inTransaction(vcursor VCursor, rss []*srvtopo.ResolvedShard) []*srvtopo.ResolvedShard {
+	return slices.DeleteFunc(slices.Clone(rss), func(rs *srvtopo.ResolvedShard) bool {
+		return !vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs})
+	})
+}
+
 // hasShardSession reports whether the session holds a connection on target:
 // a reserved connection, or a transaction. A shard session whose transaction
 // ended holds neither.
 func hasShardSession(vcursor VCursor, target *querypb.Target) bool {
 	rs := &srvtopo.ResolvedShard{Target: target}
-	if vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs}) {
-		return true
-	}
+	return vcursor.Session().InTransactionOn([]*srvtopo.ResolvedShard{rs}) || hasReservedConn(vcursor, target)
+}
+
+// hasReservedConn reports whether the session holds a reserved connection on
+// target.
+func hasReservedConn(vcursor VCursor, target *querypb.Target) bool {
 	for _, rs := range vcursor.Session().ReservedConnShards() {
 		if rs.Target.Keyspace == target.Keyspace && rs.Target.Shard == target.Shard && rs.Target.TabletType == target.TabletType {
 			return true

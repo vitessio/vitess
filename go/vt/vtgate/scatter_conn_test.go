@@ -2624,7 +2624,57 @@ func TestSetOfStoredTextAfterChangeOnConnection(t *testing.T) {
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
-// TestAcceptedSettingSkippedInTransaction: MySQL accepts
+// TestSetOfMergedFlagsAfterChangeOnConnection: the session stores
+// optimizer_trace as 'one_line=on,enabled=on', and a procedure sets
+// enabled=off on -20's reserved connection, which vtgate doesn't see. A SET
+// of 'enabled=on' merges to the stored list. The probe compares it with the
+// connection's whole list and returns the value, so the set goes to every
+// reserved connection, and MySQL merges it there.
+func TestSetOfMergedFlagsAfterChangeOnConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	for _, flag := range []string{"one_line=on", "enabled=on"} {
+		firstSbc.SetResults([]*sqltypes.Result{evalResult(flag)})
+		env.exec(t, session, "set optimizer_trace = '"+flag+"'")
+	}
+	require.Equal(t, "'one_line=on,enabled=on'", session.SystemVariables["optimizer_trace"])
+	sent(firstSbc)
+	sent(otherSbc)
+
+	// the connection holds 'enabled=off,one_line=on', so MySQL returns the value
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("enabled=on")})
+	env.exec(t, session, "set optimizer_trace = 'enabled=on'")
+	assertSent(t, firstSbc,
+		sentQuery{sql: "select 'enabled=on' from dual where @@optimizer_trace != 'enabled=on'", reservedID: first.ReservedId},
+		sentQuery{sql: "set optimizer_trace = 'enabled=on'", reservedID: first.ReservedId},
+	)
+	assertSent(t, otherSbc, sentQuery{sql: "set optimizer_trace = 'enabled=on'", reservedID: other.ReservedId})
+	assert.Equal(t, "'one_line=on,enabled=on'", session.SystemVariables["optimizer_trace"])
+}
+
+// TestTargetedSetOfStoredTextAfterChangeOnConnection: a procedure sets
+// time_zone on 40-60's reserved connection, which vtgate doesn't see. A
+// targeted SET of the stored text goes to the target's connection, as the
+// targeted set always runs there, and sets it back.
+func TestTargetedSetOfStoredTextAfterChangeOnConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, _, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	session.TargetString = KsTestSharded + ":40-60"
+	otherSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	require.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	sent(firstSbc)
+	sent(otherSbc)
+
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
+	assert.Empty(t, sent(firstSbc))
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+}
+
+// TestAcceptedSettingSkippedInTransaction:MySQL accepts
 // explicit_defaults_for_timestamp alone on 40-60 and refuses time_zone, so
 // the connection stays behind. In a transaction, a corrective time_zone SET
 // catches it up without sending explicit_defaults_for_timestamp again, which

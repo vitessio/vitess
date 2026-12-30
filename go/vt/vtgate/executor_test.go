@@ -4841,8 +4841,10 @@ func TestUnchangedSetInTransaction(t *testing.T) {
 }
 
 // TestUnchangedFlagSetInTransaction: in a transaction, a SET of a list of
-// flags that merges to the stored value changes nothing, so it sends nothing
-// to a reserved connection outside the transaction.
+// flags that merges to the stored value changes nothing. The probe compares
+// it with the connection's whole list and returns the value, so the set goes
+// to the reserved connection in the transaction, and sends nothing to one
+// outside it.
 func TestUnchangedFlagSetInTransaction(t *testing.T) {
 	env := newSettingsEnv(t)
 	first, other := env.primaries["-20"], env.primaries["40-60"]
@@ -4856,7 +4858,10 @@ func TestUnchangedFlagSetInTransaction(t *testing.T) {
 
 	first.SetResults([]*sqltypes.Result{evalResult("one_line=off")})
 	env.exec(t, session, "set optimizer_trace = 'one_line=off'")
-	assert.Len(t, sent(first), 1, "only the probe")
+	assert.Equal(t, []string{
+		"select 'one_line=off' from dual where @@optimizer_trace != 'one_line=off'",
+		"set optimizer_trace = 'one_line=off'",
+	}, sqls(sent(first)))
 	assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
 	assert.Zero(t, shardSessionFor(t, session, "40-60", topodatapb.TabletType_PRIMARY).TransactionId)
 	assert.Equal(t, "'enabled=on,one_line=off'", session.SystemVariables["optimizer_trace"])
