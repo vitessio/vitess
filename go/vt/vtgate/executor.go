@@ -416,11 +416,18 @@ func (e *Executor) StreamExecute(
 		}
 
 		// 4: Execute!
+		var columnNamesSent atomic.Bool
 		err := vc.StreamExecutePrimitive(ctx, plan.Instructions, bindVars, true, func(qr *sqltypes.Result) error {
-			onlyColumnNames := len(qr.Fields) > 0 && len(qr.Rows) == 0
-			if !canReturnRows(plan.QueryType) && !onlyColumnNames {
-				// This goes to the client as is.
-				vc.SetResultSent()
+			if !canReturnRows(plan.QueryType) {
+				// This goes to the client as is. An empty chunk, which a join can
+				// send, adds nothing to the result after the column names. Without
+				// them, it is the OK packet of the statement.
+				if len(qr.Fields) > 0 {
+					columnNamesSent.Store(true)
+				}
+				if len(qr.Rows) > 0 || hasOKData(qr) || !columnNamesSent.Load() {
+					vc.SetResultSent()
+				}
 			}
 			return srr.storeResultStats(plan.QueryType, qr)
 		})
@@ -483,9 +490,7 @@ func (e *Executor) StreamExecute(
 		// result must also go out when it carries OK-packet data with no rows —
 		// e.g. an affected-row count that arrived after a result set was already
 		// sent — so that data is not dropped.
-		hasOKData := result.RowsAffected > 0 || result.InsertIDUpdated() ||
-			result.SessionStateChanges != "" || result.Info != ""
-		if len(result.Rows) > 0 || hasOKData || !seenResults.Load() {
+		if len(result.Rows) > 0 || hasOKData(result) || !seenResults.Load() {
 			if err := callback(result); err != nil {
 				// The query executed; only the delivery to the client failed.
 				// Record it as an error, like a mid-stream send failure that
@@ -537,6 +542,11 @@ func canReturnRows(stmtType sqlparser.StatementType) bool {
 	default:
 		return false
 	}
+}
+
+// hasOKData returns true if the result has data that MySQL sends in an OK packet.
+func hasOKData(qr *sqltypes.Result) bool {
+	return qr.RowsAffected > 0 || qr.InsertIDUpdated() || qr.SessionStateChanges != "" || qr.Info != ""
 }
 
 func saveSessionStats(safeSession *econtext.SafeSession, stmtType sqlparser.StatementType, rowsAffected uint64, rowsReturned int, err error) {

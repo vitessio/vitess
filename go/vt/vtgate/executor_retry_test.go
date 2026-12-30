@@ -307,33 +307,71 @@ func TestDeniedTablesRetryStream(t *testing.T) {
 }
 
 // TestDeniedTablesRetryStreamPrepared checks that a streamed EXECUTE runs again
-// if the client got only the column names, and not once it got rows, which go
-// to the client as they arrive.
+// if the client got at most the column names, and not once it got rows or OK
+// data, which go to the client as they arrive.
 func TestDeniedTablesRetryStreamPrepared(t *testing.T) {
+	const read = "select id from `user`"
+	columnNames := &sqltypes.Result{Fields: sandboxconn.SingleRowResult.Fields}
+
 	for _, tc := range []struct {
 		name     string
-		result   *sqltypes.Result
+		sql      string
+		results  []*sqltypes.Result // of each shard of the sharded keyspace
 		wantRuns int
 		wantErr  bool
 	}{{
 		name:     "only column names sent",
-		result:   &sqltypes.Result{Fields: sandboxconn.SingleRowResult.Fields},
+		sql:      read,
+		results:  []*sqltypes.Result{columnNames},
+		wantRuns: 2,
+	}, {
+		// The unsharded table has a row. For each shard that has none to join
+		// with it, except the first one, the client gets an empty chunk.
+		name:     "column names and empty chunks sent",
+		sql:      "select m.id from " + KsTestUnsharded + ".main1 m join `user` u on m.a = u.b",
+		results:  []*sqltypes.Result{columnNames},
 		wantRuns: 2,
 	}, {
 		name:     "rows sent",
-		result:   sandboxconn.SingleRowResult,
+		sql:      read,
+		results:  []*sqltypes.Result{sandboxconn.SingleRowResult},
+		wantRuns: 1,
+		wantErr:  true,
+	}, {
+		name:     "column names and info sent",
+		sql:      read,
+		results:  []*sqltypes.Result{columnNames, {Info: "info"}},
+		wantRuns: 1,
+		wantErr:  true,
+	}, {
+		name:     "column names and insert id sent",
+		sql:      read,
+		results:  []*sqltypes.Result{columnNames, {InsertID: 1}},
+		wantRuns: 1,
+		wantErr:  true,
+	}, {
+		name:     "column names and session state changes sent",
+		sql:      read,
+		results:  []*sqltypes.Result{columnNames, {SessionStateChanges: "changes"}},
+		wantRuns: 1,
+		wantErr:  true,
+	}, {
+		// Without column names, the client gets an OK packet.
+		name:     "empty result sent",
+		sql:      read,
+		results:  []*sqltypes.Result{{}},
 		wantRuns: 1,
 		wantErr:  true,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			runWithShards(t, createExecutorConfig(), func(t *testing.T, ctx context.Context, executor *Executor, conns map[string]*sandboxconn.SandboxConn) {
 				session := econtext.NewAutocommitSession(&vtgatepb.Session{TargetString: KsTestSharded})
-				_, err := executorExecSession(ctx, executor, session, "prepare s1 from 'select id from `user`'", nil)
+				_, err := executorExecSession(ctx, executor, session, "prepare s1 from '"+tc.sql+"'", nil)
 				require.NoError(t, err)
 
 				for _, conn := range conns {
 					conn.ClearQueries()
-					conn.SetResults([]*sqltypes.Result{tc.result})
+					conn.SetResults(tc.results)
 				}
 				conns[deniedShard].EphemeralShardErr = newDeniedTablesError()
 

@@ -260,8 +260,8 @@ func (e *Executor) newExecute(
 // run again on all shards: no shard may have kept its effects, unless repeating
 // them is harmless, and no part of its result went to the client. The column
 // names don't count as a part of the result, because each shard sends them
-// anyway. wasInTx is whether the session was in a transaction before the
-// statement.
+// anyway, and neither do empty chunks after them. wasInTx is whether the
+// session was in a transaction before the statement.
 func canRunAgain(ctx context.Context, plan *engine.Plan, vcursor *econtext.VCursorImpl, wasInTx bool) bool {
 	if vcursor.ResultSent() {
 		return false
