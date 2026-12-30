@@ -518,7 +518,7 @@ func createMergedUnion(
 	selectExprs := unionSelects(lhsExprs)
 	return &Route{
 		unaryOperator: newUnaryOp(union),
-		MergedWith:    []*Route{rhsRoute},
+		MergedWith:    append([]*Route{rhsRoute}, lhsRoute.MergedWith...),
 		Routing:       routing,
 		Conditions:    conditions,
 	}, selectExprs
