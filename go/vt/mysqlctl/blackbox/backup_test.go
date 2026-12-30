@@ -298,6 +298,7 @@ func TestExecuteBackupUndoTablespaces(t *testing.T) {
 			defer fakedb.Close()
 			mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
 			defer mysqld.Close()
+			mysqld.Replicating = tc.queryErr != nil
 			mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 			mysqld.FetchSuperQueryCallback = func(query string) (*sqltypes.Result, error) {
 				assert.True(t, mysqld.Running, "undo tablespaces must be listed while mysqld is running")
@@ -340,6 +341,7 @@ func TestExecuteBackupUndoTablespaces(t *testing.T) {
 				require.ErrorContains(t, err, tc.queryErr.Error())
 				assert.Empty(t, bh.AddFileCalls)
 				assert.True(t, mysqld.Running)
+				assert.True(t, mysqld.Replicating)
 				return
 			}
 			require.NoError(t, err)
