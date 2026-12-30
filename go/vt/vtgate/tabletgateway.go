@@ -160,7 +160,7 @@ func NewTabletGateway(ctx context.Context, hc discovery.HealthCheck, serv srvtop
 
 func (gw *TabletGateway) setupBuffering(ctx context.Context) {
 	cfg := buffer.NewConfigFromFlags()
-	if !cfg.Enabled {
+	if !cfg.Enabled && !cfg.DryRun {
 		log.Info("Query buffering is disabled")
 		return
 	}
