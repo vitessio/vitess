@@ -52,11 +52,6 @@ CREATE TABLE test_vdx (
     keyspace_id binary(8),
     UNIQUE KEY (val1)
 ) ENGINE=Innodb;
-
-CREATE PROCEDURE set_time_zone()
-BEGIN
-	SET time_zone = '+02:00';
-END;
 `
 
 	vSchema = `
