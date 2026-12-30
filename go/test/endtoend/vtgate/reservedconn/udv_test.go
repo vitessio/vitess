@@ -88,6 +88,17 @@ func TestSetUDV(t *testing.T) {
 	}, {
 		query:        "select id, val1 from test where val1 = @tablet",
 		expectedRows: `[[INT64(42) VARCHAR("foobar")]]`, rowsReturned: 1,
+	}, { // Two different variables: the name of the second one has a character that a bind variable name cannot have.
+		query: "set @a_b = 'abc', @`a b` = 'foobar'",
+	}, {
+		query:        "select id, val1 from test where val1 = @`a b`",
+		expectedRows: `[[INT64(42) VARCHAR("foobar")]]`, rowsReturned: 1,
+	}, {
+		query:        "select id, val1 from test where val1 = @a_b",
+		expectedRows: `[[INT64(1) VARCHAR("abc")]]`, rowsReturned: 1,
+	}, {
+		query:        "select id, val1 from test where val1 in (@a_b, @`a b`) order by id",
+		expectedRows: `[[INT64(1) VARCHAR("abc")] [INT64(42) VARCHAR("foobar")]]`, rowsReturned: 2,
 	}, {
 		query:        "set @foo = now(), @bar = now(), @dd = date('2020-10-20'), @tt = time('10:15')",
 		expectedRows: `[]`,
