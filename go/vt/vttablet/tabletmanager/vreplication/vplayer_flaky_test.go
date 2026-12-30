@@ -814,6 +814,83 @@ func TestPlayerTargetTriggerAddedOutsideStream(t *testing.T) {
 	expectData(t, "trigger_added", want)
 }
 
+// TestPlayerTargetAutoIncrement checks that the parallel applier inserts the
+// rows of a table in the source's order when only the target has the table's
+// AUTO_INCREMENT column, as the serial one does. Otherwise a row can get a lower
+// number than one that has already committed. The other table's AUTO_INCREMENT
+// column comes from the source, so its rows can still be inserted in parallel.
+func TestPlayerTargetAutoIncrement(t *testing.T) {
+	doNotLogDBQueries = true
+	t.Cleanup(func() { doNotLogDBQueries = false })
+	defer deleteTablet(addTablet(100))
+
+	config := vttablet.DefaultVReplicationConfig
+	savedWorkers := config.ParallelReplicationWorkers
+	t.Cleanup(func() { config.ParallelReplicationWorkers = savedWorkers })
+	config.ParallelReplicationWorkers = 4
+
+	t.Cleanup(func() {
+		execStatements(t, []string{
+			"drop table if exists auto_target, auto_source",
+			fmt.Sprintf("drop table if exists %s.auto_target, %s.auto_source", vrepldb, vrepldb),
+		})
+	})
+	execStatements(t, []string{
+		"create table auto_target(id int, primary key(id))",
+		fmt.Sprintf("create table %s.auto_target(id int, seq bigint auto_increment, "+
+			"primary key(id), key(seq))", vrepldb),
+		"create table auto_source(id int auto_increment, primary key(id))",
+		fmt.Sprintf("create table %s.auto_source(id int auto_increment, primary key(id))", vrepldb),
+	})
+	logs := logtest.Capture(t, slog.LevelInfo)
+
+	// Start the stream behind the source, so that the workers have a backlog.
+	const rows = 1500
+	statements := make([]string, 0, rows+2)
+	statements = append(statements, "insert into auto_source values (1)")
+	for id := 1; id <= rows; id++ {
+		statements = append(statements, fmt.Sprintf("insert into auto_target values (%d)", id))
+	}
+	statements = append(statements, "insert into auto_source values (2)")
+	startPos := primaryPosition(t)
+	execStatements(t, statements)
+	cancel, _ := startVReplication(t, &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "/auto_.*"}}},
+	}, startPos)
+	defer cancel()
+
+	// The second row of auto_source commits last.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+			fmt.Sprintf("select id from %s.auto_source", vrepldb))
+		require.NoError(c, err)
+		assert.Len(c, qr.Rows, 2)
+	}, 60*time.Second, 20*time.Millisecond)
+	qr, err := env.Mysqld.FetchSuperQuery(t.Context(),
+		fmt.Sprintf("select seq from %s.auto_target order by id", vrepldb))
+	require.NoError(t, err)
+	// There can be gaps: MySQL doesn't use the number of a row that was rolled
+	// back again.
+	numbers := make([]int64, 0, len(qr.Rows))
+	for _, row := range qr.Rows {
+		number, err := row[0].ToInt64()
+		require.NoError(t, err)
+		numbers = append(numbers, number)
+	}
+	assert.Len(t, numbers, rows)
+	assert.IsIncreasing(t, numbers)
+
+	reasons := map[any]any{}
+	for _, record := range logs.Records(t) {
+		if record["msg"] == "Parallel apply: transactions on this table will serialize" {
+			reasons[record["table"]] = record["reason"]
+		}
+	}
+	assert.Equal(t, map[any]any{"auto_target": writesetReasonAutoIncrement}, reasons)
+}
+
 // TestPlayerFieldEventWithoutRows checks that the parallel applier doesn't
 // replace a table's plan while an earlier transaction still applies rows with
 // it. When a source DDL that the target ignores is followed by a transaction

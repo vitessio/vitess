@@ -5413,6 +5413,33 @@ func TestApplyEvent_FIELDAfterExecutedDDLRefreshesUniqueSecondaryLookup(t *testi
 	require.NoError(t, vp.applyEvent(ctx, resizedFieldEvent, false))
 	require.NoError(t, vp.dbClient.Rollback())
 	require.True(t, vp.tablePlans[tableName].HasExtraUniqueSecondary)
+
+	// Same for a column that only becomes nullable: the target generates a
+	// value for a NULL in its AUTO_INCREMENT column.
+	addSequence := "add column seq bigint not null auto_increment, add key k_seq(seq)"
+	execStatements(t, []string{"alter table " + qualifiedTableName + " " + addSequence})
+	publishExecutedDDLBarrier(t, vp, "alter table "+tableName+" "+addSequence)
+	for _, tc := range []struct {
+		flags  uint32
+		reason string
+	}{
+		{flags: uint32(querypb.MySqlFlag_NOT_NULL_FLAG)},
+		{reason: writesetReasonAutoIncrement},
+	} {
+		require.NoError(t, vp.applyEvent(ctx, &binlogdatapb.VEvent{
+			Type: binlogdatapb.VEventType_FIELD,
+			FieldEvent: &binlogdatapb.FieldEvent{
+				TableName: tableName,
+				Fields: []*querypb.Field{
+					{Name: "id", Type: querypb.Type_INT32},
+					targetCharsetField(t, vp, tableName, "email", querypb.Type_VARCHAR),
+					{Name: "seq", Type: querypb.Type_INT64, Flags: tc.flags},
+				},
+			},
+		}, false))
+		require.NoError(t, vp.dbClient.Rollback())
+		require.Equal(t, tc.reason, vp.tablePlans[tableName].ExtraUniqueSecondaryReason)
+	}
 }
 
 func TestWorkerLoop_FIELDRefreshesPublishedDDLBarrierState(t *testing.T) {

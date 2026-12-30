@@ -373,8 +373,8 @@ func (vp *vplayer) clearConnectionBatchMode() {
 }
 
 // writesetFieldsMatch reports whether two streamed field lists have the same
-// names, types, column types and collations, in the same order: the inputs of
-// the unique key analysis's collation and type mismatch checks.
+// names, types, column types, collations and nullability, in the same order: the
+// inputs of the unique key analysis.
 func writesetFieldsMatch(a, b []*querypb.Field) bool {
 	if len(a) != len(b) {
 		return false
@@ -382,6 +382,9 @@ func writesetFieldsMatch(a, b []*querypb.Field) bool {
 	for i := range a {
 		if a[i].GetName() != b[i].GetName() || a[i].GetType() != b[i].GetType() ||
 			a[i].GetColumnType() != b[i].GetColumnType() || a[i].GetCharset() != b[i].GetCharset() {
+			return false
+		}
+		if (a[i].GetFlags()^b[i].GetFlags())&uint32(querypb.MySqlFlag_NOT_NULL_FLAG) != 0 {
 			return false
 		}
 	}
@@ -1101,7 +1104,8 @@ func (vp *vplayer) applyEvent(ctx context.Context, event *binlogdatapb.VEvent, m
 			// Reuse the cached analysis only while the stream has run no DDL on
 			// the target since, and the streamed fields are unchanged: a
 			// changed field type, column type or collation (e.g. after a source
-			// DDL under on-ddl=IGNORE) changes how the unique key columns hash.
+			// DDL under on-ddl=IGNORE) changes how the unique key columns hash,
+			// and a changed nullability whether the target can generate values.
 			if cachedPlan != nil && cachedPlan.TargetName == tplan.TargetName &&
 				cachedPlan.targetSchemaVersion == tplan.targetSchemaVersion &&
 				writesetFieldsMatch(cachedPlan.Fields, tplan.Fields) {

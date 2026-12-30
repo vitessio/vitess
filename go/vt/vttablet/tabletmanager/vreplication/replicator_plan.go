@@ -406,7 +406,8 @@ type TablePlan struct {
 	PKIndices []bool
 	// HasExtraUniqueSecondary means the table has uniqueness the writeset
 	// hasher cannot reason about (prefix/expression unique indexes, PK/identity
-	// mismatch), or neither a PK nor a PK equivalent; transactions touching it
+	// mismatch), or neither a PK nor a PK equivalent, or that the target can
+	// generate AUTO_INCREMENT values for it; transactions touching it
 	// force-serialize.
 	HasExtraUniqueSecondary bool
 	// ExtraUniqueSecondaryReason says why HasExtraUniqueSecondary is set, for

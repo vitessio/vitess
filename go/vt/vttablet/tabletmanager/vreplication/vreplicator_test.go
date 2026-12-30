@@ -47,6 +47,7 @@ import (
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 )
 
@@ -69,10 +70,12 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 		return tableSpec
 	}
 
+	const notNull = uint32(querypb.MySqlFlag_NOT_NULL_FLAG)
 	tests := []struct {
 		name             string
 		ddl              string
 		deferredKeys     string
+		fields           []*querypb.Field
 		identityCols     []string
 		mismatchCols     []string
 		typeMismatchCols []string
@@ -298,6 +301,34 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			wantReason:   writesetReasonNoPrimaryKey,
 		},
 		{
+			// The target numbers the rows when the workers insert them, which is
+			// not the order in which they commit.
+			name: "auto-increment column that the source doesn't send serializes",
+			ddl: "create table t1 (id int not null, seq bigint not null auto_increment, " +
+				"primary key(id), key k_seq(seq))",
+			fields:       []*querypb.Field{{Name: "id", Flags: notNull}},
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonAutoIncrement,
+		},
+		{
+			// The target generates a value for a NULL too.
+			name: "auto-increment column that is nullable on the source serializes",
+			ddl: "create table t1 (id int not null, seq bigint not null auto_increment, " +
+				"primary key(id), key k_seq(seq))",
+			fields:       []*querypb.Field{{Name: "id", Flags: notNull}, {Name: "seq"}},
+			identityCols: []string{"id"},
+			wantReason:   writesetReasonAutoIncrement,
+		},
+		{
+			name: "auto-increment column that the source sends doesn't serialize",
+			ddl: "create table t1 (id int not null, Seq bigint not null auto_increment, " +
+				"primary key(id), key k_seq(Seq))",
+			fields: []*querypb.Field{
+				{Name: "id", Flags: notNull}, {Name: "`seq`", Flags: notNull},
+			},
+			identityCols: []string{"id"},
+		},
+		{
 			// A non-unique secondary index adds no writeset key.
 			name:         "non-unique secondary index adds no key",
 			ddl:          "create table t1 (id int not null, email varchar(64) not null, primary key(id), key k_email(email))",
@@ -310,6 +341,7 @@ func TestWritesetUniqueKeysFromSpec(t *testing.T) {
 			tableSpec := specFor(t, tc.ddl)
 			plan := &TablePlan{
 				TargetName:      "t1",
+				Fields:          tc.fields,
 				IdentityColumns: tc.identityCols,
 			}
 			if len(tc.mismatchCols) > 0 {

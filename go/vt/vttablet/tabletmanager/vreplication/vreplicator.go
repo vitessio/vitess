@@ -1280,6 +1280,8 @@ func (vr *vreplicator) deferredSecondaryKeys(
 
 // The reasons that writesetUniqueKeysFromSpec returns.
 const (
+	writesetReasonAutoIncrement = "MySQL can generate the values of an " +
+		"AUTO_INCREMENT column, which the source doesn't send or sends as nullable"
 	writesetReasonUniqueWithoutIdentity = "a unique index exists without a usable " +
 		"replication identity"
 	writesetReasonDerivedPrimaryKey  = "the primary key is on a prefix or an expression"
@@ -1307,13 +1309,17 @@ const (
 //     when they don't: the table carries uniqueness the hasher cannot reason
 //     about — prefix or expression index columns, a PK that does not
 //     match the replication identity, or unique secondaries with no usable
-//     identity — or when it has neither a PK nor a PK equivalent, in which
-//     case the table's transactions force-serialize.
+//     identity — or when it has neither a PK nor a PK equivalent, or when
+//     the target can generate AUTO_INCREMENT values for it, in which case the
+//     table's transactions force-serialize.
 func writesetUniqueKeysFromSpec(
 	plan *TablePlan, tableSpec *sqlparser.TableSpec, deferredKeys []*sqlparser.IndexDefinition,
 ) (uniqueKeys [][]string, serializeReason string) {
 	if plan == nil || tableSpec == nil {
 		return nil, ""
+	}
+	if generatesAutoIncrement(plan, tableSpec) {
+		return nil, writesetReasonAutoIncrement
 	}
 	// No early return when the table has no secondary indexes: the primary
 	// key itself still has to match the identity (no prefix or expression).
@@ -1479,6 +1485,28 @@ func writesetUniqueKeysFromSpec(
 		}
 	}
 	return uniqueKeys, ""
+}
+
+// generatesAutoIncrement reports whether the target can generate a value for the
+// table's AUTO_INCREMENT column when the stream inserts a row: the source doesn't
+// send the column, or it can send a NULL for it. (It can send a zero too, but the
+// stream's sql_mode has NO_AUTO_VALUE_ON_ZERO.) MySQL picks the value when a
+// worker runs the INSERT, so with several workers a row can get a lower value than
+// one that has already committed. A reader that polls for values above the last
+// one it saw would then miss it.
+func generatesAutoIncrement(plan *TablePlan, tableSpec *sqlparser.TableSpec) bool {
+	for _, column := range tableSpec.Columns {
+		if column == nil || column.Type == nil || column.Type.Options == nil ||
+			!column.Type.Options.Autoincrement {
+			continue
+		}
+		// A table has at most one AUTO_INCREMENT column.
+		return !slices.ContainsFunc(plan.Fields, func(field *querypb.Field) bool {
+			return column.Name.EqualString(strings.Trim(field.Name, "`")) &&
+				field.Flags&uint32(querypb.MySqlFlag_NOT_NULL_FLAG) != 0
+		})
+	}
+	return false
 }
 
 // hasUniqueIndexOnColumns reports whether one of indexes is a unique index
