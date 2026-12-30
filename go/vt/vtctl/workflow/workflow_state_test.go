@@ -300,7 +300,7 @@ func TestGetCellsWithShardReadsSwitched(t *testing.T) {
 // --ignore-source-keyspace when nothing needs the source shards, and that the
 // flag fails with INVALID_ARGUMENT before the workflow is stopped otherwise.
 func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
-	deleteWorkflow := func(keepData *bool) func(context.Context, *testEnv, string) error {
+	deleteWorkflow := func(keepData bool) func(context.Context, *testEnv, string) error {
 		return func(ctx context.Context, env *testEnv, workflow string) error {
 			_, err := env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
 				Keyspace:             "ks",
@@ -336,7 +336,7 @@ func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
 			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
 			sourceShards: unsharded,
 			targetShards: sharded,
-			run:          deleteWorkflow(nil),
+			run:          deleteWorkflow(false),
 			wantErr:      "cannot read the state of workflow ks.wf without its source shards",
 		},
 		{
@@ -354,7 +354,7 @@ func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
 			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
 			sourceShards: sharded,
 			targetShards: unsharded,
-			run:          deleteWorkflow(new(false)),
+			run:          deleteWorkflow(false),
 			wantErr:      "cannot drop the target tables of workflow ks.wf_reverse without its source shards",
 		},
 		{
@@ -363,7 +363,7 @@ func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
 			workflowType: binlogdatapb.VReplicationWorkflowType_Reshard,
 			sourceShards: sharded,
 			targetShards: unsharded,
-			run:          deleteWorkflow(nil),
+			run:          deleteWorkflow(true),
 		},
 		{
 			name:         "delete lookup vindex backfill",
@@ -371,7 +371,7 @@ func TestIgnoreSourceKeyspaceWithinOneKeyspace(t *testing.T) {
 			workflowType: binlogdatapb.VReplicationWorkflowType_CreateLookupIndex,
 			sourceShards: unsharded,
 			targetShards: sharded,
-			run:          deleteWorkflow(nil),
+			run:          deleteWorkflow(false),
 		},
 	}
 	for _, tt := range tests {
