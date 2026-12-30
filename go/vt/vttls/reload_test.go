@@ -676,6 +676,92 @@ func TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs(t *testing.T) {
 	require.EqualValues(t, 1, warnings.Load(), "a CRL file that stays that way must not be warned about on every config")
 }
 
+// TestClientConfigKeepsTheLastCRLOfAnIntermediate checks, through real
+// handshakes, that a client whose CA file holds only the root keeps the last
+// CRL of the intermediate that issued its server's certificate, which only the
+// server's chain holds, when its CRL file holds another CA's CRL alone, both in
+// the configs ClientConfig builds before a reload and in those it builds
+// after one, and still once its CA file gains the other CA's root. Once the CA
+// file loses the root, the CRL is dropped.
+func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	root := path.Join(path.Dir(certs.ServerCA), "ca-cert.pem")
+	otherRoot := path.Join(path.Dir(other.ServerCA), "ca-cert.pem")
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	copyFile(t, ca, root)
+	copyFile(t, crl, certs.ServerCRL)
+	// The server presents its certificate followed by the intermediate's,
+	// which the client needs to build its chain to the root.
+	revokedServer, err := ServerConfig(certs.RevokedServerCert, certs.RevokedServerKey, "", "", certs.ServerCA)
+	require.NoError(t, err)
+	handshakeRevoked := func() handshakeResult {
+		config, err := ClientConfig(VerifyIdentity, "", "", ca, crl, certs.RevokedServerName)
+		require.NoError(t, err)
+		return handshake(t, revokedServer, config)
+	}
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "the intermediate's CRL must revoke the server for this test to be meaningful")
+	intermediate := loadOneCert(t, certs.ServerCA).Subject.String()
+
+	copyFile(t, crl, other.ServerCRL)
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a client must keep the last CRL of an intermediate before a reload")
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, intermediate, "a CRL file that holds no CRL of an intermediate still trusted must be reported, naming it")
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a client must keep the last CRL of an intermediate after a reload")
+
+	writeConcatenated(t, ca, root, otherRoot)
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, intermediate, "a CA file that only gains a root must not clear the report of the intermediate's CRL")
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked", "a CA file that only gains a root must keep the last CRL of an intermediate")
+
+	copyFile(t, ca, otherRoot)
+	_, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+	s, ok := clientCRLsInForce.Load(crlWatch{crl: crl, files: clientFilesKey{ca: ca}})
+	require.True(t, ok)
+	require.Len(t, s.(*clientCRLState).crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
+}
+
+// TestClientConfigWarnsOncePerCutOffOfItsCRLFile checks that a client warns
+// once about a CRL file that ends in an incomplete PEM block, and again only
+// once that file changes, not on every config it builds while the file stays
+// so: the MySQL and LDAP clients build one per connection.
+func TestClientConfigWarnsOncePerCutOffOfItsCRLFile(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	copyFile(t, ca, certs.ServerCA)
+	whole, err := os.ReadFile(certs.CombinedCRL)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(crl, whole, 0o600))
+	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+
+	var warnings atomic.Int32
+	warn := log.Warn
+	log.Warn = func(string, ...slog.Attr) { warnings.Add(1) }
+	t.Cleanup(func() { log.Warn = warn })
+	configs := func() {
+		t.Helper()
+		for range 10 {
+			_, err := ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+			require.NoError(t, err)
+		}
+	}
+
+	require.NoError(t, os.WriteFile(crl, whole[:len(whole)-10], 0o600))
+	configs()
+	require.EqualValues(t, 1, warnings.Load(), "a CRL file cut off must be warned about once, not on every config")
+	require.NoError(t, os.WriteFile(crl, whole[:len(whole)-20], 0o600))
+	configs()
+	require.EqualValues(t, 2, warnings.Load(), "a CRL file cut off elsewhere must be warned about again")
+}
+
 // TestReloadCachedFilesRefusesAFileCutOffMidWrite checks that ReloadCachedFiles
 // keeps what it loaded before when it finds a CA or CRL file that ends in an
 // incomplete PEM block, as one read while it is written does, rather than load

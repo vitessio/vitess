@@ -248,10 +248,13 @@ func warnExpiredCRL(crl *x509.RevocationList, key string) {
 		slog.Time("next_update", crl.NextUpdate),
 	)
 	// Warnings are rare, so sweeping the keys of CRLs that are no
-	// longer consulted here costs nothing worth counting.
+	// longer consulted here costs nothing worth counting. A key is
+	// deleted only while it still holds the time read here: one that
+	// another warning recorded meanwhile has to stay, or the next
+	// handshake would warn again at once.
 	expiredCRLWarnings.Range(func(key, last any) bool {
 		if time.Since(last.(time.Time)) >= expiredCRLWarningsSweepAfter {
-			expiredCRLWarnings.Delete(key)
+			expiredCRLWarnings.CompareAndDelete(key, last)
 		}
 		return true
 	})

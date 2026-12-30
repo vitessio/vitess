@@ -434,10 +434,12 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 //
 //   - While a certificate stays in the CA file, its last CRL stays in force
 //     until the CRL file holds a CRL of it again.
-//   - While the CA file stays the same, so does what it lets peers chain to,
-//     and the last CRL of an intermediate CA that only a peer's chain holds
-//     stays in force too. Its CRL is dropped when the CA file changes: only a
-//     handshake shows whether the intermediate is still trusted then. The CRL
+//   - While the CA file keeps every certificate it held, every chain it let
+//     peers build still holds, and the last CRL of an intermediate CA that
+//     only a peer's chain holds stays in force too. A CA file that only gains
+//     certificates, as one does at the start of a rotation, keeps it. Its CRL
+//     is dropped once the CA file loses a certificate: only a handshake shows
+//     whether the intermediate is still trusted then. The CRL
 //     of any other issuer that the CRL file held, such as a CA that the CA
 //     file does not trust at all, cannot be told from an intermediate's here,
 //     and is kept the same way.
@@ -451,12 +453,13 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 // forgets what was kept.
 func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileContents) ([]*x509.RevocationList, error) {
 	issuers := parseX509Certificates(ca.Contents)
-	return keepLastCRLs(inForce, fresh, issuers, sameCertificates(parseX509Certificates(inForceCA.Contents), issuers))
+	return keepLastCRLs(inForce, fresh, issuers, holdsCertificates(issuers, parseX509Certificates(inForceCA.Contents)))
 }
 
 // keepLastCRLs is KeepLastCRLs for the certificates of the CA file, issuers,
-// where sameCA says whether inForce was checked under that same CA file.
-func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, sameCA bool) ([]*x509.RevocationList, error) {
+// where caKept says whether they hold every certificate of the CA file that
+// inForce was checked under.
+func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, caKept bool) ([]*x509.RevocationList, error) {
 	if !FilesReloaded() {
 		return fresh, nil
 	}
@@ -521,7 +524,7 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	// told by its name and the key its CRLs name as their authority, and a CRL
 	// that names no key is taken to be of every key of its name, so that one
 	// of them cannot stay in the way of a re-keyed intermediate's.
-	if sameCA {
+	if caKept {
 		type issuerKey struct{ name, key string }
 		var order []issuerKey
 		lastOf := make(map[issuerKey][]*x509.RevocationList)
@@ -551,7 +554,7 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	}
 	return kept, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
 		"the CRL file holds no CRL of %s, whose last CRL therefore stays in force: put a CRL of each of them, of that scope or a complete one, in the CRL file. "+
-			"Otherwise, a CA certificate's CRL stays in force until the CA file no longer holds it, an intermediate CA's until the CA file changes, and any of them until the process restarts",
+			"Otherwise, a CA certificate's CRL stays in force until the CA file no longer holds it, an intermediate CA's until the CA file loses a certificate it held, and any of them until the process restarts",
 		strings.Join(missing, "; "))
 }
 
@@ -577,22 +580,14 @@ func carriedCRLs(last, freshOfIssuer []*x509.RevocationList) []*x509.RevocationL
 	return carried
 }
 
-// sameCertificates reports whether a and b hold the same certificates, in any
-// order.
-func sameCertificates(a, b []*x509.Certificate) bool {
-	set := func(certs []*x509.Certificate) map[string]struct{} {
-		s := make(map[string]struct{}, len(certs))
-		for _, cert := range certs {
-			s[string(cert.Raw)] = struct{}{}
-		}
-		return s
+// holdsCertificates reports whether certs holds every certificate of held.
+func holdsCertificates(certs, held []*x509.Certificate) bool {
+	set := make(map[string]struct{}, len(certs))
+	for _, cert := range certs {
+		set[string(cert.Raw)] = struct{}{}
 	}
-	sa, sb := set(a), set(b)
-	if len(sa) != len(sb) {
-		return false
-	}
-	for raw := range sa {
-		if _, found := sb[raw]; !found {
+	for _, cert := range held {
+		if _, found := set[string(cert.Raw)]; !found {
 			return false
 		}
 	}

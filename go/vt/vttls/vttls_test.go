@@ -474,9 +474,12 @@ func TestKeepLastCRLsOfACACertificateRenewedUnderTheSameKey(t *testing.T) {
 
 // TestKeepLastCRLsOfAnIntermediate checks that the last CRL of an intermediate
 // CA that the CA file does not hold, whose certificate only the peers' chains
-// hold, stays in force while the CA file stays the same, and only then. With
-// only the root in the CA file, a CRL file that holds another CA's CRL alone
-// says nothing about the intermediate below that root.
+// hold, stays in force while the CA file keeps every certificate it held, and
+// only then. With only the root in the CA file, a CRL file that holds another
+// CA's CRL alone says nothing about the intermediate below that root, and
+// neither does a CA file that gains the other CA's root next to it, as one
+// does at the start of a rotation. An intermediate is told by its name and the
+// key its CRLs name as their authority.
 func TestKeepLastCRLsOfAnIntermediate(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
@@ -495,11 +498,66 @@ func TestKeepLastCRLsOfAnIntermediate(t *testing.T) {
 		require.Len(t, kept, 2, "the CRL file's CRL and the last CRL of the intermediate")
 	})
 
-	t.Run("dropped once the CA file changes", func(t *testing.T) {
-		changed := TLSFileContents{Path: root.Path, Contents: append(append([]byte(nil), root.Contents...), otherRoot.Contents...)}
-		kept, err := KeepLastCRLs(inForce, fresh, root, changed)
+	t.Run("kept while the CA file only gains certificates", func(t *testing.T) {
+		gained := TLSFileContents{Path: root.Path, Contents: append(append([]byte(nil), root.Contents...), otherRoot.Contents...)}
+		kept, err := KeepLastCRLs(inForce, fresh, root, gained)
+		require.ErrorContains(t, err, intermediate, "a CA file that gains a root still trusts every chain it trusted, so the intermediate's CRL must stay")
+		require.Len(t, kept, 2, "the CRL file's CRL and the last CRL of the intermediate")
+	})
+
+	t.Run("dropped once the CA file loses a certificate", func(t *testing.T) {
+		kept, err := KeepLastCRLs(inForce, fresh, root, otherRoot)
 		require.NoError(t, err)
-		require.Equal(t, fresh, kept, "once the CA file changes, only a handshake shows whether the intermediate is still trusted")
+		require.Equal(t, fresh, kept, "once the CA file loses a certificate, only a handshake shows whether the intermediate is still trusted")
+	})
+
+	t.Run("an intermediate is told by its name and key", func(t *testing.T) {
+		// Two intermediates under one name with keys of their own, as a
+		// re-keyed intermediate and its predecessor are, whose CRLs name their
+		// key as their authority, or name none.
+		first, firstKey := selfSignedCA(t, 1, "intermediate", nil)
+		second, secondKey := selfSignedCA(t, 2, "", first.RawSubject)
+		withKey := func(ca *x509.Certificate, key *ecdsa.PrivateKey, number int64) *x509.RevocationList {
+			der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+				Number:     big.NewInt(number),
+				ThisUpdate: time.Now().Add(-time.Hour),
+				NextUpdate: time.Now().Add(time.Hour),
+			}, ca, key)
+			require.NoError(t, err)
+			crl, err := x509.ParseRevocationList(der)
+			require.NoError(t, err)
+			require.Equal(t, ca.SubjectKeyId, crl.AuthorityKeyId)
+			return crl
+		}
+		withoutKey := func(ca *x509.Certificate, key *ecdsa.PrivateKey) *x509.RevocationList {
+			crl, err := x509.ParseRevocationList(crlWithoutExtensions(t, ca, key))
+			require.NoError(t, err)
+			require.Empty(t, crl.AuthorityKeyId)
+			return crl
+		}
+		for _, tc := range []struct {
+			name      string
+			inForce   *x509.RevocationList
+			fresh     *x509.RevocationList
+			keepsBoth bool
+		}{
+			{name: "a newer CRL of the same key replaces the last", inForce: withKey(first, firstKey, 1), fresh: withKey(first, firstKey, 2)},
+			{name: "a CRL that names a key replaces one that names none", inForce: withoutKey(first, firstKey), fresh: withKey(second, secondKey, 1)},
+			{name: "a CRL that names no key replaces one that names a key", inForce: withKey(first, firstKey, 1), fresh: withoutKey(second, secondKey)},
+			{name: "a CRL of another key keeps the last", inForce: withKey(first, firstKey, 1), fresh: withKey(second, secondKey, 1), keepsBoth: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fresh := []*x509.RevocationList{tc.fresh}
+				kept, err := KeepLastCRLs([]*x509.RevocationList{tc.inForce}, fresh, root, root)
+				if !tc.keepsBoth {
+					require.NoError(t, err)
+					require.Equal(t, fresh, kept)
+					return
+				}
+				require.ErrorContains(t, err, "CN=intermediate", "a CRL of another key of the name says nothing about the key the last CRL named")
+				require.Equal(t, []*x509.RevocationList{tc.fresh, tc.inForce}, kept)
+			})
+		}
 	})
 
 	t.Run("a CRL of the intermediate in the CRL file is taken as it is", func(t *testing.T) {

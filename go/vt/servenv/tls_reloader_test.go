@@ -307,14 +307,16 @@ func TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails(t *testing.T) {
 		"a reload that made no config is a failed reload whatever its CRL reload did, and must not move the time of the last successful reload")
 }
 
-// TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileStaysTheSame
+// TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileKeepsItsCertificates
 // checks that the last CRL of an intermediate CA that only the clients' chains
-// hold stays in force while the CA file stays the same. With only the root in
-// the CA file, a CRL file that then holds another CA's CRL alone, halfway
-// through a rotation, says nothing about the intermediate that issues the
-// clients' certificates: dropping its CRL would admit a client it revokes. Once
-// the CA file changes, so may what the clients chain to, and its CRL goes.
-func TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileStaysTheSame(t *testing.T) {
+// hold stays in force while the CA file keeps every certificate it held. With
+// only the root in the CA file, a CRL file that then holds another CA's CRL
+// alone, halfway through a rotation, says nothing about the intermediate that
+// issues the clients' certificates: dropping its CRL would admit a client it
+// revokes. Neither does a CA file that gains the other CA's root next to the
+// first, the first step of a rotation. Once the CA file loses the root, so may
+// what the clients chain to, and its CRL goes.
+func TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileKeepsItsCertificates(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	vttls.SetFilesReloadedForTest(t, true)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
@@ -362,14 +364,21 @@ func TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileStaysTheSame(t 
 	require.ErrorContains(t, revoked().serverErr, "Certificate revoked", "a reload that succeeds must keep the last CRL of an intermediate while the CA file stays the same")
 	require.NoError(t, handshake(certs.ClientCert, certs.ClientKey).serverErr, "a client of the intermediate that no CRL revokes must still be accepted")
 
-	// The CA file changes: the intermediate's CRL is dropped.
+	// The CA file gains the other CA's root next to the first: every chain the
+	// clients built still holds, and the intermediate's CRL stays.
 	rootPEM, err := os.ReadFile(root)
 	require.NoError(t, err)
-	otherRoot, err := os.ReadFile(path.Join(path.Dir(other.ClientCA), "ca-cert.pem"))
+	otherRoot := path.Join(path.Dir(other.ClientCA), "ca-cert.pem")
+	otherRootPEM, err := os.ReadFile(otherRoot)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(files.CA, append(rootPEM, otherRoot...), 0o600))
+	require.NoError(t, os.WriteFile(files.CA, append(rootPEM, otherRootPEM...), 0o600))
+	require.ErrorContains(t, reloader.Reload(false), intermediate, "a CA file that only gains a root must not clear the report of the intermediate's CRL")
+	require.ErrorContains(t, revoked().serverErr, "Certificate revoked", "a CA file that only gains a root must keep the last CRL of an intermediate")
+
+	// The CA file loses the first root: the intermediate's CRL is dropped.
+	copyFile(t, files.CA, otherRoot)
 	require.NoError(t, reloader.Reload(false))
-	assert.Len(t, reloader.crls, 1, "the CRL of an intermediate must be dropped once the CA file changes")
+	assert.Len(t, reloader.crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
 }
 
 // TestTLSReloaderReloadCRLKeepsTheLastCRLOnlyWhileFilesAreReloaded checks the
