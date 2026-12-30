@@ -2384,7 +2384,7 @@ func TestTargetedLockReleaseRunsAfterRefusedCatchUp(t *testing.T) {
 	}
 }
 
-// TestSetOfUnversionedValueSends:an older vtgate keeps no versions, and a
+// TestSetOfUnversionedValueSends: an older vtgate keeps no versions, and a
 // SET that failed on one shard there leaves the value stored with none, so a
 // reserved connection may not hold it. Outside a transaction, a SET of the
 // same value here sends it to every reserved connection, rather than
@@ -2685,7 +2685,7 @@ func TestTargetedSetOfStoredTextAfterChangeOnConnection(t *testing.T) {
 	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
-// TestAcceptedSettingSkippedInTransaction:MySQL accepts
+// TestAcceptedSettingSkippedInTransaction: MySQL accepts
 // explicit_defaults_for_timestamp alone on 40-60 and refuses time_zone, so
 // the connection stays behind. In a transaction, a corrective time_zone SET
 // catches it up without sending explicit_defaults_for_timestamp again, which
