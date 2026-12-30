@@ -827,6 +827,24 @@ func TestVStreamerGroupDrainBeforeReaderErrorAtVSchemaChange(t *testing.T) {
 	}
 }
 
+// ddlTxns is the number of commits before the DDL of ddlBinlog.
+const ddlTxns = 5
+
+// ddlBinlog writes ddlTxns transactions on group_t1 and then a DDL on it that
+// reloads the schema, and returns the position before them and their binlog
+// events.
+func ddlBinlog(t *testing.T) (string, []mysql.BinlogEvent) {
+	t.Helper()
+	groupTestTable(t)
+	pos := primaryPosition(t)
+	execStatements(t, append(inserts("group_t1", 0, ddlTxns), "alter table group_t1 add column extra int"))
+	// Up to the DDL: its GTID and query events follow the last commit.
+	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
+		return xidsSeen(evs) == ddlTxns && !evs[len(evs)-1].IsXID() && !evs[len(evs)-1].IsGTID()
+	})
+	return pos, evs
+}
+
 // TestVStreamerGroupFlushBeforeDDLReload checks that commits held because a
 // DDL is queued are sent before the stream reloads the schema at that DDL,
 // which waits for MySQL to commit the DDL and can take a while.
@@ -835,14 +853,8 @@ func TestVStreamerGroupFlushBeforeDDLReload(t *testing.T) {
 	HeartbeatTime = time.Minute
 	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
 
-	groupTestTable(t)
-	pos := primaryPosition(t)
-	const txns = 5
-	execStatements(t, append(inserts("group_t1", 0, txns), "alter table group_t1 add column extra int"))
-	// Up to the DDL: its GTID and query events follow the last commit.
-	evs := captureBinlog(t, pos, func(evs []mysql.BinlogEvent) bool {
-		return xidsSeen(evs) == txns && !evs[len(evs)-1].IsXID() && !evs[len(evs)-1].IsGTID()
-	})
+	const txns = ddlTxns
+	pos, evs := ddlBinlog(t)
 
 	var sent, sentAtReload atomic.Int32
 	sentAtReload.Store(-1)
@@ -865,6 +877,52 @@ func TestVStreamerGroupFlushBeforeDDLReload(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, txns, sentAtReload.Load(), "held commits waited for the schema reload")
+}
+
+// TestVStreamerGroupSendFailsBeforeDDLReload checks what happens when sending
+// the held commits before the schema reload at a DDL fails: if the consumer
+// stopped the stream (its send returned io.EOF), the stream ends there
+// without an error, and otherwise it ends with the send's error. Either way,
+// it does not go on to reload the schema.
+func TestVStreamerGroupSendFailsBeforeDDLReload(t *testing.T) {
+	origHeartbeatTime := HeartbeatTime
+	HeartbeatTime = time.Minute
+	t.Cleanup(func() { HeartbeatTime = origHeartbeatTime })
+
+	pos, evs := ddlBinlog(t)
+	for _, tc := range []struct {
+		name    string
+		sendErr error
+		wantErr string
+	}{
+		{name: "stopped", sendErr: io.EOF},
+		{name: "failed", sendErr: errors.New("send failed"), wantErr: "failed to send grouped transactions: send failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sends atomic.Int32
+			var reloaded atomic.Bool
+			fail := func(vs *vstreamer) {
+				vs.send = func([]*binlogdatapb.VEvent) error {
+					sends.Add(1)
+					return tc.sendErr
+				}
+				vs.schemaReloadForTest = func() { reloaded.Store(true) }
+			}
+			gs := replayGroupStream(t, pos, evs, nil, nil, fail)
+			select {
+			case <-gs.ended:
+			case <-time.After(groupTestWait):
+				require.FailNow(t, "the stream did not end when its send failed")
+			}
+			if tc.wantErr == "" {
+				require.NoError(t, gs.result)
+			} else {
+				require.ErrorContains(t, gs.result, tc.wantErr)
+			}
+			require.False(t, reloaded.Load(), "the stream reloaded the schema after its send failed")
+			require.EqualValues(t, 1, sends.Load(), "the stream sent again after its send failed")
+		})
+	}
 }
 
 // compressedTxnTxns and compressedTxnPacketSize are the commits held before
