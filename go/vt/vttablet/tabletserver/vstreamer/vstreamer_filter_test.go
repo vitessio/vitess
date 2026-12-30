@@ -33,9 +33,15 @@ import (
 // tableMapEvent returns a TABLE_MAP event with table id 42 for table
 // vttest.<name>.
 func tableMapEvent(format mysql.BinlogFormat, name string) mysql.BinlogEvent {
+	return dbTableMapEvent(format, "vttest", name)
+}
+
+// dbTableMapEvent returns a TABLE_MAP event with table id 42 for table
+// <database>.<name>.
+func dbTableMapEvent(format mysql.BinlogFormat, database, name string) mysql.BinlogEvent {
 	return mysql.NewTableMapEvent(format, mysql.NewFakeBinlogStream(), 42, &mysql.TableMap{
 		Flags:     0x8090,
-		Database:  "vttest",
+		Database:  database,
 		Name:      name,
 		Types:     []byte{binlog.TypeLongLong, binlog.TypeVarchar},
 		CanBeNull: mysql.NewServerBitmap(2),
@@ -53,34 +59,62 @@ func skippedTableMapEvent() (mysql.BinlogEvent, mysql.BinlogFormat) {
 // enough state for parseEvent to handle a TABLE_MAP event.
 func newFilterTestVStreamer(format mysql.BinlogFormat, rules []*binlogdatapb.Rule) *vstreamer {
 	return &vstreamer{
-		cp:     dbconfigs.New(&mysql.ConnParams{DbName: "vttest"}),
-		filter: &binlogdatapb.Filter{Rules: rules},
-		plans:  make(map[uint64]*streamerPlan),
-		format: format,
+		cp:            dbconfigs.New(&mysql.ConnParams{DbName: "vttest"}),
+		filter:        &binlogdatapb.Filter{Rules: rules},
+		plans:         make(map[uint64]*streamerPlan),
+		skippedTables: make(map[uint64]skippedTable),
+		format:        format,
 	}
 }
 
-// TestParseEventTableMapIDReuse checks that a TABLE_MAP event of a table that
-// the filter skips does not hide a matching table that later gets the same
-// table id, as can happen when mysqld restarts without the vstreamer noticing.
+// TestParseEventTableMapIDReuse checks that a table id that moves to another
+// table, as can happen when mysqld restarts without the vstreamer noticing,
+// is planned again: a TABLE_MAP event of a table that the stream skips must
+// not hide a streamed table that later gets the same id, and a streamed
+// table's plan must not be reused for a table of the same name in another
+// database. All events use table id 42; the last one is for the streamed
+// table vttest.customer, and it must produce its FIELD event.
 func TestParseEventTableMapIDReuse(t *testing.T) {
 	format := mysql.NewMySQL56BinlogFormat()
-	vs := newFilterTestVStreamer(format, []*binlogdatapb.Rule{{Match: "/^customer$/"}})
-	vs.ctx = t.Context()
-	vs.se = engine.se
-	vs.vse = engine
-	// The test schema has no table customer: build its plan from the event.
-	vs.filter.FieldEventMode = binlogdatapb.Filter_BEST_EFFORT
+	type table struct{ database, name string }
+	customer := table{"vttest", "customer"}
+	testCases := []struct {
+		name   string
+		before []table
+	}{
+		{"table not in filter", []table{{"vttest", "orders"}}},
+		{"table in another database", []table{{"otherdb", "orders"}}},
+		{"internal table", []table{{"vttest", "_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_"}}},
+		{"streamed table, then table not in filter", []table{customer, {"vttest", "orders"}}},
+		{"streamed table, then table in another database", []table{customer, {"otherdb", "orders"}}},
+		{"streamed table, then same table name in another database", []table{customer, {"otherdb", "customer"}}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newFilterTestVStreamer(format, []*binlogdatapb.Rule{{Match: "/^customer$/"}})
+			vs.ctx = t.Context()
+			vs.se = engine.se
+			vs.vse = engine
+			// The test schema has no table customer: build its plan from the event.
+			vs.filter.FieldEventMode = binlogdatapb.Filter_BEST_EFFORT
 
-	vevents, err := vs.parseEvent(tableMapEvent(format, "orders"), nil)
-	require.NoError(t, err)
-	require.Empty(t, vevents)
+			for i, tbl := range tc.before {
+				vevents, err := vs.parseEvent(dbTableMapEvent(format, tbl.database, tbl.name), nil)
+				require.NoError(t, err)
+				if tbl == customer {
+					require.Lenf(t, vevents, 1, "event %d", i)
+				} else {
+					require.Emptyf(t, vevents, "event %d", i)
+				}
+			}
 
-	vevents, err = vs.parseEvent(tableMapEvent(format, "customer"), nil)
-	require.NoError(t, err)
-	require.Len(t, vevents, 1)
-	require.Equal(t, binlogdatapb.VEventType_FIELD, vevents[0].Type)
-	assert.Equal(t, "customer", vevents[0].FieldEvent.TableName)
+			vevents, err := vs.parseEvent(dbTableMapEvent(format, customer.database, customer.name), nil)
+			require.NoError(t, err)
+			require.Len(t, vevents, 1)
+			require.Equal(t, binlogdatapb.VEventType_FIELD, vevents[0].Type)
+			assert.Equal(t, "customer", vevents[0].FieldEvent.TableName)
+		})
+	}
 }
 
 // TestParseEventTableMapNotInFilterAllocs checks that a TABLE_MAP event of a
