@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Validate that the go versions in go.mod, CI test workflows
 # and docker/bootstrap/Dockerfile are compatible.

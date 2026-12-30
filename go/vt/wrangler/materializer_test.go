@@ -1935,6 +1935,31 @@ func TestExternalizeVindex(t *testing.T) {
 	}
 }
 
+// TestLegacyCreateRejectsEmptyWorkflowName ensures that the legacy MoveTables
+// and Materialize creates refuse an empty workflow name. They insert their
+// streams with VReplicationExec, so the checks in the vtctld server and in the
+// tablet manager's CreateVReplicationWorkflow do not see them.
+func TestLegacyCreateRejectsEmptyWorkflowName(t *testing.T) {
+	ms := &vtctldatapb.MaterializeSettings{
+		// The legacy Materialize takes the workflow name from its JSON spec,
+		// so it is empty when the spec leaves the field out.
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+			CreateDdl:        "t1ddl",
+		}},
+	}
+	env, ctx := newTestMaterializerEnv(t, ms, []string{"0"}, []string{"0"})
+
+	err := env.wr.Materialize(ctx, ms)
+	require.ErrorContains(t, err, "workflow name cannot be empty", "Materialize")
+
+	err = env.wr.MoveTables(ctx, "", "sourceks", "targetks", "t1", "", "", false, "", true, false, "", false, false, "", defaultOnDDL, nil, false, false)
+	require.ErrorContains(t, err, "workflow name cannot be empty", "MoveTables")
+}
+
 func TestMaterializerOneToOne(t *testing.T) {
 	ms := &vtctldatapb.MaterializeSettings{
 		Workflow:       "workflow",

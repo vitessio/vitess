@@ -1886,7 +1886,7 @@ func (tsv *TabletServer) Release(ctx context.Context, target *querypb.Target, tr
 	if reservedID == 0 && transactionID == 0 {
 		return vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.NoSuchSession, "connection ID and transaction ID do not exist")
 	}
-	return tsv.execRequest(
+	return tsv.execRequestIgnoringTargetType(
 		ctx, tsv.loadQueryTimeout(),
 		"Release", "", nil,
 		target, nil, true, /* allowOnShutdown */
@@ -1986,6 +1986,27 @@ func (tsv *TabletServer) execRequest(
 	target *querypb.Target, options *querypb.ExecuteOptions, allowOnShutdown bool,
 	exec func(ctx context.Context, logStats *tabletenv.LogStats) error,
 ) (err error) {
+	return tsv.execRequestInternal(ctx, timeout, requestName, sql, bindVariables, target, options, allowOnShutdown, false, exec)
+}
+
+// execRequestIgnoringTargetType is like execRequest, but it does not verify
+// the tablet type of the target. Release uses it so that resources reserved
+// for the previous tablet type can still be released after a type change.
+func (tsv *TabletServer) execRequestIgnoringTargetType(
+	ctx context.Context, timeout time.Duration,
+	requestName, sql string, bindVariables map[string]*querypb.BindVariable,
+	target *querypb.Target, options *querypb.ExecuteOptions, allowOnShutdown bool,
+	exec func(ctx context.Context, logStats *tabletenv.LogStats) error,
+) (err error) {
+	return tsv.execRequestInternal(ctx, timeout, requestName, sql, bindVariables, target, options, allowOnShutdown, true, exec)
+}
+
+func (tsv *TabletServer) execRequestInternal(
+	ctx context.Context, timeout time.Duration,
+	requestName, sql string, bindVariables map[string]*querypb.BindVariable,
+	target *querypb.Target, options *querypb.ExecuteOptions, allowOnShutdown, ignoreTargetType bool,
+	exec func(ctx context.Context, logStats *tabletenv.LogStats) error,
+) (err error) {
 	span, ctx := trace.NewSpan(ctx, "TabletServer."+requestName)
 	if options != nil {
 		span.Annotate("isolation-level", options.TransactionIsolation)
@@ -2011,7 +2032,7 @@ func (tsv *TabletServer) execRequest(
 		return err
 	}
 
-	if err = tsv.sm.StartRequest(ctx, target, allowOnShutdown); err != nil {
+	if err = tsv.sm.startRequest(ctx, target, allowOnShutdown, ignoreTargetType); err != nil {
 		return err
 	}
 

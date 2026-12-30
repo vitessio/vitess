@@ -24,9 +24,11 @@
         - [Connection character sets restricted](#vttablet-connection-charsets-restricted)
         - [VTGate reports `REPLACE` statements as `REPLACE`](#vtgate-replace-statement-type)
         - [Qualified stars are no longer coalesced by `JOIN ... USING`](#vtgate-qualified-star-join-using)
+        - [Declared column lists must match their select list](#vtgate-column-list-length)
         - [Log messages are becoming constant, with values in attributes](#log-constant-messages)
         - [gRPC mTLS authorization checks only the verified client certificate and refuses empty entries](#grpc-mtls-verified-leaf)
         - [Comment directives apply only to their statement](#vtgate-statement-directive-options)
+        - [Versioned comments in statements sent to MySQL as written are refused](#vttablet-forwarded-versioned-comments)
     - **[Deprecations](#deprecations)**
         - [CLI Flags](#deprecated-cli-flags)
         - [Legacy streaming-path plan types in query rules](#deprecated-selectstream-rule-plan)
@@ -86,6 +88,7 @@
         - [A dormant tablet throttler refreshes its tablet inventory once a minute](#vttablet-throttler-dormant-inventory-refresh)
         - [New `DDLCommitWait` type in the `Waits` timings](#vttablet-ddl-commit-wait-timings)
         - [Replication initialization is serialized with reparents](#vttablet-replication-init-shard-lock)
+        - [Warning for MySQL servers with `lower_case_table_names` other than 0](#vttablet-lower-case-table-names-warning)
     - **[VTCtld](#minor-changes-vtctld)**
         - [MySQL version-aware reparent candidate election](#vtctld-version-aware-reparent)
     - **[Backup/Restore](#minor-changes-backup)**
@@ -390,6 +393,16 @@ MySQL coalesces the join columns of a `JOIN ... USING` for an unqualified `*` on
 
 See [#20759](https://github.com/vitessio/vitess/pull/20759) for details.
 
+#### <a id="vtgate-column-list-length"/>Declared column lists must match their select list</a>
+
+MySQL rejects a derived table or common table expression whose declared column list does not have one name for each column of its select list (error 1353). VTGate now rejects these itself with `VT03033`, except for a statement that it passes to an unsharded keyspace as written, which MySQL still rejects. Most previously failed inside VTGate with a panic or an internal error, or in MySQL with error 1353.
+
+**Impact**: A derived table, or a CTE in a `WITH` clause without `RECURSIVE`, whose list is longer than its select list was accepted with the extra names ignored, and the statement ran wherever VTGate planned it without sending the list to MySQL, as in `select a from (select count(*) from user) as x(a, b)`. Such statements now fail.
+
+**Migration**: remove the extra names from the column list, since the corrected statement runs before and after the upgrade.
+
+See [#20633](https://github.com/vitessio/vitess/pull/20633) for details.
+
 #### <a id="log-constant-messages"/>Log messages are becoming constant, with values in attributes</a>
 
 Log messages across Vitess are being converted to constant messages, with the values they used to contain, such as tablet aliases, keyspaces, tables, positions, queries and errors, in structured attributes ([#21323](https://github.com/vitessio/vitess/issues/21323)). This keeps row data and query text out of the message itself. Some components are converted in this release, and others will follow.
@@ -435,6 +448,20 @@ The execute options that the `WORKLOAD_NAME`, `PRIORITY`, `CONSOLIDATOR` and `QU
 **Migration**: a client that relied on a `WORKLOAD_NAME` directive carrying over to later statements has to repeat the directive on each statement, or, over gRPC, set `WorkloadName` in its session's `Options`. A gRPC client that uses `WORKLOAD_NAME`, `PRIORITY` or `CONSOLIDATOR` directives should start new sessions, for example by recycling its connection pool, once every VTGate runs v25.
 
 See [#22008](https://github.com/vitessio/vitess/pull/22008) for details.
+
+#### <a id="vttablet-forwarded-versioned-comments"/>Versioned comments in statements sent to MySQL as written are refused</a>
+
+VTTablet now refuses a statement that it sends to MySQL as the client wrote it when its text contains a versioned comment (`/*!` or `/*M!`), with `versioned comments are not supported in a statement that is sent to MySQL as written` (error 1235). VTGate and VTTablet expand or skip a versioned comment by `--mysql-server-version`, not by the server's actual version, so MySQL could run a different statement from the one Vitess planned. Savepoint, `FLUSH` and `SHOW ENGINE` statements are now sent as Vitess parsed them, and a versioned comment that applies now fails to parse when it is nested inside another one that applies.
+
+**Impact**:
+
+- These statements fail when they contain `/*!` or `/*M!`, even inside a quoted string or identifier: the `SHOW` forms that VTTablet sends as written, such as `SHOW GRANTS`; `OPTIMIZE` and `REPAIR`, for example with `/*!40000 NO_WRITE_TO_BINLOG */`; `DO`; `LOAD DATA`; DDL that Vitess parses only partially; `UNLOCK TABLES` sent straight to VTTablet; and reserved-connection settings that a gRPC client writes itself.
+- Statements that Vitess sends as SQL generated from the parse are unaffected, including the `SHOW /*!40100 ENGINE*/ INNODB STATUS` that Percona Toolkit and innotop send, and most versioned comments in mysqldump output (`/*!40000 ALTER TABLE … DISABLE KEYS */`, `/*!50001 CREATE … VIEW … */`, `/*!50100 PARTITION BY … */`, `SELECT /*!40001 SQL_NO_CACHE */` and `/*!40101 SET … */`). A column's `/*!50606 STORAGE DISK */` or `/*!50606 STORAGE MEMORY */` is an exception: Vitess parses such a `CREATE TABLE` only partially, so VTTablet refuses it.
+- While only some VTTablets are upgraded, a direct DDL that Vitess parses only partially and that contains a versioned comment runs on the shards whose VTTablet isn't upgraded yet and is refused on the others. VTGate sends such a DDL to every shard as written and doesn't undo it on the shards where it ran, so the shards' schemas can differ.
+
+**Migration**: remove the versioned comment from such statements, or write it out as the statement MySQL should run. Remove it from direct DDL that Vitess parses only partially before you upgrade the first VTTablet. The refusal is in VTTablet and takes effect once VTTablet is upgraded. The parser changes take effect in each of VTGate and VTTablet as soon as it is upgraded.
+
+See [#22540](https://github.com/vitessio/vitess/pull/22540) for details.
 
 ### <a id="deprecations"/>Deprecations</a>
 
@@ -1098,6 +1125,23 @@ See [#21887](https://github.com/vitessio/vitess/pull/21887) for details.
 A replica now initializes replication at startup, and after a restore, under the shard lock, so a tablet that restarts or finishes a restore while an `EmergencyReparentShard` holds the shard lock no longer reconnects to the old primary. If another operation holds the lock for longer than the new `--init-replication-lock-wait` flag (default `1s`), the replica leaves replication unchanged and stays `NOT_SERVING` until VTOrc, a reparent or an operator starts replication; VTOrc has been required since v16. Replicas that restart together contend for the lock as well. The new `ReplicationInitDeferred` gauge is `1` while a replica waits this way. A longer wait lets replicas that restart together take turns, but a reparent that holds the lock can wait as long for the tablet's RPCs, so keep it well below the reparent's `--wait-replicas-timeout`. A tablet that waits out a reparent also initializes right after the reparent releases the lock, while the shard record can still name the old primary until the new primary publishes itself ([#21670](https://github.com/vitessio/vitess/issues/21670)): it then fails to start if the old primary doesn't answer, or can replicate from it if it does.
 
 See [#21802](https://github.com/vitessio/vitess/pull/21802) for details.
+
+#### <a id="vttablet-lower-case-table-names-warning"/>Warning for MySQL servers with `lower_case_table_names` other than 0</a>
+
+Toward its clients, Vitess behaves like a MySQL server that runs with `lower_case_table_names=0`: it matches database names, table names and table aliases exactly. Toward its own MySQL servers, it assumes that they run with `0` as well. `0`, MySQL's default on Linux, is the only setting that Vitess supports in production, and every MySQL server in a production Vitess cluster has to use it.
+
+VTTablet now logs a warning when its MySQL server runs with another value. The new `MysqlLowerCaseTableNames` gauge reports the value, so operators can find those tablets; it is `-1` while VTTablet has not read the value or could not read it. VTTablet only warns, because some development setups run with `1` or `2`, such as local clusters on macOS, where `2` is MySQL's default and MySQL refuses to initialize a data directory with `0` on a case-insensitive volume.
+
+If a MySQL server behind Vitess runs with `1` or `2` instead, Vitess's behavior is undefined, on any cluster. For example, DDL that spells a table name in a different case can alter the table when it should fail, and table ACLs and query rules written for a table may not apply to a query that spells its name in a different case. A cluster in that state may appear to work. It happens most often by accident on a development cluster, such as a local cluster on macOS. Make every change, whether to Vitess or to an application and its schema, for `0`, and don't rely on how a cluster with `1` or `2` behaves.
+
+To run a macOS development cluster with `0`, put `VTDATAROOT` on a case-sensitive APFS volume and set `lower_case_table_names=0` in a file that `EXTRA_MY_CNF` names.
+
+**Impact**: None for servers that run with `lower_case_table_names=0`. A production server that runs with `1` or `2` should be replaced by one that runs with `0`: MySQL only sets `lower_case_table_names` when it initializes its data directory, so this requires a dump and a reload into a new server. A server that runs with `1` stores database and table names in lowercase, and they stay lowercase after the reload. Before you start VTTablet on the new server:
+
+- Make sure that the database has the exact name that VTTablet expects: `vt_` followed by the keyspace name, or the value of `--init-db-name-override`. For a keyspace called `Commerce`, that is `vt_Commerce`, not `vt_commerce`. If VTTablet doesn't find its database, it can create an empty one and serve from it or, with `--restore-from-backup`, delete the reloaded data and restore the latest backup.
+- Use the lowercase table names in applications, the VSchema, routing rules, table ACLs and query rules.
+
+See [#22560](https://github.com/vitessio/vitess/pull/22560) for details.
 
 ### <a id="minor-changes-vtctld"/>VTCtld</a>
 

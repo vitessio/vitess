@@ -91,6 +91,9 @@ type workflowMetadata struct {
 	targetShards                  sets.Set[string]
 	maxVReplicationLag            float64
 	maxVReplicationTransactionLag float64
+
+	// primaries are the target shard primaries that have the workflow.
+	primaries []*topo.TabletInfo
 }
 
 var vrepLogQuery = strings.TrimSpace(`
@@ -304,6 +307,7 @@ func (wf *workflowFetcher) buildWorkflows(
 			}
 
 			metadata := workflowMetadataMap[workflowName]
+			metadata.primaries = append(metadata.primaries, sw.tablet)
 			err := scanWorkflow(workflow, wfres, sw.tablet, sw.shard, metadata, copyStatesByShardStreamId)
 			if err != nil {
 				return nil, err
@@ -327,13 +331,11 @@ func (wf *workflowFetcher) buildWorkflows(
 	if req.IncludeLogs {
 		var fetchLogsWG sync.WaitGroup
 
-		for _, workflow := range workflowsMap {
+		for name, workflow := range workflowsMap {
 			// Fetch logs for all streams associated with this workflow in the background.
-			fetchLogsWG.Add(1)
-			go func(ctx context.Context, workflow *vtctldatapb.Workflow) {
-				defer fetchLogsWG.Done()
-				wf.fetchStreamLogs(ctx, req.Keyspace, workflow)
-			}(ctx, workflow)
+			fetchLogsWG.Go(func() {
+				wf.fetchStreamLogs(ctx, req.Keyspace, workflowMetadataMap[name].primaries, workflow)
+			})
 		}
 
 		// Wait for all the log fetchers to finish.
@@ -495,7 +497,10 @@ func updateWorkflowWithMetadata(workflow *vtctldatapb.Workflow, meta *workflowMe
 	workflow.MaxVReplicationTransactionLag = int64(meta.maxVReplicationTransactionLag)
 }
 
-func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string, workflow *vtctldatapb.Workflow) {
+// fetchStreamLogs reads the logs of the workflow's streams from the given
+// primary tablets of the keyspace and adds them to the streams. If a tablet
+// cannot be read, it records the error on every stream of the workflow.
+func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string, primaries []*topo.TabletInfo, workflow *vtctldatapb.Workflow) {
 	span, ctx := trace.NewSpan(ctx, "workflowFetcher.workflow.fetchStreamLogs")
 	defer span.Finish()
 
@@ -518,7 +523,7 @@ func (wf *workflowFetcher) fetchStreamLogs(ctx context.Context, keyspace string,
 		return
 	}
 
-	vx := vexec.NewVExec(keyspace, workflow.Name, wf.ts, wf.tmc, wf.parser)
+	vx := vexec.NewVExecForPrimaries(workflow.Name, primaries, wf.tmc, wf.parser)
 	results, err := vx.QueryContext(ctx, query)
 	if err != nil {
 		// Note that we do not return here. If there are any query results

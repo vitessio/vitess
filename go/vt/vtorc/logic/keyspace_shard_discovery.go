@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtorc/inst"
 )
 
@@ -67,13 +68,23 @@ func RefreshAllKeyspacesAndShards(ctx context.Context) error {
 		}
 
 		eg.Go(func() error {
-			return refreshKeyspaceHelper(egCtx, keyspace)
+			return ignoreNoNode(refreshKeyspaceHelper(egCtx, keyspace))
 		})
 		eg.Go(func() error {
-			return refreshAllShards(egCtx, keyspace)
+			return ignoreNoNode(refreshAllShards(egCtx, keyspace))
 		})
 	}
 	return eg.Wait()
+}
+
+// ignoreNoNode drops the error for a keyspace that is not in the topo, so that
+// one deleted or not yet created keyspace does not cancel the refresh of the
+// others. The refresh functions have already logged it.
+func ignoreNoNode(err error) error {
+	if topo.IsErrType(vterrors.RootCause(err), topo.NoNode) {
+		return nil
+	}
+	return err
 }
 
 // RefreshKeyspaceAndShard refreshes the keyspace record and shard record for the given keyspace and shard.

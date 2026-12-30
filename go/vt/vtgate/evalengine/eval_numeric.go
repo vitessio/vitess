@@ -43,6 +43,7 @@ type (
 	evalInt64 struct {
 		i          int64
 		bitLiteral bool
+		isBoolean  bool
 	}
 
 	evalUint64 struct {
@@ -72,8 +73,8 @@ var (
 )
 
 var (
-	evalBoolTrue  = &evalInt64{i: 1}
-	evalBoolFalse = &evalInt64{i: 0}
+	evalBoolTrue  = &evalInt64{i: 1, isBoolean: true}
+	evalBoolFalse = &evalInt64{i: 0, isBoolean: true}
 )
 
 func newEvalUint64(u uint64) *evalUint64 {
