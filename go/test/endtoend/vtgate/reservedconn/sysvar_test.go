@@ -1457,6 +1457,34 @@ func TestSetWithProbeShardBehind(t *testing.T) {
 	}
 }
 
+// TestSetOfStoredTextAfterProcedure: both shards hold reserved connections,
+// and a procedure sets time_zone on -80's, which vtgate doesn't see. -80
+// holds keyspace ID 0, so the probe of an untargeted SET runs there. A SET
+// of the stored text finds the connection holds another value, and sets it
+// back.
+func TestSetOfStoredTextAfterProcedure(t *testing.T) {
+	conn, err := mysql.Connect(t.Context(), &vtParams)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+	var connID string
+	for _, shard := range []string{"80-", "-80"} {
+		utils.Exec(t, conn, "use `"+keyspaceName+":"+shard+"`")
+		utils.Exec(t, conn, "create temporary table after_procedure(id bigint)")
+		_, connID = connValue(t, conn, "time_zone")
+	}
+	utils.Exec(t, conn, "call set_time_zone()")
+	value, _ := connValue(t, conn, "time_zone")
+	require.Equal(t, "+02:00", value)
+
+	utils.Exec(t, conn, "use "+keyspaceName)
+	utils.Exec(t, conn, "set time_zone = '+01:00'")
+	utils.Exec(t, conn, "use `"+keyspaceName+":-80`")
+	value, id := connValue(t, conn, "time_zone")
+	assert.Equal(t, "+01:00", value)
+	assert.Equal(t, connID, id)
+}
+
 // TestSetVarAfterHintedValue: on a vtgate that advertises MySQL 8.0, a
 // session with no reserved connection carries sql_safe_updates in a SET_VAR
 // hint. The probe would run without the hint and read the connection's own

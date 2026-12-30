@@ -4780,8 +4780,9 @@ func TestUntargetedSetBeforeTransaction(t *testing.T) {
 }
 
 // TestUnchangedSetInTransaction: a SET of the value the session already
-// holds sends nothing, so a connection that hasn't joined the session's
-// transaction doesn't join it, and a single-shard transaction carries on.
+// holds sends no set, so a connection that hasn't joined the session's
+// transaction doesn't join it, and a single-shard transaction carries on. An
+// untargeted one runs only the probe, on -20, which holds keyspace ID 0.
 func TestUnchangedSetInTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -4813,9 +4814,17 @@ func TestUnchangedSetInTransaction(t *testing.T) {
 			sent(other)
 
 			session.TargetString = tc.target
+			if tc.target == "" {
+				// the connection holds the value, so MySQL returns no row
+				first.SetResults([]*sqltypes.Result{{}})
+			}
 			env.exec(t, session, "set time_zone = '+01:00'")
 			session.TargetString = KsTestSharded
-			assert.Empty(t, sqls(sent(first)))
+			if tc.target == "" {
+				assert.Equal(t, []string{"select '+01:00' from dual where @@time_zone != '+01:00'"}, sqls(sent(first)), "only the probe")
+			} else {
+				assert.Empty(t, sqls(sent(first)))
+			}
 			assert.Empty(t, sqls(sent(other)), "the connection doesn't join the transaction")
 			if tc.noConnection {
 				for _, ss := range session.ShardSessions {

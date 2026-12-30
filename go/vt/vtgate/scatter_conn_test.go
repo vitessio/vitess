@@ -2358,7 +2358,8 @@ func TestUnlockTablesRunsAfterRefusedCatchUp(t *testing.T) {
 // same value here sends it to every reserved connection, rather than
 // returning OK with no send, whether the value is a literal or an
 // expression. The probe's connection holds the value, so the probe returns
-// no row, and the value is selected alone.
+// no row, and the value is selected alone. Once the value has a version, a
+// SET of it runs only the probe.
 func TestSetOfUnversionedValueSends(t *testing.T) {
 	for _, expr := range []string{"'+01:00'", "concat('+01', ':00')"} {
 		t.Run(expr, func(t *testing.T) {
@@ -2377,9 +2378,10 @@ func TestSetOfUnversionedValueSends(t *testing.T) {
 			assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
 			assert.Contains(t, session.SystemVariableVersions, "time_zone")
 
+			firstSbc.SetResults([]*sqltypes.Result{{}})
 			env.exec(t, session, "set time_zone = '+01:00'")
-			assert.Empty(t, sent(firstSbc), "a versioned value the session holds sends nothing")
-			assert.Empty(t, sent(otherSbc))
+			assertSent(t, firstSbc, sentQuery{sql: "select '+01:00' from dual where @@time_zone != '+01:00'", reservedID: first.ReservedId})
+			assert.Empty(t, sent(otherSbc), "a versioned value the session holds sends no set")
 		})
 	}
 }
@@ -2573,6 +2575,32 @@ func TestSetOfEqualValueIsNoChangeBehindOnAnother(t *testing.T) {
 	)
 	assert.Equal(t, "0", session.SystemVariables["explicit_defaults_for_timestamp"])
 	env.exec(t, session, "rollback")
+}
+
+// TestSetOfStoredTextAfterChangeOnConnection: a procedure sets time_zone on
+// -20's reserved connection, which vtgate doesn't see. A SET of the stored
+// text runs the probe there, which finds the connection holds another
+// value, so the set goes to every reserved connection, and the session
+// keeps its value.
+func TestSetOfStoredTextAfterChangeOnConnection(t *testing.T) {
+	env := newSettingsEnv(t)
+	session, first, other := twoShardSession(t, env, false)
+	firstSbc, otherSbc := env.primaries["-20"], env.primaries["40-60"]
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	require.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
+	sent(firstSbc)
+	sent(otherSbc)
+
+	// the connection holds '+02:00', so MySQL returns the value
+	firstSbc.SetResults([]*sqltypes.Result{evalResult("+01:00")})
+	env.exec(t, session, "set time_zone = '+01:00'")
+	assertSent(t, firstSbc,
+		sentQuery{sql: "select '+01:00' from dual where @@time_zone != '+01:00'", reservedID: first.ReservedId},
+		sentQuery{sql: "set time_zone = '+01:00'", reservedID: first.ReservedId},
+	)
+	assertSent(t, otherSbc, sentQuery{sql: "set time_zone = '+01:00'", reservedID: other.ReservedId})
+	assert.Equal(t, "'+01:00'", session.SystemVariables["time_zone"])
 }
 
 // TestAcceptedSettingSkippedInTransaction: MySQL accepts

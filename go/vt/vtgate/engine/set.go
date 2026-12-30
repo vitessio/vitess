@@ -470,10 +470,16 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	// In a transaction, a connection that hasn't joined it yet opens it
 	// first, with the session's settings, as the set would carry a value
 	// stored before it into the connection's catch-up ahead of the new
-	// transaction, where MySQL may refuse it until the transaction ends. A
-	// value the session already holds sends nothing, so no connection joins
-	// the transaction for it.
-	if svs.changesStored(vcursor, storedValue) {
+	// transaction, where MySQL may refuse it until the transaction ends. In
+	// a reserved session, the stored text comes here only when the probe
+	// found that its connection holds another value, as a procedure can
+	// leave it, so the set goes too. Otherwise a value the session already
+	// holds sends nothing, so no connection joins the transaction for it.
+	// The probe compares a list of flags with the connection's whole list,
+	// so it finds a list that merges to the stored one different.
+	old, _ := vcursor.Session().GetSysVar(svs.Name)
+	send := svs.changesStored(vcursor, storedValue) || vcursor.Session().InReservedConn() && storedValue == old
+	if send {
 		if err := openTransactions(ctx, vcursor, rss); err != nil {
 			return err
 		}
@@ -482,7 +488,7 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	if needReservedConn {
 		vcursor.Session().NeedsReservedConn()
 	}
-	if restore == nil {
+	if restore == nil && !send {
 		return nil
 	}
 	shardErrs, errsByShard := svs.execSetStatement(ctx, vcursor, rss, env, storedValue)
@@ -492,7 +498,7 @@ func (svs *SysVarReservedConn) sendToConnections(ctx context.Context, vcursor VC
 	}
 	shardsMayHold := len(shardErrs) < len(rss) || slices.ContainsFunc(shardErrs, mayHaveApplied)
 	kept := shardsMayHold && vcursor.Session().InTransactionWithoutReservedConn(rss)
-	if !kept {
+	if !kept && restore != nil {
 		restore()
 	}
 	if shardsMayHold {
@@ -622,15 +628,14 @@ func (svs *SysVarReservedConn) execSetStatement(ctx context.Context, vcursor VCu
 // decides it. It returns whether the SET goes on to store and send the
 // value, and the value to store.
 func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor VCursor, res *evalengine.ExpressionEnv) (changed bool, storedValue string, err error) {
-	// The same text as the stored value sends nothing, so it needs no
-	// probe. A session with no reserved connection carries its settings in
+	// A session with no reserved connection carries its settings in
 	// SET_VAR hints, which the probe doesn't carry, so the probe would read
 	// the connection's own value instead of the session's.
 	localValue, local, err := svs.evaluateLocally(vcursor, res)
 	if err != nil {
 		return false, "", err
 	}
-	if local && (!vcursor.Session().InReservedConn() || !svs.changesStored(vcursor, localValue)) {
+	if local && !vcursor.Session().InReservedConn() {
 		return true, localValue, nil
 	}
 	sysVarExprValidationQuery := fmt.Sprintf("select %s from dual where @@%s != %s", svs.Expr, svs.Name, svs.Expr)
@@ -660,7 +665,7 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 	if err != nil && local && IsSettingRejection(err) && (!hasShardSession(vcursor, rss[0].Target) || vcursor.Session().InTransactionWithoutReservedConn(rss[:1])) {
 		_, checkErr := execShard(ctx, nil /*primitive*/, vcursor, "select 1 from dual", nil, rss[0], false /* rollbackOnError */, false /* canAutocommit */, false /*fetchLastInsertID*/)
 		if checkErr != nil && SettingErrorCode(checkErr) == SettingErrorCode(err) {
-			return true, localValue, nil
+			return svs.changesStored(vcursor, localValue), localValue, nil
 		}
 	}
 	if err != nil {
@@ -716,8 +721,8 @@ func (svs *SysVarReservedConn) checkAndUpdateSysVar(ctx context.Context, vcursor
 // evaluateLocally evaluates Value in vtgate when the session already stores
 // the variable, encoded as the probe encodes MySQL's result, and reports
 // whether it did. MySQL counts some values with other text as equal, such as
-// 'off' and 0, so equal text means no change, and other text doesn't mean a
-// change. A NULL value goes to the probe, which stores nothing for it.
+// 'off' and 0, so other text doesn't mean a change. A NULL value goes to the
+// probe, which stores nothing for it.
 func (svs *SysVarReservedConn) evaluateLocally(vcursor VCursor, env *evalengine.ExpressionEnv) (storedValue string, ok bool, err error) {
 	if svs.Value == nil {
 		return "", false, nil
