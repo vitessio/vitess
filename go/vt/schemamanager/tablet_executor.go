@@ -300,7 +300,11 @@ func (exec *TabletExecutor) executeSQL(ctx context.Context, sql string, provided
 			return true, nil
 		}
 	case *sqlparser.RevertMigration:
-		strategySetting := schema.NewDDLStrategySetting(schema.DDLStrategyOnline, exec.ddlStrategySetting.Options)
+		var strategyOptions string
+		if exec.ddlStrategySetting != nil {
+			strategyOptions = exec.ddlStrategySetting.Options
+		}
+		strategySetting := schema.NewDDLStrategySetting(schema.DDLStrategyOnline, strategyOptions)
 		onlineDDL, err := schema.NewOnlineDDL(exec.keyspace, "", sqlparser.String(stmt), strategySetting, exec.migrationContext, providedUUID, exec.parser)
 		if err != nil {
 			execResult.ExecutorErr = err.Error()

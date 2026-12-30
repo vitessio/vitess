@@ -549,3 +549,79 @@ func TestTabletExecutorPropagatesSessionVariables(t *testing.T) {
 		}, request.SessionVariables)
 	}
 }
+
+type capturingExecuteQueryClient struct {
+	*fakeTabletManagerClient
+	mu   sync.Mutex
+	reqs []*tabletmanagerdatapb.ExecuteQueryRequest
+}
+
+func (client *capturingExecuteQueryClient) ExecuteQuery(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ExecuteQueryRequest) (*querypb.QueryResult, error) {
+	client.mu.Lock()
+	client.reqs = append(client.reqs, req)
+	client.mu.Unlock()
+	return &querypb.QueryResult{}, nil
+}
+
+func (client *capturingExecuteQueryClient) requests() []*tabletmanagerdatapb.ExecuteQueryRequest {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	return append([]*tabletmanagerdatapb.ExecuteQueryRequest(nil), client.reqs...)
+}
+
+func TestTabletExecutorRevertMigration(t *testing.T) {
+	const revertSQL = "revert vitess_migration 'bf4598ab_8d55_11eb_815f_f875a4d24e90'"
+
+	tcases := []struct {
+		name        string
+		setStrategy bool
+		ddlStrategy string
+		wantOptions string
+	}{
+		{
+			name:        "nil ddl strategy",
+			setStrategy: false,
+			wantOptions: "",
+		},
+		{
+			name:        "with ddl strategy options",
+			setStrategy: true,
+			ddlStrategy: "vitess --postpone-completion",
+			wantOptions: "--postpone-completion",
+		},
+	}
+
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			parser := sqlparser.NewTestParser()
+			ts := newFakeTopo(t)
+			t.Cleanup(ts.Close)
+			client := &capturingExecuteQueryClient{fakeTabletManagerClient: newFakeTabletManagerClient()}
+			executor := NewTabletExecutor("TestTabletExecutorRevertMigration", ts, client, logutil.NewConsoleLogger(), testWaitReplicasTimeout, 0, parser)
+			if tc.setStrategy {
+				require.NoError(t, executor.SetDDLStrategy(tc.ddlStrategy))
+			}
+			require.NoError(t, executor.Open(ctx, "test_keyspace"))
+			defer executor.Close()
+
+			result := executor.Execute(ctx, []string{revertSQL})
+			require.Empty(t, result.ExecutorErr)
+			require.Empty(t, result.FailedShards)
+			require.Len(t, result.UUIDs, 1)
+			assert.True(t, schema.IsOnlineDDLUUID(result.UUIDs[0]))
+
+			requests := client.requests()
+			require.Len(t, requests, 3)
+			for _, req := range requests {
+				stmt, err := parser.Parse(string(req.Query))
+				require.NoError(t, err)
+				onlineDDL, err := schema.OnlineDDLFromCommentedStatement(stmt)
+				require.NoError(t, err)
+				assert.Equal(t, schema.DDLStrategyOnline, onlineDDL.Strategy)
+				assert.Equal(t, tc.wantOptions, onlineDDL.Options)
+				assert.Equal(t, result.UUIDs[0], onlineDDL.UUID)
+			}
+		})
+	}
+}

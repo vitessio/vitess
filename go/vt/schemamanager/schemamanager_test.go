@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -130,6 +132,29 @@ func TestSchemaManagerRun(t *testing.T) {
 			require.True(t, controller.onExecutorCompleteTriggered, "OnExecutorComplete should be called")
 		})
 	}
+}
+
+func TestSchemaManagerLocalControllerRevertMigration(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	inputDir := filepath.Join(dir, "test_keyspace", "input")
+	require.NoError(t, os.MkdirAll(inputDir, 0o755))
+	inputFile := filepath.Join(inputDir, "revert.sql")
+	require.NoError(t, os.WriteFile(inputFile, []byte("revert vitess_migration 'bf4598ab_8d55_11eb_815f_f875a4d24e90'"), 0o644))
+
+	ts := newFakeTopo(t)
+	t.Cleanup(ts.Close)
+	controller := NewLocalController(dir)
+	executor := NewTabletExecutor("vtctld/schema", ts, newFakeTabletManagerClient(), logutil.NewConsoleLogger(), testWaitReplicasTimeout, 0, sqlparser.NewTestParser())
+
+	resp, err := Run(ctx, controller, executor)
+	require.NoError(t, err)
+	require.Len(t, resp.UUIDs, 1)
+	assert.NoFileExists(t, inputFile)
+
+	completed, err := filepath.Glob(filepath.Join(dir, "test_keyspace", "complete", "*", "*", "*", "revert.sql"))
+	require.NoError(t, err)
+	assert.Len(t, completed, 1)
 }
 
 func TestSchemaManagerExecutorFail(t *testing.T) {
