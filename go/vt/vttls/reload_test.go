@@ -232,6 +232,65 @@ func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
 	require.ErrorContains(t, err, files.crl+" is a named pipe, not a regular file", "a reload must refuse a CRL file that is a named pipe, naming it")
 }
 
+// TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe checks that a
+// config built from a CRL file that is a named pipe waits on its read with no
+// lock held, so that a reload after the pipe is replaced with a regular file
+// does not wait for that read, holding reloadMu meanwhile, and that the config
+// takes what the pipe gives once a writer comes, as it did before reloads.
+func TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := newLiveClientFiles(t)
+	files.install(certs)
+	_, err := files.clientConfig(certs.ServerName)
+	require.NoError(t, err)
+	crl, err := os.ReadFile(certs.ServerCRL)
+	require.NoError(t, err)
+
+	replaceWithNamedPipe(t, files.crl)
+	built := make(chan error, 1)
+	go func() {
+		_, err := files.clientConfig(certs.ServerName)
+		built <- err
+	}()
+	// Opening the pipe to write succeeds once the config opened it to read,
+	// and the config's read then waits for what is written.
+	var writer *os.File
+	require.Eventually(t, func() bool {
+		writer, err = os.OpenFile(files.crl, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		return err == nil
+	}, 30*time.Second, time.Millisecond, "the config must come to read the named pipe")
+	t.Cleanup(func() {
+		writer.Close()
+		if err := <-built; err != nil {
+			t.Logf("the config that waited on the named pipe returned: %v", err)
+		}
+	})
+
+	require.NoError(t, os.Remove(files.crl))
+	copyFile(t, files.crl, certs.ServerCRL)
+	reloaded := make(chan error, 1)
+	go func() {
+		_, err := ReloadCachedFiles()
+		reloaded <- err
+	}()
+	select {
+	case err := <-reloaded:
+		requireNoErrorFor(t, err, path.Dir(files.cert))
+	case <-time.After(30 * time.Second):
+		t.Error("a reload must not wait on a config that reads a named pipe")
+		writer.Close()
+		t.Logf("the reload returned once the config's read ended: %v", <-reloaded)
+	}
+
+	_, err = writer.Write(crl)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	require.NoError(t, <-built, "a config must take what a named pipe gives once a writer comes")
+	built <- nil
+}
+
 // TestClientConfigFailsOnABrokenCRL checks that a client's CRL file
 // that cannot be used, as one truncated by the run that writes it,
 // fails ClientConfig rather than letting a server that the CRL may
@@ -300,8 +359,8 @@ func TestClientConfigReadsItsFilesOnceOnFirstLoad(t *testing.T) {
 	files.install(certs)
 
 	var keyReads int
-	t.Cleanup(func() { readFile = os.ReadFile })
-	readFile = func(name string) ([]byte, error) {
+	t.Cleanup(func() { readFile = readTLSFile })
+	readFile = func(name string, regularOnly bool) ([]byte, error) {
 		if name == files.key {
 			keyReads++
 			if keyReads > 1 {
@@ -310,7 +369,7 @@ func TestClientConfigReadsItsFilesOnceOnFirstLoad(t *testing.T) {
 				return nil, nil
 			}
 		}
-		return os.ReadFile(name)
+		return readTLSFile(name, regularOnly)
 	}
 
 	config, err := files.clientConfig(certs.ServerName)
@@ -396,9 +455,9 @@ func TestReloadCachedFilesValidatesCRLsUnderTheirCA(t *testing.T) {
 // changeFilesOnRead has readFile call change each time it has read the
 // file at path.
 func changeFilesOnRead(t *testing.T, path string, change func()) {
-	t.Cleanup(func() { readFile = os.ReadFile })
-	readFile = func(name string) ([]byte, error) {
-		b, err := os.ReadFile(name)
+	t.Cleanup(func() { readFile = readTLSFile })
+	readFile = func(name string, regularOnly bool) ([]byte, error) {
+		b, err := readTLSFile(name, regularOnly)
 		if name == path {
 			change()
 		}
@@ -449,9 +508,9 @@ func reloadDuringRead(t *testing.T, path string, nth int32, rotate func()) (wait
 		reloadErr error
 	)
 	done := make(chan struct{})
-	t.Cleanup(func() { readFile = os.ReadFile })
-	readFile = func(name string) ([]byte, error) {
-		b, err := os.ReadFile(name)
+	t.Cleanup(func() { readFile = readTLSFile })
+	readFile = func(name string, regularOnly bool) ([]byte, error) {
+		b, err := readTLSFile(name, regularOnly)
 		if name == path && reads.Add(1) == nth {
 			rotate()
 			go func() {
@@ -550,9 +609,9 @@ func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
 		newerErr error
 	)
 	done := make(chan struct{})
-	t.Cleanup(func() { readFile = os.ReadFile })
-	readFile = func(name string) ([]byte, error) {
-		b, err := os.ReadFile(name)
+	t.Cleanup(func() { readFile = readTLSFile })
+	readFile = func(name string, regularOnly bool) ([]byte, error) {
+		b, err := readTLSFile(name, regularOnly)
 		if name == crl && reads.Add(1) == 1 {
 			copyFile(t, crl, file("ca-crl.pem"))
 			go func() {

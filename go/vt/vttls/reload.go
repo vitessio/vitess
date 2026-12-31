@@ -23,10 +23,14 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
@@ -120,9 +124,9 @@ var (
 	reloadMu              sync.Mutex
 	cachedFilesGeneration atomic.Uint64
 
-	// readFile reads the certificate, key, CA and CRL files. Tests
-	// replace it to change the files between two reads.
-	readFile = os.ReadFile
+	// readFile reads the certificate, key, CA and CRL files, see
+	// readTLSFile. Tests replace it to change the files between two reads.
+	readFile = readTLSFile
 	// beforeCRLReload, when set, runs as ReloadCachedFiles comes to a CRL
 	// file, before it takes the lock of that file, so a test can build a
 	// config from it in that window. Nil outside tests.
@@ -150,34 +154,47 @@ func FilesReloaded() bool {
 	return filesReloaded.Load()
 }
 
-// Reloadable returns an error naming the first of the files of f that is set,
-// exists and is not a regular file, see CheckReloadable.
-func (f ServerTLSFiles) Reloadable() error {
-	return CheckReloadable(f.Cert, f.Key, f.CA, f.CRL, f.ServerCA)
+// notRegularFileError is the error of a TLS file that a reload refuses
+// because it is not a regular file, see readTLSFile.
+type notRegularFileError struct {
+	path, kind string
 }
 
-// CheckReloadable returns an error naming the first of paths that is set,
-// exists, and is not a regular file once its symbolic links are followed: a
-// named pipe, a device or a socket. A reload checks its files with it before
-// it opens them, and refuses such a file. Opening a named pipe whose one-shot
-// writer has exited blocks until another writer comes, which would hold up the
-// reload, and every reload after it, for good; a file of process
-// substitution, such as `<(vault kv get -field=key secret/tls)`, holds
-// nothing the second time it is read. What such a file held at startup is in
-// the config in use, and a reload has no way to read it again. The load at
-// startup reads such files as it did before reloads. A path that cannot be
-// examined is left to the read that follows, which reports why.
-func CheckReloadable(paths ...string) error {
-	for _, path := range paths {
-		if path == "" {
-			continue
-		}
-		info, err := os.Stat(path)
-		if err != nil || info.Mode().IsRegular() {
-			continue
-		}
+func (e *notRegularFileError) Error() string {
+	return fmt.Sprintf("the TLS file %s is a %s, not a regular file, so a reload cannot read it again: what it held at startup stays in use. Point the flag at a regular file to have the file reloaded", e.path, e.kind)
+}
+
+// ErrorCode is the vtrpc code of e, see vterrors.Code.
+func (e *notRegularFileError) ErrorCode() vtrpc.Code { return vtrpc.Code_FAILED_PRECONDITION }
+
+// readTLSFile reads the TLS file at path. With regularOnly, as a reload reads,
+// it refuses a file that is not a regular file once its symbolic links are
+// followed, a named pipe, a device or a socket, with a notRegularFileError,
+// and without waiting on it: opening a named pipe whose one-shot writer has
+// exited waits until another writer comes, which would hold up the reload,
+// and every reload after it, for good, and a file of process substitution,
+// such as `<(vault kv get -field=key secret/tls)`, holds nothing the second
+// time it is read. The file is opened without waiting for a writer, and
+// examined as it was opened, so that the file read is the file examined
+// rather than one that replaced it in between. What such a file held at
+// startup is in the config in use, and a reload has no way to read it again.
+// The load at startup reads such files as it did before reloads.
+func readTLSFile(path string, regularOnly bool) ([]byte, error) {
+	if !regularOnly {
+		return os.ReadFile(path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if mode := info.Mode(); !mode.IsRegular() {
 		kind := "special file"
-		switch mode := info.Mode(); {
+		switch {
 		case mode&os.ModeNamedPipe != 0:
 			kind = "named pipe"
 		case mode&os.ModeDevice != 0:
@@ -187,10 +204,9 @@ func CheckReloadable(paths ...string) error {
 		case mode.IsDir():
 			kind = "directory"
 		}
-		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
-			"the TLS file %s is a %s, not a regular file, so a reload cannot read it again: what it held at startup stays in use. Point the flag at a regular file to have the file reloaded", path, kind)
+		return nil, &notRegularFileError{path: path, kind: kind}
 	}
-	return nil
+	return io.ReadAll(f)
 }
 
 // IncompletePEM returns an error when the PEM contents of f end in a block
@@ -240,7 +256,7 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	// of readConsistently would agree on the empty file. Only a reload needs
 	// two reads that agree, and it can afford to require them: a file it
 	// cannot read again has already given what it holds to the config in use.
-	contents, err := k.read()
+	contents, err := k.read(false)
 	if err != nil {
 		return nil, err
 	}
@@ -256,18 +272,15 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 // that the contents it returns are of one set of files, rather than, say, the
 // old key pair and the new CA of a rotation that replaced the files between
 // the reads. ReloadCachedFiles reads this way; the load at startup does not,
-// see loadClientFiles. A file that is not a regular file is refused before it
-// is opened, see CheckReloadable.
+// see loadClientFiles. A file that is not a regular file is refused, see
+// readTLSFile.
 func (k clientFilesKey) readConsistently() (clientFileContents, error) {
-	if err := CheckReloadable(k.cert, k.key, k.ca); err != nil {
-		return clientFileContents{}, err
-	}
-	contents, err := k.read()
+	contents, err := k.read(true)
 	if err != nil {
 		return contents, err
 	}
 	for attempt := 1; ; attempt++ {
-		again, err := k.read()
+		again, err := k.read(true)
 		if err != nil {
 			return again, err
 		}
@@ -281,21 +294,23 @@ func (k clientFilesKey) readConsistently() (clientFileContents, error) {
 	}
 }
 
-func (k clientFilesKey) read() (clientFileContents, error) {
+// read reads the files of k, refusing a file that is not a regular file with
+// regularOnly, see readTLSFile.
+func (k clientFilesKey) read(regularOnly bool) (clientFileContents, error) {
 	var (
 		c   clientFileContents
 		err error
 	)
 	if k.cert != "" {
-		if c.cert, err = readFile(k.cert); err != nil {
+		if c.cert, err = readFile(k.cert, regularOnly); err != nil {
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
 		}
-		if c.key, err = readFile(k.key); err != nil {
+		if c.key, err = readFile(k.key, regularOnly); err != nil {
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
 		}
 	}
 	if k.ca != "" {
-		if c.ca, err = readFile(k.ca); err != nil {
+		if c.ca, err = readFile(k.ca, regularOnly); err != nil {
 			// The cause, as for the certificate and the key above: the path
 			// alone leaves an operator looking for a file that is there.
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s: %v", k.ca, err)
@@ -342,29 +357,56 @@ func (c clientFileContents) parse(k clientFilesKey) (*clientFiles, error) {
 // the CRL file is read, which a reload may have replaced since, so the files
 // returned, rather than files, are what the config is to be built from.
 func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
+	if FilesReloaded() {
+		loaded, checker, err := loadReloadedClientCRL(w, files)
+		if _, notRegular := errors.AsType[*notRegularFileError](err); !notRegular {
+			return loaded, checker, err
+		}
+		// A CRL file that is not a regular file, such as a named pipe, cannot
+		// be reloaded, and reading it may wait for a writer: it is taken as it
+		// is, as below, with no lock held, so that no reload, and no config
+		// of another CRL file, waits on that read. ReloadCachedFiles reports
+		// it.
+		return readClientCRL(w, files)
+	}
+	// The CRL file is taken as it is, as Vitess did before reloads, and
+	// configs built at once do not wait for each other.
 	if _, watched := watchedCRLs.Load(w); !watched {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
 	}
-	if !FilesReloaded() {
-		// The CRL file is taken as it is, as Vitess did before reloads, and
-		// configs built at once do not wait for each other.
-		body, err := readFile(w.crl)
-		if err != nil {
-			return nil, nil, err
-		}
-		crls, err := parseCRLSet(w.crl, body)
-		if err != nil {
-			return nil, nil, err
-		}
-		checker, err := newCRLCheckerFrom(crls, files.caCertificates)
-		if err != nil {
-			return nil, nil, err
-		}
-		watchCRL(w, body)
-		return files, checker, nil
-	}
+	return readClientCRL(w, files)
+}
 
+// readClientCRL returns the checker of the CRLs that the CRL file of w holds,
+// under the CA certificates of files, taking the file as it is, and has
+// ReloadCachedFiles watch the file.
+func readClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
+	body, err := readFile(w.crl, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	crls, err := parseCRLSet(w.crl, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	checker, err := newCRLCheckerFrom(crls, files.caCertificates)
+	if err != nil {
+		return nil, nil, err
+	}
+	watchCRL(w, body)
+	return files, checker, nil
+}
+
+// loadReloadedClientCRL is loadClientCRL while FilesReloaded. It reads the
+// CRL file under its lock, and so refuses, with a notRegularFileError, a file
+// that is not a regular file, rather than wait on it while it holds the lock
+// that reloadClientCRL takes with reloadMu held.
+func loadReloadedClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
+	if _, watched := watchedCRLs.Load(w); !watched {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+	}
 	mu := clientCRLLock(w)
 	mu.Lock()
 	defer mu.Unlock()
@@ -376,7 +418,7 @@ func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, e
 		files = cached.(*clientFiles)
 	}
 	issuers := files.caCertificates
-	body, err := readFile(w.crl)
+	body, err := readFile(w.crl, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -531,16 +573,10 @@ func ReloadCachedFiles() (changed bool, err error) {
 // loadClientCRL does. It reports whether the file changed since a reload last
 // saw it, or a config was built from contents a reload has not seen. A file
 // that changed since and ends in an incomplete PEM block is refused, and so is
-// one that is not a regular file, see CheckReloadable. It also returns the
+// one that is not a regular file, see readTLSFile. It also returns the
 // error of the issuers whose last CRL stays in force, if any. The caller holds
 // reloadMu.
 func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
-	// Before the lock: a config built from a named pipe holds the lock while
-	// it waits for a writer, as each config built from one waited on its
-	// own read before reloads, and the caller holds reloadMu.
-	if err := CheckReloadable(w.crl); err != nil {
-		return false, nil, err
-	}
 	mu := clientCRLLock(w)
 	mu.Lock()
 	defer mu.Unlock()
@@ -555,7 +591,9 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	if v, ok := watchedCRLs.Load(w); ok {
 		seen = v.([sha256.Size]byte)
 	}
-	body, err := readFile(w.crl)
+	// Under the lock, and the caller holds reloadMu: a named pipe is refused
+	// without waiting on it.
+	body, err := readFile(w.crl, true)
 	if err != nil {
 		return false, nil, err
 	}

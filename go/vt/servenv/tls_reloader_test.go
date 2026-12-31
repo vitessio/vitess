@@ -986,7 +986,7 @@ func TestTLSReloaderReadsEachFileOnceAtStartup(t *testing.T) {
 
 	var reads int
 	original := readServerTLSFiles
-	readServerTLSFiles = func(vttls.ServerTLSFiles) (vttls.ServerFileContents, error) {
+	readServerTLSFiles = func(vttls.ServerTLSFiles, bool) (vttls.ServerFileContents, error) {
 		reads++
 		if reads > 1 {
 			// The key has given what it held, as a key from a pipe has once it

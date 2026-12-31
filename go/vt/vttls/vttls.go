@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -288,6 +289,18 @@ type ServerFileContents struct {
 // Read reads the files of files. A file whose path is empty is not read and
 // holds nothing.
 func (files ServerTLSFiles) Read() (ServerFileContents, error) {
+	return files.read(false)
+}
+
+// ReadForReload is Read for a reload: it refuses a file that is not a regular
+// file, such as a named pipe, without waiting on it, see readTLSFile.
+func (files ServerTLSFiles) ReadForReload() (ServerFileContents, error) {
+	return files.read(true)
+}
+
+// read reads the files of files, refusing a file that is not a regular file
+// with regularOnly, see readTLSFile.
+func (files ServerTLSFiles) read(regularOnly bool) (ServerFileContents, error) {
 	contents := ServerFileContents{
 		Cert:     TLSFileContents{Path: files.Cert},
 		Key:      TLSFileContents{Path: files.Key},
@@ -304,7 +317,10 @@ func (files ServerTLSFiles) Read() (ServerFileContents, error) {
 		if !file.file.used() {
 			continue
 		}
-		body, err := os.ReadFile(file.file.Path)
+		body, err := readTLSFile(file.file.Path, regularOnly)
+		if _, notRegular := errors.AsType[*notRegularFileError](err); notRegular {
+			return ServerFileContents{}, err
+		}
 		if err != nil {
 			// What os.ReadFile says is the reason the file could not be read,
 			// that it is a directory, or is there and may not be read: the

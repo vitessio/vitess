@@ -92,9 +92,13 @@ type TLSReloader struct {
 // keeping the previous config.
 const maxReadAttempts = 5
 
-// readServerTLSFiles reads the files a server's TLS config is built from.
+// readServerTLSFiles reads the files a server's TLS config is built from, as
+// a reload reads them when reload is set: see vttls.ServerTLSFiles.ReadForReload.
 // Tests replace it to hand out a file that holds something only once.
-var readServerTLSFiles = func(files vttls.ServerTLSFiles) (vttls.ServerFileContents, error) {
+var readServerTLSFiles = func(files vttls.ServerTLSFiles, reload bool) (vttls.ServerFileContents, error) {
+	if reload {
+		return files.ReadForReload()
+	}
 	return files.Read()
 }
 
@@ -200,7 +204,7 @@ func (r *TLSReloader) load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	contents, fingerprint, err := r.read(r.files)
+	contents, fingerprint, err := r.read(r.files, false)
 	if err != nil {
 		return r.failed(err)
 	}
@@ -502,16 +506,13 @@ func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
 // two that were each half-replaced, and a certificate is never paired with
 // another certificate's key. Only a reload reads this way, never the load at
 // startup, see load. It gives up after maxReadAttempts reads. A file that is
-// not a regular file is refused before it is opened, see
-// vttls.CheckReloadable: a named pipe whose writer has exited would block the
-// reload, and Stop with it, for good.
+// not a regular file is refused without being waited on, see
+// vttls.ServerTLSFiles.ReadForReload: a named pipe whose writer has exited
+// would block the reload, and Stop with it, for good.
 func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
-	if err := files.Reloadable(); err != nil {
-		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
-	}
 	// Only the digest of the read before the current one is kept: what two
 	// reads agreed on is what the later of them holds.
-	_, fingerprint, err := r.read(files)
+	_, fingerprint, err := r.read(files, true)
 	if err != nil {
 		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
 	}
@@ -519,7 +520,7 @@ func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileCo
 		if r.testHook != nil {
 			r.testHook()
 		}
-		contents, contentsFingerprint, err := r.read(files)
+		contents, contentsFingerprint, err := r.read(files, true)
 		if err != nil {
 			return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
 		}
@@ -531,9 +532,10 @@ func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileCo
 	return vttls.ServerFileContents{}, [sha256.Size]byte{}, vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "the files kept changing across %d attempts to read them consistently", maxReadAttempts)
 }
 
-// read reads files and digests what they hold.
-func (r *TLSReloader) read(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
-	contents, err := readServerTLSFiles(files)
+// read reads files and digests what they hold, as a reload reads them when
+// reload is set.
+func (r *TLSReloader) read(files vttls.ServerTLSFiles, reload bool) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	contents, err := readServerTLSFiles(files, reload)
 	if err != nil {
 		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
 	}
