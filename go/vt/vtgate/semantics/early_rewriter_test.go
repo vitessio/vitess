@@ -849,6 +849,18 @@ func TestRewriteNot(t *testing.T) {
 		sql:      "select a from t1 where not a > 12",
 		expected: "select a from t1 where a <= 12",
 	}, {
+		sql:      "select a = 12 as x from t1 having not x",
+		expected: "select a = 12 as x from t1 having not t1.a = 12",
+	}, {
+		sql:      "select not (1 = (not t1.a = 12)) as x from t1 having not x and b = 1",
+		expected: "select 1 != (t1.a != 12) as x from t1 having 1 = (t1.a != 12) and b = 1",
+	}, {
+		sql:      "select not ((t1.a, t1.b) != (1, 2)) as x from t1 having not x and c = 1",
+		expected: "select (t1.a, t1.b) = (1, 2) as x from t1 having (t1.a, t1.b) != (1, 2) and c = 1",
+	}, {
+		sql:      "select 1 = (not ((a, b) != (1, 2))) as x from t1 having not x",
+		expected: "select 1 = ((a, b) = (1, 2)) as x from t1 having not 1 = (t1.a = 1 and t1.b = 2)",
+	}, {
 		sql:      "select (not (1 like ('a' is null)))",
 		expected: "select 1 not like ('a' is null) from dual",
 	}}
