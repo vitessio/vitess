@@ -136,7 +136,10 @@ func TestVStreamCopyResume(t *testing.T) {
 		changes []string
 		// changes to what the client resumes with
 		client func(t *testing.T, c *copyClient)
-		want   map[string]map[string]bool
+		// if set, where to interrupt the resumed copy again, and the changes to make then
+		interruptAgainAt func(c *copyClient) bool
+		changesAgain     []string
+		want             map[string]map[string]bool
 	}{{
 		name:        "in the middle of a table",
 		interruptAt: middleOfB,
@@ -167,6 +170,41 @@ func TestVStreamCopyResume(t *testing.T) {
 		want: map[string]map[string]bool{
 			"resume_a": ids("2", "3"), "resume_aa": ids("1", "2", "3"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
 		},
+	}, {
+		// The copy of resume_a is repeated, so the TablePKs are resume_b and then resume_aa, which is also complete.
+		name:        "in the middle of a table, and again before that table",
+		interruptAt: middleOfB,
+		changes:     []string{"delete from resume_a where id = 1"},
+		interruptAgainAt: func(c *copyClient) bool {
+			return len(c.tablePKs) == 2 && c.tablePKs[1].TableName == "resume_aa"
+		},
+		changesAgain: []string{"delete from resume_aa where id = 1"},
+		want: map[string]map[string]bool{
+			"resume_a": ids("2", "3"), "resume_aa": ids("2", "3"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
+		},
+	}, {
+		// The insert has the columns in the old order, so its event would give the client a row with id 104.
+		name:        "in the middle of a table, and a later table is altered",
+		interruptAt: middleOfB,
+		changes: []string{
+			"alter table resume_c add column x int first",
+			"insert into resume_c values (104, 4)",
+			"alter table resume_c modify column id int first",
+		},
+		want: map[string]map[string]bool{
+			"resume_a": ids("1", "2", "3"), "resume_aa": ids("1", "2", "3"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3", "4"),
+		},
+	}, {
+		name:        "between two tables, and the next table is altered",
+		interruptAt: afterA,
+		changes: []string{
+			"alter table resume_aa add column x int first",
+			"insert into resume_aa values (104, 4)",
+			"alter table resume_aa modify column id int first",
+		},
+		want: map[string]map[string]bool{
+			"resume_a": ids("1", "2", "3"), "resume_aa": ids("1", "2", "3", "4"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
+		},
 	}}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,8 +224,13 @@ func TestVStreamCopyResume(t *testing.T) {
 			require.NotEmpty(t, c.tablePKs)
 
 			execStatements(t, tc.changes)
+			require.NoError(t, engine.se.Reload(t.Context()))
 			if tc.client != nil {
 				tc.client(t, c)
+			}
+			if tc.interruptAgainAt != nil {
+				c.streamUntil(t, func() bool { return tc.interruptAgainAt(c) })
+				execStatements(t, tc.changesAgain)
 			}
 			c.streamUntil(t, func() bool { return c.copyCompleted })
 			assert.Equal(t, tc.want, c.rows)
@@ -202,13 +245,13 @@ func TestVStreamCopyResumeDroppedTable(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	for _, table := range []string{"resume_a", "resume_b", "resume_c"} {
+	for _, table := range []string{"resume_a", "resume_b", "resume_c", "resume_d"} {
 		execStatements(t, []string{
 			"create table " + table + "(id int, primary key(id))",
 			"insert into " + table + " values (1), (2), (3)",
 		})
 	}
-	defer execStatement(t, "drop table resume_a, resume_c")
+	defer execStatement(t, "drop table resume_a, resume_c, resume_d")
 	require.NoError(t, engine.se.Reload(t.Context()))
 
 	c := newCopyClient()
@@ -219,7 +262,15 @@ func TestVStreamCopyResumeDroppedTable(t *testing.T) {
 
 	execStatements(t, []string{"delete from resume_a where id = 1", "delete from resume_c where id = 1"})
 	c.copyCompleted = false
+	// Interrupt this copy too. The client has the rows of resume_d, although resume_c is now the last TablePK.
+	c.streamUntil(t, func() bool {
+		return slices.ContainsFunc(c.tablePKs, func(pk *binlogdatapb.TableLastPK) bool {
+			return pk.TableName == "resume_c"
+		})
+	})
+	execStatement(t, "delete from resume_d where id = 1")
 	c.streamUntil(t, func() bool { return c.copyCompleted })
 	assert.Equal(t, ids("2", "3"), c.rows["resume_a"])
 	assert.Equal(t, ids("2", "3"), c.rows["resume_c"])
+	assert.Equal(t, ids("2", "3"), c.rows["resume_d"])
 }

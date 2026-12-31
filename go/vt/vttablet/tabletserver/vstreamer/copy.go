@@ -49,8 +49,8 @@ func (uvs *uvstreamer) copy(ctx context.Context) error {
 	return nil
 }
 
-// first does a catchup for tables already fully or partially copied (upto last pk), or for all tables if the copy
-// was resumed
+// first does a catchup for tables already fully or partially copied (upto last pk), before or after the copy was
+// resumed
 func (uvs *uvstreamer) catchupAndCopy(ctx context.Context, tableName string) error {
 	log.Info("catchupAndCopy", slog.String("table", tableName))
 	if !uvs.pos.IsZero() {
@@ -68,7 +68,7 @@ func (uvs *uvstreamer) catchupAndCopy(ctx context.Context, tableName string) err
 	return uvs.copyTable(ctx, tableName)
 }
 
-// catchup on events for tables already fully or partially copied (upto last pk), or for all tables if the copy was
+// catchup on events for tables already fully or partially copied (upto last pk), before or after the copy was
 // resumed, until replication lag is small
 func (uvs *uvstreamer) catchup(ctx context.Context) error {
 	log.Info("starting catchup ...")

@@ -48,6 +48,8 @@ var uvstreamerTestMode = false // Only used for testing
 type tablePlan struct {
 	tablePK *binlogdatapb.TableLastPK
 	rule    *binlogdatapb.Rule
+	// Whether the client may already have a full copy of the table, from before it resumed the copy.
+	maybeCopied bool
 }
 
 type uvstreamer struct {
@@ -212,6 +214,18 @@ func (uvs *uvstreamer) buildTablePlan() error {
 		uvs.tablesToCopy = append(uvs.tablesToCopy, tableName)
 	}
 	sort.Strings(uvs.tablesToCopy)
+
+	// Tables are copied in name order, so if we still copy the same tables, only those before the last one in the
+	// list can be complete. But if a table in the list is not in the plan, for example because it was dropped, its
+	// entry may be left over from a copy that went on with the tables after it. Then any table can be complete.
+	lastTable, canTell := "", true
+	for tableName := range tableLastPKs {
+		lastTable = max(lastTable, tableName)
+		canTell = canTell && uvs.plans[tableName] != nil
+	}
+	for tableName, plan := range uvs.plans {
+		plan.maybeCopied = tableName < lastTable || !canTell
+	}
 	return nil
 }
 
@@ -286,11 +300,13 @@ func (uvs *uvstreamer) shouldSendEventForTable(tableName string, ev *binlogdatap
 
 	// The client may have rows of this table from before it resumed the copy. We copy the table again, but
 	// that doesn't tell the client about the rows that were deleted in the meantime.
-	if uvs.startPos != "" {
+	if uvs.startPos != "" && table.maybeCopied {
 		return true
 	}
 
-	// if table copy was not started and no tablePK was specified we can ignore catchup/fastforward events for it
+	// if table copy was not started and no tablePK was specified we can ignore catchup/fastforward events for it.
+	// We must not send them: if the table was altered since, they can have the wrong column names, and the client
+	// would keep a row that never existed.
 	if table.tablePK == nil || table.tablePK.Lastpk == nil {
 		return false
 	}
