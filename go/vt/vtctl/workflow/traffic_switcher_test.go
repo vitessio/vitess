@@ -753,7 +753,7 @@ func TestDeleteMirrorRulesRebuildsOnRetry(t *testing.T) {
 	rebuildErr := errors.New("cell unavailable")
 	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
 
-	// First attempt: the global save succeeds but the per-cell rebuild fails.
+	// First attempt: the global save succeeds but the per-cell update fails.
 	require.ErrorContains(t, ts.deleteMirrorRules(ctx), rebuildErr.Error())
 	got, err := topotools.GetMirrorRules(ctx, env.ts)
 	require.NoError(t, err)
@@ -762,8 +762,9 @@ func TestDeleteMirrorRulesRebuildsOnRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, srv.GetMirrorRules().GetRules())
 
-	// Retry: nothing is left to remove globally, but the rebuild must still run
-	// and fail, rather than report success and let the caller delete the streams.
+	// Retry: nothing is left to remove globally, but the cell update must still
+	// run and fail, rather than report success and let the caller delete the
+	// streams.
 	require.ErrorContains(t, ts.deleteMirrorRules(ctx), rebuildErr.Error())
 }
 
@@ -791,10 +792,11 @@ func TestDeleteMirrorRulesSkipsCellsWithoutRules(t *testing.T) {
 	require.Empty(t, got)
 }
 
-// TestDeleteMirrorRulesOnlyRebuildsCellsWithRules verifies that
-// deleteMirrorRules only rebuilds cells whose SrvVSchema still contains the
-// workflow's mirror rules, leaving other cells untouched.
-func TestDeleteMirrorRulesOnlyRebuildsCellsWithRules(t *testing.T) {
+// TestDeleteMirrorRulesOnlyUpdatesCellsWithRules verifies that
+// deleteMirrorRules only updates cells whose SrvVSchema still contains the
+// workflow's mirror rules, leaving other cells and the affected cell's other
+// fields untouched.
+func TestDeleteMirrorRulesOnlyUpdatesCellsWithRules(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
@@ -825,6 +827,9 @@ func TestDeleteMirrorRulesOnlyRebuildsCellsWithRules(t *testing.T) {
 			Rules: []*vschema.MirrorRule{{FromTable: "otherks.t1", ToTable: "anotherks.t1", Percent: 50}},
 		},
 	}))
+	require.NoError(t, topotools.SaveRoutingRules(ctx, env.ts, map[string][]string{
+		"t1@rdonly": {"otherks.t1"},
+	}))
 	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
 		"sourceks.t1": {"targetks.t1": 100},
 	}))
@@ -837,6 +842,9 @@ func TestDeleteMirrorRulesOnlyRebuildsCellsWithRules(t *testing.T) {
 	cell1SrvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
 	require.NoError(t, err)
 	require.Empty(t, cell1SrvVSchema.GetMirrorRules().GetRules())
+	require.Equal(t, map[string][]string{
+		"t1@rdonly": {"otherks.t1"},
+	}, topotools.GetRoutingRulesMap(cell1SrvVSchema.GetRoutingRules()))
 
 	cell2SrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
 	require.NoError(t, err)
@@ -895,38 +903,6 @@ func TestDeleteMirrorRulesSaveError(t *testing.T) {
 		"sourceks.t1": {"targetks.t1": 100},
 		"otherks.t1":  {"anotherks.t1": 25},
 	}, got)
-}
-
-// TestDeleteMirrorRulesForCancelSaveErrorKeepsReadRoutingRules verifies that
-// deleteMirrorRulesForCancel does not revert global read routing rules when
-// removing mirror rules fails.
-func TestDeleteMirrorRulesForCancelSaveErrorKeepsReadRoutingRules(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
-	defer env.close()
-
-	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
-		"sourceks.t1": {"targetks.t1": 100},
-		"otherks.t1":  {"anotherks.t1": 25},
-	}))
-	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
-
-	switchedRules := map[string][]string{
-		"t1@replica":          {"targetks.t1"},
-		"sourceks.t1@replica": {"targetks.t1"},
-		"targetks.t1@replica": {"targetks.t1"},
-	}
-	require.NoError(t, topotools.SaveRoutingRules(ctx, env.ts, switchedRules))
-
-	saveErr := errors.New("mirror rules update failed")
-	env.topoFactory.AddOperationError(memorytopo.Update, topo.MirrorRulesFile, saveErr)
-	require.ErrorContains(t, ts.deleteMirrorRulesForCancel(ctx, true), saveErr.Error())
-
-	got, err := topotools.GetRoutingRules(ctx, env.ts)
-	require.NoError(t, err)
-	require.Equal(t, switchedRules, got, "read routing rules must not be reverted when mirror rule removal fails")
 }
 
 func TestDeleteShardRoutingRulesPreservesUnrelated(t *testing.T) {

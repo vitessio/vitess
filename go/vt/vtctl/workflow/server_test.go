@@ -6231,9 +6231,9 @@ func TestWorkflowDeleteStopsMirroringBeforeDroppingTargetTables(t *testing.T) {
 }
 
 // TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells verifies that a
-// cancel after SwitchTraffic --cells only rebuilds cells that still carry the
-// workflow's mirror rules: a cell whose SrvVSchema never got the switch must
-// keep reading from the source while the target tables are being dropped.
+// cancel after SwitchTraffic --cells only updates cells that still carry the
+// workflow's mirror rules: a cell whose SrvVSchema never got the switch or the
+// rules must keep its existing routing while the target tables are dropped.
 func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -6261,6 +6261,12 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 		},
 	}
 
+	// Seed a matching mirror rule only in the first cell's SrvVSchema.
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		sourceKeyspaceName + "." + tableName: {targetKeyspaceName + "." + tableName: 100},
+	}))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, []string{defaultCellName}))
+
 	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
 	require.NoError(t, err)
 	// Simulate SwitchTraffic --cells=<defaultCellName> for replica reads: the
@@ -6271,20 +6277,33 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 		[]topodatapb.TabletType{topodatapb.TabletType_REPLICA},
 		true, DirectionForward))
 
+	cell2BeforeSrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
+	require.NoError(t, err)
+	cell2BeforeRoutingRules := topotools.GetRoutingRulesMap(cell2BeforeSrvVSchema.GetRoutingRules())
+
 	var (
+		cell1MirrorRules  map[string]map[string]float32
 		cell2RoutingRules map[string][]string
-		cell2Err          error
+		cell2MirrorRules  map[string]map[string]float32
+		hookErr           error
 	)
 	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, &queryResult{
 		query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, tableName),
 		result: &querypb.QueryResult{},
 		beforeReturnHook: func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
-			var srvVSchema *vschemapb.SrvVSchema
-			srvVSchema, cell2Err = env.ts.GetSrvVSchema(ctx, "cell2")
-			if cell2Err != nil {
+			cell1SrvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+			if err != nil {
+				hookErr = err
 				return
 			}
-			cell2RoutingRules = topotools.GetRoutingRulesMap(srvVSchema.GetRoutingRules())
+			cell2SrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
+			if err != nil {
+				hookErr = err
+				return
+			}
+			cell1MirrorRules = topotools.GetMirrorRulesMap(cell1SrvVSchema.GetMirrorRules())
+			cell2RoutingRules = topotools.GetRoutingRulesMap(cell2SrvVSchema.GetRoutingRules())
+			cell2MirrorRules = topotools.GetMirrorRulesMap(cell2SrvVSchema.GetMirrorRules())
 		},
 	})
 	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, &queryResult{
@@ -6299,8 +6318,10 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 		KeepData: ptr.Of(false),
 	})
 	require.NoError(t, err)
-	require.NoError(t, cell2Err)
-	require.NotNil(t, cell2RoutingRules, "cell2's SrvVSchema should have been read during drop table")
+	require.NoError(t, hookErr)
+	require.Empty(t, cell1MirrorRules, "cell1's mirror rules should be removed before drop table")
+	require.Empty(t, cell2MirrorRules)
+	require.Equal(t, cell2BeforeRoutingRules, cell2RoutingRules, "cell2's routing rules should be unchanged")
 	for key, targets := range cell2RoutingRules {
 		for _, target := range targets {
 			assert.False(t, strings.HasPrefix(target, targetKeyspaceName+"."),
@@ -6309,11 +6330,11 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 	}
 }
 
-// TestWorkflowDeleteMirroredPartialSwitchRevertsReadRules verifies that when a
-// workflow that did mirror traffic is cancelled after a partial read switch,
-// the rebuild that removes its mirror rules publishes read routing rules back
-// at the source rather than the target tables being dropped.
-func TestWorkflowDeleteMirroredPartialSwitchRevertsReadRules(t *testing.T) {
+// TestWorkflowDeleteMirroredPartialSwitchPreservesRouting verifies that
+// removing mirror rules from cells whose SrvVSchema still has them updates
+// those cells in place, preserving each cell's routing rules, including
+// unrelated destinations and disabled rules.
+func TestWorkflowDeleteMirroredPartialSwitchPreservesRouting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
@@ -6345,6 +6366,10 @@ func TestWorkflowDeleteMirroredPartialSwitchRevertsReadRules(t *testing.T) {
 		sourceKeyspaceName + "." + tableName + "@replica": {targetKeyspaceName + "." + tableName: 100},
 		sourceKeyspaceName + "." + tableName + "@rdonly":  {targetKeyspaceName + "." + tableName: 100},
 	}))
+	require.NoError(t, topotools.SaveRoutingRules(ctx, env.ts, map[string][]string{
+		tableName + "@rdonly":                            {"otherks.t1"},
+		sourceKeyspaceName + "." + tableName + "@rdonly": {},
+	}))
 	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
 
 	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
@@ -6358,21 +6383,30 @@ func TestWorkflowDeleteMirroredPartialSwitchRevertsReadRules(t *testing.T) {
 		true, DirectionForward))
 
 	var (
+		cell1RoutingRules map[string][]string
+		cell1MirrorRules  map[string]map[string]float32
 		cell2RoutingRules map[string][]string
 		cell2MirrorRules  map[string]map[string]float32
-		cell2Err          error
+		hookErr           error
 	)
 	env.tmc.expectVRQueryResultOnKeyspaceTablets(targetKeyspaceName, &queryResult{
 		query:  fmt.Sprintf("drop table `vt_%s`.`%s`", targetKeyspaceName, tableName),
 		result: &querypb.QueryResult{},
 		beforeReturnHook: func(ctx context.Context, _ *topodatapb.Tablet, _ string) {
-			var srvVSchema *vschemapb.SrvVSchema
-			srvVSchema, cell2Err = env.ts.GetSrvVSchema(ctx, "cell2")
-			if cell2Err != nil {
+			cell1SrvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+			if err != nil {
+				hookErr = err
 				return
 			}
-			cell2RoutingRules = topotools.GetRoutingRulesMap(srvVSchema.GetRoutingRules())
-			cell2MirrorRules = topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules())
+			cell2SrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
+			if err != nil {
+				hookErr = err
+				return
+			}
+			cell1RoutingRules = topotools.GetRoutingRulesMap(cell1SrvVSchema.GetRoutingRules())
+			cell1MirrorRules = topotools.GetMirrorRulesMap(cell1SrvVSchema.GetMirrorRules())
+			cell2RoutingRules = topotools.GetRoutingRulesMap(cell2SrvVSchema.GetRoutingRules())
+			cell2MirrorRules = topotools.GetMirrorRulesMap(cell2SrvVSchema.GetMirrorRules())
 		},
 	})
 	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, &queryResult{
@@ -6387,17 +6421,90 @@ func TestWorkflowDeleteMirroredPartialSwitchRevertsReadRules(t *testing.T) {
 		KeepData: ptr.Of(false),
 	})
 	require.NoError(t, err)
-	require.NoError(t, cell2Err)
-	require.NotNil(t, cell2RoutingRules, "cell2's SrvVSchema should have been read during drop table")
+	require.NoError(t, hookErr)
+	require.Empty(t, cell1MirrorRules, "cell1's mirror rules should be cleared before drop table")
 	require.Empty(t, cell2MirrorRules, "cell2's mirror rules should be cleared before drop table")
-	for key, targets := range cell2RoutingRules {
-		for _, target := range targets {
-			assert.False(t, strings.HasPrefix(target, targetKeyspaceName+"."),
-				"cell2 routing rule %q points at target %q while target tables are being dropped", key, target)
-		}
+
+	// cell2 keeps its pre-existing rdonly rules only: the unrelated destination
+	// and the disabled (empty) rule are both preserved.
+	assert.Equal(t, []string{"otherks.t1"}, cell2RoutingRules[tableName+"@rdonly"])
+	assert.Empty(t, cell2RoutingRules[sourceKeyspaceName+"."+tableName+"@rdonly"])
+	assert.NotContains(t, cell2RoutingRules, tableName+"@replica")
+	assert.Len(t, cell2RoutingRules, 2)
+
+	// cell1 keeps its switched replica rule and the unrelated rdonly rules.
+	assert.Equal(t, []string{targetKeyspaceName + "." + tableName}, cell1RoutingRules[tableName+"@replica"])
+	assert.Equal(t, []string{"otherks.t1"}, cell1RoutingRules[tableName+"@rdonly"])
+	assert.Empty(t, cell1RoutingRules[sourceKeyspaceName+"."+tableName+"@rdonly"])
+}
+
+// TestWorkflowDeleteKeepDataFailurePreservesUnswitchedCellRouting verifies
+// that a keep-data cancel which stops the workflow but fails to delete the
+// reverse streams does not leave an unswitched mirror-bearing cell routing
+// reads to the target.
+func TestWorkflowDeleteKeepDataFailurePreservesUnswitchedCellRouting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	workflowName := "wf1"
+	tableName := "t1"
+	sourceKeyspaceName := "sourceks"
+	targetKeyspaceName := "targetks"
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: sourceKeyspaceName,
+		ShardNames:   []string{"0"},
 	}
-	assert.Equal(t, []string{sourceKeyspaceName + "." + tableName},
-		cell2RoutingRules[tableName+"@replica"], "cell2 replica reads should have been pointed back at the source")
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: targetKeyspaceName,
+		ShardNames:   []string{"0"},
+	}
+	env := newTestEnvWithCells(t, ctx, []string{defaultCellName, "cell2"}, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		tableName: {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   tableName,
+				Schema: fmt.Sprintf("CREATE TABLE %s (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))", tableName),
+			}},
+		},
+	}
+
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		sourceKeyspaceName + "." + tableName:              {targetKeyspaceName + "." + tableName: 100},
+		sourceKeyspaceName + "." + tableName + "@replica": {targetKeyspaceName + "." + tableName: 100},
+	}))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+
+	ts, _, err := env.ws.getWorkflowState(ctx, targetKeyspaceName, workflowName)
+	require.NoError(t, err)
+	require.NoError(t, ts.switchTableReads(ctx,
+		[]string{defaultCellName},
+		[]topodatapb.TabletType{topodatapb.TabletType_REPLICA},
+		true, DirectionForward))
+
+	streamsErr := errors.New("delete reverse streams failed")
+	env.tmc.expectVRQueryResultOnKeyspaceTablets(sourceKeyspaceName, &queryResult{
+		query: fmt.Sprintf("delete from _vt.vreplication where db_name = 'vt_%s' and workflow = '%s'",
+			sourceKeyspaceName, ReverseWorkflowName(workflowName)),
+		err: streamsErr,
+	})
+
+	_, err = env.ws.WorkflowDelete(ctx, &vtctldatapb.WorkflowDeleteRequest{
+		Keyspace: targetKeyspaceName,
+		Workflow: workflowName,
+		KeepData: ptr.Of(true),
+	})
+	require.ErrorContains(t, err, streamsErr.Error())
+
+	cell2SrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
+	require.NoError(t, err)
+	require.Empty(t, topotools.GetMirrorRulesMap(cell2SrvVSchema.GetMirrorRules()))
+	require.Empty(t, topotools.GetRoutingRulesMap(cell2SrvVSchema.GetRoutingRules()),
+		"cell2 should keep its existing routing and not be pointed at the target")
+
+	cell1SrvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+	require.NoError(t, err)
+	require.Empty(t, topotools.GetMirrorRulesMap(cell1SrvVSchema.GetMirrorRules()))
 }
 
 // TestReshardCompleteDoesNotRebuildMirrorRulesBeforeDeletingStreams verifies

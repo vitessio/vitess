@@ -499,106 +499,57 @@ func (ts *trafficSwitcher) removeMirrorRules(ctx context.Context) error {
 	return nil
 }
 
-// cellsWithMirrorRules returns the cells whose SrvVSchema still contains any of
-// this workflow's mirror rules. A previous attempt may have removed the rules
-// from the global topology but failed to rebuild some cells, so checking the
-// cells directly keeps retries working without publishing to cells that never
-// had the rules.
-func (ts *trafficSwitcher) cellsWithMirrorRules(ctx context.Context) ([]string, error) {
+// deleteMirrorRules removes any mirror rules created for this workflow's tables
+// from the global topology and from the cells whose SrvVSchema still contains
+// them. Each affected cell's SrvVSchema is updated in place so its other fields,
+// such as its routing rules, are preserved rather than rebuilt from the global
+// topology. It skips Reshard workflows, which cannot have mirror rules.
+func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+		return nil
+	}
+	if err := ts.removeMirrorRules(ctx); err != nil {
+		return err
+	}
 	cells, err := ts.TopoServer().GetKnownCells(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var cellsWithRules []string
 	for _, cell := range cells {
 		srvVSchema, err := ts.TopoServer().GetSrvVSchema(ctx, cell)
 		if err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
 				continue
 			}
-			return nil, err
+			return err
 		}
-		// GetMirrorRulesMap returns a fresh map, so removing from it is just a
-		// presence check and does not change the cell's SrvVSchema.
-		if ts.removeMirrorRulesFromMap(topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()), mirrorTabletTypes) > 0 {
-			cellsWithRules = append(cellsWithRules, cell)
+		// GetMirrorRulesMap returns a fresh map, so removing from it does not
+		// mutate the SrvVSchema until the update below succeeds.
+		mrs := topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules())
+		if ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) == 0 {
+			continue
 		}
-	}
-	return cellsWithRules, nil
-}
-
-// deleteMirrorRules removes any mirror rules created for this workflow's tables
-// from the global topology and rebuilds only the cells whose SrvVSchema still
-// contains them. It skips Reshard workflows, which cannot have mirror rules.
-func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
-	return ts.deleteMirrorRulesWithReadRevert(ctx, false)
-}
-
-// deleteMirrorRulesForCancel removes the workflow's mirror rules from the
-// global topology and, when at least one cell still needs a rebuild and
-// revertReads is set, points the workflow's read routing rules back at the
-// source before rebuilding so the rebuild does not route reads to the target
-// tables that cancel is about to drop.
-func (ts *trafficSwitcher) deleteMirrorRulesForCancel(ctx context.Context, revertReads bool) error {
-	return ts.deleteMirrorRulesWithReadRevert(ctx, revertReads)
-}
-
-func (ts *trafficSwitcher) deleteMirrorRulesWithReadRevert(ctx context.Context, revertReads bool) error {
-	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
-		return nil
-	}
-	cells, err := ts.cellsWithMirrorRules(ctx)
-	if err != nil {
-		return err
-	}
-	if err := ts.removeMirrorRules(ctx); err != nil {
-		return err
-	}
-	if revertReads && len(cells) > 0 {
-		if err := ts.revertReadRoutingRulesForCancel(ctx); err != nil {
+		srvVSchema.MirrorRules = mirrorRulesFromMap(mrs)
+		if err := ts.TopoServer().UpdateSrvVSchema(ctx, cell, srvVSchema); err != nil {
 			return err
 		}
 	}
-	if len(cells) == 0 {
-		return nil
-	}
-	return ts.TopoServer().RebuildSrvVSchema(ctx, cells)
+	return nil
 }
 
-// revertReadRoutingRulesForCancel points the workflow's table read routing
-// rules back at the source keyspace. When cancel drops the target tables, any
-// rebuild of cells that still carry the workflow's mirror rules publishes the
-// global routing rules; reverting them first keeps cells whose reads were not
-// switched from routing reads to the target tables being dropped.
-func (ts *trafficSwitcher) revertReadRoutingRulesForCancel(ctx context.Context) error {
-	if ts.MigrationType() != binlogdatapb.MigrationType_TABLES {
-		return nil
-	}
-	rules, err := topotools.GetRoutingRules(ctx, ts.TopoServer())
-	if err != nil {
-		return err
-	}
-	changed := false
-	for _, table := range ts.Tables() {
-		toSource := []string{fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)}
-		for _, tt := range []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY} {
-			ttStr := topoproto.TabletTypeLString(tt)
-			for _, key := range []string{
-				fmt.Sprintf("%s@%s", table, ttStr),
-				fmt.Sprintf("%s.%s@%s", ts.TargetKeyspaceName(), table, ttStr),
-				fmt.Sprintf("%s.%s@%s", ts.SourceKeyspaceName(), table, ttStr),
-			} {
-				if targets, ok := rules[key]; ok && !slices.Equal(targets, toSource) {
-					rules[key] = toSource
-					changed = true
-				}
-			}
+// mirrorRulesFromMap converts a mirror rules map back to its protobuf form.
+func mirrorRulesFromMap(mrs map[string]map[string]float32) *vschemapb.MirrorRules {
+	rules := &vschemapb.MirrorRules{Rules: make([]*vschemapb.MirrorRule, 0)}
+	for fromTable, targets := range mrs {
+		for toTable, percent := range targets {
+			rules.Rules = append(rules.Rules, &vschemapb.MirrorRule{
+				FromTable: fromTable,
+				ToTable:   toTable,
+				Percent:   percent,
+			})
 		}
 	}
-	if !changed {
-		return nil
-	}
-	return topotools.SaveRoutingRules(ctx, ts.TopoServer(), rules)
+	return rules
 }
 
 func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {

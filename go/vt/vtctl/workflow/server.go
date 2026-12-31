@@ -2433,11 +2433,7 @@ func (s *Server) dropTargets(
 	// already switched to the target do not go stale until cancel is retried.
 	// A failure here leaves the tables in place and the operation can be
 	// retried.
-	if dryRun {
-		if err := sw.deleteMirrorRules(ctx); err != nil {
-			return nil, err
-		}
-	} else if err := ts.deleteMirrorRulesForCancel(ctx, !keepData); err != nil {
+	if err := sw.deleteMirrorRules(ctx); err != nil {
 		return nil, err
 	}
 
