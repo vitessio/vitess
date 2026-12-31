@@ -1076,8 +1076,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 			binlogLocationQuery: sqltypes.MakeTestResult(
 				sqltypes.MakeTestFields("log_bin_basename|log_bin_index", "varchar|varchar"),
 				srcBase+"|"+srcBase+".index"),
-			tablespacesQuery:   sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME|FILE_TYPE", "varchar|varchar|varchar"), "./undo_001|innodb_undo_001|UNDO LOG"),
-			undoDirectoryQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), "./"),
+			tablespacesQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME|FILE_TYPE", "varchar|varchar|varchar"), "./undo_001|innodb_undo_001|UNDO LOG"),
 		}
 	}
 	params := BackupParams{
@@ -1137,6 +1136,10 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 	dstDir := path.Join(backupRoot, "dst")
 	require.NoError(t, os.MkdirAll(dstDir, 0o755))
 	dstBase := path.Join(dstDir, "dst-bin")
+	restoreMysqld := newBackupTestMysqld(t)
+	restoreMysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{
+		undoDirectoryQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), "./"),
+	}
 	restoreParams := RestoreParams{
 		Cnf: &Mycnf{
 			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
@@ -1149,7 +1152,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 			RelayLogInfoPath:      path.Join(backupRoot, "relayloginfo"),
 		},
 		Logger:               logutil.NewMemoryLogger(),
-		Mysqld:               newBackupTestMysqld(t),
+		Mysqld:               restoreMysqld,
 		Concurrency:          4,
 		HookExtraEnv:         map[string]string{},
 		DbName:               "test",

@@ -17,7 +17,6 @@ limitations under the License.
 package mysqlctl
 
 import (
-	"errors"
 	"os"
 	"path"
 	"strings"
@@ -27,12 +26,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/backupstats"
 	"vitess.io/vitess/go/vt/mysqlctl/filebackupstorage"
-	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
-	"vitess.io/vitess/go/vt/vterrors"
 )
 
 // TestFindFullBackupFiles checks which files a full backup has for the tablespace locations that mysqld can report.
@@ -191,7 +189,13 @@ func TestRestoreChecksTarget(t *testing.T) {
 		{
 			name:        "mysqld is not running",
 			tablespaces: []string{"./undo_001|undo_001|UNDO LOG"},
-			queryErr:    errors.New("connection refused"),
+			queryErr:    sqlerror.NewSQLError(sqlerror.CRConnectionError, sqlerror.SSUnknownSQLState, "connection refused"),
+		},
+		{
+			name:        "failed query while mysqld is running",
+			tablespaces: []string{"./undo_001|undo_001|UNDO LOG"},
+			queryErr:    sqlerror.NewSQLError(sqlerror.ERConCount, sqlerror.SSUnknownSQLState, "too many connections"),
+			wantErr:     "too many connections",
 		},
 	}
 	for _, tc := range testCases {
@@ -249,7 +253,6 @@ func TestRestoreChecksTarget(t *testing.T) {
 			}, filebackupstorage.NewBackupHandle(nil, "", "", true))
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, strings.ReplaceAll(tc.wantErr, "ROOT", root))
-				assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 				assert.FileExists(t, existing)
 				assert.False(t, RestoreWasInterrupted(cnf))
 				return

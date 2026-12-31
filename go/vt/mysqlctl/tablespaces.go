@@ -18,11 +18,13 @@ package mysqlctl
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -84,15 +86,21 @@ func findTablespacesToBackup(ctx context.Context, params BackupParams) ([]FileEn
 }
 
 // checkRestoreTarget returns an error if the given entries have undo tablespaces, and mysqld uses another directory for
-// them than the data directory, because it would not start. It only logs a warning if mysqld can't be queried.
+// them than the data directory, because it would not start. It only logs a warning if mysqld is not running.
 func checkRestoreTarget(ctx context.Context, params RestoreParams, fes []FileEntry) error {
 	if !slices.ContainsFunc(fes, func(fe FileEntry) bool { return fe.Base == backupData && fe.Name == firstUndoTablespace }) {
 		return nil
 	}
 	qr, err := params.Mysqld.FetchSuperQuery(ctx, undoDirectoryQuery)
-	if err != nil || len(qr.Rows) != 1 {
+	if sqlErr, ok := errors.AsType[*sqlerror.SQLError](err); ok && (sqlErr.Number() == sqlerror.CRConnectionError || sqlErr.Number() == sqlerror.CRConnHostError) {
 		params.Logger.Warn("Restore: can't check innodb_undo_directory", slog.Any("error", err))
 		return nil
+	}
+	if err != nil {
+		return vterrors.Wrap(err, "can't check innodb_undo_directory, retry or stop mysqld to restore without this check")
+	}
+	if len(qr.Rows) != 1 {
+		return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "can't check innodb_undo_directory: got %d rows", len(qr.Rows))
 	}
 	undoDir := absUnderDataDir(params.Cnf, qr.Rows[0][0].ToString())
 	if isSameDir(undoDir, params.Cnf.DataDir) {
