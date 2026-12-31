@@ -31,6 +31,7 @@ import (
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/proto/vttime"
 )
 
 // DBAction is used to tell ChangeTabletType whether to call SetReadOnly on change to
@@ -142,12 +143,13 @@ func (tm *TabletManager) ChangeType(ctx context.Context, tabletType topodatapb.T
 
 // changeTypeLocked changes the tablet type under a lock
 func (tm *TabletManager) changeTypeLocked(ctx context.Context, tabletType topodatapb.TabletType, action DBAction, semiSync SemiSyncAction) error {
-	return tm.changeTypeLockedWithTopoContext(ctx, ctx, tabletType, action, semiSync)
+	return tm.changeTypeLockedWithTopoContext(ctx, ctx, tabletType, nil, action, semiSync)
 }
 
 // changeTypeLockedWithTopoContext is changeTypeLocked with a separate context,
-// topoCtx, for a primary's topo write and its confirmation.
-func (tm *TabletManager) changeTypeLockedWithTopoContext(ctx, topoCtx context.Context, tabletType topodatapb.TabletType, action DBAction, semiSync SemiSyncAction) error {
+// topoCtx, for a primary's topo write and its confirmation, and with the start
+// of a primary's term, which is now if primaryTermStartTime is nil.
+func (tm *TabletManager) changeTypeLockedWithTopoContext(ctx, topoCtx context.Context, tabletType topodatapb.TabletType, primaryTermStartTime *vttime.Time, action DBAction, semiSync SemiSyncAction) error {
 	if tabletType == topodatapb.TabletType_DRAINED {
 		// Reparent operations must demote primaries and update the shard record.
 		if tm.Tablet().Type == topodatapb.TabletType_PRIMARY {
@@ -164,7 +166,7 @@ func (tm *TabletManager) changeTypeLockedWithTopoContext(ctx, topoCtx context.Co
 		return fmt.Errorf("Tablet: %v, is already drained", tm.tabletAlias)
 	}
 
-	if err := tm.tmState.changeTabletType(ctx, topoCtx, tabletType, action); err != nil {
+	if err := tm.tmState.changeTabletType(ctx, topoCtx, tabletType, primaryTermStartTime, action); err != nil {
 		return err
 	}
 	if tabletType == topodatapb.TabletType_DRAINED {

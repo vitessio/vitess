@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -161,4 +163,55 @@ func updatePrimaryInfoInShardRecord(ctx context.Context, t *testing.T, tm *Table
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+// beforeShardWatchFactory runs a function once, right before the first watch
+// of a shard record starts.
+type beforeShardWatchFactory struct {
+	topo.Factory
+	once sync.Once
+	run  func()
+}
+
+func (f *beforeShardWatchFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	return &beforeShardWatchConn{Conn: conn, factory: f}, err
+}
+
+type beforeShardWatchConn struct {
+	topo.Conn
+	factory *beforeShardWatchFactory
+}
+
+func (c *beforeShardWatchConn) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-chan *topo.WatchData, error) {
+	if path.Base(filePath) == topo.ShardFile {
+		c.factory.once.Do(c.factory.run)
+	}
+	return c.Conn.Watch(ctx, filePath)
+}
+
+// TestShardSyncStepsDownForChangeBeforeWatchStarts checks that a primary steps
+// down when another primary takes the shard record after the primary synced it
+// and before its watch of the record starts.
+func TestShardSyncStepsDownForChangeBeforeWatchStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	_, memoryFactory := memorytopo.NewServerAndFactory(ctx, "cell1")
+	factory := &beforeShardWatchFactory{Factory: memoryFactory}
+	ts, err := topo.NewWithFactory(factory, "", "")
+	require.NoError(t, err)
+	t.Cleanup(ts.Close)
+	tm := newTestTM(t, ts, 100, keyspace, shard, nil)
+	t.Cleanup(tm.Stop)
+	factory.run = func() {
+		_, err := ts.UpdateShardFields(ctx, keyspace, shard, func(si *topo.ShardInfo) error {
+			si.PrimaryAlias = nil
+			si.SetPrimaryTermStartTime(time.Now().Add(time.Minute))
+			return nil
+		})
+		assert.NoError(t, err)
+	}
+
+	require.NoError(t, tm.tmState.ChangeTabletType(ctx, topodata.TabletType_PRIMARY, DBActionSetReadWrite))
+	checkTabletRecordWithTimeout(ctx, t, ts, tm.tabletAlias, topodata.TabletType_REPLICA, nil)
 }

@@ -234,19 +234,21 @@ func (ts *tmState) prepareForDisableQueryService(ctx context.Context, servType t
 }
 
 func (ts *tmState) ChangeTabletType(ctx context.Context, tabletType topodatapb.TabletType, action DBAction) error {
-	return ts.changeTabletType(ctx, ctx, tabletType, action)
+	return ts.changeTabletType(ctx, ctx, tabletType, nil, action)
 }
 
 // changeTabletType is ChangeTabletType with a separate context, topoCtx, for a
-// primary's topo write and its confirmation.
-func (ts *tmState) changeTabletType(ctx, topoCtx context.Context, tabletType topodatapb.TabletType, action DBAction) error {
+// primary's topo write and its confirmation. A primary's term starts at
+// primaryTermStartTime, or now if it is nil.
+func (ts *tmState) changeTabletType(ctx, topoCtx context.Context, tabletType topodatapb.TabletType, primaryTermStartTime *vttime.Time, action DBAction) error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	log.Info("Changing Tablet Type", slog.String("tablet_type", tabletType.String()), slog.String("tablet", topoproto.TabletAliasString(ts.tablet.Alias)))
 
-	var primaryTermStartTime *vttime.Time
 	if tabletType == topodatapb.TabletType_PRIMARY {
-		primaryTermStartTime = protoutil.TimeToProto(time.Now())
+		if primaryTermStartTime == nil {
+			primaryTermStartTime = protoutil.TimeToProto(time.Now())
+		}
 
 		// Update the tablet record first.
 		_, err := topotools.ChangeType(topoCtx, ts.tm.TopoServer, ts.tm.tabletAlias, tabletType, primaryTermStartTime)

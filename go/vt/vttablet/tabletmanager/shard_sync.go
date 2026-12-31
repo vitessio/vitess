@@ -159,6 +159,9 @@ func (tm *TabletManager) shardSyncLoop(ctx context.Context, notifyChan <-chan st
 				retryChan = time.After(shardSyncRetryDelay)
 				continue
 			}
+			// The record may have changed between the sync above and the start of the
+			// watch, which reports only later changes. Check it again.
+			tm.notifyShardSync()
 		default:
 			// If we're not primary, stop watching the shard record,
 			// so only primaries contribute to global topo watch load.
