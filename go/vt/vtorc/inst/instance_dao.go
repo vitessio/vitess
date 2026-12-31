@@ -453,6 +453,8 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		}
 	}
 
+	usingPrimaryInstanceGTIDSet := false
+
 	// Only run errant GTID detection if we are sure that the data read of the current primary
 	// is up-to-date enough to reflect that it has been promoted. This is needed to prevent
 	// flagging incorrect errant GTIDs. If we were to use old data, we could have some GTIDs
@@ -462,6 +464,7 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		// source is not the primary, use the shard primary's executed GTID set for comparison.
 		if (instance.SourceHost == "" && instance.primaryExecutedGtidSet == "") || !sourceIsPrimary(instance, primaryInstance) {
 			instance.primaryExecutedGtidSet = primaryInstance.ExecutedGtidSet
+			usingPrimaryInstanceGTIDSet = true
 		}
 	}
 
@@ -486,14 +489,19 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 				redactedExecutedGtidSet = redactedExecutedGtidSet.RemoveUUID(uuidSID)
 			}
 		}
-		if !redactedExecutedGtidSet.Empty() {
-			redactedPrimaryExecutedGtidSet, _ := replication.ParseMysql56GTIDSet(instance.primaryExecutedGtidSet)
-			if sourceSID, err := replication.ParseSID(instance.SourceUUID); err == nil {
-				redactedPrimaryExecutedGtidSet = redactedPrimaryExecutedGtidSet.RemoveUUID(sourceSID)
+		if usingPrimaryInstanceGTIDSet && primaryInstance.ServerUUID != "" {
+			primarySID, err := replication.ParseSID(primaryInstance.ServerUUID)
+			if err == nil {
+				redactedExecutedGtidSet = redactedExecutedGtidSet.RemoveUUID(primarySID)
 			}
+		}
+		if !redactedExecutedGtidSet.Empty() {
+			// Keep the primary's full GTID set: the source UUID may be missing from
+			// AncestryUUID even when the replica still has GTIDs from that source.
+			primaryExecutedGtidSet, _ := replication.ParseMysql56GTIDSet(instance.primaryExecutedGtidSet)
 
 			// find errant gtid positions
-			errantGtidSet := redactedExecutedGtidSet.Difference(redactedPrimaryExecutedGtidSet)
+			errantGtidSet := redactedExecutedGtidSet.Difference(primaryExecutedGtidSet)
 			if !errantGtidSet.Empty() {
 				instance.GtidErrant = errantGtidSet.String()
 				errantGtidCount = errantGtidSet.Count()
