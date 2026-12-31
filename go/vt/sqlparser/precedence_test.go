@@ -149,6 +149,23 @@ func TestParens(t *testing.T) {
 		{in: "1 not like ('a' is null)", expected: "1 not like ('a' is null)"},
 		{in: ":vtg1 not like (:vtg2 is null)", expected: ":vtg1 not like (:vtg2 is null)"},
 		{in: "a and b member of (c)", expected: "a and b member of (c)"},
+		{in: "(a = b) between 1 and 2", expected: "(a = b) between 1 and 2"},
+		{in: "(a = 1) in (1)", expected: "(a = 1) in (1)"},
+		{in: "(a in (1, 2)) between 1 and 2", expected: "(a in (1, 2)) between 1 and 2"},
+		{in: "(a like 'x') like 'y'", expected: "(a like 'x') like 'y'"},
+		{in: "(a between 1 and 2) not between 3 and 4", expected: "(a between 1 and 2) not between 3 and 4"},
+		{in: "a between (b = 1) and 2", expected: "a between (b = 1) and 2"},
+		{in: "a between 1 and (b = 1)", expected: "a between 1 and (b = 1)"},
+		{in: "(a = 1) member of ('[1]')", expected: "(a = 1) member of ('[1]')"},
+		{in: "a = 1 member of (j)", expected: "a = (1 member of (j))"},
+		{in: "a = (1 member of (j))", expected: "a = (1 member of (j))"},
+		{in: "1 member of (j) = a", expected: "1 member of (j) = a"},
+		{in: "a + 1 member of (j)", expected: "a + 1 member of (j)"},
+		{in: "(a not in (1)) member of (j)", expected: "(a not in (1)) member of (j)"},
+		{in: "(a = 1) regexp 'x'", expected: "(a = 1) regexp 'x'"},
+		{in: "(a = 1) not in (1)", expected: "(a = 1) not in (1)"},
+		{in: "(a = 1) not like 'x'", expected: "(a = 1) not like 'x'"},
+		{in: "(a = 1) not regexp 'x'", expected: "(a = 1) not regexp 'x'"},
 		{
 			in:       "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
 			expected: "foo is null and (bar = true or cast('1448364' as unsigned) member of (baz))",
@@ -208,4 +225,19 @@ func TestPrecedenceOfMemberOfWithAndWithoutParser(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, expression, String(ast2))
+}
+
+func TestMemberOfBindsTighterThanComparison(t *testing.T) {
+	// MySQL's left operand of MEMBER OF is a bit_expr, so `a = 1 member of (j)` is `a = (1 member of (j))`.
+	expr, err := NewTestParser().ParseExpr("a = 1 member of (j)")
+	require.NoError(t, err)
+
+	cmp, ok := expr.(*ComparisonExpr)
+	require.True(t, ok, "expected ComparisonExpr, got %T", expr)
+	assert.Equal(t, EqualOp, cmp.Operator)
+	assert.Equal(t, "a", String(cmp.Left))
+	member, ok := cmp.Right.(*MemberOfExpr)
+	require.True(t, ok, "expected MemberOfExpr, got %T", cmp.Right)
+	assert.Equal(t, "1", String(member.Value))
+	assert.Equal(t, "j", String(member.JSONArr))
 }
