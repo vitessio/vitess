@@ -1298,26 +1298,25 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 		return !mz.IsMultiTenantMigration() && !mz.isPartial
 	}
 
-	ts, err := s.buildTrafficSwitcher(ctx, req.GetTargetKeyspace(), req.GetWorkflow())
-	if err != nil {
-		return nil, err
-	}
-	sw := &switcher{s: s, ts: ts}
-
 	// When creating the workflow, locking the workflow and its target keyspace is sufficient.
-	lockName := fmt.Sprintf("%s/%s", ts.TargetKeyspaceName(), ts.WorkflowName())
+	lockName := fmt.Sprintf("%s/%s", targetKeyspace, req.Workflow)
 	ctx, workflowUnlock, lockErr := s.ts.LockName(ctx, lockName, "MoveTablesCreate")
 	if lockErr != nil {
-		ts.Logger().Errorf("Locking the workflow %s failed: %v", lockName, lockErr)
+		s.Logger().Errorf("Locking the workflow %s failed: %v", lockName, lockErr)
 		return nil, vterrors.Wrapf(lockErr, "failed to lock the %s workflow", lockName)
 	}
 	defer workflowUnlock(&err)
-	ctx, targetUnlock, lockErr := sw.lockKeyspace(ctx, ts.TargetKeyspaceName(), "MoveTablesCreate")
+	ctx, targetUnlock, lockErr := s.ts.LockKeyspace(ctx, targetKeyspace, "MoveTablesCreate")
 	if lockErr != nil {
-		ts.Logger().Errorf("Locking target keyspace %s failed: %v", ts.TargetKeyspaceName(), lockErr)
+		s.Logger().Errorf("Locking target keyspace %s failed: %v", targetKeyspace, lockErr)
 		return nil, lockErr
 	}
 	defer targetUnlock(&err)
+
+	ts, err := s.buildTrafficSwitcher(ctx, targetKeyspace, req.Workflow)
+	if err != nil {
+		return nil, err
+	}
 
 	// If we get an error after this point, where the vreplication streams/records
 	// have been created, then we clean up the workflow's artifacts.
@@ -3843,7 +3842,13 @@ func (s *Server) canSwitch(ctx context.Context, ts *trafficSwitcher, maxAllowedR
 		return "", err
 	}
 	if wf.MaxVReplicationTransactionLag > maxAllowedReplLagSecs {
-		return fmt.Sprintf(cannotSwitchHighLag, wf.MaxVReplicationTransactionLag, maxAllowedReplLagSecs), nil
+		journalsExist, _, err := ts.checkJournals(ctx)
+		if err != nil {
+			return "", vterrors.Wrapf(err, "failed to read journal in the %s keyspace", ts.SourceKeyspaceName())
+		}
+		if !journalsExist {
+			return fmt.Sprintf(cannotSwitchHighLag, wf.MaxVReplicationTransactionLag, maxAllowedReplLagSecs), nil
+		}
 	}
 	for _, stream := range wf.ShardStreams {
 		for _, st := range stream.GetStreams() {
