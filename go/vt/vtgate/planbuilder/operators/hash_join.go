@@ -169,6 +169,15 @@ func (hj *HashJoin) planOffsets(ctx *plancontext.PlanningContext) Operator {
 		var column *ProjExpr
 		var pureOffset bool
 
+		if ctx.SemTable.RecursiveDeps(in.expr).IsEmpty() {
+			// The join can't return a constant on its own, so the left input returns it.
+			offset := hj.LHS.AddColumn(ctx, true, false, aeWrap(in.expr))
+			hj.ColumnOffsets = append(hj.ColumnOffsets, ToLeftOffset(offset))
+			column = newProjExpr(aeWrap(in.expr))
+			column.Info = Offset(len(hj.ColumnOffsets) - 1)
+			return column
+		}
+
 		switch in.side {
 		case Unknown:
 			column, pureOffset = hj.addColumn(ctx, in.expr)

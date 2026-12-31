@@ -5366,6 +5366,524 @@
     }
   },
   {
+    "comment": "union all of a constant over a route and a hash join",
+    "query": "select 1, foo from user_extra union all select distinct u.foo, u.bar from user u left join (select col, foo from music limit 10) m on m.col = u.col",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select 1, foo from user_extra union all select distinct u.foo, u.bar from user u left join (select col, foo from music limit 10) m on m.col = u.col",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "1:foo"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select 1, foo from user_extra where 1 != 1",
+                "Query": "select 1, foo from user_extra"
+              },
+              {
+                "OperatorType": "Distinct",
+                "Collations": [
+                  "(0:2)",
+                  "(1:3)"
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "HashLeftJoin",
+                    "Collation": "binary",
+                    "ComparisonType": "FLOAT64",
+                    "JoinColumnIndexes": "-2,-3,-4,-5",
+                    "Predicate": "u.col = m.col",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select u.col, u.foo, u.bar, weight_string(u.foo), weight_string(u.bar) from `user` as u where 1 != 1",
+                        "Query": "select distinct u.col, u.foo, u.bar, weight_string(u.foo), weight_string(u.bar) from `user` as u"
+                      },
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "10",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select m.col, m.foo from (select col, foo from music where 1 != 1) as m where 1 != 1",
+                            "Query": "select m.col, m.foo from (select col, foo from music) as m limit 10"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "union all with a repeated column over a hash join and a route",
+    "query": "select distinct u.foo, u.foo from user u left join (select col from music limit 10) m on m.col = u.col union all select id, 'x' from user_extra",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select distinct u.foo, u.foo from user u left join (select col from music limit 10) m on m.col = u.col union all select id, 'x' from user_extra",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:foo",
+          "1:foo"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Distinct",
+                "Collations": [
+                  "(0:2)",
+                  "(1:3)"
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "HashLeftJoin",
+                    "Collation": "binary",
+                    "ComparisonType": "FLOAT64",
+                    "JoinColumnIndexes": "-2,-2,-3,-3",
+                    "Predicate": "u.col = m.col",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select u.col, u.foo, weight_string(u.foo) from `user` as u where 1 != 1",
+                        "Query": "select distinct u.col, u.foo, weight_string(u.foo) from `user` as u"
+                      },
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "10",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select m.col from (select col from music where 1 != 1) as m where 1 != 1",
+                            "Query": "select m.col from (select col from music) as m limit 10"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id, 'x' from user_extra where 1 != 1",
+                "Query": "select id, 'x' from user_extra"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "union all with a repeated column over a hash join with a limit",
+    "query": "select distinct u.foo, u.foo from user u left join (select col from music limit 10) m on m.col = u.col union all select distinct u.foo, u.bar from user u left join (select col from music limit 10) m on m.col = u.col limit 5",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select distinct u.foo, u.foo from user u left join (select col from music limit 10) m on m.col = u.col union all select distinct u.foo, u.bar from user u left join (select col from music limit 10) m on m.col = u.col limit 5",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:foo",
+          "1:foo"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Limit",
+            "Count": "5",
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Distinct",
+                    "Collations": [
+                      "(0:2)",
+                      "(1:3)"
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Join",
+                        "Variant": "HashLeftJoin",
+                        "Collation": "binary",
+                        "ComparisonType": "FLOAT64",
+                        "JoinColumnIndexes": "-2,-2,-3,-3",
+                        "Predicate": "u.col = m.col",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select u.col, u.foo, weight_string(u.foo) from `user` as u where 1 != 1",
+                            "Query": "select distinct u.col, u.foo, weight_string(u.foo) from `user` as u limit :__upper_limit"
+                          },
+                          {
+                            "OperatorType": "Limit",
+                            "Count": "10",
+                            "Inputs": [
+                              {
+                                "OperatorType": "Route",
+                                "Variant": "Scatter",
+                                "Keyspace": {
+                                  "Name": "user",
+                                  "Sharded": true
+                                },
+                                "FieldQuery": "select m.col from (select col from music where 1 != 1) as m where 1 != 1",
+                                "Query": "select m.col from (select col from music) as m limit :__upper_limit"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Distinct",
+                    "Collations": [
+                      "(0:2)",
+                      "(1:3)"
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Join",
+                        "Variant": "HashLeftJoin",
+                        "Collation": "binary",
+                        "ComparisonType": "FLOAT64",
+                        "JoinColumnIndexes": "-2,-3,-4,-5",
+                        "Predicate": "u.col = m.col",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select u.col, u.foo, u.bar, weight_string(u.foo), weight_string(u.bar) from `user` as u where 1 != 1",
+                            "Query": "select distinct u.col, u.foo, u.bar, weight_string(u.foo), weight_string(u.bar) from `user` as u limit :__upper_limit"
+                          },
+                          {
+                            "OperatorType": "Limit",
+                            "Count": "10",
+                            "Inputs": [
+                              {
+                                "OperatorType": "Route",
+                                "Variant": "Scatter",
+                                "Keyspace": {
+                                  "Name": "user",
+                                  "Sharded": true
+                                },
+                                "FieldQuery": "select m.col from (select col from music where 1 != 1) as m where 1 != 1",
+                                "Query": "select m.col from (select col from music) as m limit :__upper_limit"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "hash join that returns constants and a weight string",
+    "query": "select u.foo, 1, 2 from user u left join (select col, foo from music limit 10) m on m.col = u.col order by u.foo",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.foo, 1, 2 from user u left join (select col, foo from music limit 10) m on m.col = u.col order by u.foo",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(0|3) ASC",
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "HashLeftJoin",
+            "Collation": "binary",
+            "ComparisonType": "FLOAT64",
+            "JoinColumnIndexes": "-2,-3,-4,-5",
+            "Predicate": "u.col = m.col",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.col, u.foo, 1, 2, weight_string(u.foo) from `user` as u where 1 != 1",
+                "Query": "select u.col, u.foo, 1, 2, weight_string(u.foo) from `user` as u"
+              },
+              {
+                "OperatorType": "Limit",
+                "Count": "10",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select m.col, m.foo from (select col, foo from music where 1 != 1) as m where 1 != 1",
+                    "Query": "select m.col, m.foo from (select col, foo from music) as m limit 10"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "hash join that gets a column after planning a constant",
+    "query": "select distinct u.foo, 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col where m.foo in (select col from user)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select distinct u.foo, 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col where m.foo in (select col from user)",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:2)",
+          "1"
+        ],
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "UncorrelatedSubquery",
+            "Variant": "PulloutIn",
+            "PulloutVars": [
+              "__sq_has_values",
+              "__sq1"
+            ],
+            "Inputs": [
+              {
+                "InputName": "SubQuery",
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col from `user` where 1 != 1",
+                "Query": "select col from `user`"
+              },
+              {
+                "InputName": "Outer",
+                "OperatorType": "Filter",
+                "Predicate": ":__sq_has_values and m.foo in ::__sq1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "HashLeftJoin",
+                    "Collation": "binary",
+                    "ComparisonType": "FLOAT64",
+                    "JoinColumnIndexes": "-2,-3,-4,2",
+                    "Predicate": "u.col = m.col",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select u.col, u.foo, 1, weight_string(u.foo) from `user` as u where 1 != 1",
+                        "Query": "select u.col, u.foo, 1, weight_string(u.foo) from `user` as u"
+                      },
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "10",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select m.col, m.foo from (select col, foo from music where 1 != 1) as m where 1 != 1",
+                            "Query": "select m.col, m.foo from (select col, foo from music) as m limit 10"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "hash join that gets an expression after planning its offsets",
+    "query": "select distinct m.foo, m.foo + 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col union all select foo, bar from user_extra",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select distinct m.foo, m.foo + 1 from user u left join (select col, foo from music limit 10) m on m.col = u.col union all select foo, bar from user_extra",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:foo"
+        ],
+        "Columns": "0,1",
+        "Inputs": [
+          {
+            "OperatorType": "Concatenate",
+            "Inputs": [
+              {
+                "OperatorType": "Distinct",
+                "Collations": [
+                  "(0:2)",
+                  "(1:3)"
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Join",
+                    "Variant": "HashLeftJoin",
+                    "Collation": "binary",
+                    "ComparisonType": "FLOAT64",
+                    "JoinColumnIndexes": "2,2,3,3",
+                    "Predicate": "u.col = m.col",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select u.col from `user` as u where 1 != 1",
+                        "Query": "select distinct u.col from `user` as u"
+                      },
+                      {
+                        "OperatorType": "Limit",
+                        "Count": "10",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select m.col, m.foo, weight_string(m.foo) from (select col, foo from music where 1 != 1) as m where 1 != 1",
+                            "Query": "select m.col, m.foo, weight_string(m.foo) from (select col, foo from music) as m limit 10"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select foo, bar from user_extra where 1 != 1",
+                "Query": "select foo, bar from user_extra"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "unexpanded columns are fine if we can push down into single route",
     "query": "select x from (select t.*, 1 as x from unsharded t union select t.*, 1 as x from unsharded t) as x",
     "plan": {

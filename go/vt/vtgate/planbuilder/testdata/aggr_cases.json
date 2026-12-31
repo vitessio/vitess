@@ -7520,5 +7520,66 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "repeated aggregation that is ordered by a column that is not selected",
+    "query": "select sum(bar), avg(bar), sum(bar) from user_extra group by foo having count(*) > 1 order by max(id)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select sum(bar), avg(bar), sum(bar) from user_extra group by foo having count(*) > 1 order by max(id)",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "Columns": "0,1,0",
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              ":0 as sum(bar)",
+              "sum(bar) / count(bar) as avg(bar)",
+              ":3 as max(id)",
+              ":4 as count(*)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Filter",
+                "Predicate": "count(*) > 1",
+                "Inputs": [
+                  {
+                    "OperatorType": "Sort",
+                    "Variant": "Memory",
+                    "OrderBy": "3 ASC COLLATE utf8mb4_0900_ai_ci",
+                    "Inputs": [
+                      {
+                        "OperatorType": "Aggregate",
+                        "Variant": "Ordered",
+                        "Aggregates": "sum(0) AS sum(bar), sum(1) AS avg(bar), sum(2) AS sum(bar), max(3|8) AS max(id), sum_count_star(4) AS count(*), sum_count(5) AS count(bar)",
+                        "GroupBy": "(6|7)",
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select sum(bar), sum(bar), sum(bar), max(id), count(*), count(bar), foo, weight_string(foo), weight_string(max(id)) from user_extra where 1 != 1 group by foo, weight_string(foo)",
+                            "OrderBy": "(6|7) ASC",
+                            "Query": "select sum(bar), sum(bar), sum(bar), max(id), count(*), count(bar), foo, weight_string(foo), weight_string(max(id)) from user_extra group by foo, weight_string(foo) order by foo asc"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user_extra"
+      ]
+    }
   }
 ]
