@@ -45,6 +45,7 @@ import (
 	"vitess.io/vitess/go/vt/topo/etcd2topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topotools"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -554,7 +555,7 @@ func TestBuildTargetsStopsAtFirstFailure(t *testing.T) {
 	}
 	logs := logtest.Capture(t, slog.LevelError)
 	_, err = BuildTargets(ctx, env.ts, tmc, targetKeyspace.KeyspaceName, "wf1")
-	require.ErrorIs(t, err, tmc.err)
+	require.ErrorIs(t, vterrors.UnwrapAll(err), tmc.err)
 	assert.EqualValues(t, shardWorkflowReadConcurrency, tmc.reads.Load())
 	assert.Empty(t, logs.Records(t))
 }

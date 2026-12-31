@@ -394,7 +394,10 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 	// stream. For example, if we're splitting -80 to [-40,40-80], only those
 	// two target shards will have vreplication streams, and the other shards in
 	// the target keyspace will not.
+	primaries := make(map[string]*topo.TabletInfo, len(shardWorkflows))
 	for _, result := range shardWorkflows {
+		primaries[result.shard.ShardName()] = result.primary
+
 		wf := result.workflow
 		if wf == nil || len(wf.Streams) < 1 {
 			continue
@@ -439,6 +442,8 @@ func BuildTargets(ctx context.Context, ts *topo.Server, tmc tmclient.TabletManag
 		WorkflowType:    workflowType,
 		WorkflowSubType: workflowSubType,
 		Options:         &options,
+		shards:          targetShards,
+		primaries:       primaries,
 	}, nil
 }
 
@@ -460,32 +465,37 @@ func readShardWorkflows(
 	keyspace, workflow string, shards map[string]*topo.ShardInfo,
 ) ([]shardWorkflow, error) {
 	shardNames := slices.Sorted(maps.Keys(shards))
-	results := make([]shardWorkflow, len(shardNames))
+	sortedShards := make([]*topo.ShardInfo, len(shardNames))
+	for i, shardName := range shardNames {
+		if shards[shardName].PrimaryAlias == nil {
+			// This can happen if bad inputs are given.
+			return nil, vterrors.Errorf(vtrpcpb.Code_INTERNAL,
+				"shard %s/%s doesn't have a primary set", keyspace, shardName)
+		}
+		sortedShards[i] = shards[shardName]
+	}
+	primaries, err := ts.GetPrimaryTablets(ctx, sortedShards)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]shardWorkflow, len(sortedShards))
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(shardWorkflowReadConcurrency)
-	for i, shardName := range shardNames {
-		shard := shards[shardName]
+	for i, primary := range primaries {
 		eg.Go(func() error {
 			// Once a shard fails, the ones still queued behind the limit run
-			// with a canceled context. GetTablet would log an error for each.
+			// with a canceled context.
 			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if shard.PrimaryAlias == nil {
-				// This can happen if bad inputs are given.
-				return vterrors.Errorf(vtrpcpb.Code_INTERNAL,
-					"shard %v/%v doesn't have a primary set", keyspace, shard)
-			}
-			primary, err := ts.GetTablet(ctx, shard.PrimaryAlias)
-			if err != nil {
 				return err
 			}
 			wf, err := tmc.ReadVReplicationWorkflow(ctx, primary.Tablet,
 				&tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: workflow})
 			if err != nil {
-				return err
+				return vterrors.Wrapf(err, "failed to read workflow %s on primary %s of shard %s/%s",
+					workflow, topoproto.TabletAliasString(primary.Alias), keyspace, primary.Shard)
 			}
-			results[i] = shardWorkflow{shard: shard, primary: primary, workflow: wf}
+			results[i] = shardWorkflow{shard: sortedShards[i], primary: primary, workflow: wf}
 			return nil
 		})
 	}
