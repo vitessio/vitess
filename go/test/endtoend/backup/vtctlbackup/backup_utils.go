@@ -1180,6 +1180,59 @@ func chunkedRestoreNonChunkedBackup(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// restoreAllTablespaces backs up replica1 while it has a table in a general tablespace and a prepared XA transaction, and
+// restores that backup on replica2. It verifies that replica2 has the table's row, and that the transaction is only
+// visible there once the primary commits it.
+func restoreAllTablespaces(t *testing.T) {
+	const preparedXAs = "XA RECOVER"
+
+	verifyInitialReplication(t)
+
+	err := primary.VttabletProcess.QueryTabletMultiple([]string{
+		"CREATE TABLESPACE vt_general ADD DATAFILE 'vt_general.ibd'",
+		"create table vt_general_test (id bigint primary key) TABLESPACE vt_general",
+		"insert into vt_general_test (id) values (1)",
+		"XA START 'backup'",
+		"insert into vt_insert_test (msg) values ('prepared')",
+		"XA END 'backup'",
+		"XA PREPARE 'backup'",
+	}, keyspaceName, true)
+	require.NoError(t, err)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		qr, err := replica1.VttabletProcess.QueryTablet(preparedXAs, keyspaceName, true)
+		require.NoError(c, err)
+		assert.Len(c, qr.Rows, 1)
+	}, 30*time.Second, 100*time.Millisecond, "the prepared transaction was not replicated to replica1")
+
+	err = localCluster.VtctldClientProcess.ExecuteCommand("Backup", replica1.Alias)
+	require.NoError(t, err)
+	backups := localCluster.VerifyBackupCount(t, shardKsName, 1)
+
+	err = localCluster.VtctldClientProcess.ExecuteCommand("RestoreFromBackup", replica2.Alias)
+	require.NoError(t, err)
+
+	qr, err := replica2.VttabletProcess.QueryTablet(preparedXAs, keyspaceName, true)
+	require.NoError(t, err)
+	assert.Len(t, qr.Rows, 1)
+	assert.Equal(t, []string{"test1"}, ReadRowsFromTablet(t, replica2))
+	qr, err = replica2.VttabletProcess.QueryTablet("select id from vt_general_test", keyspaceName, true)
+	require.NoError(t, err)
+	assert.Len(t, qr.Rows, 1)
+
+	_, err = primary.VttabletProcess.QueryTablet("XA COMMIT 'backup'", keyspaceName, true)
+	require.NoError(t, err)
+	cluster.VerifyRowsInTablet(t, replica2, keyspaceName, 2)
+	assert.Equal(t, []string{"test1", "prepared"}, ReadRowsFromTablet(t, replica2))
+
+	verifyAfterRemovingBackupNoBackupShouldBePresent(t, backups)
+	err = primary.VttabletProcess.QueryTabletMultiple([]string{
+		"DROP TABLE vt_insert_test, vt_general_test",
+		"DROP TABLESPACE vt_general",
+	}, keyspaceName, true)
+	require.NoError(t, err)
+}
+
 func verifyBackupChunking(t *testing.T, expectChunked bool, chunkSizeBytes int64) {
 	verifyInitialReplication(t)
 	chunkedTableChecksum := createChunkedTestTable(t)

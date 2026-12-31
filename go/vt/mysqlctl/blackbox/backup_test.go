@@ -50,6 +50,7 @@ import (
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
+	_ "vitess.io/vitess/go/vt/vttablet/grpctmclient"
 )
 
 func TestExecuteBackup(t *testing.T) {
@@ -257,6 +258,43 @@ func TestExecuteBackup(t *testing.T) {
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
+// TestFailedBackupRestartsMysqld checks that mysqld and replication are running again if a backup can't find its files
+// after the shutdown.
+func TestFailedBackupRestartsMysqld(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	backupRoot, keyspace, shard, ts := SetupCluster(ctx, t, 1, 1, 13)
+
+	fakedb := fakesqldb.New(t)
+	t.Cleanup(fakedb.Close)
+	mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
+	t.Cleanup(mysqld.Close)
+	mysqld.Replicating = true
+	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+
+	bh := &mysqlctl.FakeBackupHandle{}
+	result, err := (&mysqlctl.BuiltinBackupEngine{}).ExecuteBackup(ctx, mysqlctl.BackupParams{
+		Logger: logutil.NewMemoryLogger(),
+		Mysqld: mysqld,
+		Cnf: &mysqlctl.Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "missing"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               path.Join(backupRoot, "datadir"),
+		},
+		Stats:                backupstats.NewFakeStats(),
+		Concurrency:          1,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           ts,
+		Keyspace:             keyspace,
+		Shard:                shard,
+		MysqlShutdownTimeout: MysqlShutdownTimeout,
+	}, bh)
+	require.ErrorContains(t, err, "can't find files to backup")
+	assert.Equal(t, mysqlctl.BackupUnusable, result)
+	assert.Empty(t, bh.AddFileCalls)
+	assert.True(t, mysqld.Running)
+	assert.True(t, mysqld.Replicating)
+}
+
 func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 
@@ -323,6 +361,7 @@ func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 	mysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{
 		"SET GLOBAL innodb_fast_shutdown=0": {},
+		`.*information_schema\.FILES.*`:     {},
 	}
 
 	backupResult, err := be.ExecuteBackup(ctx, mysqlctl.BackupParams{

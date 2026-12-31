@@ -140,6 +140,18 @@ func TestBuiltinBackupChunkedRestoreNonChunked(t *testing.T) {
 	t.Run("TestChunkedRestoreNonChunked", chunkedRestoreNonChunkedBackup)
 }
 
+// TestBuiltinBackupTablespaces verifies that a backup has the InnoDB tablespaces that are not in a database directory. It
+// needs the general tablespaces to have all tables, and the undo tablespaces to keep a prepared transaction from being
+// restored as committed.
+func TestBuiltinBackupTablespaces(t *testing.T) {
+	t.Cleanup(setDefaultCommonArgs)
+	code, err := LaunchCluster(BuiltinBackup, "xbstream", 0, nil)
+	t.Cleanup(TearDownCluster)
+	require.NoErrorf(t, err, "setup failed with status code %d", code)
+
+	t.Run("TestRestoreAllTablespaces", restoreAllTablespaces)
+}
+
 func setDefaultCompressionFlag() {
 	mysqlctl.CompressionEngineName = "pgzip"
 	mysqlctl.ExternalCompressorCmd = ""

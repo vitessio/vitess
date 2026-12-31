@@ -94,6 +94,7 @@
     - **[Backup/Restore](#minor-changes-backup)**
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
+        - [Builtin backups include undo and general tablespaces](#backup-innodb-tablespaces)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
         - [AWS SDK retry changes in S3 backups and restores](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
@@ -1213,6 +1214,26 @@ See [#20167](https://github.com/vitessio/vitess/pull/20167) for details.
 The builtin backup engine's shutdown deadline (`--builtinbackup-mysqld-timeout`) is now raised to the backup request's mysqld shutdown timeout (e.g. vtbackup's `--mysql-shutdown-timeout`) plus a 30 second grace period whenever that is larger, so the two settings can no longer silently conflict. The same grace period now pads the shutdown contexts of `mysqlctl`, `mysqlctld` and `vtbackup`, which moves `mysqlctld`'s derived `--onterm-timeout` default from `5m10s` to `5m30s`.
 
 In addition, when `mysqladmin` gives up waiting for mysqld to stop, the shutdown is no longer failed immediately: the `SHUTDOWN` command has already been delivered at that point, so Vitess keeps waiting on the pid/socket files until the caller's deadline expires (or for a 30 second grace period, when the caller has no deadline). Slow-but-clean shutdowns, such as upgrade-safe backups running with `innodb_fast_shutdown=0` on large databases, previously failed with `Aborted waiting on pid file` even though mysqld was stopping normally.
+
+#### <a id="backup-innodb-tablespaces"/>Builtin backups include undo and general tablespaces</a>
+
+Full `builtin` backups of MySQL now include the InnoDB undo and general tablespaces in the data directory. Previously, they silently left out both:
+
+- Without the undo tablespaces, a restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
+- Without the general tablespaces, their tables were lost.
+
+Take a new backup if you use general tablespaces, because existing backups do not have their tables. With `vtbackup`, take it from a healthy tablet first, because `vtbackup` starts from the previous backup. Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
+
+Tablespaces outside of the data directory are not supported:
+
+- A backup fails before it stops mysqld if a general tablespace, or a table with a `DATA DIRECTORY`, is outside of the data directory. Previously, the backup succeeded without its tables. Move them into the data directory, or use another backup engine.
+- If `innodb_undo_directory` is outside of the data directory, backups still leave out the undo tablespaces, and log a warning. A backup that has them can't be restored onto such a tablet. The restore fails before it deletes any data. If mysqld is not running, it only logs a warning, and mysqld fails to start after the restore.
+
+After a restore, `XA PREPARE` transactions are still prepared, and keep their locks until they are committed or rolled back. The restored tablet needs the same keyring if undo is encrypted.
+
+Older Vitess versions can restore these backups. They do not check `innodb_undo_directory`, so mysqld fails to start if it is outside of the data directory and the backup has undo tablespaces.
+
+See [#22652](https://github.com/vitessio/vitess/issues/22652) and [#22786](https://github.com/vitessio/vitess/issues/22786) for details.
 
 #### <a id="backup-lz4-v4"/>lz4 engine: library upgrade and `--compression-level` mapping</a>
 

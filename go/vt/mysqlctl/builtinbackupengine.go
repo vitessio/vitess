@@ -560,6 +560,10 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 		LastTimestamp:        FormatRFC3339(protoutil.TimeFromProto(resp.LastTimestamp).UTC()),
 		LastTimestampBinlog:  filepath.Base(resp.LastTimestampBinlog),
 	}
+	fes, _, err := binlogFilesToBackup(params.Cnf, binaryLogsToBackup)
+	if err != nil {
+		return BackupUnusable, vterrors.Wrap(err, "can't find files to backup")
+	}
 	// It's worthwhile we explain the difference between params.IncrementalFromPos and incrementalBackupFromPosition.
 	// params.IncrementalFromPos is supplied by the user. They want an incremental backup that covers that position.
 	// However, we implement incremental backups by copying complete binlog files. That position could potentially
@@ -569,7 +573,7 @@ func (be *BuiltinBackupEngine) executeIncrementalBackup(ctx context.Context, par
 	// incrementalBackupFromGTID is the "previous GTIDs" of the first binlog file we back up.
 	// It is a fact that incrementalBackupFromGTID is earlier or equal to params.IncrementalFromPos.
 	// In the backup manifest file, we document incrementalBackupFromGTID, not the user's requested position.
-	if err := be.backupFiles(ctx, params, bh, incrementalBackupToPosition, gtidPurged, incrementalBackupFromPosition, fromBackupName, binaryLogsToBackup, serverUUID, mysqlVersion, incrDetails); err != nil {
+	if err := be.backupFiles(ctx, params, bh, incrementalBackupToPosition, gtidPurged, incrementalBackupFromPosition, fromBackupName, fes, serverUUID, mysqlVersion, incrDetails); err != nil {
 		return BackupUnusable, err
 	}
 	return BackupUsable, nil
@@ -667,6 +671,11 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		return BackupUnusable, vterrors.Wrap(err, "can't get MySQL version")
 	}
 
+	tablespaces, err := findTablespacesToBackup(ctx, params)
+	if err != nil {
+		return BackupUnusable, err
+	}
+
 	// check if we need to set innodb_fast_shutdown=0 for a backup safe for upgrades
 	if params.UpgradeSafe {
 		if _, err := params.Mysqld.FetchSuperQuery(ctx, "SET GLOBAL innodb_fast_shutdown=0"); err != nil {
@@ -686,7 +695,10 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	}
 
 	// Backup everything, capture the error.
-	backupErr := be.backupFiles(ctx, params, bh, replicationPosition, gtidPurgedPosition, replication.Position{}, "", nil, serverUUID, mysqlVersion, nil)
+	fes, backupErr := findFullBackupFiles(params, tablespaces)
+	if backupErr == nil {
+		backupErr = be.backupFiles(ctx, params, bh, replicationPosition, gtidPurgedPosition, replication.Position{}, "", fes, serverUUID, mysqlVersion, nil)
+	}
 	backupResult := BackupUnusable
 	if backupErr == nil {
 		backupResult = BackupUsable
@@ -794,7 +806,25 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	return backupResult, backupErr
 }
 
-// backupFiles finds the list of files to backup, and creates the backup.
+// findFullBackupFiles returns the entries for all of the files in a full backup, with any binlogs last. The given
+// tablespaces are the ones that mysqld reported before it was shut down.
+func findFullBackupFiles(params BackupParams, tablespaces []FileEntry) ([]FileEntry, error) {
+	fes, _, err := findFilesToBackup(params.Cnf)
+	if err != nil {
+		return nil, vterrors.Wrap(err, "can't find files to backup")
+	}
+	fes = append(fes, tablespaces...)
+	if !params.IncludeBinlogs {
+		return fes, nil
+	}
+	binlogs, err := binlogFilesForFullBackup(params.Cnf)
+	if err != nil {
+		return nil, vterrors.Wrap(err, "can't find binlogs to backup")
+	}
+	return append(fes, binlogs...), nil
+}
+
+// backupFiles creates a backup of the given files.
 func (be *BuiltinBackupEngine) backupFiles(
 	ctx context.Context,
 	params BackupParams,
@@ -803,7 +833,7 @@ func (be *BuiltinBackupEngine) backupFiles(
 	purgedPosition replication.Position,
 	fromPosition replication.Position,
 	fromBackupName string,
-	binlogFiles []string,
+	fes []FileEntry,
 	serverUUID string,
 	mysqlVersion string,
 	incrDetails *IncrementalBackupDetails,
@@ -813,24 +843,6 @@ func (be *BuiltinBackupEngine) backupFiles(
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Get the files to backup.
-	// We don't care about totalSize because we add each file separately.
-	var fes []FileEntry
-	var err error
-	if isIncrementalBackup(params) {
-		fes, _, err = binlogFilesToBackup(params.Cnf, binlogFiles)
-	} else {
-		fes, _, err = findFilesToBackup(params.Cnf)
-		if err == nil && params.IncludeBinlogs {
-			// Appended last, so their indices (storage names) follow the data files'.
-			var binlogs []FileEntry
-			binlogs, err = binlogFilesForFullBackup(params.Cnf)
-			fes = append(fes, binlogs...)
-		}
-	}
-	if err != nil {
-		return vterrors.Wrap(err, "can't find files to backup")
-	}
 	params.Logger.Info("found files to backup", slog.Int("file_count", len(fes)))
 
 	// Build a flat work list. For large files that exceed the chunk threshold,
@@ -1504,6 +1516,12 @@ func (be *BuiltinBackupEngine) ExecuteRestore(ctx context.Context, params Restor
 			return nil, err
 		}
 		logDirectRestore(params.Logger, fes)
+	}
+
+	if !bm.Incremental {
+		if err := checkRestoreTarget(ctx, params, bm.FileEntries); err != nil {
+			return nil, err
+		}
 	}
 
 	// mark restore as in progress

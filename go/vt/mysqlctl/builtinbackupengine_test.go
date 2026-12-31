@@ -743,8 +743,11 @@ func TestBackupFilesFinish(t *testing.T) {
 		return v.(int)
 	}
 
+	fes, _, err := findFilesToBackup(params.Cnf)
+	require.NoError(t, err)
+
 	be := &BuiltinBackupEngine{}
-	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", fes, "", "", nil)
 	require.NoError(t, err)
 
 	assert.Empty(t, bh.EndBackupCalls, "backupFiles must not call EndBackup; only the top-level Backup() caller should")
@@ -756,7 +759,7 @@ func TestBackupFilesFinish(t *testing.T) {
 	// A failed check fails the backup before its MANIFEST, and is not retried.
 	verified = nil
 	verifyErr = vterrors.New(vtrpcpb.Code_FAILED_PRECONDITION, "errant GTIDs")
-	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", fes, "", "", nil)
 	require.ErrorContains(t, err, "errant GTIDs")
 	assert.Equal(t, vtrpcpb.Code_FAILED_PRECONDITION, vterrors.Code(err))
 	assert.Len(t, verified, 1)
@@ -766,7 +769,7 @@ func TestBackupFilesFinish(t *testing.T) {
 	verified = nil
 	verifyErr = nil
 	failManifestOnce = true
-	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", nil, "", "", nil)
+	err = be.backupFiles(t.Context(), params, bh, pos, replication.Position{}, replication.Position{}, "", fes, "", "", nil)
 	require.ErrorContains(t, err, "errant GTIDs")
 	assert.Len(t, verified, 2)
 	assert.Equal(t, 2, manifestAdds(), "a failed check must not retry the MANIFEST")
@@ -1044,6 +1047,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 	dataDir := path.Join(backupRoot, "datadir")
 	require.NoError(t, os.MkdirAll(path.Join(dataDir, "test1"), 0o755))
 	require.NoError(t, os.WriteFile(path.Join(dataDir, "test1", "0.ibd"), []byte("data"), 0o644))
+	require.NoError(t, os.WriteFile(path.Join(dataDir, "undo_001"), []byte("undo"), 0o644))
 
 	// The source's binlogs, with distinct content and mtimes.
 	srcDir := path.Join(backupRoot, "src")
@@ -1072,6 +1076,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 			binlogLocationQuery: sqltypes.MakeTestResult(
 				sqltypes.MakeTestFields("log_bin_basename|log_bin_index", "varchar|varchar"),
 				srcBase+"|"+srcBase+".index"),
+			tablespacesQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME|FILE_TYPE", "varchar|varchar|varchar"), "./undo_001|innodb_undo_001|UNDO LOG"),
 		}
 	}
 	params := BackupParams{
@@ -1121,7 +1126,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 		assert.Equal(t, "binlog."+seq, fe.Name)
 		assert.True(t, mtimes[seq].Equal(fe.ModTime), "mtime of %s: %v", fe.Name, fe.ModTime)
 	}
-	require.NotEmpty(t, bm.FileEntries)
+	require.Len(t, bm.FileEntries, 2)
 	for _, fe := range bm.FileEntries {
 		assert.NotEqual(t, backupBinlogStripped, fe.Base, "data entries must not include binlogs: %v", fe)
 	}
@@ -1131,6 +1136,10 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 	dstDir := path.Join(backupRoot, "dst")
 	require.NoError(t, os.MkdirAll(dstDir, 0o755))
 	dstBase := path.Join(dstDir, "dst-bin")
+	restoreMysqld := newBackupTestMysqld(t)
+	restoreMysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{
+		undoDirectoryQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), "./"),
+	}
 	restoreParams := RestoreParams{
 		Cnf: &Mycnf{
 			InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
@@ -1143,7 +1152,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 			RelayLogInfoPath:      path.Join(backupRoot, "relayloginfo"),
 		},
 		Logger:               logutil.NewMemoryLogger(),
-		Mysqld:               newBackupTestMysqld(t),
+		Mysqld:               restoreMysqld,
 		Concurrency:          4,
 		HookExtraEnv:         map[string]string{},
 		DbName:               "test",
