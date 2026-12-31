@@ -258,128 +258,41 @@ func TestExecuteBackup(t *testing.T) {
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
-// contextMysqld is a fake mysqld that, like a real one, can't start replication with a context that is done.
-type contextMysqld struct {
-	*mysqlctl.FakeMysqlDaemon
-}
+// TestFailedBackupRestartsMysqld checks that mysqld and replication are running again if a backup can't find its files
+// after the shutdown.
+func TestFailedBackupRestartsMysqld(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	backupRoot, keyspace, shard, ts := SetupCluster(ctx, t, 1, 1, 13)
 
-func (m contextMysqld) StartReplication(ctx context.Context, hookExtraEnv map[string]string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return m.FakeMysqlDaemon.StartReplication(ctx, hookExtraEnv)
-}
+	fakedb := fakesqldb.New(t)
+	t.Cleanup(fakedb.Close)
+	mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
+	t.Cleanup(mysqld.Close)
+	mysqld.Replicating = true
+	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 
-func TestFailedBackupMysqldState(t *testing.T) {
-	queryErr := errors.New("query failed")
-	testCases := []struct {
-		name        string
-		replicating bool
-
-		// dataFilesUnreadable makes finding the files to back up fail, which happens after the shutdown.
-		dataFilesUnreadable bool
-
-		// beforeShutdown runs while the backup lists the tablespaces, and returns the query's result.
-		beforeShutdown func(mysqld *mysqlctl.FakeMysqlDaemon, cancel context.CancelFunc) (*sqltypes.Result, error)
-
-		wantErr         string
-		wantRunning     bool
-		wantReplicating bool
-	}{
-		{
-			name:        "failure before the shutdown restarts replication",
-			replicating: true,
-			beforeShutdown: func(*mysqlctl.FakeMysqlDaemon, context.CancelFunc) (*sqltypes.Result, error) {
-				return nil, queryErr
-			},
-			wantErr:         "query failed",
-			wantRunning:     true,
-			wantReplicating: true,
+	bh := &mysqlctl.FakeBackupHandle{}
+	result, err := (&mysqlctl.BuiltinBackupEngine{}).ExecuteBackup(ctx, mysqlctl.BackupParams{
+		Logger: logutil.NewMemoryLogger(),
+		Mysqld: mysqld,
+		Cnf: &mysqlctl.Mycnf{
+			InnodbDataHomeDir:     path.Join(backupRoot, "missing"),
+			InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+			DataDir:               path.Join(backupRoot, "datadir"),
 		},
-		{
-			name:        "canceled backup restarts replication",
-			replicating: true,
-			beforeShutdown: func(_ *mysqlctl.FakeMysqlDaemon, cancel context.CancelFunc) (*sqltypes.Result, error) {
-				cancel()
-				return nil, context.Canceled
-			},
-			wantErr:         "context canceled",
-			wantRunning:     true,
-			wantReplicating: true,
-		},
-		{
-			name: "replication that was already stopped stays stopped",
-			beforeShutdown: func(*mysqlctl.FakeMysqlDaemon, context.CancelFunc) (*sqltypes.Result, error) {
-				return nil, queryErr
-			},
-			wantErr:     "query failed",
-			wantRunning: true,
-		},
-		{
-			name:        "failed shutdown leaves replication stopped",
-			replicating: true,
-			beforeShutdown: func(mysqld *mysqlctl.FakeMysqlDaemon, _ context.CancelFunc) (*sqltypes.Result, error) {
-				mysqld.Running = false
-				return &sqltypes.Result{}, nil
-			},
-			wantErr: "can't shutdown mysqld",
-		},
-		{
-			name:                "failure after the shutdown restarts mysqld",
-			dataFilesUnreadable: true,
-			beforeShutdown: func(*mysqlctl.FakeMysqlDaemon, context.CancelFunc) (*sqltypes.Result, error) {
-				return &sqltypes.Result{}, nil
-			},
-			wantErr:     "can't find files to backup",
-			wantRunning: true,
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
-			t.Cleanup(cancel)
-			backupRoot, keyspace, shard, ts := SetupCluster(ctx, t, 1, 1, 13)
-
-			if tc.dataFilesUnreadable {
-				require.NoError(t, os.RemoveAll(path.Join(backupRoot, "innodb")))
-			}
-
-			fakedb := fakesqldb.New(t)
-			t.Cleanup(fakedb.Close)
-			mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
-			t.Cleanup(mysqld.Close)
-			mysqld.Replicating = tc.replicating
-			mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
-			mysqld.FetchSuperQueryCallback = func(string) (*sqltypes.Result, error) {
-				return tc.beforeShutdown(mysqld, cancel)
-			}
-
-			bh := &mysqlctl.FakeBackupHandle{
-				AddFileReturn: mysqlctl.FakeBackupHandleAddFileReturn{Err: errors.New("unexpected file")},
-			}
-			result, err := (&mysqlctl.BuiltinBackupEngine{}).ExecuteBackup(ctx, mysqlctl.BackupParams{
-				Logger: logutil.NewMemoryLogger(),
-				Mysqld: contextMysqld{mysqld},
-				Cnf: &mysqlctl.Mycnf{
-					InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
-					InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
-					DataDir:               path.Join(backupRoot, "datadir"),
-				},
-				Stats:                backupstats.NewFakeStats(),
-				Concurrency:          1,
-				HookExtraEnv:         map[string]string{},
-				TopoServer:           ts,
-				Keyspace:             keyspace,
-				Shard:                shard,
-				MysqlShutdownTimeout: MysqlShutdownTimeout,
-			}, bh)
-			require.ErrorContains(t, err, tc.wantErr)
-			assert.Equal(t, mysqlctl.BackupUnusable, result)
-			assert.Empty(t, bh.AddFileCalls)
-			assert.Equal(t, tc.wantRunning, mysqld.Running)
-			assert.Equal(t, tc.wantReplicating, mysqld.Replicating)
-		})
-	}
+		Stats:                backupstats.NewFakeStats(),
+		Concurrency:          1,
+		HookExtraEnv:         map[string]string{},
+		TopoServer:           ts,
+		Keyspace:             keyspace,
+		Shard:                shard,
+		MysqlShutdownTimeout: MysqlShutdownTimeout,
+	}, bh)
+	require.ErrorContains(t, err, "can't find files to backup")
+	assert.Equal(t, mysqlctl.BackupUnusable, result)
+	assert.Empty(t, bh.AddFileCalls)
+	assert.True(t, mysqld.Running)
+	assert.True(t, mysqld.Replicating)
 }
 
 func TestExecuteBackupWithSafeUpgrade(t *testing.T) {

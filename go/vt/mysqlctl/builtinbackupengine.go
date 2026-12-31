@@ -588,7 +588,6 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 
 	// Save initial state so we can restore.
 	replicaStartRequired := false
-	shutdownStarted := false
 	sourceIsPrimary := false
 	superReadOnly := true
 	var replicationPosition replication.Position
@@ -649,17 +648,6 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		if err := params.Mysqld.StopReplication(ctx, params.HookExtraEnv); err != nil {
 			return BackupUnusable, vterrors.Wrapf(err, "can't stop replica")
 		}
-		defer func() {
-			if shutdownStarted || !replicaStartRequired {
-				return
-			}
-			params.Logger.Info("restarting mysql replication after the backup failed")
-			startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topo.RemoteOperationTimeout)
-			defer cancel()
-			if err := params.Mysqld.StartReplication(startCtx, params.HookExtraEnv); err != nil {
-				params.Logger.Error("failed to restart replication after the backup failed", slog.Any("error", err))
-			}
-		}()
 		replicaStatus, err := params.Mysqld.ReplicationStatus(ctx)
 		if err != nil {
 			return BackupUnusable, vterrors.Wrap(err, "can't get replica status")
@@ -700,7 +688,6 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 	// asked for, otherwise this context expires while mysqld is still
 	// shutting down cleanly and the backup is aborted for no reason.
 	shutdownCtx, cancel := context.WithTimeout(ctx, max(BuiltinBackupMysqldTimeout, params.MysqlShutdownTimeout+MysqldShutdownGracePeriod))
-	shutdownStarted = true
 	err = params.Mysqld.Shutdown(shutdownCtx, params.Cnf, true, params.MysqlShutdownTimeout)
 	defer cancel()
 	if err != nil {
