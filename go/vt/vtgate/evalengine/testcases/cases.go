@@ -38,6 +38,7 @@ var Cases = []TestCase{
 	{Run: JSONArray},
 	{Run: JSONObject},
 	{Run: CharsetConversionOperators},
+	{Run: IntroducerLiterals},
 	{Run: CaseExprWithPredicate},
 	{Run: CaseExprWithValue},
 	{Run: If},
@@ -307,6 +308,28 @@ func CharsetConversionOperators(yield Query) {
 			for _, rhs := range charsets {
 				yield(fmt.Sprintf("HEX(CONVERT(%s %s USING %s))", pfx, lhs, rhs), nil, false)
 			}
+		}
+	}
+}
+
+func IntroducerLiterals(yield Query) {
+	introducers := []string{
+		"_utf8mb4", "_utf8mb3", "_utf16", "_utf16le", "_utf32", "_ucs2", "_latin1", "_ascii",
+		"_sjis", "_cp932", "_ujis", "_eucjpms", "_euckr", "_gb2312",
+	}
+	contents := []string{
+		`X'4D7953514C'`, `X'C2'`, `X'41C2'`, `X'C2414243'`, `X'D800'`, `X'00D8'`, `X'00110000'`,
+		`X'F09F9880'`, `X'8540'`, `X'8E'`, `X'8FA1'`, `0xC2`, `b'11000010'`,
+		// These bytes sit on the edges of the byte ranges that introducer.go
+		// ports from MySQL for the multi-byte East Asian character sets, so
+		// widening or narrowing a range by one byte changes a result.
+		`X'80'`, `X'E0'`, `X'A040'`, `X'FD40'`, `X'817F'`, `X'81FD'`, `X'8041'`, `X'815B'`,
+		`X'817B'`, `X'F8A1'`, `X'8EE0'`, `X'A1FF'`, `X'8FA1A0'`, `X'A9A1'`, `X'AAA1'`,
+	}
+
+	for _, pfx := range introducers {
+		for _, lit := range contents {
+			yield(fmt.Sprintf("HEX(%s %s)", pfx, lit), nil, false)
 		}
 	}
 }
@@ -1230,6 +1253,22 @@ func Arithmetic(yield Query) {
 			for _, rhs := range inputBitwise {
 				yield(fmt.Sprintf("%s %s %s", lhs, op, rhs), nil, false)
 			}
+		}
+	}
+
+	// DIV at the int64/uint64 boundaries. inputConversions has no unsigned
+	// value at 2^63-1 or 2^63, and MySQL rejects -2^63 DIV -1 and -2^63 DIV 1.
+	boundaries := []string{
+		`CAST(9223372036854775807 AS UNSIGNED)`,
+		`CAST(9223372036854775808 AS UNSIGNED)`,
+		`-9223372036854775807`,
+		`-9223372036854775808`,
+		`-1`,
+		`1`,
+	}
+	for _, lhs := range boundaries {
+		for _, rhs := range boundaries {
+			yield(fmt.Sprintf("%s DIV %s", lhs, rhs), nil, false)
 		}
 	}
 }

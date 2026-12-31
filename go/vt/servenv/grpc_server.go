@@ -18,7 +18,6 @@ package servenv
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"log/slog"
 	"math"
@@ -224,7 +223,7 @@ func createGRPCServer() {
 
 	var opts []grpc.ServerOption
 	if tlsEnabled {
-		config, err := vttls.ServerConfig(gRPCCert, gRPCKey, gRPCCA, gRPCCRL, gRPCServerCA, tls.VersionTLS12)
+		config, err := vttls.ServerConfig(gRPCCert, gRPCKey, gRPCCA, gRPCCRL, gRPCServerCA)
 		if err != nil {
 			log.Error("Failed to load gRPC cert/key/ca", slog.Any("error", err))
 			os.Exit(1)

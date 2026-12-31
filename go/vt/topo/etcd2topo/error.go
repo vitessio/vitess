@@ -38,7 +38,7 @@ var (
 )
 
 // convertError converts an etcd error into a topo error. All errors
-// are either application-level errors, or context errors.
+// are either application-level errors, connection errors, or context errors.
 func convertError(err error, nodePath string) error {
 	if err == nil {
 		return nil
@@ -75,6 +75,11 @@ func convertError(err error, nodePath string) error {
 			return topo.NewError(topo.Interrupted, nodePath)
 		case codes.DeadlineExceeded:
 			return topo.NewError(topo.Timeout, nodePath)
+		case codes.Unavailable:
+			// We have no connection, or lost it before the answer came. As with a
+			// timeout, etcd may still have done what we asked. Keep the message,
+			// since it says what is wrong with the connection.
+			return topo.NewError(topo.Timeout, nodePath+": "+s.Message())
 		case codes.ResourceExhausted:
 			return topo.NewError(topo.ResourceExhausted, nodePath)
 		default:

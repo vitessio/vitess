@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -673,6 +674,56 @@ func getDebugVar(t *testing.T, port int, varPath []string) (string, error) {
 	val, _, _, err = jsonparser.Get(body, varPath...)
 	require.NoError(t, err)
 	return string(val), nil
+}
+
+// switchOutlastsBuffering reports whether a switch command took so long that
+// its buffering could reach the maximum duration legitimately: a buffering
+// ends only at the source primary's next health update after the switch, up
+// to one health check interval (5s in these clusters) later.
+func switchOutlastsBuffering(switchDuration time.Duration) bool {
+	return switchDuration > loadTestBufferingWindowDuration-5*time.Second
+}
+
+// assertBufferEndsBeforeMaxDuration asserts that the vtgates buffered the
+// keyspace's writes during its MoveTables switches and never kept a buffering
+// to its maximum duration, as a denied table no workflow owns (#22416) or a
+// shard-by-shard switch read backwards (#22417) did. slowSwitch is set when a
+// switch command took so long that a buffering could also reach its maximum
+// duration legitimately (switchOutlastsBuffering).
+func assertBufferEndsBeforeMaxDuration(t *testing.T, keyspace string, slowSwitch bool) {
+	t.Helper()
+	stops := bufferStops(t, keyspace)
+	if slowSwitch && stops["MaxDurationExceeded"] > 0 {
+		log.Info("a slow MoveTables switch ended buffering at its maximum duration",
+			slog.Int("count", stops["MaxDurationExceeded"]))
+	} else {
+		assert.Zero(t, stops["MaxDurationExceeded"],
+			"MoveTables buffering of %s ran to its maximum duration", keyspace)
+	}
+	assert.Positive(t, stops["NewPrimarySeen"]+stops["MoveTablesSwitchedTraffic"],
+		"no buffering of %s's writes ended during its MoveTables switches", keyspace)
+}
+
+// bufferStops returns the number of times the vtgates stopped buffering the
+// keyspace's requests, by reason, over all its shards.
+func bufferStops(t *testing.T, keyspace string) map[string]int {
+	t.Helper()
+	stops := make(map[string]int)
+	for _, cell := range vc.Cells {
+		for _, vtgate := range cell.Vtgates {
+			vars, err := getDebugVar(t, vtgate.Port, []string{"BufferStops"})
+			require.NoError(t, err)
+			counts := make(map[string]int)
+			require.NoError(t, json.Unmarshal([]byte(vars), &counts))
+			for key, count := range counts {
+				if !strings.HasPrefix(key, keyspace+".") {
+					continue
+				}
+				stops[key[strings.LastIndex(key, ".")+1:]] += count
+			}
+		}
+	}
+	return stops
 }
 
 func confirmWorkflowHasCopiedNoData(t *testing.T, defaultTargetKs, workflow string) {

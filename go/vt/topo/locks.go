@@ -305,10 +305,21 @@ func (ts *Server) internalLock(ctx context.Context, lt iTopoLock, action string,
 
 // checkLocked checks that the given resource is locked.
 func checkLocked(ctx context.Context, lt iTopoLock) error {
+	lockDescriptor, err := heldLock(ctx, lt)
+	if err != nil {
+		return err
+	}
+	// Check the lock server implementation still holds the lock.
+	return lockDescriptor.Check(ctx)
+}
+
+// heldLock returns the descriptor of the lock that ctx holds on the given
+// resource. It waits while a lock is acquired or released through ctx.
+func heldLock(ctx context.Context, lt iTopoLock) (LockDescriptor, error) {
 	// extract the locksInfo pointer
 	i, ok := ctx.Value(locksKey).(*locksInfo)
 	if !ok {
-		return vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no locksInfo)", lt.Type(), lt.ResourceName())
+		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no locksInfo)", lt.Type(), lt.ResourceName())
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -316,11 +327,9 @@ func checkLocked(ctx context.Context, lt iTopoLock) error {
 	// find the individual entry
 	li, ok := i.info[lt.ResourceName()]
 	if !ok {
-		return vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no lockInfo in map)", lt.Type(), lt.ResourceName())
+		return nil, vterrors.Errorf(vtrpc.Code_INTERNAL, "%v %v is not locked (no lockInfo in map)", lt.Type(), lt.ResourceName())
 	}
-
-	// Check the lock server implementation still holds the lock.
-	return li.lockDescriptor.Check(ctx)
+	return li.lockDescriptor, nil
 }
 
 // lockOptions configure a Lock call. lockOptions are set by the LockOption

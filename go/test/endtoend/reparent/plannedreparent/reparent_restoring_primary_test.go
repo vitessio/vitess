@@ -94,7 +94,7 @@ func TestPRSRefusedWhileShardPrimaryRestores(t *testing.T) {
 	require.Equal(t, oldPrimary.Alias, utils.GetShardPrimary(t, clusterInstance).Alias,
 		"PlannedReparentShard promoted a replica while the shard primary was restoring:\n%s", out)
 	require.Error(t, err)
-	assert.Contains(t, out, "restoring from a backup")
+	assert.Contains(t, out, "is restoring (tablet type RESTORE)")
 
 	// Let the appliers run again, as they would, and recover the way the error says to.
 	for _, tablet := range replicas {

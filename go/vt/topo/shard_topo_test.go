@@ -102,6 +102,48 @@ func TestGetTabletsAndMapByShardCell(t *testing.T) {
 	}
 }
 
+// TestGetPrimaryTabletsValidatesBeforeReading verifies that GetPrimaryTablets
+// returns no tablets and reads nothing from the topo server when it has no
+// shards to read, its context is canceled, or a shard has no primary.
+func TestGetPrimaryTabletsValidatesBeforeReading(t *testing.T) {
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, cells...)
+	t.Cleanup(ts.Close)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	withPrimary := topo.NewShardInfo("ks1", "-80", &topodatapb.Shard{PrimaryAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 1}}, nil)
+	noPrimary := topo.NewShardInfo("ks1", "80-", &topodatapb.Shard{}, nil)
+
+	t.Run("no shards", func(t *testing.T) {
+		factory.GetCallStats().ResetAll()
+		got, err := ts.GetPrimaryTablets(ctx, nil)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Empty(t, factory.GetCallStats().Counts())
+	})
+
+	tests := []struct {
+		name     string
+		ctx      context.Context
+		shards   []*topo.ShardInfo
+		wantErr  string
+		wantCode vtrpcpb.Code
+	}{
+		{"canceled context without shards", canceledCtx, nil, "context canceled", vtrpcpb.Code_CANCELED},
+		{"shard without primary", ctx, []*topo.ShardInfo{withPrimary, noPrimary}, "shard ks1/80- does not have a primary", vtrpcpb.Code_FAILED_PRECONDITION},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factory.GetCallStats().ResetAll()
+			got, err := ts.GetPrimaryTablets(tt.ctx, tt.shards)
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantCode, vterrors.Code(err))
+			assert.Nil(t, got)
+			assert.Empty(t, factory.GetCallStats().Counts())
+		})
+	}
+}
+
 // TestShardReadsReadEachCellInfoOnce counts the topo calls of the reads
 // that span cells. Each reads a cell's CellInfo once per call rather than
 // once per record, as ConnForCell does on every call: in one List of the
@@ -165,6 +207,24 @@ func TestShardReadsReadEachCellInfoOnce(t *testing.T) {
 			},
 			withList:    counts{list: 1, get: 1 + numCells + numTablets},
 			withoutList: counts{list: 1, listDir: 1, get: numCells + 1 + numCells + numTablets},
+		},
+		{
+			name: "GetPrimaryTablets across cells",
+			read: func(t *testing.T) {
+				want := []*topodatapb.Tablet{tablets[5], tablets[0], tablets[6], tablets[3]}
+				inputs := make([]*topo.ShardInfo, len(want))
+				for i, tablet := range want {
+					inputs[i] = topo.NewShardInfo(tablet.Keyspace, tablet.Shard, &topodatapb.Shard{PrimaryAlias: tablet.Alias}, nil)
+				}
+				got, err := ts.GetPrimaryTablets(ctx, inputs)
+				require.NoError(t, err)
+				require.Len(t, got, len(want))
+				for i, tablet := range want {
+					checkTabletsEqual(t, tablet, got[i].Tablet)
+				}
+			},
+			withList:    counts{list: 1, get: 4},
+			withoutList: counts{list: 1, get: numCells + 4},
 		},
 		{
 			name: "GetTabletList across cells",

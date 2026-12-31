@@ -19,6 +19,7 @@ package engine
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/servenv"
@@ -38,4 +39,15 @@ func TestPlanSwitcherMetrics(t *testing.T) {
 	require.NoError(t, err)
 	after := vc.metrics.optimizedQueryExec.Counts()
 	require.EqualValues(t, 1, after["MultiShard"]-initial["MultiShard"])
+}
+
+// TestPlanSwitcherNeedsTransaction tests that the PlanSwitcher needs a transaction when either of its plans does
+func TestPlanSwitcherNeedsTransaction(t *testing.T) {
+	read, write := &Route{}, &Insert{}
+
+	assert.False(t, (&PlanSwitcher{Baseline: read, Optimized: read}).NeedsTransaction())
+	assert.True(t, (&PlanSwitcher{Baseline: write, Optimized: read}).NeedsTransaction())
+	assert.True(t, (&PlanSwitcher{Baseline: read, Optimized: write}).NeedsTransaction())
+	assert.False(t, (&PlanSwitcher{Optimized: read}).NeedsTransaction())
+	assert.True(t, (&PlanSwitcher{Optimized: write}).NeedsTransaction())
 }

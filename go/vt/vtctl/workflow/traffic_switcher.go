@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1590,6 +1591,30 @@ func (ts *trafficSwitcher) validate(ctx context.Context) error {
 				return fmt.Errorf("cannot migrate streams with wild card table names: %v", table)
 			}
 		}
+	}
+	return nil
+}
+
+// confirmStreamShardsUnchanged reads the workflow's streams again, and returns an
+// error unless they are on the same shards as when ts was built. A Complete that
+// fails part way can leave the reverse workflow's streams on only some shards
+// after it dropped the source tables on all of them. This can't tell when a
+// Complete dropped the tables but deleted none of the streams, or when ts was
+// built after it deleted some of them.
+func (ts *trafficSwitcher) confirmStreamShardsUnchanged(ctx context.Context) error {
+	current, err := BuildTargets(ctx, ts.TopoServer(), ts.TabletManagerClient(), ts.targetKeyspace, ts.workflow)
+	if err != nil {
+		return err
+	}
+	wantShards := slices.Sorted(maps.Keys(ts.targets))
+	gotShards := slices.Sorted(maps.Keys(current.Targets))
+	if !slices.Equal(wantShards, gotShards) {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"the streams in keyspace %s for %s were on shards %s and are now on shards %s, "+
+				"so another command, such as a complete that failed part way, changed the workflow; "+
+				"check that its tables still exist in keyspace %s before you switch traffic again",
+			ts.targetKeyspace, ts.workflow,
+			strings.Join(wantShards, ","), strings.Join(gotShards, ","), ts.targetKeyspace)
 	}
 	return nil
 }

@@ -371,7 +371,7 @@ func takeBackup(ctx context.Context, topoServer *topo.Server, backupStorage back
 	// Start up mysqld as if we are mysqlctld provisioning a fresh tablet.
 	mysqld, mycnf, err := mysqlctl.CreateMysqldAndMycnf(tabletAlias.Uid, mysqlSocket, mysqlPort, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to initialize mysql config: %v", err)
+		return fmt.Errorf("failed to initialize mysql config or connection settings: %v", err)
 	}
 
 	// shutdownCtx is a separate context for local mysqld work in this function.
@@ -536,7 +536,8 @@ func restoreForBackup(ctx context.Context, mysqlTermHandler *mySQLTermHandler, t
 		err := mysqlTermHandler.ignoreTermsFor(func() error {
 			var err error
 
-			restorePos, err = mysqlctl.CloneFromDonor(ctx, topoServer, mysqld, mycnf, initKeyspace, initShard)
+			restorePos, err = mysqlctl.CloneFromDonor(ctx, topoServer, mysqld, mycnf,
+				dbconfigs.GlobalDBConfigs.TLSMinVersion, initKeyspace, initShard)
 
 			return err
 		})

@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1210,8 +1212,8 @@ func TestReadTopologyInstanceRecordsObserverTypeFromFullStatus(t *testing.T) {
 
 // TestErrantGTIDCountGaugeIsResetWhenResolved verifies that the per-tablet
 // CurrentErrantGTIDCount gauge is reset to 0 when errant GTIDs are reconciled
-// on a subsequent poll. Previously, the gauge was only ever written when
-// errant GTIDs were detected, so it stuck at the last positive value forever
+// on a subsequent poll. Live polled tablets keep reporting 0 so `== 0`
+// alerts keep working; only forgotten tablets lose their series
 // (https://github.com/vitessio/vitess/issues/20258).
 func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	defer func() {
@@ -1264,8 +1266,62 @@ func TestErrantGTIDCountGaugeIsResetWhenResolved(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	require.Empty(t, replicaInstance.GtidErrant,
 		"GtidErrant should be cleared on the no-errant path so callers reusing the Instance don't see stale state")
-	require.EqualValues(t, 0, currentErrantGTIDCount.Counts()[replicaAlias],
+	replicaCount, ok := currentErrantGTIDCount.Counts()[replicaAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after errant GTIDs are resolved; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, replicaCount,
 		"gauge should be reset to 0 after errant GTIDs are resolved")
+
+	// Third poll: this tablet is now the shard primary. Any value left over
+	// from before it was promoted must be reset to 0.
+	primaryAlias := topoproto.TabletAliasString(primaryTablet.Alias)
+	currentErrantGTIDCount.Set(primaryAlias, 1)
+	primaryInstance := &Instance{
+		InstanceAlias:   primaryTablet.Alias,
+		ServerUUID:      primaryUUID,
+		ExecutedGtidSet: primaryUUID + ":1-100",
+	}
+	require.NoError(t, detectErrantGTIDs(primaryInstance, primaryTablet))
+	require.Empty(t, primaryInstance.GtidErrant)
+	primaryCount, ok := currentErrantGTIDCount.Counts()[primaryAlias]
+	require.True(t, ok, "gauge series must still exist for a live tablet after it is promoted to primary; it must be kept at 0, not deleted")
+	require.EqualValues(t, 0, primaryCount,
+		"a promoted primary should report an errant GTID count of 0")
+}
+
+// TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet verifies that the
+// per-tick reconcile deletes the errant-GTID gauge series of tablets that no
+// longer have a vitess_tablet row (e.g. a forgotten tablet whose series was
+// recreated by a poll that was in flight), while a tablet still in the backend
+// keeps its series.
+func TestReconcileErrantGTIDGaugeDeletesSeriesOfRemovedTablet(t *testing.T) {
+	defer func() {
+		db.ClearVTOrcDatabase()
+		currentErrantGTIDCount.ResetAll()
+	}()
+	db.ClearVTOrcDatabase()
+	currentErrantGTIDCount.ResetAll()
+	for _, query := range initialSQL {
+		_, err := db.ExecVTOrc(query)
+		require.NoError(t, err)
+	}
+
+	// vitess_tablet rows come from initialSQL: zone1-0000000100 exists,
+	// zone1-0000000105 does not.
+	stayingAlias := "zone1-0000000100"
+	missingAlias := "zone1-0000000105"
+	currentErrantGTIDCount.Set(stayingAlias, 1)
+	currentErrantGTIDCount.Set(missingAlias, 1)
+
+	keys := slices.Collect(maps.Keys(currentErrantGTIDCount.Counts()))
+	present, err := ReadTabletAliasesInBackend()
+	require.NoError(t, err)
+	ReconcileErrantGTIDGauge(keys, present)
+
+	count, ok := currentErrantGTIDCount.Counts()[stayingAlias]
+	require.True(t, ok, "a tablet still in the backend must keep its gauge series")
+	require.EqualValues(t, 1, count)
+	_, ok = currentErrantGTIDCount.Counts()[missingAlias]
+	require.False(t, ok, "a tablet missing from the backend must have its gauge series deleted")
 }
 
 var logTestRuns atomic.Uint32

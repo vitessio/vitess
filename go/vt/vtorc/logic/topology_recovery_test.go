@@ -797,6 +797,31 @@ func TestShardWideRecoveryIgnoredTablets(t *testing.T) {
 	}
 }
 
+func TestUpdateDetectedProblemsGauge(t *testing.T) {
+	detectedProblems.ResetAll()
+	defer detectedProblems.ResetAll()
+
+	active := map[string][]*inst.DetectionAnalysis{
+		"ks/0": {{
+			Analysis:              inst.ReplicationStopped,
+			AnalyzedInstanceAlias: &topodatapb.TabletAlias{Cell: "zone1", Uid: 100},
+			AnalyzedKeyspace:      "ks",
+			AnalyzedShard:         "0",
+		}},
+	}
+	// A series for another tablet's problem that has since resolved.
+	resolvedKey := detectedProblems.GetLabelName(string(inst.PrimaryIsReadOnly), "zone1-0000000101", "ks", "0")
+	detectedProblems.Set([]string{string(inst.PrimaryIsReadOnly), "zone1-0000000101", "ks", "0"}, 1)
+
+	updateDetectedProblemsGauge(active)
+
+	activeKey := detectedProblems.GetLabelName(string(inst.ReplicationStopped), "zone1-0000000100", "ks", "0")
+	assert.EqualValues(t, 1, detectedProblems.Counts()[activeKey])
+	resolved, ok := detectedProblems.Counts()[resolvedKey]
+	require.True(t, ok, "a resolved problem's series must still be present")
+	assert.EqualValues(t, 0, resolved, "a resolved problem must report 0, not be deleted")
+}
+
 func TestRecoverShardAnalyses(t *testing.T) {
 	// DeadPrimary and PrimaryHasPrimary have detectionAnalysisPriorityShardWideAction,
 	// so they require ordered execution. ReplicationStopped requires ordered execution

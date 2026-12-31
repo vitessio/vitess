@@ -218,9 +218,9 @@ type Throttler struct {
 
 	throttleTabletTypesMap map[topodatapb.TabletType]bool
 
-	throttleMetricChan  chan *base.ThrottleMetric
+	throttleMetricChan  chan base.ThrottleMetrics // one tablet's metrics per message, kept or dropped together
 	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan *topodatapb.ThrottlerConfig
+	throttlerConfigChan chan throttlerConfigChange
 	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
@@ -296,9 +296,9 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 		}),
 	}
 
-	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
+	throttler.throttleMetricChan = make(chan base.ThrottleMetrics)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
+	throttler.throttlerConfigChan = make(chan throttlerConfigChange)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -475,7 +475,20 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
+// throttlerConfigChange is a config change that the SrvKeyspace listener of an enabled throttler passes on to the
+// Operate loop. ctx is the context of the Open that started the listener.
+type throttlerConfigChange struct {
+	ctx    context.Context
+	config *topodatapb.ThrottlerConfig
+}
+
+// WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and the Operate
+// loop doesn't apply a change that the callback passed on to it.
+func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
 			log.Error("WatchSrvKeyspaceCallback error",
@@ -492,15 +505,32 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 		// Throttler is enabled and we should apply the config change
 		// through Operate() or else we get into race conditions.
 		go func() {
-			throttler.throttlerConfigChan <- throttlerConfig
+			select {
+			case throttler.throttlerConfigChan <- throttlerConfigChange{ctx: ctx, config: throttlerConfig}:
+			case <-ctx.Done():
+				// The throttler was closed. Only the Operate loop of a later Enable could receive the change, and
+				// it wouldn't apply it.
+			}
 		}()
 	} else {
-		throttler.initMutex.Lock()
-		defer throttler.initMutex.Unlock()
 		// Throttler is not enabled, we should apply directly.
-		throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
+		return throttler.applyListenerThrottlerConfig(ctx, throttlerConfig)
 	}
 
+	return true
+}
+
+// applyListenerThrottlerConfig applies a config change that the SrvKeyspace listener of an Open received, unless
+// Close cancelled ctx, the context of that Open. It returns false if it didn't apply the change. It checks ctx under
+// initMutex, under which Close cancels it, so that a closed throttler doesn't apply the change, and the next Open
+// applies the config after it.
+func (throttler *Throttler) applyListenerThrottlerConfig(ctx context.Context, throttlerConfig *topodatapb.ThrottlerConfig) bool {
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	throttler.applyThrottlerConfig(ctx, throttlerConfig)
 	return true
 }
 
@@ -643,11 +673,19 @@ func (throttler *Throttler) IsRunning() bool {
 // Enable activates the throttler probes; when enabled, the throttler responds to check queries based on
 // the collected metrics.
 // The function returns a WaitGroup that can be used to wait for the throttler to be fully disabled, ie when
-// the Operate() goroutine function terminates and caches are invalidated.
+// the Operate() goroutine function terminates and caches are invalidated. It returns nil if the throttler is
+// closed or already enabled.
 func (throttler *Throttler) Enable() *sync.WaitGroup {
 	throttler.enableMutex.Lock()
 	defer throttler.enableMutex.Unlock()
 
+	// This check must stay under enableMutex: Close marks the throttler closed before it takes enableMutex to
+	// disable it, so either we see the throttler closed here, or that Disable undoes what we do.
+	if !throttler.IsOpen() {
+		// Close disables the throttler, which applies the config again on the next Open.
+		log.Info("Throttler: not enabling, since the throttler is closed")
+		return nil
+	}
 	if wasEnabled := throttler.isEnabled.Swap(true); wasEnabled {
 		log.Info("Throttler: already enabled")
 		return nil
@@ -711,11 +749,20 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 			// while applying the changes.
 			throttler.initMutex.Lock()
 			defer throttler.initMutex.Unlock()
+			if ctx.Err() != nil {
+				// The throttler was closed while we read the config. The next Open reads it again.
+				log.Info("Throttler.retryReadAndApplyThrottlerConfig(): throttler was closed, not applying the config")
+				return
+			}
 			throttler.applyThrottlerConfig(ctx, throttlerConfig) // may issue an Enable
 			go watchSrvKeyspaceOnce.Do(func() {
 				// We start watching SrvKeyspace only after we know it's been created. Now is that time!
-				// We watch using the given ctx, which is cancelled when the throttler is Close()d.
-				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, throttler.WatchSrvKeyspaceCallback)
+				// We watch using the given ctx, which is cancelled when the throttler is Close()d. srvtopo
+				// drops a listener that returns false for a change, so this one stops at the first change
+				// after ctx is cancelled, without applying it; the next Open starts its own.
+				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, func(srvks *topodatapb.SrvKeyspace, err error) bool {
+					return throttler.WatchSrvKeyspaceCallback(ctx, srvks, err)
+				})
 			})
 			return
 		}
@@ -945,7 +992,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 		defer close(done)
 		if previousDone != nil {
 			// Whoever starts an Operate cancels the previous one first, so it exits promptly. This goroutine holds no
-			// lock, so the previous Operate can still take initMutex on its way out.
+			// lock, so the previous Operate can still take initMutex on its way out. The wait ignores ctx: if this
+			// Operate stopped waiting once cancelled, the next one would run its loop while the previous one still runs.
 			<-*previousDone
 		}
 		defer func() {
@@ -1008,7 +1056,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 
 					if transitionedIntoLeader {
-						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks.
+						// transitioned into leadership, let's speed up the next 'refresh' tick; the shard is read as
+						// soon as the refreshed probes are applied (see clusterProbesChan below).
 						// A new leader is usually dormant; the zero timestamp makes the forced tick refresh anyway.
 						lastInventoryRefresh = time.Time{}
 						go inventoryRefreshTicker.TickNow()
@@ -1060,14 +1109,9 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 						throttler.collectShardMetrics(ctx, tmClient)
 					}
 				}
-			case metric := <-throttler.throttleMetricChan:
-				// incoming metric, frequent, as result of collectMetrics()
-				metricResultsMap, ok := throttler.inventory.TabletMetrics[metric.GetTabletAlias()]
-				if !ok {
-					metricResultsMap = base.NewMetricResultMap()
-					throttler.inventory.TabletMetrics[metric.GetTabletAlias()] = metricResultsMap
-				}
-				metricResultsMap[metric.Name] = metric
+			case metrics := <-throttler.throttleMetricChan:
+				// incoming metrics of one tablet, frequent, as result of collectMetrics()
+				throttler.storeTabletMetrics(metrics)
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
@@ -1083,7 +1127,16 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
-				throttler.updateClusterProbes(probes)
+				if err := throttler.updateClusterProbes(probes); err == nil && throttler.IsOpen() && throttler.isLeader.Load() && throttler.hasUnreadTablet() {
+					// Read the shard now rather than at the next collect tick, when a probed tablet has no metrics yet.
+					// A new leader is usually dormant, so that tick is up to dormantCollectInterval away, and until then
+					// shard/* aggregates the tablet's own metrics only. A leader whose throttler was closed and reopened
+					// (an undone demotion) starts its first collection against the previous Operate's probes, and an
+					// earlier self-only refresh can drop those reads; this read fills the gap. A refresh that probes the
+					// same tablets, already read, reads nothing. The refresh's probes are new, so a read still in flight
+					// on the replaced ones can overlap this read: at most one extra RPC per such tablet.
+					throttler.collectShardMetrics(ctx, tmClient)
+				}
 			case <-metricsAggregateTicker.C:
 				if throttler.IsOpen() {
 					throttler.aggregateMetrics()
@@ -1096,8 +1149,10 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					throttler.requestHeartbeats()
 				}
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
+			case change := <-throttler.throttlerConfigChan:
+				// This may be the Operate loop of a later Enable, and the throttler may have been closed and opened
+				// again since the listener passed the change on. Then the change isn't applied.
+				throttler.applyListenerThrottlerConfig(change.ctx, change.config)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
@@ -1195,11 +1250,11 @@ func (throttler *Throttler) generateTabletProbeFunction(scope base.Scope, probe 
 // This is the actual place where metrics are read, to be later aggregated and/or propagated to other tablets.
 func (throttler *Throttler) readSelfThrottleMetricsInternal(ctx context.Context, tmClient tmclient.TabletManagerClient) base.ThrottleMetrics {
 	result := make(base.ThrottleMetrics, len(base.RegisteredSelfMetrics))
-	writeMetric := func(metric *base.ThrottleMetric) {
+	writeMetrics := func(metrics base.ThrottleMetrics) {
 		select {
 		case <-ctx.Done():
 			return
-		case throttler.throttleMetricChan <- metric:
+		case throttler.throttleMetricChan <- metrics:
 		}
 	}
 	readMetric := func(selfMetric base.SelfMetric) *base.ThrottleMetric {
@@ -1225,8 +1280,11 @@ func (throttler *Throttler) readSelfThrottleMetricsInternal(ctx context.Context,
 		metric := readMetric(selfMetric)
 		metric.Name = metricName
 		metric.Alias = throttler.tabletAliasString()
-
-		go writeMetric(metric)
+		// Each of the tablet's own metrics goes out as it is read. The tablet is always in its own probes, so
+		// storeTabletMetrics never drops part of a self read, and one message per read would hold every metric
+		// back to the slowest one (a custom query, the mysqld RPC) and leave the tablet without a self row until
+		// its first read completes. Only a probe's response travels as one message (collectShardMetrics).
+		go writeMetrics(base.ThrottleMetrics{metricName: metric})
 		result[metricName] = metric
 	}
 
@@ -1272,15 +1330,30 @@ func (throttler *Throttler) collectShardMetrics(ctx context.Context, tmClient tm
 			throttleMetricFunc := throttler.generateTabletProbeFunction(base.ShardScope, probe)
 
 			throttleMetrics := base.ReadThrottleMetrics(ctx, throttler.metricsPrefix(), probe, tmClient, throttleMetricFunc)
-			for _, metric := range throttleMetrics {
-				select {
-				case <-ctx.Done():
-					return
-				case throttler.throttleMetricChan <- metric:
-				}
+			// One message for the tablet's metrics, so Operate keeps or drops them together: a probe update
+			// applied between two metrics of one response would otherwise leave the tablet a partial row.
+			select {
+			case <-ctx.Done():
+				return
+			case throttler.throttleMetricChan <- throttleMetrics:
 			}
 		}(probe)
 	}
+}
+
+// hasUnreadTablet reports whether a probed shard tablet has no metrics yet. Like collectShardMetrics, it skips the
+// tablet's own probe, which collectSelfMetrics reads. It runs on the Operate goroutine, which owns the inventory.
+func (throttler *Throttler) hasUnreadTablet() bool {
+	self := throttler.tabletAliasString()
+	for alias := range throttler.inventory.ClustersProbes {
+		if alias == self {
+			continue
+		}
+		if _, read := throttler.inventory.TabletMetrics[alias]; !read {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshInventory will re-structure the inventory based on reading config settings
@@ -1371,6 +1444,37 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}()
 	return nil
+}
+
+// storeTabletMetrics keeps one tablet's collected metrics in the inventory, for a tablet the inventory probes.
+// Metrics are collected in the background (collectShardMetrics, with a timeout), so a read can land after
+// updateClusterProbes has dropped its tablet, on a demotion say. Keeping it would put the tablet back into the
+// shard aggregation, which reads the metrics rather than the probes, until the next refresh dropped it again.
+// A probe's read is kept or dropped as a whole: its metrics arrive in one message, so a probe update can't fall
+// between two of them and leave the tablet a partial row, which the aggregation reads as a missing metric. The
+// tablet's own metrics arrive one at a time, as each is read; the tablet is always probed, so none is dropped.
+func (throttler *Throttler) storeTabletMetrics(metrics base.ThrottleMetrics) {
+	if len(metrics) == 0 {
+		return
+	}
+	alias := ""
+	for _, metric := range metrics {
+		alias = metric.GetTabletAlias()
+		break
+	}
+	if _, probed := throttler.inventory.ClustersProbes[alias]; !probed {
+		log.Info("Throttler: dropping the metrics of a tablet no longer probed",
+			slog.String("probe_tablet", alias), slog.Int("metrics", len(metrics)))
+		return
+	}
+	metricResultsMap, ok := throttler.inventory.TabletMetrics[alias]
+	if !ok {
+		metricResultsMap = base.NewMetricResultMap()
+		throttler.inventory.TabletMetrics[alias] = metricResultsMap
+	}
+	for _, metric := range metrics {
+		metricResultsMap[metric.Name] = metric
+	}
 }
 
 // synchronous update of inventory

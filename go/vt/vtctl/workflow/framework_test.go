@@ -288,6 +288,8 @@ type testTMClient struct {
 	refreshStateErrors                 map[uint32]error
 	// How long each RefreshState call takes. Set it before use.
 	refreshStateDelay time.Duration
+	// How long each ReadVReplicationWorkflow call takes. Set it before use.
+	readVReplicationWorkflowDelay time.Duration
 
 	// Stack of ReadVReplicationWorkflowsResponse to return, in order, for each shard
 	readVReplicationWorkflowsResponses       map[string][]*tabletmanagerdatapb.ReadVReplicationWorkflowsResponse
@@ -346,6 +348,13 @@ func (tmc *testTMClient) GetWorkflowKey(keyspace, shard string) string {
 }
 
 func (tmc *testTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if tmc.readVReplicationWorkflowDelay > 0 {
+		select {
+		case <-time.After(tmc.readVReplicationWorkflowDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
 	if expect := tmc.readVReplicationWorkflowRequests[tablet.Alias.Uid]; expect != nil {
@@ -510,6 +519,27 @@ func (tmc *testTMClient) expectReadVReplicationWorkflowRequestOnTargetTablets(re
 }
 
 func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	expected, err := tmc.nextVRQuery(tablet, query)
+	if err != nil {
+		return nil, err
+	}
+	// The hook can be slow, so don't hold the mutex, as other tablets run their
+	// queries at the same time.
+	if expected.beforeReturnHook != nil {
+		expected.beforeReturnHook(ctx, tablet, query)
+	}
+	if expected.returnContextErr && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if strings.Contains(query, "set message = 'FROZEN'") {
+		tmc.frozen.Store(true)
+	}
+	return expected.result, expected.err
+}
+
+// nextVRQuery removes and returns the tablet's next expected query, or returns
+// an error if that isn't query.
+func (tmc *testTMClient) nextVRQuery(tablet *topodatapb.Tablet, query string) (*queryResult, error) {
 	tmc.mu.Lock()
 	defer tmc.mu.Unlock()
 
@@ -526,17 +556,8 @@ func (tmc *testTMClient) VReplicationExec(ctx context.Context, tablet *topodatap
 	if !matched {
 		return nil, fmt.Errorf("tablet %v:\nunexpected query\n%s\nwant:\n%s", tablet, query, qrs[0].query)
 	}
-	if qrs[0].beforeReturnHook != nil {
-		qrs[0].beforeReturnHook(ctx, tablet, query)
-	}
 	tmc.vrQueries[int(tablet.Alias.Uid)] = qrs[1:]
-	if qrs[0].returnContextErr && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if strings.Contains(query, "set message = 'FROZEN'") {
-		tmc.frozen.Store(true)
-	}
-	return qrs[0].result, qrs[0].err
+	return qrs[0], nil
 }
 
 func (tmc *testTMClient) ExecuteFetchAsDba(ctx context.Context, tablet *topodatapb.Tablet, usePool bool, req *tabletmanagerdatapb.ExecuteFetchAsDbaRequest) (*querypb.QueryResult, error) {
@@ -1076,4 +1097,58 @@ func checkIfTableExistInVSchema(ctx context.Context, t *testing.T, ts *topo.Serv
 	require.NotNil(t, vschema)
 	_, ok := vschema.Tables[table]
 	return ok
+}
+
+// hookTMClient overrides selected TabletManagerClient calls and passes the
+// rest to the embedded client.
+type hookTMClient struct {
+	tmclient.TabletManagerClient
+
+	// onReadWorkflow replaces ReadVReplicationWorkflow when set.
+	onReadWorkflow func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error)
+
+	// onVReplicationExec replaces VReplicationExec when set.
+	onVReplicationExec func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error)
+}
+
+func (h *hookTMClient) ReadVReplicationWorkflow(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+	if h.onReadWorkflow != nil {
+		return h.onReadWorkflow(ctx, tablet, req)
+	}
+	return h.TabletManagerClient.ReadVReplicationWorkflow(ctx, tablet, req)
+}
+
+func (h *hookTMClient) VReplicationExec(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+	if h.onVReplicationExec != nil {
+		return h.onVReplicationExec(ctx, tablet, query)
+	}
+	return h.TabletManagerClient.VReplicationExec(ctx, tablet, query)
+}
+
+// makeWorkflowResponse returns a MoveTables workflow with one stream per
+// source shard, each copying tables from sourceKeyspace.
+func makeWorkflowResponse(workflow, sourceKeyspace string, sourceShards, tables []string) *tabletmanagerdatapb.ReadVReplicationWorkflowResponse {
+	rules := make([]*binlogdatapb.Rule, len(tables))
+	for i, table := range tables {
+		rules[i] = &binlogdatapb.Rule{
+			Match:  table,
+			Filter: "select * from " + table,
+		}
+	}
+	streams := make([]*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream, len(sourceShards))
+	for i, shard := range sourceShards {
+		streams[i] = &tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+			Id: int32(i + 1),
+			Bls: &binlogdatapb.BinlogSource{
+				Keyspace: sourceKeyspace,
+				Shard:    shard,
+				Filter:   &binlogdatapb.Filter{Rules: rules},
+			},
+		}
+	}
+	return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+		Workflow:     workflow,
+		WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+		Streams:      streams,
+	}
 }
