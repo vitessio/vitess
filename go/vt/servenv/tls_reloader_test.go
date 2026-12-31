@@ -1489,6 +1489,59 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 				require.False(t, tlsHandshake(t, server, client).DidResume, "a session must not resume under a config that replaced the one it was established under")
 			})
 
+			t.Run("resumes after a reload of the CRL alone", func(t *testing.T) {
+				files, reloader, server := newServer(t)
+				// A reload of every file first, so that the config whose CRL
+				// is reloaded seals its tickets with keys of its own.
+				copyFile(t, files.CRL, certs.ClientCRL)
+				require.NoError(t, reloader.Reload(false))
+				client := newClient(t, certs.ClientCert, certs.ClientKey)
+				established(t, server, client)
+
+				copyFile(t, files.CRL, otherCerts.ClientCRL)
+				require.NoError(t, reloader.ReloadCRL())
+				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload of the CRL alone keeps the CA file, and the sessions")
+			})
+
+			t.Run("a reloaded config retires its ticket keys as Go rotates them", func(t *testing.T) {
+				// The server's clock, which Go rotates the ticket keys by.
+				var offset atomic.Int64
+				files := liveTLSFiles(t)
+				installTLSFiles(t, files, certs)
+				copyFile(t, files.CRL, otherCerts.ClientCRL)
+				var current atomic.Pointer[tls.Config]
+				reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, func(config *tls.Config) {
+					config.MaxVersion = version
+					config.Time = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+					current.Store(config)
+				})
+				require.NoError(t, err)
+				server := &tls.Config{
+					GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+						return current.Load(), nil
+					},
+				}
+				copyFile(t, files.CRL, certs.ClientCRL)
+				require.NoError(t, reloader.Reload(false))
+
+				client := newClient(t, certs.ClientCert, certs.ClientKey)
+				cache := &recordingSessionCache{ClientSessionCache: client.ClientSessionCache}
+				client.ClientSessionCache = cache
+				established(t, server, client)
+				ticket, _, err := cache.last.Load().ResumptionState()
+				require.NoError(t, err)
+				reloaded := current.Load()
+				session, err := reloaded.DecryptTicket(ticket, tls.ConnectionState{})
+				require.NoError(t, err)
+				require.NotNil(t, session, "the reloaded config must open the ticket it sealed")
+
+				// Go retires a ticket key a week after it made it.
+				offset.Store(int64(8 * 24 * time.Hour))
+				session, err = reloaded.DecryptTicket(ticket, tls.ConnectionState{})
+				require.NoError(t, err)
+				require.Nil(t, session, "a reloaded config must retire the ticket keys it sealed tickets with, as Go rotates them")
+			})
+
 			t.Run("does not resume once its intermediate CA is removed and revoked", func(t *testing.T) {
 				// The CA file holds a root and an intermediate CA that issued
 				// the client's certificate, so the client's verified chains
@@ -1553,6 +1606,20 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 			})
 		})
 	}
+}
+
+// recordingSessionCache is a client session cache that records the last
+// session it was given.
+type recordingSessionCache struct {
+	tls.ClientSessionCache
+	last atomic.Pointer[tls.ClientSessionState]
+}
+
+func (c *recordingSessionCache) Put(sessionKey string, cs *tls.ClientSessionState) {
+	if cs != nil {
+		c.last.Store(cs)
+	}
+	c.ClientSessionCache.Put(sessionKey, cs)
 }
 
 // tlsHandshake completes one TLS connection between a server using

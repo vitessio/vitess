@@ -18,7 +18,6 @@ package servenv
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -299,12 +298,10 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// builds keeps what the process started with.
 	config.MinVersion = r.minTLSVersion
 	// A config that replaces another one resumes no session of those before
-	// it, see freshSessionTicketKeys. The first one keeps the ticket keys that
-	// Go rotates, as it did before reloads.
+	// it, see ownSessionTickets. The first one seals its tickets as it did
+	// before reloads.
 	if r.config != nil {
-		if err := freshSessionTicketKeys(config); err != nil {
-			return err
-		}
+		ownSessionTickets(config)
 	}
 	r.publish(config, contents.CA, crls, fingerprint, missing)
 	r.fileDigests = fileDigests(contents)
@@ -424,9 +421,10 @@ func (r *TLSReloader) reloadCRL() error {
 	return missing
 }
 
-// freshSessionTicketKeys has config, which a reload of every file built to
-// replace the one in force, issue and accept session tickets under a key of
-// its own, so that no session established under the config it replaces
+// ownSessionTickets has config, which a reload of every file built to replace
+// the one in force, seal and open its session tickets with ticket keys of its
+// own, which Go rotates daily and retires after a week, as it does for any
+// config, so that no session established under the config it replaces
 // resumes under it: the client makes a full handshake, against what the
 // reload loaded. Go checks a resumed session only for a verified chain that
 // still ends at a CA of the config, and the CRL check accepts a client on any
@@ -434,17 +432,15 @@ func (r *TLSReloader) reloadCRL() error {
 // intermediate CA that the reload removed from the CA file, and that the CRL
 // of its root now revokes, would otherwise resume on that chain, which has
 // nothing left to check its certificates against. A config handed to a server
-// through GetConfigForClient would otherwise use the ticket keys of the
-// server's own config, which no reload changes. A reload of the CRL alone
-// keeps the CA file, whose certificates that a CRL revokes end no chain, so
-// the sessions resume, held against the reloaded CRL.
-func freshSessionTicketKeys(config *tls.Config) error {
-	var key [32]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		return vterrors.Wrapf(err, "cannot make a session ticket key")
-	}
-	config.SetSessionTicketKeys([][32]byte{key})
-	return nil
+// through GetConfigForClient would otherwise seal its tickets with the keys of
+// the server's own config, which no reload changes, and keys set with
+// SetSessionTicketKeys would no longer rotate. A reload of the CRL alone keeps
+// the CA file, whose certificates that a CRL revokes end no chain, and clones
+// the config with these, so the sessions resume, held against the reloaded
+// CRL.
+func ownSessionTickets(config *tls.Config) {
+	config.WrapSession = config.EncryptTicket
+	config.UnwrapSession = config.DecryptTicket
 }
 
 // failedCRL reports err, the error of the issuers whose last CRL the config in

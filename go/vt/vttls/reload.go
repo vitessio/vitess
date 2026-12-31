@@ -121,13 +121,21 @@ var (
 	// filesReloaded is what SetFilesReloaded set.
 	filesReloaded atomic.Bool
 
-	// reloadMu is held by ReloadCachedFiles, and by the first load of
-	// the files of a clientFilesKey or of a CRL file until it is cached
-	// or watched, so that a reload either waits for it and then reads
-	// the files again, or has finished before it reads them: a reload
+	// reloadMu is held by ReloadCachedFiles, by the first load of the files
+	// of a clientFilesKey while it caches what it read, see loadClientFiles,
+	// and, while FilesReloaded, by the first load of a CRL file until it is
+	// watched, which reads a regular file alone under it, so that a reload
 	// cannot pass by a first load that then caches files from before a
-	// rotation the reload saw.
-	reloadMu              sync.Mutex
+	// rotation the reload saw. No read that may wait, such as one of a named
+	// pipe, is made under it.
+	reloadMu sync.Mutex
+	// reloadRuns counts the runs of ReloadCachedFiles, under reloadMu.
+	reloadRuns uint64
+	// clientFilesLocks maps each clientFilesKey to the *sync.Mutex that its
+	// first load holds, so that the files are read once, and a first load
+	// waits only for another first load of the same files, as the load of
+	// each path once did before reloads.
+	clientFilesLocks      sync.Map
 	cachedFilesGeneration atomic.Uint64
 
 	// readFile reads the certificate, key, CA and CRL files, see
@@ -281,11 +289,16 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	if f, ok := cachedClientFiles.Load(k); ok {
 		return f.(*clientFiles), nil
 	}
-	reloadMu.Lock()
-	defer reloadMu.Unlock()
+	lock, _ := clientFilesLocks.LoadOrStore(k, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
 	if f, ok := cachedClientFiles.Load(k); ok {
 		return f.(*clientFiles), nil
 	}
+	reloadMu.Lock()
+	runs := reloadRuns
+	reloadMu.Unlock()
 
 	// The first load reads each file once, as Vitess did before its files
 	// could be reloaded, because a file may hold something that is read once
@@ -294,6 +307,9 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	// of readConsistently would agree on the empty file. Only a reload needs
 	// two reads that agree, and it can afford to require them: a file it
 	// cannot read again has already given what it holds to the config in use.
+	// The files are read with no lock held but the one of k, since a read of
+	// a named pipe waits for its writer: the first loads of other files, and
+	// the reloads, do not wait for it.
 	contents, err := k.read(false)
 	if err != nil {
 		return nil, err
@@ -301,6 +317,23 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	f, err := contents.parse(k)
 	if err != nil {
 		return nil, err
+	}
+	reloadMu.Lock()
+	defer reloadMu.Unlock()
+	if reloadRuns != runs {
+		// A reload ran while the files were read, and passed them over, since
+		// they were not cached yet: what they held may be from before a
+		// rotation the reload saw, and nothing reads them again before the
+		// next reload, which only the next SIGHUP may bring. They are read
+		// again as a reload reads them, which refuses a named pipe without
+		// waiting on it. When they cannot be, as for a file that holds what it
+		// has only once, what the first read found is kept, as a reload keeps
+		// what it loaded.
+		if again, err := k.readConsistently(); err == nil && again.incompletePEM(k, f) == nil {
+			if fresh, err := again.parse(k); err == nil {
+				f = fresh
+			}
+		}
 	}
 	cachedClientFiles.Store(k, f)
 	return f, nil
@@ -408,11 +441,9 @@ func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, e
 		return readClientCRL(w, files)
 	}
 	// The CRL file is taken as it is, as Vitess did before reloads, and
-	// configs built at once do not wait for each other.
-	if _, watched := watchedCRLs.Load(w); !watched {
-		reloadMu.Lock()
-		defer reloadMu.Unlock()
-	}
+	// configs built at once do not wait for each other. Nothing reloads the
+	// files of a process that does not reload them, so no lock is held: a
+	// read of a named pipe waits for its writer, and holds up nothing else.
 	return readClientCRL(w, files)
 }
 
@@ -468,10 +499,14 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlCh
 	digest := sha256.Sum256(body)
 	if err := IncompletePEM(TLSFileContents{Path: w.crl, Contents: body}); err != nil && hadPrevious && digest != previous.digest {
 		// A CRL file caught while it is written: the configs built from it
-		// so far keep checking what they checked, and the next read takes the
-		// file once it is whole. Neither what is in force nor the digest
+		// so far keep checking what they checked, with the files those CRLs
+		// were loaded with, and the next read takes the file once it is whole.
+		// Not the files cached since: a CA that a reload added while it could
+		// not load the CRL file would be trusted with none of its CRLs, see
+		// LastLoadedClientConfig. Neither what is in force nor the digest
 		// ReloadCachedFiles compares is changed.
-		checker, checkerErr := newCRLCheckerFrom(previous.crls, issuers)
+		files = previous.files
+		checker, checkerErr := newCRLCheckerFrom(previous.crls, files.caCertificates)
 		if checkerErr != nil {
 			return nil, nil, checkerErr
 		}
@@ -552,6 +587,7 @@ func watchCRL(w crlWatch, body []byte) {
 func ReloadCachedFiles() (changed bool, err error) {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
+	reloadRuns++
 
 	var errs []error
 	cachedClientFiles.Range(func(k, cached any) bool {

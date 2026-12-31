@@ -251,6 +251,82 @@ func TestReadTLSFileLeavesANamedPipeToItsWriter(t *testing.T) {
 	require.NoError(t, <-written)
 }
 
+// TestFirstLoadsDoNotWaitOnAFirstLoadReadingANamedPipe checks that a client's
+// first load that reads a named pipe, which waits for the pipe's writer, holds
+// up neither the first load of another client's files nor a reload, whether
+// the pipe is its CA file, or, in a process that does not reload its files,
+// its CRL file. The load of each path once waited only for loads of that path.
+func TestFirstLoadsDoNotWaitOnAFirstLoadReadingANamedPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reloaded bool
+		pipeCRL  bool
+	}{
+		{name: "a CA file, in a process that reloads its files", reloaded: true},
+		{name: "a CA file, in a process that does not reload its files"},
+		{name: "a CRL file, in a process that does not reload its files", pipeCRL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetFilesReloadedForTest(t, tc.reloaded)
+			// The reload must not report the files of the tests before.
+			ResetCachedFilesForTest()
+			t.Cleanup(ResetCachedFilesForTest)
+			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+			other := tlstest.CreateClientServerCertPairs(t.TempDir())
+			live := t.TempDir()
+			ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+			copyFile(t, ca, certs.ServerCA)
+			copyFile(t, crl, certs.ServerCRL)
+			pipe, served := ca, certs.ServerCA
+			if tc.pipeCRL {
+				pipe, served = crl, certs.ServerCRL
+			}
+			contents, err := os.ReadFile(served)
+			require.NoError(t, err)
+			replaceWithNamedPipe(t, pipe)
+
+			built := make(chan error, 1)
+			go func() {
+				_, err := ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+				built <- err
+			}()
+			// Opening the pipe to write succeeds once the first load opened it
+			// to read, and the first load's read then waits for what is written.
+			var writer *os.File
+			require.Eventually(t, func() bool {
+				writer, err = os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+				return err == nil
+			}, 30*time.Second, time.Millisecond, "the first load must come to read the named pipe")
+			t.Cleanup(func() { writer.Close() })
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := ClientConfig(VerifyIdentity, "", "", other.ServerCA, "", "")
+				if err == nil && tc.reloaded {
+					_, err = ReloadCachedFiles()
+				}
+				done <- err
+			}()
+			waited := false
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				waited = true
+				t.Error("the first load of another client's files, and a reload, must not wait on a first load that reads a named pipe")
+			}
+
+			_, err = writer.Write(contents)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			require.NoError(t, <-built, "the first load must take what the named pipe gives")
+			if waited {
+				t.Logf("what waited on the first load returned: %v", <-done)
+			}
+		})
+	}
+}
+
 // TestReloadCachedFilesRefusesANamedPipe checks that ReloadCachedFiles refuses
 // a CA or CRL file that is a named pipe rather than open it: opening one whose
 // one-shot writer has exited waits for another writer, and would hold
@@ -612,8 +688,10 @@ func TestReloadCachedFilesDoesNotPassByAFirstLoad(t *testing.T) {
 // that runs while a CRL file is read for the first time, after it
 // changed, counts the change: it must not skip the file that is not
 // watched yet and leave the gRPC credentials built from what it held
-// before.
+// before. Only a process that reloads its files runs reloads.
 func TestReloadCachedFilesDoesNotPassByAFirstCRLRead(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -989,6 +1067,52 @@ func TestClientConfigWarnsOncePerCutOffOfItsCRLFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(crl, whole[:len(whole)-20], 0o600))
 	configs()
 	require.EqualValues(t, 2, warnings.Load(), "a CRL file cut off elsewhere must be warned about again")
+}
+
+// TestClientConfigKeepsTheCAOfItsCRLsWhileItsCRLFileIsCutOff checks that a
+// client config built while its CRL file is cut off, after a reload that added
+// a CA to the CA file but could not load the CRL file with it, keeps the CA
+// file that the CRLs it checks were loaded with: with the CA file cached since,
+// the added CA would be trusted with none of its CRLs, and a server that the
+// CRL file being written revokes would be accepted.
+func TestClientConfigKeepsTheCAOfItsCRLsWhileItsCRLFileIsCutOff(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	added := tlstest.CreateClientServerCertPairs(t.TempDir())
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	copyFile(t, ca, certs.ServerCA)
+	copyFile(t, crl, certs.ServerCRL)
+	revokedServer, err := ServerConfig(added.RevokedServerCert, added.RevokedServerKey, "", "", added.ServerCA)
+	require.NoError(t, err)
+	handshakeRevoked := func() handshakeResult {
+		config, err := ClientConfig(VerifyIdentity, "", "", ca, crl, added.RevokedServerName)
+		require.NoError(t, err, "a client must still be built while its CRL file is written")
+		return handshake(t, revokedServer, config)
+	}
+	require.Error(t, handshakeRevoked().clientErr, "the server of a CA not yet added must be refused for this test to be meaningful")
+
+	// The CA file gains the added CA, and the CRL file, which gains that CA's
+	// CRL, is read halfway through it: the reload caches the CA file, and
+	// refuses the CRL file.
+	writeConcatenated(t, ca, certs.ServerCA, added.ServerCA)
+	firstCRL, err := os.ReadFile(certs.ServerCRL)
+	require.NoError(t, err)
+	addedCRL, err := os.ReadFile(added.ServerCRL)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), addedCRL[:len(addedCRL)/2]...), 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, "incomplete PEM block")
+	require.ErrorContains(t, err, crl)
+	require.Error(t, handshakeRevoked().clientErr, "a client must not trust a CA that no CRL was loaded with while its CRL file is written")
+
+	// Once the CRL file is whole, the added CA is trusted, and its CRL
+	// revokes the server.
+	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), addedCRL...), 0o600))
+	_, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked")
 }
 
 // TestReloadCachedFilesRefusesAFileCutOffMidWrite checks that ReloadCachedFiles
