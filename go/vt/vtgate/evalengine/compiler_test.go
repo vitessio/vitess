@@ -2202,6 +2202,11 @@ func TestNegateUnsigned(t *testing.T) {
 					compiled, err = untyped.Compile(env)
 					require.NoError(t, err)
 				}
+				if strings.HasPrefix(tc.expression, "-column") || tc.expression == "-:u" {
+					typ, err := env.TypeOf(translated)
+					require.NoError(t, err)
+					assert.Equal(t, sqltypes.Int64, typ.Type())
+				}
 				run := []func() (evalengine.EvalResult, error){
 					func() (evalengine.EvalResult, error) { return env.EvaluateAST(translated) },
 					func() (evalengine.EvalResult, error) { return env.Evaluate(compiled) },
