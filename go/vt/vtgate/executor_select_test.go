@@ -4841,6 +4841,27 @@ func TestWarmingReads(t *testing.T) {
 	require.Nil(t, replica.GetQueries())
 }
 
+// TestWarmingReadsUnionReservedConn runs a UNION ALL whose branches execute in
+// parallel on a session with reserved connections, so that one branch clones
+// the session for its warming read while another one is still updating it.
+func TestWarmingReadsUnionReservedConn(t *testing.T) {
+	cfg := createExecutorConfig()
+	cfg.WarmingReadsPercent = 100
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, cfg)
+
+	for range 30 {
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			TargetString:         "@primary",
+			Autocommit:           true,
+			InReservedConn:       true,
+			EnableSystemSettings: true,
+			SystemVariables:      map[string]string{"default_week_format": "1"},
+		})
+		_, err := executorExecSession(ctx, executor, session, "select id from user where id = 1 union all select id from user where id = 3 union all select id from user where id = 5", nil)
+		require.NoError(t, err)
+	}
+}
+
 // waitUntilQueryCount waits until the number of queries run on the tablet reach the specified count.
 func waitUntilQueryCount(t *testing.T, tab *sandboxconn.SandboxConn, count int) {
 	t.Helper()
