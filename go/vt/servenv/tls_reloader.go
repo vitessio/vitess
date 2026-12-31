@@ -18,6 +18,7 @@ package servenv
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -85,6 +86,9 @@ type TLSReloader struct {
 
 	cancel context.CancelFunc
 	done   chan struct{}
+	// stopped is closed once Stop is called, or the context that Start was
+	// given is done. It is nil until Start, and never closes then.
+	stopped <-chan struct{}
 }
 
 // maxReadAttempts bounds how many times a reload reads the files, looking
@@ -133,6 +137,7 @@ func NewTLSReloader(name string, files vttls.ServerTLSFiles, minTLSVersion uint1
 func (r *TLSReloader) Start(ctx context.Context, signals <-chan os.Signal, signalReloadsAll bool, interval time.Duration) {
 	ctx, r.cancel = context.WithCancel(ctx)
 	r.done = make(chan struct{})
+	r.stopped = ctx.Done()
 
 	go func() {
 		defer close(r.done)
@@ -293,6 +298,14 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// applied here rather than passed on, so that every config a reload
 	// builds keeps what the process started with.
 	config.MinVersion = r.minTLSVersion
+	// A config that replaces another one resumes no session of those before
+	// it, see freshSessionTicketKeys. The first one keeps the ticket keys that
+	// Go rotates, as it did before reloads.
+	if r.config != nil {
+		if err := freshSessionTicketKeys(config); err != nil {
+			return err
+		}
+	}
 	r.publish(config, contents.CA, crls, fingerprint, missing)
 	r.fileDigests = fileDigests(contents)
 	return nil
@@ -411,6 +424,29 @@ func (r *TLSReloader) reloadCRL() error {
 	return missing
 }
 
+// freshSessionTicketKeys has config, which a reload of every file built to
+// replace the one in force, issue and accept session tickets under a key of
+// its own, so that no session established under the config it replaces
+// resumes under it: the client makes a full handshake, against what the
+// reload loaded. Go checks a resumed session only for a verified chain that
+// still ends at a CA of the config, and the CRL check accepts a client on any
+// one of its chains, so a session whose chains include one that ends at an
+// intermediate CA that the reload removed from the CA file, and that the CRL
+// of its root now revokes, would otherwise resume on that chain, which has
+// nothing left to check its certificates against. A config handed to a server
+// through GetConfigForClient would otherwise use the ticket keys of the
+// server's own config, which no reload changes. A reload of the CRL alone
+// keeps the CA file, whose certificates that a CRL revokes end no chain, so
+// the sessions resume, held against the reloaded CRL.
+func freshSessionTicketKeys(config *tls.Config) error {
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return vterrors.Wrapf(err, "cannot make a session ticket key")
+	}
+	config.SetSessionTicketKeys([][32]byte{key})
+	return nil
+}
+
 // failedCRL reports err, the error of the issuers whose last CRL the config in
 // force kept because the CRL file holds none of them, as a failed reload. The
 // config in force was built from the files, so unlike failed it does not say
@@ -491,14 +527,46 @@ func fileDigests(contents vttls.ServerFileContents) (digests [5][sha256.Size]byt
 	return digests
 }
 
-// readCRL reads the CRL file alone.
+// readCRL reads the CRL file alone. A process that does not reload its files
+// takes a CRL file that is not a regular file, such as a named pipe, as Vitess
+// did before reloads, on the SIGHUP that reloads the CRL alone: it reads it
+// once, waiting for a writer of a named pipe for as long as that takes, see
+// readCRLOnce. A process that reloads its files refuses it, see readStable.
 func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
 	onlyCRL := vttls.ServerTLSFiles{CRL: r.files.CRL}
+	if !vttls.FilesReloaded() {
+		if info, err := os.Stat(r.files.CRL); err == nil && !info.Mode().IsRegular() {
+			return r.readCRLOnce(onlyCRL)
+		}
+	}
 	contents, _, err := r.readStable(onlyCRL)
 	if err != nil {
 		return vttls.TLSFileContents{}, err
 	}
 	return contents.CRL, nil
+}
+
+// readCRLOnce reads the CRL file of files once, as the load at startup reads
+// it, in a goroutine of its own, so that Stop does not wait for a read that
+// waits for the writer of a named pipe: such a read is left to end whenever a
+// writer comes, as the SIGHUP of Vitess before reloads left it, and the
+// reload that made it fails.
+func (r *TLSReloader) readCRLOnce(files vttls.ServerTLSFiles) (vttls.TLSFileContents, error) {
+	type result struct {
+		contents vttls.ServerFileContents
+		err      error
+	}
+	read := make(chan result, 1)
+	go func() {
+		contents, err := readServerTLSFiles(files, false)
+		read <- result{contents, err}
+	}()
+	select {
+	case res := <-read:
+		return res.contents.CRL, res.err
+	case <-r.stopped:
+		return vttls.TLSFileContents{}, vterrors.Errorf(vtrpcpb.Code_CANCELED, "the reloads of the %s server's TLS files were stopped while its CRL file %s was read", r.name, r.files.CRL)
+	}
 }
 
 // readStable reads files until two reads in a row hold the same contents,

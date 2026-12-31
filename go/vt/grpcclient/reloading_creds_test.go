@@ -300,6 +300,136 @@ func TestSecureCredentialsKeepTheLastCRLThatOnlyAReloadRead(t *testing.T) {
 		"credentials rebuilt after two reloads must keep the CRL the first reload read, not the one they were built with")
 }
 
+// TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt checks
+// that credentials that cannot be built again after a reload, because the CRL
+// file cannot be used by then, as when a failed download empties it, use the
+// files and CRLs that the last reload loaded together, not the config they
+// last built, which for a connection that stays healthy is the one it was
+// dialed with. New credentials fail meanwhile, as they should.
+func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *testing.T) {
+	// Only a process that reloads its TLS files has reloads to fall back to.
+	vttls.SetFilesReloadedForTest(t, true)
+	// Two unrelated CAs, each with a server and a client certificate, under
+	// the same names, as a CA rotation issues them, and a server of each.
+	roots := func(t *testing.T) (oldRoot, newRoot string) {
+		oldRoot, newRoot = t.TempDir(), t.TempDir()
+		for _, root := range []string{oldRoot, newRoot} {
+			tlstest.CreateCA(root)
+			tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+			tlstest.CreateSignedCert(root, tlstest.CA, "02", "client", "client.example.com")
+			tlstest.CreateCRL(root, tlstest.CA)
+		}
+		return oldRoot, newRoot
+	}
+	serve := func(t *testing.T, root string) string {
+		config, err := vttls.ServerConfig(path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), "", "", "")
+		require.NoError(t, err)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+		healthpb.RegisterHealthServer(server, health.NewServer())
+		go server.Serve(ln)
+		t.Cleanup(server.Stop)
+		return ln.Addr().String()
+	}
+	check := func(addr string, creds credentials.TransportCredentials) error {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		require.NoError(t, err)
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(false))
+		return err
+	}
+	// install copies the named files of root to live, or empties the CRL file
+	// when root is empty.
+	install := func(t *testing.T, live, root string, names ...string) {
+		for _, name := range names {
+			var b []byte
+			if root != "" {
+				var err error
+				b, err = os.ReadFile(path.Join(root, name))
+				require.NoError(t, err)
+			}
+			require.NoError(t, os.WriteFile(path.Join(live, name), b, 0o600))
+		}
+	}
+	newCreds := func(live string) (credentials.TransportCredentials, error) {
+		return secureCredentials(path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), path.Join(live, "ca-crl.pem"), "server.example.com")
+	}
+
+	t.Run("a reload that read a CRL revoking the server", func(t *testing.T) {
+		t.Cleanup(vttls.ResetCachedFilesForTest)
+		oldRoot, _ := roots(t)
+		live := t.TempDir()
+		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
+		addr := serve(t, oldRoot)
+		creds, err := newCreds(live)
+		require.NoError(t, err)
+		require.NoError(t, check(addr, creds), "the server must be accepted before the CRL revokes it for this test to be meaningful")
+
+		tlstest.RevokeCertAndRegenerateCRL(oldRoot, tlstest.CA, "server")
+		install(t, live, oldRoot, "ca-crl.pem")
+		_, err = vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		install(t, live, "", "ca-crl.pem")
+
+		require.ErrorContains(t, check(addr, creds), "Certificate revoked: CommonName=server.example.com",
+			"credentials that cannot be built after the reload must hold the CRL that the reload read, not the one they were dialed with")
+		_, err = newCreds(live)
+		require.Error(t, err, "new credentials must fail while the CRL file cannot be used")
+	})
+
+	t.Run("a reload that removed the server's CA", func(t *testing.T) {
+		t.Cleanup(vttls.ResetCachedFilesForTest)
+		oldRoot, newRoot := roots(t)
+		live := t.TempDir()
+		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
+		addr := serve(t, oldRoot)
+		creds, err := newCreds(live)
+		require.NoError(t, err)
+		require.NoError(t, check(addr, creds), "the server must be accepted before its CA is removed for this test to be meaningful")
+
+		install(t, live, newRoot, "ca-cert.pem", "ca-crl.pem")
+		_, err = vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		install(t, live, "", "ca-crl.pem")
+
+		require.ErrorContains(t, check(addr, creds), "certificate signed by unknown authority",
+			"credentials that cannot be built after the reload must trust the CA file that the reload read, not the one they were dialed with")
+	})
+
+	t.Run("a reload that added a CA whose CRL it could not read", func(t *testing.T) {
+		t.Cleanup(vttls.ResetCachedFilesForTest)
+		oldRoot, newRoot := roots(t)
+		live := t.TempDir()
+		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
+		addr := serve(t, newRoot)
+		creds, err := newCreds(live)
+		require.NoError(t, err)
+
+		// The CA file gains the new CA, and the CRL file is empty: the reload
+		// caches the new CA file, but loads no CRL with it.
+		oldCA, err := os.ReadFile(path.Join(oldRoot, "ca-cert.pem"))
+		require.NoError(t, err)
+		newCA, err := os.ReadFile(path.Join(newRoot, "ca-cert.pem"))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path.Join(live, "ca-cert.pem"), append(oldCA, newCA...), 0o600))
+		install(t, live, "", "ca-crl.pem")
+		_, err = vttls.ReloadCachedFiles()
+		require.ErrorContains(t, err, path.Join(live, "ca-crl.pem"))
+
+		require.ErrorContains(t, check(addr, creds), "certificate signed by unknown authority",
+			"credentials that cannot be built must not trust a CA that no CRL was loaded with")
+	})
+}
+
+// noFallback is the fallback of credentials for which no reload loaded
+// anything to fall back to.
+func noFallback() (*tls.Config, error) {
+	return nil, errors.New("nothing was loaded to fall back to")
+}
+
 // TestReloadingCredsRetriesFailedBuild checks that credentials that
 // fail to be built again after a reload, for instance while a file is
 // being replaced, are built again on a later handshake once they can
@@ -312,7 +442,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 			return nil, errors.New("the files are being replaced")
 		}
 		return &tls.Config{}, nil
-	})
+	}, noFallback)
 	require.NoError(t, err)
 	initial := creds.current()
 
@@ -389,7 +519,7 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 
 	// A reload goes by while the credentials are first built.
 	reloadDuringBuild = true
-	creds, err := newReloadingCreds(build)
+	creds, err := newReloadingCreds(build, noFallback)
 	require.NoError(t, err)
 	require.Equal(t, 1, builds)
 	creds.current()

@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -455,11 +456,13 @@ func returnsWithin(t *testing.T, pipe string, reload func() error) error {
 	}
 }
 
-// TestTLSReloaderRefusesANamedPipe checks that a reload, of every file or of
-// the CRL alone, refuses a file that is a named pipe rather than open it:
-// opening one whose one-shot writer has exited waits for another writer, and
-// would hold up that reload, every reload after it, and Stop, for good.
+// TestTLSReloaderRefusesANamedPipe checks that a reload of a process that
+// reloads its files, of every file or of the CRL alone, refuses a file that is
+// a named pipe rather than open it: opening one whose one-shot writer has
+// exited waits for another writer, and would hold up that reload, every reload
+// after it, and Stop, for good.
 func TestTLSReloaderRefusesANamedPipe(t *testing.T) {
+	vttls.SetFilesReloadedForTest(t, true)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := liveTLSFiles(t)
 	installTLSFiles(t, files, certs)
@@ -478,6 +481,114 @@ func TestTLSReloaderRefusesANamedPipe(t *testing.T) {
 	err = returnsWithin(t, files.CRL, reloader.ReloadCRL)
 	require.ErrorContains(t, err, files.CRL+" is a named pipe, not a regular file", "a CRL-only reload must refuse a CRL file that is a named pipe, naming it")
 	require.Equal(t, configs, sink.count(), "a CRL-only reload that refuses the CRL file must keep the config in use")
+}
+
+// TestTLSReloaderTakesANamedPipeAsBeforeWithoutTheFlags checks that the
+// SIGHUP of a process that does not reload its files, which reloads the CRL
+// alone, takes a CRL file that is a named pipe as Vitess did before reloads:
+// it reads it once, and applies what a writer that serves it once gives. It
+// also checks that Stop does not wait for such a reload that waits on the
+// pipe, which nothing waited for before reloads.
+func TestTLSReloaderTakesANamedPipeAsBeforeWithoutTheFlags(t *testing.T) {
+	vttls.SetFilesReloadedForTest(t, false)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	crl, err := os.ReadFile(certs.ClientCRL)
+	require.NoError(t, err)
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+
+	replaceWithNamedPipe(t, files.CRL)
+	written := make(chan error, 1)
+	go func() {
+		w, err := os.OpenFile(files.CRL, os.O_WRONLY, 0)
+		if err != nil {
+			written <- err
+			return
+		}
+		_, err = w.Write(crl)
+		written <- errors.Join(err, w.Close())
+	}()
+	configs := sink.count()
+	require.NoError(t, returnsWithin(t, files.CRL, reloader.ReloadCRL), "the CRL-only reload of a process that does not reload its files must take a CRL file that is a named pipe")
+	require.NoError(t, <-written)
+	require.Equal(t, configs+1, sink.count(), "the CRL-only reload must apply what the named pipe gave")
+
+	// A SIGHUP whose reload waits on the pipe, which a writer holds open
+	// without writing, does not hold up Stop.
+	signals := make(chan os.Signal, 1)
+	reloader.Start(t.Context(), signals, false, 0)
+	signals <- syscall.SIGHUP
+	var writer *os.File
+	require.Eventually(t, func() bool {
+		// Opening a named pipe to write without waiting succeeds once a
+		// reader waits on it.
+		writer, err = os.OpenFile(files.CRL, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		return err == nil
+	}, 30*time.Second, time.Millisecond, "the reload must come to read the named pipe")
+	t.Cleanup(func() { writer.Close() })
+	stopped := make(chan struct{})
+	go func() {
+		reloader.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(30 * time.Second):
+		t.Error("Stop must not wait for a reload that waits on a named pipe")
+		writer.Close()
+		<-stopped
+	}
+}
+
+// TestTLSReloaderCRLReloadRefusesACRLFileCutOffMidWrite checks that the
+// reload of the CRL alone, in a process that reloads its files, refuses a CRL
+// file that ends in an incomplete PEM block, as a reload of every file does,
+// and keeps the config in use, rather than apply the CRLs written so far, and
+// that the CRL-only SIGHUP of a process that does not takes the file as Vitess
+// did before reloads.
+func TestTLSReloaderCRLReloadRefusesACRLFileCutOffMidWrite(t *testing.T) {
+	for _, reloaded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reloaded=%v", reloaded), func(t *testing.T) {
+			vttls.SetFilesReloadedForTest(t, reloaded)
+			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+			other := tlstest.CreateClientServerCertPairs(t.TempDir())
+			files := liveTLSFiles(t)
+			installTLSFiles(t, files, certs)
+			// The CA file trusts both CAs, and the CRL file holds both CRLs.
+			first, err := os.ReadFile(certs.ClientCA)
+			require.NoError(t, err)
+			second, err := os.ReadFile(other.ClientCA)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(files.CA, append(append([]byte(nil), first...), second...), 0o600))
+			firstCRL, err := os.ReadFile(certs.ClientCRL)
+			require.NoError(t, err)
+			secondCRL, err := os.ReadFile(other.ClientCRL)
+			require.NoError(t, err)
+			whole := append(append([]byte(nil), firstCRL...), secondCRL...)
+			require.NoError(t, os.WriteFile(files.CRL, whole, 0o600))
+			var sink configSink
+			reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+			require.NoError(t, err)
+
+			// The CRL file is read while it is rewritten, halfway through the
+			// second CRL.
+			require.NoError(t, os.WriteFile(files.CRL, whole[:len(firstCRL)+len(secondCRL)/2], 0o600))
+			configs := sink.count()
+			err = reloader.ReloadCRL()
+			if reloaded {
+				require.ErrorContains(t, err, "incomplete PEM block")
+				require.Equal(t, configs, sink.count(), "a CRL-only reload that finds the CRL file cut off must keep the config in use")
+				return
+			}
+			if err != nil {
+				require.NotContains(t, err.Error(), "incomplete PEM block")
+			}
+			require.Equal(t, configs+1, sink.count(), "the CRL-only SIGHUP of a process that does not reload its files must take the CRL file as it is")
+		})
+	}
 }
 
 // TestTLSReloaderRefusesAFileCutOffMidWrite checks that a reload that finds a
@@ -1315,11 +1426,14 @@ func TestNewTLSReloaderFailsOnInvalidFiles(t *testing.T) {
 
 // TestTLSReloaderSessionResumption checks, through real handshakes
 // against a server that loads its config the way the gRPC server
-// does, that a session resumed after a reload is held against the
-// reloaded config: it resumes while the client is still accepted, and
-// not once the CA that issued the client's certificate is removed or
-// a reloaded CRL revokes it. Go verifies a resumed session's chain
-// against the current CAs, and VerifyConnection runs on resumption.
+// does, that no session resumes across a reload that built a new
+// config: the client makes a full handshake against the reloaded files,
+// and is refused once the CA that issued its certificate is removed, a
+// reloaded CRL revokes it, or the intermediate CA that issued it is
+// removed from the CA file and revoked by the CRL of its root, which a
+// resumed session would get past on its chain that ends at that
+// intermediate. A reload that finds the files unchanged builds no
+// config, and the session resumes.
 func TestTLSReloaderSessionResumption(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
 		t.Run(tls.VersionName(version), func(t *testing.T) {
@@ -1356,14 +1470,62 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 				require.True(t, tlsHandshake(t, server, client).DidResume, "the client must resume for this test to be meaningful")
 			}
 
-			t.Run("resumes after a reload that still accepts the client", func(t *testing.T) {
+			t.Run("resumes after a reload that finds the files unchanged", func(t *testing.T) {
+				_, reloader, server := newServer(t)
+				client := newClient(t, certs.ClientCert, certs.ClientKey)
+				established(t, server, client)
+
+				require.NoError(t, reloader.Reload(false))
+				require.True(t, tlsHandshake(t, server, client).DidResume)
+			})
+
+			t.Run("makes a full handshake after a reload that changed the files", func(t *testing.T) {
 				files, reloader, server := newServer(t)
 				client := newClient(t, certs.ClientCert, certs.ClientKey)
 				established(t, server, client)
 
 				copyFile(t, files.CRL, certs.ClientCRL)
 				require.NoError(t, reloader.Reload(false))
-				require.True(t, tlsHandshake(t, server, client).DidResume)
+				require.False(t, tlsHandshake(t, server, client).DidResume, "a session must not resume under a config that replaced the one it was established under")
+			})
+
+			t.Run("does not resume once its intermediate CA is removed and revoked", func(t *testing.T) {
+				// The CA file holds a root and an intermediate CA that issued
+				// the client's certificate, so the client's verified chains
+				// end at either.
+				root := t.TempDir()
+				tlstest.CreateCA(root)
+				tlstest.CreateIntermediateCA(root, tlstest.CA, "02", "intermediate", "Intermediate CA")
+				tlstest.CreateSignedCert(root, "intermediate", "03", "client", "client.example.com")
+				tlstest.CreateCRL(root, tlstest.CA)
+				tlstest.CreateCRL(root, "intermediate")
+				concat := func(dst string, srcs ...string) {
+					var b []byte
+					for _, src := range srcs {
+						c, err := os.ReadFile(path.Join(root, src))
+						require.NoError(t, err)
+						b = append(b, c...)
+					}
+					require.NoError(t, os.WriteFile(dst, b, 0o600))
+				}
+				files, reloader, server := newServer(t)
+				concat(files.CA, "ca-cert.pem", "intermediate-cert.pem")
+				concat(files.CRL, "ca-crl.pem", "intermediate-crl.pem")
+				require.NoError(t, reloader.Reload(false))
+				// The client presents its chain, so that it still has a
+				// certificate to present once the server asks for ones under
+				// the root alone.
+				chain := path.Join(t.TempDir(), "client-chain.pem")
+				concat(chain, "client-cert.pem", "intermediate-cert.pem")
+				client := newClient(t, chain, path.Join(root, "client-key.pem"))
+				established(t, server, client)
+
+				tlstest.RevokeCertAndRegenerateCRL(root, tlstest.CA, "intermediate")
+				concat(files.CA, "ca-cert.pem")
+				concat(files.CRL, "ca-crl.pem")
+				require.NoError(t, reloader.Reload(false))
+				res := tryTLSHandshake(t, server, client)
+				require.ErrorContains(t, res.serverErr, "Certificate revoked", "a client whose intermediate CA was removed and revoked must not be accepted on a session of before")
 			})
 
 			t.Run("does not resume once the client's CA is removed", func(t *testing.T) {

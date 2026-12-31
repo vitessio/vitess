@@ -38,6 +38,9 @@ import (
 // present, and verify against, the files it was dialed with forever.
 type reloadingCreds struct {
 	build func() (*tls.Config, error)
+	// fallback builds the config from what the last reload loaded, without
+	// reading the files, for when build fails; see current.
+	fallback func() (*tls.Config, error)
 
 	mu sync.Mutex
 	// generation is the vttls.CachedFilesGeneration creds was built
@@ -47,20 +50,28 @@ type reloadingCreds struct {
 	creds                        credentials.TransportCredentials
 }
 
-func newReloadingCreds(build func() (*tls.Config, error)) (*reloadingCreds, error) {
+// newReloadingCreds returns the credentials of the config that build builds.
+// A first build that fails fails them, as new connections fail while the
+// files cannot be used; fallback is only for building them again.
+func newReloadingCreds(build, fallback func() (*tls.Config, error)) (*reloadingCreds, error) {
 	generation := vttls.CachedFilesGeneration()
 	config, err := build()
 	if err != nil {
 		return nil, err
 	}
-	return &reloadingCreds{build: build, generation: generation, creds: credentials.NewTLS(config)}, nil
+	return &reloadingCreds{build: build, fallback: fallback, generation: generation, creds: credentials.NewTLS(config)}, nil
 }
 
 // current returns the credentials built from what the files hold now.
-// When they cannot be built, for instance while a file is being
-// replaced, the previous ones stay in use, and building them is tried
-// again on the next handshake: nothing may reload the files again once
-// the file is back as it was.
+// When they cannot be built, for instance while the CRL file is being
+// replaced, they are built from what the last reload loaded, with
+// fallback, and building them from the files is tried again on the next
+// handshake: nothing may reload the files again once the file is back as
+// it was. The credentials built before are not kept instead: for a
+// connection that stays healthy, they can be the ones it was dialed with,
+// and miss every reload since, such as one that read a CRL revoking the
+// server, or removed the server's CA. Only when fallback fails too do they
+// stay in use.
 func (c *reloadingCreds) current() credentials.TransportCredentials {
 	generation := vttls.CachedFilesGeneration()
 	c.mu.Lock()
@@ -68,9 +79,17 @@ func (c *reloadingCreds) current() credentials.TransportCredentials {
 	if generation != c.generation {
 		config, err := c.build()
 		if err != nil {
+			fallback, fallbackErr := c.fallback()
+			if fallbackErr == nil {
+				c.creds = credentials.NewTLS(fallback)
+			}
 			if c.failedGeneration != generation {
 				c.failedGeneration = generation
-				log.Error("Cannot build the gRPC client's TLS config from the reloaded files; its connections keep using the previous one, and building it is tried again on their next handshake", slog.Any("error", err))
+				if fallbackErr == nil {
+					log.Error("Cannot build the gRPC client's TLS config from the reloaded files; its connections use the files and CRLs that the last reload loaded together, and building it is tried again on their next handshake", slog.Any("error", err))
+				} else {
+					log.Error("Cannot build the gRPC client's TLS config from the reloaded files; its connections keep using the previous one, and building it is tried again on their next handshake", slog.Any("error", err), slog.Any("fallback_error", fallbackErr))
+				}
 			}
 		} else {
 			c.creds = credentials.NewTLS(config)
@@ -102,7 +121,7 @@ func (c *reloadingCreds) Info() credentials.ProtocolInfo {
 func (c *reloadingCreds) Clone() credentials.TransportCredentials {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &reloadingCreds{build: c.build, generation: c.generation, creds: c.creds.Clone()}
+	return &reloadingCreds{build: c.build, fallback: c.fallback, generation: c.generation, creds: c.creds.Clone()}
 }
 
 // OverrideServerName is deprecated in gRPC, and not supported: the

@@ -69,12 +69,18 @@ type crlWatch struct {
 
 // clientCRLState is what the configs built from a CRL file check, kept so
 // that the next read of the file keeps the last CRL of each issuer that the
-// file no longer holds a CRL of; see KeepLastCRLs.
+// file no longer holds a CRL of; see KeepLastCRLs. It also keeps the files
+// that the CRLs were loaded with, so that credentials that cannot be built
+// again while the CRL file cannot be used are built from the last files and
+// CRLs that loaded together, see LastLoadedClientConfig.
 type clientCRLState struct {
 	// crls are the CRLs that the configs built from the file check.
 	crls []*x509.RevocationList
 	// ca are the CA certificates that crls were kept under.
 	ca []*x509.Certificate
+	// files are what the certificate, key and CA files of the configuration
+	// held when crls were kept, under the CA certificates ca of them.
+	files *clientFiles
 	// missing is the text of the error of the issuers whose last CRL crls
 	// kept, or empty, so that a client warns once per change of it.
 	missing string
@@ -174,39 +180,59 @@ func (e *notRegularFileError) ErrorCode() vtrpc.Code { return vtrpc.Code_FAILED_
 // exited waits until another writer comes, which would hold up the reload,
 // and every reload after it, for good, and a file of process substitution,
 // such as `<(vault kv get -field=key secret/tls)`, holds nothing the second
-// time it is read. The file is opened without waiting for a writer, and
-// examined as it was opened, so that the file read is the file examined
-// rather than one that replaced it in between. What such a file held at
-// startup is in the config in use, and a reload has no way to read it again.
-// The load at startup reads such files as it did before reloads.
+// time it is read. The file is examined before it is opened, so that a
+// named pipe is refused without being opened: opening it would wake a writer
+// that waits for a reader, and closing it again would leave that writer's
+// write with no reader, so that the read that ClientConfig then makes of the
+// pipe finds nothing. The file is also opened without waiting for a writer,
+// and examined again as it was opened, so that the file read is the file
+// examined rather than one that replaced it in between. What such a file held
+// at startup is in the config in use, and a reload has no way to read it
+// again. The load at startup reads such files as it did before reloads.
 func readTLSFile(path string, regularOnly bool) ([]byte, error) {
 	if !regularOnly {
 		return os.ReadFile(path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := regularFile(path, info); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	if info, err = f.Stat(); err != nil {
 		return nil, err
 	}
-	if mode := info.Mode(); !mode.IsRegular() {
-		kind := "special file"
-		switch {
-		case mode&os.ModeNamedPipe != 0:
-			kind = "named pipe"
-		case mode&os.ModeDevice != 0:
-			kind = "device"
-		case mode&os.ModeSocket != 0:
-			kind = "socket"
-		case mode.IsDir():
-			kind = "directory"
-		}
-		return nil, &notRegularFileError{path: path, kind: kind}
+	if err := regularFile(path, info); err != nil {
+		return nil, err
 	}
 	return io.ReadAll(f)
+}
+
+// regularFile returns a notRegularFileError when info, of the file at path,
+// is not that of a regular file.
+func regularFile(path string, info os.FileInfo) error {
+	mode := info.Mode()
+	if mode.IsRegular() {
+		return nil
+	}
+	kind := "special file"
+	switch {
+	case mode&os.ModeNamedPipe != 0:
+		kind = "named pipe"
+	case mode&os.ModeDevice != 0:
+		kind = "device"
+	case mode&os.ModeSocket != 0:
+		kind = "socket"
+	case mode.IsDir():
+		kind = "directory"
+	}
+	return &notRegularFileError{path: path, kind: kind}
 }
 
 // IncompletePEM returns an error when the PEM contents of f end in a block
@@ -472,7 +498,7 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlCh
 	if err != nil {
 		return nil, nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, digest: digest}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
 	if missing != nil {
 		state.missing = missing.Error()
 		if state.missing != previous.missing {
@@ -629,15 +655,18 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	}
 	// The CRLs are validated under the CAs that ReloadCachedFiles just
 	// published, as ClientConfig validates them.
-	var issuers []*x509.Certificate
+	// A configuration of a CRL file alone has no files cached, and its
+	// configs are built from none, as ClientConfig builds them.
+	files := &clientFiles{}
 	if f, ok := cachedClientFiles.Load(w.files); ok {
-		issuers = f.(*clientFiles).caCertificates
+		files = f.(*clientFiles)
 	}
+	issuers := files.caCertificates
 	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
 		return false, nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, digest: digest}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
 	if missing != nil {
 		state.missing = missing.Error()
 	}

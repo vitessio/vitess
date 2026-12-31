@@ -135,10 +135,6 @@ func WarnDeprecatedTLSMinVersion(setting string) {
 // paths, and loaded again by ReloadCachedFiles; the CRL is read on every
 // call.
 func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
-	config := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-	}
-
 	k := clientFilesKey{ca: ca}
 	if cert != "" && key != "" {
 		k.cert, k.key = cert, key
@@ -151,17 +147,56 @@ func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, e
 		}
 	}
 
-	// Set the server name if any.
-	if name != "" {
-		config.ServerName = name
-	}
-
 	var checker *crlChecker
 	if crl != "" {
 		var err error
 		if files, checker, err = loadClientCRL(crlWatch{crl: crl, files: k}, files); err != nil {
 			return nil, err
 		}
+	}
+	return newClientConfig(mode, name, files, checker)
+}
+
+// LastLoadedClientConfig returns the config that ClientConfig returns for the
+// same arguments, built from the certificate, key, CA and CRL files as the
+// last read of the CRL file that succeeded loaded them together, by
+// ClientConfig or ReloadCachedFiles, without reading any file. It is for
+// credentials that are built again after a reload, as a gRPC connection's are
+// on its next handshake, and that cannot be while the CRL file cannot be used,
+// as when it is empty, missing, or cut off by a failed download: what the last
+// reload loaded is what the files held last, where the config the credentials
+// last built may be the one they were dialed with, long before that reload.
+// The files are the ones the CRLs were loaded with, not the ones cached since:
+// a CA that a later reload added would otherwise be trusted with none of its
+// CRLs. It fails unless FilesReloaded, and for settings without a CRL file,
+// which have nothing that a config could fail on after the first one.
+func LastLoadedClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
+	k := clientFilesKey{ca: ca}
+	if cert != "" && key != "" {
+		k.cert, k.key = cert, key
+	}
+	p, ok := clientCRLsInForce.Load(crlWatch{crl: crl, files: k})
+	if !ok || crl == "" {
+		return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "no CRLs of the CRL file %s were loaded with the files of its configuration", crl)
+	}
+	state := p.(*clientCRLState)
+	checker, err := newCRLCheckerFrom(state.crls, state.files.caCertificates)
+	if err != nil {
+		return nil, err
+	}
+	return newClientConfig(mode, name, state.files, checker)
+}
+
+// newClientConfig returns the config of ClientConfig, built from files, and
+// checking the CRLs of checker, if any.
+func newClientConfig(mode SslMode, name string, files *clientFiles, checker *crlChecker) (*tls.Config, error) {
+	config := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+	}
+
+	// Set the server name if any.
+	if name != "" {
+		config.ServerName = name
 	}
 
 	// The client-side cert & key, and the server CA, if any.

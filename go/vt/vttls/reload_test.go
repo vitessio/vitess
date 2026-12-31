@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/tls"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -201,6 +202,53 @@ func returnsWithin(t *testing.T, pipe string, reload func() error) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+// TestReadTLSFileLeavesANamedPipeToItsWriter checks that a reload refuses a
+// named pipe without opening it, so that a writer that waits for the pipe's
+// reader, and serves it once, still serves what it holds to the read that
+// takes the pipe as it is, as ClientConfig does: a reload that opened the pipe
+// to examine it would wake that writer, and closing the pipe again would leave
+// its write with no reader.
+func TestReadTLSFileLeavesANamedPipeToItsWriter(t *testing.T) {
+	pipe := path.Join(t.TempDir(), "crl.pem")
+	require.NoError(t, syscall.Mkfifo(pipe, 0o600))
+	want := []byte("what the writer serves once\n")
+	started, written := make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(started)
+		w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+		if err != nil {
+			written <- err
+			return
+		}
+		_, err = w.Write(want)
+		written <- errors.Join(err, w.Close())
+	}()
+	<-started
+
+	// Reloads refuse the pipe again and again while the writer comes to wait
+	// on it: one that opened the pipe would wake the writer, which would then
+	// be done before any reader took what it serves.
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		_, err := readTLSFile(pipe, true)
+		require.ErrorContains(t, err, pipe+" is a named pipe, not a regular file")
+		select {
+		case err := <-written:
+			require.Fail(t, "a reload that refused a named pipe must leave its writer waiting for a reader", "the writer was done, with %v", err)
+		default:
+		}
+	}
+
+	var got []byte
+	err := returnsWithin(t, pipe, func() error {
+		var err error
+		got, err = readTLSFile(pipe, false)
+		return err
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, got, "the writer of a named pipe that a reload refused must still serve what it holds to the next reader")
+	require.NoError(t, <-written)
 }
 
 // TestReloadCachedFilesRefusesANamedPipe checks that ReloadCachedFiles refuses
@@ -1022,6 +1070,20 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 	require.NoError(t, err)
 	require.Zero(t, warnings.Load(), "a CRL file that has not changed since it was loaded is nothing to warn about")
+
+	// Nor must a reload that finds another file of the client changed refuse
+	// the CA file that was already cut off when it was loaded: only a file that
+	// changed since is refused for it.
+	clientCert, clientKey := path.Join(live, "cert.pem"), path.Join(live, "key.pem")
+	copyFile(t, clientCert, certs.ClientCert)
+	copyFile(t, clientKey, certs.ClientKey)
+	_, err = ClientConfig(VerifyIdentity, clientCert, clientKey, ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	copyFile(t, clientCert, other.ClientCert)
+	copyFile(t, clientKey, other.ClientKey)
+	changed, err := ReloadCachedFiles()
+	requireNoErrorFor(t, err, live)
+	require.True(t, changed, "a reload must take a new key pair next to a CA file that was already cut off when it was loaded")
 }
 
 // TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads checks that a
