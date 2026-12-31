@@ -88,6 +88,10 @@ func (r *switcher) startReverseVReplication(ctx context.Context) error {
 	return r.ts.startReverseVReplication(ctx)
 }
 
+func (r *switcher) unfreezeReverseVReplication(ctx context.Context) error {
+	return r.ts.unfreezeReverseVReplication(ctx)
+}
+
 func (r *switcher) createJournals(ctx context.Context, sourceWorkflows []string) error {
 	return r.ts.createJournals(ctx, sourceWorkflows)
 }

@@ -598,6 +598,37 @@ func TestCreateVReplicationTables(t *testing.T) {
 	assert.Equalf(t, want, got, "CreateVReplication() =\n%v, want\n%v", got, want)
 }
 
+func TestCreateVReplicationStateWithMessage(t *testing.T) {
+	testCases := []struct {
+		name        string
+		message     string
+		wantColumns string
+		wantValues  string
+	}{
+		{name: "no message", wantColumns: "workflow_sub_type, options) values (", wantValues: ", 'Stopped', 'db', 1, 0, '{}')"},
+		{name: "message", message: "FROZEN", wantColumns: "workflow_sub_type, options, message) values (", wantValues: ", 'Stopped', 'db', 1, 0, '{}', 'FROZEN')"},
+		{name: "message to escape", message: "can't", wantColumns: "workflow_sub_type, options, message) values (", wantValues: `, 'Stopped', 'db', 1, 0, '{}', 'can\'t')`},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CreateVReplicationStateWithMessage("wf", &binlogdatapb.BinlogSource{Keyspace: "ks", Shard: "0"}, "MariaDB/0-1-1083",
+				binlogdatapb.VReplicationWorkflowState_Stopped, "db", binlogdatapb.VReplicationWorkflowType_MoveTables,
+				binlogdatapb.VReplicationWorkflowSubType_None, tc.message)
+			assert.Contains(t, got, tc.wantColumns)
+			assert.True(t, strings.HasSuffix(got, tc.wantValues), got)
+		})
+	}
+}
+
+// TestCreateVReplicationState confirms that the message column is not set.
+func TestCreateVReplicationState(t *testing.T) {
+	got := CreateVReplicationState("wf", &binlogdatapb.BinlogSource{Keyspace: "ks", Shard: "0"}, "MariaDB/0-1-1083",
+		binlogdatapb.VReplicationWorkflowState_Stopped, "db", binlogdatapb.VReplicationWorkflowType_MoveTables,
+		binlogdatapb.VReplicationWorkflowSubType_None)
+	assert.NotContains(t, got, "message")
+	assert.True(t, strings.HasSuffix(got, ", 'Stopped', 'db', 1, 0, '{}')"), got)
+}
+
 func TestUpdateVReplicationPos(t *testing.T) {
 	gtid := replication.MustParseGTID("MariaDB", "0-1-8283")
 	want := "update _vt.vreplication " +

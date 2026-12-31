@@ -30,6 +30,7 @@ import (
 
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
+	querypb "vitess.io/vitess/go/vt/proto/query"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vschema"
@@ -516,6 +517,100 @@ func TestCreateReverseVReplicationBuildError(t *testing.T) {
 	// with a different error.
 	err = ts.createReverseVReplication(ctx)
 	require.ErrorContains(t, err, "table t1 not found in vschema")
+}
+
+// TestCreateReverseVReplicationMessage confirms that the reverse streams are
+// only created frozen when reversing traffic, as they are then those of the
+// original workflow, whose writes are still switched.
+func TestCreateReverseVReplicationMessage(t *testing.T) {
+	testCases := []struct {
+		name     string
+		workflow string
+		tabletID int
+		dbName   string
+		frozen   bool
+	}{
+		{name: "SwitchTraffic", workflow: "wf1", tabletID: startingSourceTabletUID, dbName: "vt_sourceks"},
+		{name: "ReverseTraffic", workflow: "wf1_reverse", tabletID: startingTargetTabletUID, dbName: "vt_targetks", frozen: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, ts := newReverseVReplicationTestEnv(t, tc.workflow)
+
+			var insert string
+			env.tmc.expectVRQuery(tc.tabletID, fmt.Sprintf("delete from _vt.vreplication where db_name = '%s' and workflow = '%s'",
+				tc.dbName, ts.ReverseWorkflowName()), &sqltypes.Result{})
+			env.tmc.vrQueries[tc.tabletID] = append(env.tmc.vrQueries[tc.tabletID], &queryResult{
+				query:  fmt.Sprintf("/insert into _vt.vreplication.*'%s'.*", ts.ReverseWorkflowName()),
+				result: &querypb.QueryResult{},
+				beforeReturnHook: func(_ context.Context, _ *topodatapb.Tablet, query string) {
+					insert = query
+				},
+			})
+
+			require.NoError(t, ts.createReverseVReplication(t.Context()))
+			assert.Empty(t, env.tmc.vrQueries[tc.tabletID])
+			assert.Contains(t, insert, "'Stopped'")
+			if tc.frozen {
+				assert.Contains(t, insert, "'FROZEN'")
+			} else {
+				assert.NotContains(t, insert, "message")
+			}
+		})
+	}
+}
+
+// TestUnfreezeReverseVReplication confirms that only the message of the
+// reverse workflow's streams, which are on the source, is changed.
+func TestUnfreezeReverseVReplication(t *testing.T) {
+	env, ts := newReverseVReplicationTestEnv(t, "wf1_reverse")
+
+	// No queries are expected on the other tablet, so running any there fails.
+	env.tmc.expectVRQuery(startingTargetTabletUID,
+		"update _vt.vreplication set message = '' where db_name='vt_targetks' and workflow='wf1'", &sqltypes.Result{})
+
+	require.NoError(t, (&switcher{s: env.ws, ts: ts}).unfreezeReverseVReplication(t.Context()))
+	assert.Empty(t, env.tmc.vrQueries[startingTargetTabletUID])
+
+	// With no more queries expected, an error from the tablet is returned.
+	require.ErrorContains(t, ts.unfreezeReverseVReplication(t.Context()), "does not expect any more queries")
+}
+
+// TestStartReverseVReplicationClearsFrozen confirms that starting the original
+// workflow after reversing traffic also clears its frozen message.
+func TestStartReverseVReplicationClearsFrozen(t *testing.T) {
+	env, ts := newReverseVReplicationTestEnv(t, "wf1_reverse")
+
+	env.tmc.expectVRQuery(startingTargetTabletUID,
+		"update _vt.vreplication set state='Running', message='' where db_name='vt_targetks' and workflow='wf1'", &sqltypes.Result{})
+
+	require.NoError(t, ts.startReverseVReplication(t.Context()))
+	assert.Empty(t, env.tmc.vrQueries[startingTargetTabletUID])
+}
+
+// newReverseVReplicationTestEnv returns an environment with the wf1 workflow
+// moving t1 from sourceks to targetks, and the traffic switcher for workflow,
+// which is either wf1 or wf1_reverse.
+func newReverseVReplicationTestEnv(t *testing.T, workflow string) (*testEnv, *trafficSwitcher) {
+	sourceKeyspace := &testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}}
+	targetKeyspace := &testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}}
+	env := newTestEnv(t, t.Context(), defaultCellName, sourceKeyspace, targetKeyspace)
+	t.Cleanup(env.close)
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		"t1": {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{
+				{Name: "t1", Schema: "CREATE TABLE t1 (id BIGINT, PRIMARY KEY (id))"},
+			},
+		},
+	}
+	keyspace := targetKeyspace.KeyspaceName
+	if workflow == ReverseWorkflowName("wf1") {
+		env.tmc.reverse.Store(true)
+		keyspace = sourceKeyspace.KeyspaceName
+	}
+	ts, _, err := env.ws.getWorkflowState(t.Context(), keyspace, workflow)
+	require.NoError(t, err)
+	return env, ts
 }
 
 func TestCancelMigration_SHARDS(t *testing.T) {
