@@ -48,6 +48,47 @@ func TestReferenceUnionQuery(t *testing.T) {
 		`[[INT64(1)] [INT64(2)] [INT64(3)]]`)
 }
 
+// TestReferenceUnionAllQuery tests that a UNION ALL of a reference table, or of dual, with a query
+// that targets several shards returns the rows of the reference table once, and not once per shard.
+// It runs before TestReferenceRouting changes the source, so the source and its copy still hold the
+// same rows.
+func TestReferenceUnionAllQuery(t *testing.T) {
+	utils.SkipIfBinaryIsBelowVersion(t, 25, "vtgate")
+
+	conn, closer := start(t)
+	defer closer()
+
+	for _, tc := range []struct {
+		name     string
+		query    string
+		expected string
+	}{{
+		name:     "reference table",
+		query:    "select id from sks.zip_detail union all select id + 10 from delivery_failure",
+		expected: `[[INT64(1)] [INT64(2)] [INT64(11)] [INT64(12)] [INT64(13)]]`,
+	}, {
+		name:     "source of the reference table",
+		query:    "select id from uks.zip_detail union all select id + 10 from delivery_failure",
+		expected: `[[INT64(1)] [INT64(2)] [INT64(11)] [INT64(12)] [INT64(13)]]`,
+	}, {
+		name:     "reference table merged into a single shard first",
+		query:    "select id + 10 from delivery_failure where id = 1 union all select id from sks.zip_detail union all select id + 20 from delivery_failure",
+		expected: `[[INT64(11)] [INT64(1)] [INT64(2)] [INT64(21)] [INT64(22)] [INT64(23)]]`,
+	}, {
+		name:     "aggregated reference table",
+		query:    "select count(*) from sks.zip_detail union all select id + 10 from delivery_failure",
+		expected: `[[INT64(2)] [INT64(11)] [INT64(12)] [INT64(13)]]`,
+	}, {
+		name:     "dual",
+		query:    "select 1 union all select id + 10 from delivery_failure",
+		expected: `[[INT64(1)] [INT64(11)] [INT64(12)] [INT64(13)]]`,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.AssertMatchesNoOrder(t, conn, tc.query, tc.expected)
+		})
+	}
+}
+
 // TestGlobalReferenceRouting tests that unqualified queries for reference
 // tables go to the right place.
 //
