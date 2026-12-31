@@ -333,6 +333,24 @@ func TestDDLUnsharded(t *testing.T) {
 	utils.Exec(t, conn, `insert into tempt1(c1, c2, c3, c4) values (300,100,300,'abc'),(30,10,30,'ac'),(3,0,3,'a')`)
 	utils.AssertMatches(t, conn, "select * from v1", `[[INT64(3) INT64(0) INT64(3) VARCHAR("a")] [INT64(30) INT64(10) INT64(30) VARCHAR("ac")] [INT64(300) INT64(100) INT64(300) VARCHAR("abc")]]`)
 	utils.Exec(t, conn, `drop view v1`)
+	withTempt1 := []string{
+		`[[VARBINARY("allDefaults")] [VARBINARY("t1")] [VARBINARY("tempt1")]]`,
+		`[[VARCHAR("allDefaults")] [VARCHAR("t1")] [VARCHAR("tempt1")]]`,
+	}
+	utils.AssertMatchesAny(t, conn, "show tables", withTempt1...)
+
+	// A keyspace-qualified DROP VIEW must reach MySQL without the qualifier:
+	// the database behind this keyspace is vt_customer, so "customer.v1"
+	// would not resolve there (vitessio/vitess#21970).
+	utils.Exec(t, conn, `create view v1 as select * from tempt1`)
+	utils.Exec(t, conn, `drop view customer.v1`)
+	utils.AssertMatchesAny(t, conn, "show tables", withTempt1...)
+
+	// With IF EXISTS the qualified name used to succeed without dropping anything.
+	utils.Exec(t, conn, `create view v1 as select * from tempt1`)
+	utils.Exec(t, conn, `drop view if exists customer.v1`)
+	utils.AssertMatchesAny(t, conn, "show tables", withTempt1...)
+
 	utils.Exec(t, conn, `drop table tempt1`)
 	utils.AssertMatchesAny(t, conn, "show tables", `[[VARBINARY("allDefaults")] [VARBINARY("t1")]]`, `[[VARCHAR("allDefaults")] [VARCHAR("t1")]]`)
 }
