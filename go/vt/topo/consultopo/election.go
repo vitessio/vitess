@@ -29,6 +29,9 @@ import (
 
 // NewLeaderParticipation is part of the topo.Server interface
 func (s *Server) NewLeaderParticipation(name, id string) (topo.LeaderParticipation, error) {
+	if err := s.checkClosed(path.Join(s.root, electionsPath, name)); err != nil {
+		return nil, err
+	}
 	return &consulLeaderParticipation{
 		s:    s,
 		name: name,

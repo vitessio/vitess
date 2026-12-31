@@ -29,6 +29,9 @@ import (
 // ListDir is part of the topo.Conn interface.
 func (s *Server) ListDir(ctx context.Context, dirPath string, full bool) ([]topo.DirEntry, error) {
 	nodePath := path.Join(s.root, dirPath) + "/"
+	if err := s.checkClosed(nodePath); err != nil {
+		return nil, err
+	}
 	if nodePath == "//" {
 		// Special case where c.root is "/", dirPath is empty,
 		// we would end up with "//". in that case, we want "/".

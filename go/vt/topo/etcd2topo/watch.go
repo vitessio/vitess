@@ -35,15 +35,18 @@ import (
 
 // Watch is part of the topo.Conn interface.
 func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-chan *topo.WatchData, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, nil, convertError(err, filePath)
+	if err := s.checkClosed(filePath); err != nil {
+		return nil, nil, err
 	}
+	// The watch goroutine uses this client rather than s.cli, which Close
+	// sets to nil concurrently.
+	cli := s.cli
 	nodePath := path.Join(s.root, filePath)
 
 	// Get the initial version of the file
 	initialCtx, initialCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
 	defer initialCancel()
-	initial, err := s.cli.Get(initialCtx, nodePath)
+	initial, err := cli.Get(initialCtx, nodePath)
 	if err != nil {
 		// Generic error.
 		return nil, nil, convertError(err, nodePath)
@@ -70,7 +73,7 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 	// Create the Watcher.  We start watching from the response we
 	// got, not from the file original version, as the server may
 	// not have that much history.
-	watcher := s.cli.Watch(watchCtx, nodePath, clientv3.WithRev(initial.Header.Revision))
+	watcher := cli.Watch(watchCtx, nodePath, clientv3.WithRev(initial.Header.Revision))
 	if watcher == nil {
 		watchCancel()
 		outerCancel()
@@ -88,6 +91,9 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 		for {
 			select {
 			case <-s.running:
+				// The server was closed. Tell the consumer, so that it can
+				// watch again on whatever connection replaces this one.
+				notifications <- &topo.WatchData{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
 				return
 			case <-watchCtx.Done():
 				// This includes context cancellation errors.
@@ -97,6 +103,15 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 				return
 			case wresp, ok := <-watcher:
 				if !ok {
+					// Close closes the client, and with it this watcher,
+					// right after closing s.running. Prefer the close over a
+					// retry on the closed client.
+					select {
+					case <-s.running:
+						notifications <- &topo.WatchData{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
+						return
+					default:
+					}
 					if watchRetries > 10 {
 						t := time.NewTimer(time.Duration(watchRetries) * time.Second)
 						select {
@@ -114,7 +129,7 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 					// Cancel inner context on retry and create new one.
 					watchCancel()
 					watchCtx, watchCancel = context.WithCancel(ctx)
-					newWatcher := s.cli.Watch(watchCtx, nodePath, clientv3.WithRev(rev))
+					newWatcher := cli.Watch(watchCtx, nodePath, clientv3.WithRev(rev))
 					if newWatcher == nil {
 						log.Warn("watch failed and get a nil channel returned", slog.String("path", nodePath), slog.Int64("revision", rev))
 					} else {
@@ -126,6 +141,15 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 				watchRetries = 0
 
 				if wresp.Canceled {
+					// Close cancels the client's watch streams right after closing s.running, and the
+					// client can deliver that as a final canceled response, whose error converts to
+					// topo.Interrupted. Report the close instead, as the !ok branch does.
+					select {
+					case <-s.running:
+						notifications <- &topo.WatchData{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
+						return
+					default:
+					}
 					// Final notification.
 					notifications <- &topo.WatchData{
 						Err: convertError(wresp.Err(), nodePath),
@@ -164,16 +188,19 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 
 // WatchRecursive is part of the topo.Conn interface.
 func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.WatchDataRecursive, <-chan *topo.WatchDataRecursive, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, nil, convertError(err, dirpath)
+	if err := s.checkClosed(dirpath); err != nil {
+		return nil, nil, err
 	}
+	// The watch goroutine uses this client rather than s.cli, which Close
+	// sets to nil concurrently.
+	cli := s.cli
 	nodePath := path.Join(s.root, dirpath)
 	if !strings.HasSuffix(nodePath, "/") {
 		nodePath = nodePath + "/"
 	}
 
 	// Get the initial version of the file
-	initial, err := s.cli.Get(ctx, nodePath, clientv3.WithPrefix())
+	initial, err := cli.Get(ctx, nodePath, clientv3.WithPrefix())
 	if err != nil {
 		return nil, nil, convertError(err, nodePath)
 	}
@@ -197,7 +224,7 @@ func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Wa
 	// Create the Watcher.  We start watching from the response we
 	// got, not from the file original version, as the server may
 	// not have that much history.
-	watcher := s.cli.Watch(watchCtx, nodePath, clientv3.WithRev(initial.Header.Revision), clientv3.WithPrefix())
+	watcher := cli.Watch(watchCtx, nodePath, clientv3.WithRev(initial.Header.Revision), clientv3.WithPrefix())
 	if watcher == nil {
 		watchCancel()
 		outerCancel()
@@ -215,6 +242,9 @@ func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Wa
 		for {
 			select {
 			case <-s.running:
+				// The server was closed. Tell the consumer, so that it can
+				// watch again on whatever connection replaces this one.
+				notifications <- &topo.WatchDataRecursive{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
 				return
 			case <-watchCtx.Done():
 				// This includes context cancellation errors.
@@ -224,6 +254,15 @@ func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Wa
 				return
 			case wresp, ok := <-watcher:
 				if !ok {
+					// Close closes the client, and with it this watcher,
+					// right after closing s.running. Prefer the close over a
+					// retry on the closed client.
+					select {
+					case <-s.running:
+						notifications <- &topo.WatchDataRecursive{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
+						return
+					default:
+					}
 					if watchRetries > 10 {
 						select {
 						case <-time.After(time.Duration(watchRetries) * time.Second):
@@ -238,7 +277,7 @@ func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Wa
 					watchCancel()
 					watchCtx, watchCancel = context.WithCancel(ctx)
 
-					newWatcher := s.cli.Watch(watchCtx, nodePath, clientv3.WithRev(rev), clientv3.WithPrefix())
+					newWatcher := cli.Watch(watchCtx, nodePath, clientv3.WithRev(rev), clientv3.WithPrefix())
 					if newWatcher == nil {
 						log.Warn("watch failed and get a nil channel returned", slog.String("path", nodePath), slog.Int64("revision", rev))
 					} else {
@@ -250,6 +289,15 @@ func (s *Server) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Wa
 				watchRetries = 0
 
 				if wresp.Canceled {
+					// Close cancels the client's watch streams right after closing s.running, and the
+					// client can deliver that as a final canceled response, whose error converts to
+					// topo.Interrupted. Report the close instead, as the !ok branch does.
+					select {
+					case <-s.running:
+						notifications <- &topo.WatchDataRecursive{Err: topo.NewError(topo.ConnectionClosed, nodePath)}
+						return
+					default:
+					}
 					// Final notification.
 					notifications <- &topo.WatchDataRecursive{
 						Err: convertError(wresp.Err(), nodePath),

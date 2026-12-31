@@ -503,6 +503,120 @@ func TestWatchSrvVSchema(t *testing.T) {
 	}
 }
 
+// TestWatchSrvVSchemaSurvivesCellRepoint verifies that a listener-only
+// SrvVSchema watch, like the one vtgate registers, is started again on the new
+// connection when a cell's CellInfo is re-pointed and topo.Server closes the
+// old connection. The backends end the old watch with an error that is not
+// topo.Interrupted, and the resilient watcher retries on it. A watch that ends
+// silently, or with Interrupted, would leave the listener with the last
+// SrvVSchema it saw until the process restarts.
+func TestWatchSrvVSchemaSurvivesCellRepoint(t *testing.T) {
+	srvTopoCacheRefresh = 10 * time.Millisecond
+	t.Cleanup(func() { srvTopoCacheRefresh = 1 * time.Second })
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "test_cell")
+	counts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+	rs := NewResilientServer(ctx, ts, counts)
+
+	initial := &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{
+			"ks1": {},
+		},
+	}
+	require.NoError(t, ts.UpdateSrvVSchema(ctx, "test_cell", initial))
+
+	var mu sync.Mutex
+	var got *vschemapb.SrvVSchema
+	rs.WatchSrvVSchema(ctx, "test_cell", func(v *vschemapb.SrvVSchema, err error) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil {
+			got = v
+		}
+		return true
+	})
+	watches := func() int64 {
+		return factory.GetCallStats().Counts()["Watch"]
+	}
+	require.EqualValues(t, 1, watches())
+
+	// Re-point the cell, then read from it. Any read of the cell after the
+	// re-point replaces the cached connection and closes the old one; in
+	// vtgate that is the next SrvKeyspace read. memorytopo ignores Root, so
+	// the re-point only replaces the connection, which is all this test
+	// needs: the watch must be started again on the replacement.
+	require.NoError(t, ts.UpdateCellInfoFields(ctx, "test_cell", func(ci *topodatapb.CellInfo) error {
+		ci.Root = "/other"
+		return nil
+	}))
+	_, err := rs.GetSrvKeyspaceNames(ctx, "test_cell", false)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return watches() >= 2
+	}, 30*time.Second, 10*time.Millisecond, "the SrvVSchema watch was not started again after the cell was re-pointed")
+
+	// The listener still sees changes made after the re-point.
+	updated := &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{
+			"ks2": {},
+		},
+	}
+	require.NoError(t, ts.UpdateSrvVSchema(ctx, "test_cell", updated))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return proto.Equal(updated, got)
+	}, 30*time.Second, 10*time.Millisecond, "the listener did not receive the SrvVSchema written after the re-point")
+}
+
+// TestWatchSrvVSchemaStopsAfterServerClose verifies that closing the
+// topo.Server under a listener-only SrvVSchema watch ends the watch for good.
+// The backends end the watch with topo.ConnectionClosed, which the resilient
+// watcher retries, and the retry must then stop on the closed server instead
+// of reaching its global connection, which Close has set to nil.
+func TestWatchSrvVSchemaStopsAfterServerClose(t *testing.T) {
+	srvTopoCacheRefresh = 10 * time.Millisecond
+	t.Cleanup(func() { srvTopoCacheRefresh = 1 * time.Second })
+	ctx := t.Context()
+	ts, factory := memorytopo.NewServerAndFactory(ctx, "test_cell")
+	counts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+	rs := NewResilientServer(ctx, ts, counts)
+
+	require.NoError(t, ts.UpdateSrvVSchema(ctx, "test_cell", &vschemapb.SrvVSchema{
+		Keyspaces: map[string]*vschemapb.Keyspace{
+			"ks1": {},
+		},
+	}))
+	rs.WatchSrvVSchema(ctx, "test_cell", func(v *vschemapb.SrvVSchema, err error) bool {
+		return true
+	})
+	watches := func() int64 {
+		return factory.GetCallStats().Counts()["Watch"]
+	}
+	require.EqualValues(t, 1, watches())
+	errorsBefore := counts.Counts()[errorCategory]
+
+	ts.Close()
+
+	// Two errors: the watch ending with ConnectionClosed, then the retry it
+	// scheduled failing with Interrupted on the closed server. Listeners are
+	// not told about either, because a SrvVSchema is still cached.
+	require.Eventually(t, func() bool {
+		return counts.Counts()[errorCategory] >= errorsBefore+2
+	}, 30*time.Second, 10*time.Millisecond, "the watch did not end and get retried after Close")
+
+	// Give the watcher many refresh intervals to retry. Before the fix, the
+	// first retry dereferenced the closed server's nil global connection and
+	// crashed the test binary. A retry that fails with anything but
+	// Interrupted would be retried again, every refresh interval, so the
+	// error count must stop growing too.
+	errorsAfter := counts.Counts()[errorCategory]
+	assert.Never(t, func() bool {
+		return watches() > 1 || counts.Counts()[errorCategory] > errorsAfter
+	}, 2*time.Second, 10*time.Millisecond, "the SrvVSchema watch was retried on a closed topo server")
+}
+
 func TestGetSrvKeyspaceNames(t *testing.T) {
 	ctx := t.Context()
 	ts, factory := memorytopo.NewServerAndFactory(ctx, "test_cell")

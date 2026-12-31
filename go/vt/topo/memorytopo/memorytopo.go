@@ -21,7 +21,6 @@ package memorytopo
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -42,7 +41,7 @@ const (
 	electionsPath = "elections"
 )
 
-var ErrConnectionClosed = errors.New("connection closed")
+var ErrConnectionClosed = topo.NewError(topo.ConnectionClosed, "memorytopo")
 
 const (
 	// UnreachableServerAddr is a sentinel value for CellInfo.ServerAddr.
@@ -126,6 +125,7 @@ func (f *Factory) Create(cell, serverAddr, root string) (topo.Conn, error) {
 		factory:    f,
 		cell:       cell,
 		serverAddr: serverAddr,
+		closeCh:    make(chan struct{}),
 	}, nil
 }
 
@@ -176,6 +176,11 @@ type Conn struct {
 	cell       string
 	serverAddr string
 	closed     atomic.Bool
+	// closeCh is closed by Close, so that the watches started on this
+	// connection end with ErrConnectionClosed, as the real backends' end
+	// with topo.ConnectionClosed.
+	closeCh   chan struct{}
+	closeOnce sync.Once
 }
 
 // dial returns immediately, unless the Conn points to the sentinel
@@ -195,6 +200,19 @@ func (c *Conn) dial(ctx context.Context) error {
 func (c *Conn) Close() {
 	c.factory.callstats.Add([]string{"Close"}, 1)
 	c.closed.Store(true)
+	c.closeOnce.Do(func() { close(c.closeCh) })
+}
+
+// watchEndError blocks until ctx is done or the connection is closed, and
+// returns the error the watch ends with: topo.Interrupted for the caller's
+// own cancellation, ErrConnectionClosed for Close.
+func (c *Conn) watchEndError(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return topo.NewError(topo.Interrupted, "watch")
+	case <-c.closeCh:
+		return ErrConnectionClosed
+	}
 }
 
 type watch struct {

@@ -58,7 +58,7 @@ func (c *Conn) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-c
 	watchIndex := n.addWatch(watch{contents: notifications})
 
 	go func() {
-		<-ctx.Done()
+		err := c.watchEndError(ctx)
 		// This function can be called at any point, so we first need
 		// to make sure the watch is still valid.
 		c.factory.Lock()
@@ -71,7 +71,7 @@ func (c *Conn) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-c
 
 		if w, ok := n.watches[watchIndex]; ok {
 			delete(n.watches, watchIndex)
-			w.contents <- &topo.WatchData{Err: topo.NewError(topo.Interrupted, "watch")}
+			w.contents <- &topo.WatchData{Err: err}
 			close(w.contents)
 		}
 	}()
@@ -116,7 +116,7 @@ func (c *Conn) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Watc
 	go func() {
 		defer close(notifications)
 
-		<-ctx.Done()
+		err := c.watchEndError(ctx)
 
 		c.factory.Lock()
 		f := c.factory
@@ -127,7 +127,7 @@ func (c *Conn) WatchRecursive(ctx context.Context, dirpath string) ([]*topo.Watc
 			delete(n.watches, watchIndex)
 		}
 
-		notifications <- &topo.WatchDataRecursive{Err: topo.NewError(topo.Interrupted, "watch")}
+		notifications <- &topo.WatchDataRecursive{Err: err}
 	}()
 
 	return initialwd, notifications, nil

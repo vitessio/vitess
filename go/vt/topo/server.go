@@ -51,6 +51,7 @@ import (
 	"path"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/semaphore"
@@ -144,6 +145,11 @@ type Server struct {
 	// factory allows the creation of connections to various backends.
 	// It is set at construction time.
 	factory Factory
+
+	// closed is set by Close before it closes any connection. A watch that
+	// ends because Close closed its connection is therefore guaranteed to
+	// see it set when the watcher starts a new watch through ConnForCell.
+	closed atomic.Bool
 
 	// mu protects the following fields.
 	mu sync.Mutex
@@ -288,6 +294,13 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Once the server is closed, its global connections are gone. Report
+	// Interrupted, as for the owner's own cancellation: a watcher, such as
+	// srvtopo's, must stop instead of starting a new watch on it. A cell
+	// whose connection was only replaced takes the paths below.
+	if ts.closed.Load() {
+		return nil, NewError(Interrupted, cell)
+	}
 
 	// Global cell is the easy case.
 	if cell == GlobalCell {
@@ -318,6 +331,12 @@ func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bo
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	// Close may have run while this lookup read the CellInfo. Close sets the
+	// flag before it takes ts.mu to close the cell connections, so a
+	// connection created after this point would never be closed.
+	if ts.closed.Load() {
+		return nil, NewError(Interrupted, cell)
+	}
 	cc, cached := ts.cellConns[cell]
 	if cached && ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
 		// Client exists in cache, for the same ServerAddress and Root as the cell has now.
@@ -433,8 +452,10 @@ func GetAliasByCell(ctx context.Context, ts *Server, cell string) string {
 }
 
 // Close will close all connections to underlying topo Server.
-// It will nil all member variables, so any further access will panic.
+// Afterwards ConnForCell returns topo.Interrupted; the other methods that
+// use the global connections directly still panic.
 func (ts *Server) Close() {
+	ts.closed.Store(true)
 	if ts.globalCell != nil {
 		ts.globalCell.Close()
 	}

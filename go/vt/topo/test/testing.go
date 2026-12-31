@@ -146,6 +146,11 @@ func TopoServerTestSuite(t *testing.T, ctx context.Context, factory func() *topo
 	ts.Close()
 
 	ts = factory()
+	t.Log("=== checkWatchEndsOnClose")
+	executeTestSuite(checkWatchEndsOnClose, t, ctx, ts, ignoreList, "checkWatchEndsOnClose")
+	ts.Close()
+
+	ts = factory()
 	t.Log("=== checkList")
 	executeTestSuite(checkList, t, ctx, ts, ignoreList, "checkList")
 	ts.Close()

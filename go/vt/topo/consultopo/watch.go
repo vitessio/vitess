@@ -43,6 +43,9 @@ func registerWatchFlags(fs *pflag.FlagSet) {
 func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <-chan *topo.WatchData, error) {
 	// Initial get.
 	nodePath := path.Join(s.root, filePath)
+	if err := s.checkClosed(nodePath); err != nil {
+		return nil, nil, err
+	}
 	options := &api.QueryOptions{}
 
 	initialCtx, initialCancel := context.WithTimeout(ctx, topo.RemoteOperationTimeout)
@@ -63,10 +66,23 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 		Version:  ConsulVersion(pair.ModifyIndex),
 	}
 
+	// The polls below run under watchCtx, which ends with the caller's ctx
+	// or when the server is closed, so that Close does not leave a poll
+	// running for up to the poll duration, nor a watch silently stuck.
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-s.closed:
+			watchCancel()
+		case <-watchCtx.Done():
+		}
+	}()
+
 	// Create the notifications channel, send updates to it.
 	notifications := make(chan *topo.WatchData, 10)
 	go func() {
 		defer close(notifications)
+		defer watchCancel()
 
 		var getCtx context.Context
 		// Initialize to no-op function to avoid having to check for nil.
@@ -92,13 +108,13 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 			// This essentially uses WaitTime as a heartbeat interval to detect
 			// a dead connection.
 			cancelGetCtx()
-			getCtx, cancelGetCtx = context.WithTimeout(ctx, 2*opts.WaitTime)
+			getCtx, cancelGetCtx = context.WithTimeout(watchCtx, 2*opts.WaitTime)
 
 			pair, _, err = s.kv.Get(nodePath, opts.WithContext(getCtx))
 			if err != nil {
-				// Serious error or context timeout/cancelled.
+				// Serious error, context timeout/cancelled, or server closed.
 				notifications <- &topo.WatchData{
-					Err: convertError(getCtx, err, nodePath),
+					Err: s.watchEndError(ctx, getCtx, err, nodePath),
 				}
 				cancelGetCtx()
 				return
@@ -121,11 +137,11 @@ func (s *Server) Watch(ctx context.Context, filePath string) (*topo.WatchData, <
 				}
 			}
 
-			// See if the watch was canceled.
+			// See if the watch was canceled or the server closed.
 			select {
-			case <-ctx.Done():
+			case <-watchCtx.Done():
 				notifications <- &topo.WatchData{
-					Err: convertError(ctx, ctx.Err(), nodePath),
+					Err: s.watchEndError(ctx, watchCtx, watchCtx.Err(), nodePath),
 				}
 				cancelGetCtx()
 				return
