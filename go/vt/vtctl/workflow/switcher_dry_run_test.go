@@ -404,4 +404,10 @@ func TestDeleteMirrorRulesDryRun(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 1)
 	assert.Contains(t, drLog.logs[0], "Mirror rules")
+
+	// Reshard workflows are skipped even if matching mirror rules exist.
+	ts.migrationType = binlogdatapb.MigrationType_SHARDS
+	err = dr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, drLog.logs, 1)
 }

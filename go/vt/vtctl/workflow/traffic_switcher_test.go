@@ -689,6 +689,7 @@ func TestDeleteMirrorRulesPreservesUnrelated(t *testing.T) {
 		},
 	}
 	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, rules))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
 
 	err = ts.deleteMirrorRules(ctx)
 	require.NoError(t, err)
@@ -764,6 +765,168 @@ func TestDeleteMirrorRulesRebuildsOnRetry(t *testing.T) {
 	// Retry: nothing is left to remove globally, but the rebuild must still run
 	// and fail, rather than report success and let the caller delete the streams.
 	require.ErrorContains(t, ts.deleteMirrorRules(ctx), rebuildErr.Error())
+}
+
+// TestDeleteMirrorRulesSkipsCellsWithoutRules verifies that deleteMirrorRules
+// removes the workflow's rules from the global topology without rebuilding any
+// cell when no cell's SrvVSchema still contains them.
+func TestDeleteMirrorRulesSkipsCellsWithoutRules(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	// Mirror rules exist only in the global topology; no cell's SrvVSchema has
+	// them, so deleteMirrorRules must not rebuild any cell.
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+	}))
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, errors.New("cell unavailable"))
+
+	require.NoError(t, ts.deleteMirrorRules(ctx))
+
+	got, err := topotools.GetMirrorRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// TestDeleteMirrorRulesOnlyRebuildsCellsWithRules verifies that
+// deleteMirrorRules only rebuilds cells whose SrvVSchema still contains the
+// workflow's mirror rules, leaving other cells untouched.
+func TestDeleteMirrorRulesOnlyRebuildsCellsWithRules(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	sourceKeyspace := &testKeyspace{
+		KeyspaceName: "sourceks",
+		ShardNames:   []string{"0"},
+	}
+	targetKeyspace := &testKeyspace{
+		KeyspaceName: "targetks",
+		ShardNames:   []string{"0"},
+	}
+	env := newTestEnvWithCells(t, ctx, []string{defaultCellName, "cell2"}, defaultCellName, sourceKeyspace, targetKeyspace)
+	defer env.close()
+	env.tmc.schema = map[string]*tabletmanagerdatapb.SchemaDefinition{
+		"t1": {
+			TableDefinitions: []*tabletmanagerdatapb.TableDefinition{{
+				Name:   "t1",
+				Schema: "CREATE TABLE t1 (id BIGINT, name VARCHAR(64), PRIMARY KEY (id))",
+			}},
+		},
+	}
+
+	// Put an unrelated mirror rule in cell2's SrvVSchema, which has none of the
+	// workflow's rules and must be left untouched.
+	require.NoError(t, env.ts.UpdateSrvVSchema(ctx, "cell2", &vschema.SrvVSchema{
+		RoutingRules: &vschema.RoutingRules{},
+		MirrorRules: &vschema.MirrorRules{
+			Rules: []*vschema.MirrorRule{{FromTable: "otherks.t1", ToTable: "anotherks.t1", Percent: 50}},
+		},
+	}))
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+	}))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, []string{defaultCellName}))
+
+	ts, _, err := env.ws.getWorkflowState(ctx, "targetks", "wf1")
+	require.NoError(t, err)
+	require.NoError(t, ts.deleteMirrorRules(ctx))
+
+	cell1SrvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
+	require.NoError(t, err)
+	require.Empty(t, cell1SrvVSchema.GetMirrorRules().GetRules())
+
+	cell2SrvVSchema, err := env.ts.GetSrvVSchema(ctx, "cell2")
+	require.NoError(t, err)
+	require.Equal(t, map[string]map[string]float32{
+		"otherks.t1": {"anotherks.t1": 50},
+	}, topotools.GetMirrorRulesMap(cell2SrvVSchema.GetMirrorRules()))
+}
+
+// TestDeleteMirrorRulesSkipsReshard verifies that deleteMirrorRules is a no-op
+// for Reshard workflows even if matching mirror rules exist.
+func TestDeleteMirrorRulesSkipsReshard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"80-"}, "wf1")
+	defer env.close()
+	ts.migrationType = binlogdata.MigrationType_SHARDS
+
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+	}))
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, errors.New("should not rebuild"))
+
+	require.NoError(t, ts.removeMirrorRules(ctx))
+	require.NoError(t, ts.deleteMirrorRules(ctx))
+
+	got, err := topotools.GetMirrorRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Equal(t, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+	}, got)
+}
+
+// TestDeleteMirrorRulesSaveError verifies that deleteMirrorRules surfaces a
+// SaveMirrorRules failure and leaves the existing rules intact.
+func TestDeleteMirrorRulesSaveError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+		"otherks.t1":  {"anotherks.t1": 25},
+	}))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+
+	saveErr := errors.New("mirror rules update failed")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.MirrorRulesFile, saveErr)
+	require.ErrorContains(t, ts.deleteMirrorRules(ctx), saveErr.Error())
+
+	got, err := topotools.GetMirrorRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Equal(t, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+		"otherks.t1":  {"anotherks.t1": 25},
+	}, got)
+}
+
+// TestDeleteMirrorRulesForCancelSaveErrorKeepsReadRoutingRules verifies that
+// deleteMirrorRulesForCancel does not revert global read routing rules when
+// removing mirror rules fails.
+func TestDeleteMirrorRulesForCancelSaveErrorKeepsReadRoutingRules(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, map[string]map[string]float32{
+		"sourceks.t1": {"targetks.t1": 100},
+		"otherks.t1":  {"anotherks.t1": 25},
+	}))
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+
+	switchedRules := map[string][]string{
+		"t1@replica":          {"targetks.t1"},
+		"sourceks.t1@replica": {"targetks.t1"},
+		"targetks.t1@replica": {"targetks.t1"},
+	}
+	require.NoError(t, topotools.SaveRoutingRules(ctx, env.ts, switchedRules))
+
+	saveErr := errors.New("mirror rules update failed")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.MirrorRulesFile, saveErr)
+	require.ErrorContains(t, ts.deleteMirrorRulesForCancel(ctx, true), saveErr.Error())
+
+	got, err := topotools.GetRoutingRules(ctx, env.ts)
+	require.NoError(t, err)
+	require.Equal(t, switchedRules, got, "read routing rules must not be reverted when mirror rule removal fails")
 }
 
 func TestDeleteShardRoutingRulesPreservesUnrelated(t *testing.T) {

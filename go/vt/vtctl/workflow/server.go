@@ -1312,23 +1312,33 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			// Remove any mirror rules for the workflow's tables, e.g. orphaned ones
 			// left behind by a previously cancelled workflow for the same tables.
 			// Unlike cancel and complete, this rollback cannot be retried, so a
-			// failure here is recorded and the rest of the cleanup continues; the
-			// rebuild below still publishes the updated rules to the cells when it
-			// succeeds.
-			if cerr := ts.deleteMirrorRules(ctx); cerr != nil {
+			// failure here is recorded and the rest of the cleanup continues. Only
+			// the global topology is updated here: the rebuild below publishes the
+			// rules together with the restored target vschema once cleanup has
+			// finished.
+			if cerr := ts.removeMirrorRules(ctx); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
 			}
 			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, skipMirrorRules()); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
 			// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
+			restoreFailed := false
 			if !vschema.Sharded && origVSchema != nil {
 				if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
+					restoreFailed = true
 					err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
 				}
 			}
-			if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
-				err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
+			// Only publish once the original target vschema has been restored.
+			// Rebuilding earlier sends cells a target vschema that lists the new
+			// tables without routing rules for them, temporarily making
+			// unqualified table names ambiguous. If the restore failed, rebuilding
+			// would publish that broken state, so leave the cells untouched.
+			if !restoreFailed {
+				if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
+					err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
+				}
 			}
 		}
 	}()
@@ -1344,6 +1354,12 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 		if err := setupInitialDeniedTables(ctx, ts); err != nil {
 			return nil, vterrors.Wrapf(err, "failed to put initial denied tables entries in place on the target shards")
 		}
+	}
+	// Clear any mirror rules orphaned by an older release for these tables so a
+	// successful create does not inherit them; the rebuild below publishes the
+	// clean state to the cells.
+	if err := ts.removeMirrorRules(ctx); err != nil {
+		return nil, err
 	}
 	if err := s.ts.RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
@@ -2410,6 +2426,21 @@ func (s *Server) dropTargets(
 		defer stopKeepAlive()
 	}
 
+	// Remove the mirror rules before stopping the workflow and dropping the
+	// target tables and denied tables so that vtgate stops mirroring reads to
+	// them as soon as possible. Doing this while the workflow is still running
+	// is safer: if it fails, the workflow keeps replicating, so reads that were
+	// already switched to the target do not go stale until cancel is retried.
+	// A failure here leaves the tables in place and the operation can be
+	// retried.
+	if dryRun {
+		if err := sw.deleteMirrorRules(ctx); err != nil {
+			return nil, err
+		}
+	} else if err := ts.deleteMirrorRulesForCancel(ctx, !keepData); err != nil {
+		return nil, err
+	}
+
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
 	// continue doing work, and producing errors, as we delete the related artifacts.
 	if err = ts.ForAllTargets(func(target *MigrationTarget) error {
@@ -2427,15 +2458,6 @@ func (s *Server) dropTargets(
 		}
 		return nil
 	}); err != nil {
-		return nil, err
-	}
-
-	// Remove the mirror rules before we drop the target tables and denied tables
-	// so that vtgate stops mirroring reads to them as soon as possible; once the
-	// tables are gone, mirrored reads fail with "table doesn't exist" until the
-	// rules are removed. A failure here leaves the tables in place and the
-	// operation can be retried.
-	if err := sw.deleteMirrorRules(ctx); err != nil {
 		return nil, err
 	}
 

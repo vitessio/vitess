@@ -53,11 +53,11 @@ func (dr *switcherDryRun) deleteRoutingRules(ctx context.Context) error {
 }
 
 func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
-	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" {
+	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" || dr.ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
 		return nil
 	}
-	// Only log when there is something to delete: Reshard workflows and
-	// MoveTables workflows that never mirrored traffic have no mirror rules.
+	// Only log when there is something to delete: MoveTables workflows that
+	// never mirrored traffic have no mirror rules.
 	// GetMirrorRules returns a copy of the rules, so removing from it here
 	// changes nothing.
 	mrs, err := topotools.GetMirrorRules(ctx, dr.ts.TopoServer())
