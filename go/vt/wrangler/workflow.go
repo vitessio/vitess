@@ -438,6 +438,9 @@ func (vrw *VReplicationWorkflow) Cancel() error {
 	if ws.WritesSwitched || len(ws.ReplicaCellsSwitched) > 0 || len(ws.RdonlyCellsSwitched) > 0 {
 		return errors.New(ErrWorkflowPartiallySwitched)
 	}
+	if vrw.ts != nil && vrw.ts.frozen && !vrw.params.KeepData {
+		return errors.New(ErrWorkflowPartiallySwitched)
+	}
 	if vrw.ts != nil && vrw.ts.isPartialMigration {
 		partialWritesSwitched, err := workflow.PartialWorkflowWritesSwitched(vrw.ctx, vrw.ts)
 		if err != nil {
