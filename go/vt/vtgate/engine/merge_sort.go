@@ -29,7 +29,8 @@ import (
 )
 
 // StreamExecutor is a subset of Primitive that MergeSort
-// requires its inputs to satisfy.
+// requires its inputs to satisfy. StreamExecute must return promptly when its
+// context is canceled, because MergeSort waits for every input before it returns.
 type StreamExecutor interface {
 	StreamExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool, fetchLastInsertID bool, callback func(*sqltypes.Result) error) error
 }
@@ -69,11 +70,18 @@ func (ms *MergeSort) GetFields(ctx context.Context, vcursor VCursor, bindVars ma
 func (ms *MergeSort) TryStreamExecute(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, wantfields bool, callback func(*sqltypes.Result) error) (err error) {
 	defer evalengine.PanicHandler(&err)
 
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancel(ctx)
 	gotFields := wantfields
 	handles := make([]*streamHandle, len(ms.Primitives))
+	defer func() {
+		// Stop the remaining streams and wait for them. They update the query's
+		// stats, which the executor reads as soon as we return.
+		cancel()
+		for _, handle := range handles {
+			for range handle.row {
+			}
+		}
+	}()
 	for i, input := range ms.Primitives {
 		handles[i] = runOneStream(ctx, vcursor, input, bindVars, gotFields, ms.FetchLastInsertID)
 		if !ms.ScatterErrorsAsWarnings {

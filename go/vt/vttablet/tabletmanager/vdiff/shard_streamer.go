@@ -41,11 +41,22 @@ var _ engine.StreamExecutor = (*shardStreamer)(nil)
 
 // StreamExecute implements the StreamExecutor interface of the Primitive executor and
 // it simply waits for a result to be available for this shard and sends it to the merge sorter.
-func (sm *shardStreamer) StreamExecute(_ context.Context, _ engine.VCursor, _ map[string]*querypb.BindVariable, _, _ bool, callback func(*sqltypes.Result) error) error {
-	for result := range sm.result {
-		if err := callback(result); err != nil {
-			return err
+func (sm *shardStreamer) StreamExecute(ctx context.Context, _ engine.VCursor, _ map[string]*querypb.BindVariable, _, _ bool, callback func(*sqltypes.Result) error) error {
+	// Read the channel once: the next diff replaces it, and this stream may still
+	// be running then.
+	resultch := sm.result
+	for {
+		select {
+		case result, ok := <-resultch:
+			if !ok {
+				return sm.err
+			}
+			if err := callback(result); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			// The merge sorter waits for this stream before it returns an error from another shard.
+			return ctx.Err()
 		}
 	}
-	return sm.err
 }
