@@ -35,8 +35,9 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/vindexes"
 )
 
-func transformToPrimitive(ctx *plancontext.PlanningContext, op operators.Operator) (engine.Primitive, error) {
-	prim, err := recursiveTransform(ctx, op)
+func transformToPrimitive(ctx *plancontext.PlanningContext, op operators.Operator) (prim engine.Primitive, err error) {
+	defer operators.PanicHandler(&err)
+	prim, err = recursiveTransform(ctx, op)
 	if err != nil {
 		return nil, err
 	}

@@ -182,15 +182,22 @@ func (aj *ApplyJoin) GetColumns(ctx *plancontext.PlanningContext) []*sqlparser.A
 			if lhsCols == nil {
 				lhsCols = aj.LHS.GetColumns(ctx)
 			}
-			cols[idx] = lhsCols[FromLeftOffset(column)]
+			cols[idx] = columnAt(lhsCols, FromLeftOffset(column))
 		} else {
 			if rhsCols == nil {
 				rhsCols = aj.RHS.GetColumns(ctx)
 			}
-			cols[idx] = rhsCols[FromRightOffset(column)]
+			cols[idx] = columnAt(rhsCols, FromRightOffset(column))
 		}
 	}
 	return cols
+}
+
+func columnAt(cols []*sqlparser.AliasedExpr, offset int) *sqlparser.AliasedExpr {
+	if offset >= len(cols) {
+		panic(vterrors.VT13001(fmt.Sprintf("offset [%d] out of range [%d]", offset, len(cols))))
+	}
+	return cols[offset]
 }
 
 func (aj *ApplyJoin) GetSelectExprs(ctx *plancontext.PlanningContext) []sqlparser.SelectExpr {
@@ -248,6 +255,10 @@ func (aj *ApplyJoin) AddColumn(
 	col := aj.getJoinColumnFor(ctx, expr, expr.Expr, groupBy)
 	offset := len(aj.JoinColumns.columns)
 	aj.JoinColumns.add(col)
+	if len(aj.Columns) > 0 {
+		// The offsets are planned already, so the inputs have to return the new column too.
+		aj.planOffsetFor(ctx, col)
+	}
 	return offset
 }
 
@@ -266,26 +277,18 @@ func (aj *ApplyJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, u
 		return index
 	}
 
-	i := aj.Columns[offset]
-	out := 0
-	if i < 0 {
-		out = aj.LHS.AddWSColumn(ctx, FromLeftOffset(i), underRoute)
-		out = ToLeftOffset(out)
+	if i := aj.Columns[offset]; i < 0 {
+		out := aj.LHS.AddWSColumn(ctx, FromLeftOffset(i), underRoute)
+		// AddColumn can rewrite wsExpr to the columns of a derived table on the left. A UNION that asks for
+		// this weight string again then gets a new one, as it does from its other inputs.
+		out = max(out, aj.LHS.AddColumn(ctx, true, !ctx.ContainsAggr(wsExpr), aeWrap(wsExpr)))
 		aj.JoinColumns.addLeft(wsExpr)
+		aj.addOffset(ToLeftOffset(out))
 	} else {
-		out = aj.RHS.AddWSColumn(ctx, FromRightOffset(i), underRoute)
-		out = ToRightOffset(out)
+		out := aj.RHS.AddWSColumn(ctx, FromRightOffset(i), underRoute)
 		aj.JoinColumns.addRight(wsExpr)
+		aj.addOffset(ToRightOffset(out))
 	}
-
-	if out >= 0 {
-		aj.addOffset(out)
-	} else {
-		col := aj.getJoinColumnFor(ctx, aeWrap(wsExpr), wsExpr, !ctx.ContainsAggr(wsExpr))
-		aj.JoinColumns.add(col)
-		aj.planOffsetFor(ctx, col)
-	}
-
 	return len(aj.Columns) - 1
 }
 
