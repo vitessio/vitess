@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/mysql/json"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
 )
 
 func jsonObject(entries map[string]*json.Value) *json.Value {
@@ -53,6 +55,16 @@ func TestBinaryJSON(t *testing.T) {
 			name:     `object {"a": 2}`,
 			data:     []byte{0, 1, 0, 12, 0, 11, 0, 1, 0, 5, 2, 0, 97},
 			expected: jsonObject(map[string]*json.Value{"a": json.NewNumber("2", json.NumberTypeSigned)}),
+		},
+		{
+			name:     `object {"": 1}`,
+			data:     []byte{0, 1, 0, 11, 0, 11, 0, 0, 0, 5, 1, 0},
+			expected: jsonObject(map[string]*json.Value{"": json.NewNumber("1", json.NumberTypeSigned)}),
+		},
+		{
+			name:     `object {"": true}`,
+			data:     []byte{0, 1, 0, 11, 0, 11, 0, 0, 0, 4, 1, 0},
+			expected: jsonObject(map[string]*json.Value{"": json.ValueTrue}),
 		},
 		{
 			name:     `nested object {"asdf":{"foo":123}}`,
@@ -232,6 +244,16 @@ func TestBinaryJSON(t *testing.T) {
 			name:     `decimal "123456789.1234"`,
 			data:     []byte{15, 246, 8, 13, 4, 135, 91, 205, 21, 4, 210},
 			expected: json.NewNumber("123456789.1234", json.NumberTypeDecimal),
+		},
+		{
+			name:     `decimal with precision > 65`,
+			data:     []byte{15, 246, 34, 70, 0, 0x80, 0x0f, 0x42, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			expected: json.NewNumber("1000000000000000000000000000000000000000000000000000000000000000000000", json.NumberTypeDecimal),
+		},
+		{
+			name:     `decimal with scale > 30`,
+			data:     []byte{15, 246, 16, 31, 31, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+			expected: json.NewNumber("0.0000000000000000000000000000001", json.NumberTypeDecimal),
 		},
 		{
 			name:     `small decimal "1.99"`,
@@ -550,6 +572,16 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			data:     []byte{15, 252, 2, 202, 254},
 			expected: `CAST(x'CAFE' as JSON)`,
 		},
+		{
+			name:     `large array [1]`,
+			data:     []byte{3, 1, 0, 0, 0, 13, 0, 0, 0, 7, 1, 0, 0, 0},
+			expected: `JSON_ARRAY(1)`,
+		},
+		{
+			name:     `large object {"": 1}`,
+			data:     []byte{1, 1, 0, 0, 0, 19, 0, 0, 0, 19, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0},
+			expected: `JSON_OBJECT(_utf8mb4'', 1)`,
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -557,6 +589,135 @@ func TestMarshalJSONToSQL(t *testing.T) {
 			buf := val.MarshalSQLTo(nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, string(buf))
+		})
+	}
+}
+
+func TestParseBinaryJSONTruncated(t *testing.T) {
+	testcases := []struct {
+		name        string
+		data        []byte
+		expectedErr string
+	}{
+		{
+			name: "string length past data",
+			data: []byte{0x0c, 0x05, 'a'},
+		},
+		{
+			name: "int16 with one byte",
+			data: []byte{0x05, 0x01},
+		},
+		{
+			name: "small object truncated count",
+			data: []byte{0x00, 0x01},
+		},
+		{
+			name: "string varlen past data",
+			data: []byte{0x0c, 0x80},
+		},
+		{
+			name: "small array truncated inline int16 element",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x05},
+		},
+		{
+			name: "literal missing byte",
+			data: []byte{0x04},
+		},
+		{
+			name:        "large object oversized element count",
+			data:        []byte{0x01, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			expectedErr: "object element count 2147483647 exceeds",
+		},
+		{
+			name:        "large array oversized element count",
+			data:        []byte{0x03, 0xff, 0xff, 0xff, 0x7f, 0x10, 0x00, 0x00, 0x00},
+			expectedErr: "array element count 2147483647 exceeds",
+		},
+		{
+			name: "small object truncated key entry",
+			data: []byte{0x00, 0x01, 0x00, 0x0a, 0x00, 0x06, 0x00},
+		},
+		{
+			name: "small array truncated non-inline offset",
+			data: []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x0c},
+		},
+		{
+			name: "small array zero offset self recursion",
+			data: []byte{2, 1, 0, 7, 0, 2, 0, 0},
+		},
+		{
+			name: "small array offset into header",
+			data: []byte{2, 1, 0, 7, 0, 12, 1, 0},
+		},
+		{
+			name: "array with truncated count",
+			data: []byte{2, 1},
+		},
+		{
+			name: "array with truncated size",
+			data: []byte{2, 0, 0, 1},
+		},
+		{
+			name: "object with truncated size",
+			data: []byte{0, 0, 0, 1},
+		},
+		{
+			name: "object key offset past data",
+			data: []byte{0, 1, 0, 12, 0, 200, 0, 1, 0, 5, 2, 0, 97},
+		},
+		{
+			name: "object key length past data",
+			data: []byte{0, 1, 0, 12, 0, 11, 0, 9, 0, 5, 2, 0, 97},
+		},
+		{
+			name: "array element offset past data",
+			data: []byte{2, 1, 0, 9, 0, 12, 200, 0, 1, 97},
+		},
+		{
+			name: "opaque with truncated length",
+			data: []byte{15, 252, 0x80},
+		},
+		{
+			name: "decimal one byte short",
+			data: []byte{15, 246, 3, 3, 2, 0x81},
+		},
+		{
+			name:        "unsupported opaque type",
+			data:        []byte{15, 200, 1, 0x01},
+			expectedErr: "unsupported opaque JSON field type 200",
+		},
+		{
+			name: "opaque new decimal missing packed payload",
+			data: []byte{15, 246, 2, 3, 2},
+		},
+		{
+			name: "opaque new decimal zero precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x00, 0x00},
+		},
+		{
+			name: "opaque new decimal scale greater than precision",
+			data: []byte{0x0f, 0xf6, 0x02, 0x02, 0x03},
+		},
+		{
+			name: "opaque legacy decimal missing packed payload",
+			data: []byte{0x0f, 0x00, 0x02, 0x03, 0x02},
+		},
+		{
+			name: "opaque new decimal precision 70 missing packed payload",
+			data: []byte{0x0f, 0xf6, 0x02, 0x46, 0x00},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := ParseBinaryJSON(tc.data)
+				require.Error(t, err)
+				require.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
+				if tc.expectedErr != "" {
+					require.ErrorContains(t, err, tc.expectedErr)
+				}
+			})
 		})
 	}
 }
