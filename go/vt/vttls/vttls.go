@@ -135,6 +135,25 @@ func WarnDeprecatedTLSMinVersion(setting string) {
 // paths, and loaded again by ReloadCachedFiles; the CRL is read on every
 // call.
 func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
+	return clientConfig(mode, cert, key, ca, crl, name, false)
+}
+
+// ReloadedClientConfig is ClientConfig for credentials that are built again
+// after a reload, as a gRPC connection's are on its next handshake, while the
+// process reloads its files. Where ClientConfig makes do with a CRL file that
+// cannot be reloaded, it fails, so that the caller falls back to what the last
+// reload loaded, see LastLoadedClientConfig, and tries again later: on a CRL
+// file that is not a regular file, such as a named pipe, which ClientConfig
+// reads as it is and may wait on for its writer, and on a CRL file that ends
+// in an incomplete PEM block, for which ClientConfig keeps the CRLs it
+// checked before, with the files they were loaded with, rather than the
+// files the reload loaded since.
+func ReloadedClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
+	return clientConfig(mode, cert, key, ca, crl, name, true)
+}
+
+// clientConfig is ClientConfig, or ReloadedClientConfig when reloaded is set.
+func clientConfig(mode SslMode, cert, key, ca, crl, name string, reloaded bool) (*tls.Config, error) {
 	k := clientFilesKey{ca: ca}
 	if cert != "" && key != "" {
 		k.cert, k.key = cert, key
@@ -150,7 +169,7 @@ func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, e
 	var checker *crlChecker
 	if crl != "" {
 		var err error
-		if files, checker, err = loadClientCRL(crlWatch{crl: crl, files: k}, files); err != nil {
+		if files, checker, err = loadClientCRL(crlWatch{crl: crl, files: k}, files, reloaded); err != nil {
 			return nil, err
 		}
 	}

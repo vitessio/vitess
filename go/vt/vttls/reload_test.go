@@ -813,7 +813,7 @@ func TestClientConfigDelayedSinceItLoadedTheCAKeepsTheCRLOfACAAddedSince(t *test
 	// The CRL file loses the second CA's CRL, and only then does the delayed
 	// call, which loaded the CA file before that CA was in it, read it.
 	copyFile(t, crl, path.Join(first, "ca-crl.pem"))
-	_, _, err = loadClientCRL(crlWatch{crl: crl, files: k}, stale)
+	_, _, err = loadClientCRL(crlWatch{crl: crl, files: k}, stale, false)
 	require.NoError(t, err)
 
 	server, err := ServerConfig(path.Join(second, "server-cert.pem"), path.Join(second, "server-key.pem"), "", "", "")

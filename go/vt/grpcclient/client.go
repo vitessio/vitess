@@ -196,6 +196,8 @@ func secureCredentials(cert, key, ca, crl, name string) (credentials.TransportCr
 	return newReloadingCreds(func() (*tls.Config, error) {
 		return vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
 	}, func() (*tls.Config, error) {
+		return vttls.ReloadedClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
+	}, func() (*tls.Config, error) {
 		return vttls.LastLoadedClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
 	})
 }

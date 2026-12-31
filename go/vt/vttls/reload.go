@@ -426,11 +426,12 @@ func (c clientFileContents) parse(k clientFilesKey) (*clientFiles, error) {
 // loaded from the other files of w. While FilesReloaded, the CRLs are
 // validated under the CA certificates that are cached for them by the time
 // the CRL file is read, which a reload may have replaced since, so the files
-// returned, rather than files, are what the config is to be built from.
-func loadClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
+// returned, rather than files, are what the config is to be built from. With
+// reloaded, it fails where ReloadedClientConfig does.
+func loadClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clientFiles, *crlChecker, error) {
 	if FilesReloaded() {
-		loaded, checker, err := loadReloadedClientCRL(w, files)
-		if _, notRegular := errors.AsType[*notRegularFileError](err); !notRegular {
+		loaded, checker, err := loadReloadedClientCRL(w, files, reloaded)
+		if _, notRegular := errors.AsType[*notRegularFileError](err); !notRegular || reloaded {
 			return loaded, checker, err
 		}
 		// A CRL file that is not a regular file, such as a named pipe, cannot
@@ -470,8 +471,9 @@ func readClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, e
 // loadReloadedClientCRL is loadClientCRL while FilesReloaded. It reads the
 // CRL file under its lock, and so refuses, with a notRegularFileError, a file
 // that is not a regular file, rather than wait on it while it holds the lock
-// that reloadClientCRL takes with reloadMu held.
-func loadReloadedClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlChecker, error) {
+// that reloadClientCRL takes with reloadMu held. With reloaded, it fails on a
+// CRL file that ends in an incomplete PEM block, see ReloadedClientConfig.
+func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clientFiles, *crlChecker, error) {
 	if _, watched := watchedCRLs.Load(w); !watched {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
@@ -504,7 +506,13 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles) (*clientFiles, *crlCh
 		// Not the files cached since: a CA that a reload added while it could
 		// not load the CRL file would be trusted with none of its CRLs, see
 		// LastLoadedClientConfig. Neither what is in force nor the digest
-		// ReloadCachedFiles compares is changed.
+		// ReloadCachedFiles compares is changed. Credentials built again after
+		// a reload are told instead, so that they try again once the file is
+		// whole, whatever it then holds: the file may be put back as it was,
+		// which no reload counts as a change.
+		if reloaded {
+			return nil, nil, err
+		}
 		files = previous.files
 		checker, checkerErr := newCRLCheckerFrom(previous.crls, files.caCertificates)
 		if checkerErr != nil {
