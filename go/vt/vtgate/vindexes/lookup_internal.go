@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -383,6 +384,9 @@ func (lkp *lookupInternal) Delete(ctx context.Context, vcursor VCursor, rowsColV
 		return vterrors.VT03030(lkp.FromColumns, len(rowsColValues[0]))
 	}
 	for _, column := range rowsColValues {
+		if lkp.IgnoreNulls && slices.ContainsFunc(column, sqltypes.Value.IsNull) {
+			continue
+		}
 		bindVars := make(map[string]*querypb.BindVariable, len(rowsColValues))
 		for colIdx, columnValue := range column {
 			bindVars[lkp.FromColumns[colIdx]] = sqltypes.ValueBindVariable(columnValue)
