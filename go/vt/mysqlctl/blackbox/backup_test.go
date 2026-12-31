@@ -257,6 +257,116 @@ func TestExecuteBackup(t *testing.T) {
 	assert.Equal(t, mysqlctl.BackupUnusable, backupResult)
 }
 
+// contextMysqld is a fake mysqld that, like a real one, can't start replication with a context that is done.
+type contextMysqld struct {
+	*mysqlctl.FakeMysqlDaemon
+}
+
+func (m contextMysqld) StartReplication(ctx context.Context, hookExtraEnv map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.FakeMysqlDaemon.StartReplication(ctx, hookExtraEnv)
+}
+
+// TestFailedBackupReplication checks when a backup that fails before or during the shutdown restarts replication.
+func TestFailedBackupReplication(t *testing.T) {
+	queryErr := errors.New("query failed")
+	testCases := []struct {
+		name        string
+		replicating bool
+
+		// beforeShutdown runs for the last query before the shutdown, and returns its result.
+		beforeShutdown func(mysqld *mysqlctl.FakeMysqlDaemon, cancel context.CancelFunc) (*sqltypes.Result, error)
+
+		wantErr         string
+		wantRunning     bool
+		wantReplicating bool
+	}{
+		{
+			name:        "failure before the shutdown restarts replication",
+			replicating: true,
+			beforeShutdown: func(*mysqlctl.FakeMysqlDaemon, context.CancelFunc) (*sqltypes.Result, error) {
+				return nil, queryErr
+			},
+			wantErr:         "query failed",
+			wantRunning:     true,
+			wantReplicating: true,
+		},
+		{
+			name:        "canceled backup restarts replication",
+			replicating: true,
+			beforeShutdown: func(_ *mysqlctl.FakeMysqlDaemon, cancel context.CancelFunc) (*sqltypes.Result, error) {
+				cancel()
+				return nil, context.Canceled
+			},
+			wantErr:         "context canceled",
+			wantRunning:     true,
+			wantReplicating: true,
+		},
+		{
+			name: "replication that was already stopped stays stopped",
+			beforeShutdown: func(*mysqlctl.FakeMysqlDaemon, context.CancelFunc) (*sqltypes.Result, error) {
+				return nil, queryErr
+			},
+			wantErr:     "query failed",
+			wantRunning: true,
+		},
+		{
+			name:        "failed shutdown leaves replication stopped",
+			replicating: true,
+			beforeShutdown: func(mysqld *mysqlctl.FakeMysqlDaemon, _ context.CancelFunc) (*sqltypes.Result, error) {
+				mysqld.Running = false
+				return &sqltypes.Result{}, nil
+			},
+			wantErr: "can't shutdown mysqld",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
+			t.Cleanup(cancel)
+			backupRoot, keyspace, shard, ts := SetupCluster(ctx, t, 1, 1, 13)
+
+			fakedb := fakesqldb.New(t)
+			t.Cleanup(fakedb.Close)
+			mysqld := mysqlctl.NewFakeMysqlDaemon(fakedb)
+			t.Cleanup(mysqld.Close)
+			mysqld.Replicating = tc.replicating
+			mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
+			mysqld.FetchSuperQueryCallback = func(string) (*sqltypes.Result, error) {
+				return tc.beforeShutdown(mysqld, cancel)
+			}
+
+			bh := &mysqlctl.FakeBackupHandle{
+				AddFileReturn: mysqlctl.FakeBackupHandleAddFileReturn{Err: errors.New("unexpected file")},
+			}
+			result, err := (&mysqlctl.BuiltinBackupEngine{}).ExecuteBackup(ctx, mysqlctl.BackupParams{
+				Logger: logutil.NewMemoryLogger(),
+				Mysqld: contextMysqld{mysqld},
+				Cnf: &mysqlctl.Mycnf{
+					InnodbDataHomeDir:     path.Join(backupRoot, "innodb"),
+					InnodbLogGroupHomeDir: path.Join(backupRoot, "log"),
+					DataDir:               path.Join(backupRoot, "datadir"),
+				},
+				Stats:                backupstats.NewFakeStats(),
+				Concurrency:          1,
+				HookExtraEnv:         map[string]string{},
+				TopoServer:           ts,
+				Keyspace:             keyspace,
+				Shard:                shard,
+				MysqlShutdownTimeout: MysqlShutdownTimeout,
+				UpgradeSafe:          true,
+			}, bh)
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Equal(t, mysqlctl.BackupUnusable, result)
+			assert.Empty(t, bh.AddFileCalls)
+			assert.Equal(t, tc.wantRunning, mysqld.Running)
+			assert.Equal(t, tc.wantReplicating, mysqld.Replicating)
+		})
+	}
+}
+
 func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 
