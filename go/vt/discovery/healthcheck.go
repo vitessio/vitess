@@ -428,8 +428,7 @@ func NewHealthCheck(
 // It does not block on making connection.
 // name is an optional tag for the tablet, e.g. an alternative address.
 func (hc *HealthCheckImpl) AddTablet(tablet *topodata.Tablet) {
-	// check whether grpc port is present on tablet, if not return
-	if tablet.PortMap["grpc"] == 0 {
+	if !hasGRPCPort(tablet) {
 		return
 	}
 
@@ -476,6 +475,11 @@ func (hc *HealthCheckImpl) AddTablet(tablet *topodata.Tablet) {
 	go thc.checkConn(hc)
 }
 
+// hasGRPCPort returns whether the tablet record has a grpc port, which is required to health check it.
+func hasGRPCPort(tablet *topodata.Tablet) bool {
+	return tablet.PortMap["grpc"] != 0
+}
+
 // RemoveTablet removes the tablet, and stops the health check.
 // It does not block.
 func (hc *HealthCheckImpl) RemoveTablet(tablet *topodata.Tablet) {
@@ -495,6 +499,28 @@ func (hc *HealthCheckImpl) deleteTablet(tablet *topodata.Tablet) {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
 
+	hc.deleteTabletLocked(tablet)
+}
+
+// Stale stream errors must not remove a replacement.
+// Log outside hc.mu so synchronous logger callbacks can read healthcheck state.
+func (hc *HealthCheckImpl) deleteTabletHealthCheck(thc *tabletHealthCheck) {
+	tabletAlias := tabletAliasString(topoproto.TabletAliasString(thc.Tablet.Alias))
+	hc.mu.Lock()
+	if !hc.isRegisteredHealthCheckLocked(tabletAlias, thc) {
+		hc.mu.Unlock()
+		hc.logger().Info("Tablet has been deleted or replaced, skipping deletion", slog.String("tablet", string(tabletAlias)))
+		return
+	}
+	hc.deleteTabletLocked(thc.Tablet)
+	hc.mu.Unlock()
+	hc.logger().Warn("Removed tablet from healthcheck due to health stats mismatch",
+		slog.String("tablet", string(tabletAlias)),
+		slog.String("tablet_record", fmt.Sprintf("%v", thc.Tablet)))
+}
+
+// deleteTabletLocked requires hc.mu to be held.
+func (hc *HealthCheckImpl) deleteTabletLocked(tablet *topodata.Tablet) {
 	tabletAlias := tabletAliasString(topoproto.TabletAliasString(tablet.Alias))
 	defer func() {
 		// We want to be sure the tablet is gone from the secondary

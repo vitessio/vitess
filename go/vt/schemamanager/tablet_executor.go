@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,8 +54,7 @@ type TabletExecutor struct {
 	ts                  *topo.Server
 	tmc                 tmclient.TabletManagerClient
 	logger              logutil.Logger
-	tablets             []*topodatapb.Tablet
-	isClosed            bool
+	tablets             []*topo.TabletInfo
 	keyspace            string
 	waitReplicasTimeout time.Duration
 	ddlStrategySetting  *schema.DDLStrategySetting
@@ -68,7 +69,6 @@ func NewTabletExecutor(migrationContext string, ts *topo.Server, tmc tmclient.Ta
 		ts:                  ts,
 		tmc:                 tmc,
 		logger:              logger,
-		isClosed:            true,
 		waitReplicasTimeout: waitReplicasTimeout,
 		migrationContext:    migrationContext,
 		batchSize:           batchSize,
@@ -107,38 +107,30 @@ func (exec *TabletExecutor) hasProvidedUUIDs() bool {
 	return len(exec.uuids) != 0
 }
 
-// Open opens a connection to the primary for every shard.
+// Open resolves the primary of every shard, including non-serving shards.
 func (exec *TabletExecutor) Open(ctx context.Context, keyspace string) error {
-	if !exec.isClosed {
+	if exec.tablets != nil {
 		return nil
 	}
-	exec.keyspace = keyspace
 	shards, err := exec.ts.FindAllShardsInKeyspace(ctx, keyspace, nil)
 	if err != nil {
-		return fmt.Errorf("unable to get shards for keyspace: %s, error: %v", keyspace, err)
+		return vterrors.Wrapf(err, "unable to get shards for keyspace: %s", keyspace)
 	}
-	exec.tablets = make([]*topodatapb.Tablet, 0, len(shards))
-	for shardName, shardInfo := range shards {
-		if !shardInfo.HasPrimary() {
-			return fmt.Errorf("shard: %s does not have a primary", shardName)
-		}
-		tabletInfo, err := exec.ts.GetTablet(ctx, shardInfo.PrimaryAlias)
-		if err != nil {
-			return fmt.Errorf("unable to get primary tablet info, keyspace: %s, shard: %s, error: %v", keyspace, shardName, err)
-		}
-		exec.tablets = append(exec.tablets, tabletInfo.Tablet)
+	if len(shards) == 0 {
+		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "keyspace: %s does not contain any primary tablets", keyspace)
 	}
 
-	if len(exec.tablets) == 0 {
-		return fmt.Errorf("keyspace: %s does not contain any primary tablets", keyspace)
+	primaries, err := exec.ts.GetPrimaryTablets(ctx, slices.Collect(maps.Values(shards)))
+	if err != nil {
+		return err
 	}
-	exec.isClosed = false
+	exec.keyspace, exec.tablets = keyspace, primaries
 	return nil
 }
 
 // Validate validates a list of sql statements.
 func (exec *TabletExecutor) Validate(ctx context.Context, sqls []string) error {
-	if exec.isClosed {
+	if exec.tablets == nil {
 		return errors.New("executor is closed")
 	}
 	if err := exec.parseDDLs(sqls); err != nil {
@@ -385,7 +377,7 @@ func (exec *TabletExecutor) Execute(ctx context.Context, sqls []string) *Execute
 		return &execResult
 	}
 	execResult.Sqls = sqls
-	if exec.isClosed {
+	if exec.tablets == nil {
 		return errorExecResult(errors.New("executor is closed"))
 	}
 	startTime := time.Now()
@@ -511,9 +503,9 @@ func (exec *TabletExecutor) executeOnAllTablets(ctx context.Context, execResult 
 	errChan := make(chan ShardWithError, numOfPrimaryTablets)
 	successChan := make(chan ShardResult, numOfPrimaryTablets)
 	for _, tablet := range exec.tablets {
-		go func(tablet *topodatapb.Tablet) {
+		go func(tablet *topo.TabletInfo) {
 			defer wg.Done()
-			exec.executeOneTablet(ctx, tablet, sql, viaQueryService, errChan, successChan)
+			exec.executeOneTablet(ctx, tablet.Tablet, sql, viaQueryService, errChan, successChan)
 		}(tablet)
 	}
 	wg.Wait()
@@ -629,12 +621,9 @@ func (exec *TabletExecutor) executeOneTablet(
 	}
 }
 
-// Close clears tablet executor states
+// Close clears the keyspace and its primary tablets.
 func (exec *TabletExecutor) Close() {
-	if !exec.isClosed {
-		exec.tablets = nil
-		exec.isClosed = true
-	}
+	exec.keyspace, exec.tablets = "", nil
 }
 
 var _ Executor = (*TabletExecutor)(nil)

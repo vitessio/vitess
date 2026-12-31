@@ -22,7 +22,6 @@ import (
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/cmd/zk/internal/zkfs"
 	"vitess.io/vitess/go/vt/log"
-	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/topo/zk2topo"
 )
 
@@ -38,17 +37,12 @@ var (
 It tries to mimic unix file system commands wherever possible, but
 there are some slight differences in flag handling.
 
-The zk tool looks for the address of the cluster in /etc/zookeeper/zk_client.conf,
-or the file specified in the ZK_CLIENT_CONFIG environment variable.
-
-The local cell may be overridden with the ZK_CLIENT_LOCAL_CELL environment
-variable.`,
+Pass the address of the cluster with --server, for example
+zk --server localhost:2181 ls /`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if err := log.Init(cmd.Flags()); err != nil {
+			if err := log.Init(); err != nil {
 				return err
 			}
-
-			logutil.PurgeLogs()
 
 			// Connect to the server.
 			fs = &zkfs.FS{
@@ -57,16 +51,20 @@ variable.`,
 
 			return nil
 		},
-		PersistentPostRun: func(cmd *cobra.Command, args []string) {
-			logutil.Flush()
-		},
 	}
 )
 
 func init() {
-	Root.Flags().StringVar(&server, "server", server, "server(s) to connect to")
+	// These are persistent flags so that every subcommand accepts them, e.g.
+	// `zk --server localhost:2181 ls /`.
+	fs := Root.PersistentFlags()
+	fs.StringVar(&server, "server", server, "server(s) to connect to")
 
-	log.RegisterFlags(Root.Flags())
-	logutil.RegisterFlags(Root.Flags())
-	acl.RegisterFlags(Root.Flags())
+	log.RegisterFlags(fs)
+	acl.RegisterFlags(fs)
+
+	// The --topo-zk-* flags, so that the tool can authenticate with
+	// --topo-zk-auth-file and read and write znodes restricted to that
+	// identity. Persistent, so that every subcommand accepts them.
+	zk2topo.RegisterFlags(fs)
 }

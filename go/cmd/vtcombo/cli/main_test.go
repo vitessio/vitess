@@ -1,5 +1,5 @@
 /*
-Copyright 2019 The Vitess Authors.
+Copyright 2023 The Vitess Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,22 +14,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package logutil
+package cli
 
 import (
-	_flag "vitess.io/vitess/go/internal/flag"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func init() {
-	threshold := _flag.Lookup("stderrthreshold")
-	if threshold == nil {
-		// the logging module doesn't specify a stderrthreshold flag
-		return
-	}
-
-	const warningLevel = "1"
-	if err := threshold.Value.Set(warningLevel); err != nil {
-		return
-	}
-	threshold.DefValue = warningLevel
+func TestVtcomboMysqldReadSemiSyncEnabledDoesNotConsultSharedMySQL(t *testing.T) {
+	// Leave the embedded daemon nil so an accidental delegation fails the test.
+	mysqld := &vtcomboMysqld{}
+	source, replica, err := mysqld.ReadSemiSyncEnabled(t.Context())
+	require.NoError(t, err)
+	assert.False(t, source)
+	assert.False(t, replica)
 }

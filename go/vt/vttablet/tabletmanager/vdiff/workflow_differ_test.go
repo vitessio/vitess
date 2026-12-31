@@ -1399,3 +1399,34 @@ func TestMarkTableErroredPreservesOriginalError(t *testing.T) {
 	require.NotContains(t, err.Error(), "errno 2006")
 	dbc.Wait()
 }
+
+// TestInitVDiffTablesEscapesAnalyzeTable checks the statement that
+// --update-table-stats sends, where it is sent. Both the database name and the
+// table name hold a back quote, so a call site that quotes either name by hand,
+// or passes the names to buildAnalyzeTableQuery in the wrong order, sends a
+// different statement and fails the test.
+func TestInitVDiffTablesEscapesAnalyzeTable(t *testing.T) {
+	const (
+		dbName    = "vt`db"
+		tableName = "t`, `mysql`.`user"
+	)
+	wd := &workflowDiffer{
+		ct: &controller{id: 1, vde: &Engine{dbName: dbName}},
+		tableDiffers: map[string]*tableDiffer{
+			tableName: {},
+		},
+		opts: &tabletmanagerdatapb.VDiffOptions{
+			CoreOptions: &tabletmanagerdatapb.VDiffCoreOptions{UpdateTableStats: true},
+		},
+	}
+
+	dbc := binlogplayer.NewMockDBClient(t)
+	dbc.ExpectRequest("analyze table `vt``db`.`t``, ``mysql``.``user`", &sqltypes.Result{}, nil)
+	// Fail the next query, which reads the tables' row counts, to stop there.
+	stopErr := errors.New("stop after the analyze table statement")
+	dbc.ExpectRequestRE("select table_name as table_name, table_rows as table_rows from INFORMATION_SCHEMA.TABLES", nil, stopErr)
+
+	err := wd.initVDiffTables(dbc)
+	require.ErrorIs(t, err, stopErr)
+	dbc.Wait()
+}

@@ -93,6 +93,7 @@ func init() {
 		fs.BoolVar(&detachedMode, "detach", detachedMode, "detached mode - run vtcl detached from the terminal")
 
 		acl.RegisterFlags(fs)
+		log.RegisterRemovedClientFlags(fs)
 
 		fs.SetNormalizeFunc(utils.NormalizeUnderscoresToDashes)
 	})
@@ -111,7 +112,6 @@ func installSignalHandlers(cancel func()) {
 
 func main() {
 	defer exit.RecoverAll()
-	defer logutil.Flush()
 
 	if detachedMode {
 		// this method will call os.Exit and kill this process

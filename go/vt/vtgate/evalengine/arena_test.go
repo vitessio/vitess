@@ -57,12 +57,14 @@ func TestArenaReusedEntriesAreCleared(t *testing.T) {
 
 		stale := a.newEvalInt64(1)
 		stale.bitLiteral = true
+		stale.isBoolean = true
 
 		a.reset()
 
 		fresh := a.newEvalInt64(2)
 		require.Same(t, stale, fresh, "the entry must be reused for this test to mean anything")
 		require.False(t, fresh.bitLiteral)
+		require.False(t, fresh.isBoolean)
 		require.EqualValues(t, 2, fresh.i)
 	})
 

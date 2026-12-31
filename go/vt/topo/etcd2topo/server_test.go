@@ -18,6 +18,7 @@ package etcd2topo
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -41,6 +42,8 @@ import (
 	"vitess.io/vitess/go/vt/topo/test"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // startEtcd starts an etcd subprocess, and waits for it to be ready.
@@ -132,8 +135,9 @@ func startEtcdWithTLS(t *testing.T) (string, *tlstest.ClientServerKeyPairs) {
 	err := cmd.Start()
 	require.NoError(t, err)
 
-	tlsConfig, err := newTLSConfig(certs.ClientCert, certs.ClientKey, certs.ServerCA)
+	tlsConfig, err := newTLSConfig(clientAddr, certs.ClientCert, certs.ClientKey, certs.ServerCA)
 	require.NoError(t, err)
+	require.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion)
 
 	var cli *clientv3.Client
 	// Create client
@@ -203,10 +207,9 @@ func TestNewServerAgainstUnreachableEtcd(t *testing.T) {
 	require.Error(t, err, "NewServer should fail when no etcd is reachable at the given address")
 }
 
-// TestNewUniqueEphemeralKVLogsDeleteFailure cancels the lock node creation
-// against an etcd address nobody is listening on, so the cleanup delete
-// fails too.
-func TestNewUniqueEphemeralKVLogsDeleteFailure(t *testing.T) {
+// TestRevokeLeaseLogsFailure revokes a lease at an etcd address nobody is
+// listening on.
+func TestRevokeLeaseLogsFailure(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := listener.Addr().String()
@@ -221,16 +224,21 @@ func TestNewUniqueEphemeralKVLogsDeleteFailure(t *testing.T) {
 	t.Cleanup(func() { topo.RemoteOperationTimeout = oldTimeout })
 
 	logs := logtest.Capture(t, slog.LevelInfo)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s := &Server{cli: cli}
-	_, _, err = s.newUniqueEphemeralKV(ctx, cli, 42, "/vitess/locks", "contents")
-	require.Error(t, err)
+	revokeLease(t.Context(), cli, 42, "/vitess/locks/42")
 
-	record := logs.Record(t, "cli.Delete failed")
-	assert.Equal(t, "ERROR", record["level"])
+	record := logs.Record(t, "Revoke failed, may have left the key behind")
+	assert.Equal(t, "WARN", record["level"])
+	assert.EqualValues(t, 42, record["lease_id"])
 	assert.Equal(t, "/vitess/locks/42", record["path"])
 	assert.NotEmpty(t, record["error"])
+}
+
+// TestConvertLostConnection checks that a lost connection is reported as a
+// timeout, with what is wrong with the connection.
+func TestConvertLostConnection(t *testing.T) {
+	err := convertError(status.Error(codes.Unavailable, "connection refused"), "/vitess/key")
+	require.True(t, topo.IsErrType(err, topo.Timeout), "unexpected error: %v", err)
+	require.EqualError(t, err, "deadline exceeded: /vitess/key: connection refused")
 }
 
 func TestEtcd2TLS(t *testing.T) {
@@ -239,6 +247,24 @@ func TestEtcd2TLS(t *testing.T) {
 
 	testIndex := 0
 	testRoot := fmt.Sprintf("/test-%v", testIndex)
+
+	// Without a client certificate, an endpoint whose scheme makes the etcd
+	// client use TLS still gets the TLS 1.3 minimum, and a bare or http://
+	// endpoint gets no TLS config.
+	tlsEndpoints := []string{
+		"https://localhost:2379", "HTTPS://localhost:2379", "unixs:///tmp/etcd.sock",
+	}
+	for _, endpoint := range tlsEndpoints {
+		tlsConfig, err := newTLSConfig(endpoint, "", "", "")
+		require.NoError(t, err)
+		require.NotNil(t, tlsConfig, endpoint)
+		require.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion, endpoint)
+	}
+	for _, endpoint := range []string{"localhost:2379", "http://localhost:2379"} {
+		tlsConfig, err := newTLSConfig(endpoint, "", "", "")
+		require.NoError(t, err)
+		require.Nil(t, tlsConfig, endpoint)
+	}
 
 	// Create the server on the new root.
 	server, err := NewServerWithOpts(clientAddr, testRoot, certs.ClientCert, certs.ClientKey, certs.ServerCA)

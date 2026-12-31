@@ -349,7 +349,7 @@ func verifyShardErrors(t *testing.T, err error, wantErrors []string, wantCode vt
 func TestWithRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	tg := NewTabletGateway(ctx, discovery.NewFakeHealthCheck(nil), &econtext.FakeTopoServer{}, "cell")
-	tg.kev = discovery.NewKeyspaceEventWatcher(ctx, tg.srvTopoServer, tg.hc, tg.localCell)
+	tg.kev = discovery.NewKeyspaceEventWatcher(ctx, tg.srvTopoServer, tg.hc, tg.localCell, false)
 	defer func() {
 		cancel()
 		tg.Close(ctx)

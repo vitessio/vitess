@@ -252,7 +252,9 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	require.Contains(t, err.Error(), fmt.Sprintf("target: %s.-80.primary", sourceKeyspace), "Query was routed to the target before any SwitchTraffic")
 
 	// Switch all traffic for the shard
+	switchStart := time.Now()
 	mt80Dash.SwitchReadsAndWrites()
+	slowSwitch := switchOutlastsBuffering(time.Since(switchStart))
 	time.Sleep(loadTestBufferingWindowDuration + 1*time.Second)
 
 	// Confirm global routing rules -- everything should still be routed
@@ -313,6 +315,10 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	err = workflowExec(t, "", workflowName, "", targetKeyspace, "", workflowActionComplete, "", "", "", workflowExecOptsPartial80Dash)
 	require.Error(t, err)
 
+	// We also cannot Cancel a partial move tables once write traffic has been switched.
+	err = workflowExec(t, "", workflowName, "", targetKeyspace, "", workflowActionCancel, "", "", "", workflowExecOptsPartial80Dash)
+	require.ErrorContains(t, err, "already switched write traffic")
+
 	// Confirm global routing rules: -80 should still be be routed to customer
 	// while 80- should be routed to customer2.
 	require.Equal(t, halfCutoverShardRoutingRules, getShardRoutingRules(t))
@@ -335,7 +341,9 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 
 	catchup(t, targetTabDash80, workflowName, "MoveTables")
 	vdiff(t, targetKeyspace, workflowName, defaultCellName, nil)
+	switchStart = time.Now()
 	mtDash80.SwitchReadsAndWrites()
+	slowSwitch = slowSwitch || switchOutlastsBuffering(time.Since(switchStart))
 	time.Sleep(loadTestBufferingWindowDuration + 1*time.Second)
 
 	// Confirm global routing rules: everything should still be routed
@@ -346,6 +354,7 @@ func testPartialMoveTablesBasic(t *testing.T, flavor workflowFlavor) {
 	// target side (customer2).
 	require.Equal(t, postCutoverShardRoutingRules, getShardRoutingRules(t))
 	lg.stop()
+	assertBufferEndsBeforeMaxDuration(t, sourceKeyspace, slowSwitch)
 
 	// Cancel both reverse workflows (as we've done the cutover), which should
 	// clean up both the global routing rules and the shard routing rules.

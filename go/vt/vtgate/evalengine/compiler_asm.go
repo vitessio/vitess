@@ -820,8 +820,10 @@ func (asm *assembler) Convert_TB(offset int) {
 
 func (asm *assembler) Convert_jB(offset int) {
 	asm.emit(func(env *ExpressionEnv) int {
-		arg := env.vm.stack[env.vm.sp-offset].(*evalJSON)
-		env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.ToBoolean())
+		arg := env.vm.stack[env.vm.sp-offset]
+		if arg != nil {
+			env.vm.stack[env.vm.sp-offset] = env.vm.arena.newEvalBool(arg.(*evalJSON).ToBoolean())
+		}
 		return 1
 	}, "CONV JSON(SP-%d), BOOL", offset)
 }
@@ -1267,7 +1269,7 @@ func (asm *assembler) IntDiv_ii() {
 		if r.i == 0 {
 			env.vm.stack[env.vm.sp-2] = nil
 		} else {
-			l.i = l.i / r.i
+			l.i, env.vm.err = mathIntDiv_ii0(l.i, r.i)
 		}
 		env.vm.sp--
 		return 1
@@ -1836,7 +1838,7 @@ func (asm *assembler) Fn_ROUND2_i() {
 		i := env.vm.stack[env.vm.sp-2].(*evalInt64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		i.i = roundSigned(i.i, r.i)
+		i.i, env.vm.err = roundSigned(i.i, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")
@@ -1848,7 +1850,7 @@ func (asm *assembler) Fn_ROUND2_u() {
 		u := env.vm.stack[env.vm.sp-2].(*evalUint64)
 		r := env.vm.stack[env.vm.sp-1].(*evalInt64)
 
-		u.u = roundUnsigned(u.u, r.i)
+		u.u, env.vm.err = roundUnsigned(u.u, r.i)
 		env.vm.sp--
 		return 1
 	}, "FN ROUND INT64(SP-2) INT64(SP-1)")
@@ -2703,6 +2705,14 @@ func (asm *assembler) Fn_LUCASE(upcase bool) {
 	}
 }
 
+func (asm *assembler) Fn_LUCASE_j(upcase bool) {
+	asm.emit(func(env *ExpressionEnv) int {
+		arg := env.vm.stack[env.vm.sp-1].(*evalJSON)
+		env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalText(changeCaseJSON(arg, upcase), collationJSON)
+		return 1
+	}, "FN LUCASE JSON(SP-1)")
+}
+
 func (asm *assembler) Fn_MULTICMP_b(args int, lessThan bool) {
 	asm.adjustStack(-(args - 1))
 
@@ -3242,7 +3252,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.not().eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in.not())
 			env.vm.sp -= 1
 			return 1
 		}, "NOT IN (SP-2), TUPLE(SP-1)")
@@ -3254,7 +3264,7 @@ func (asm *assembler) In_slow(collationsEnv *collations.Environment, not bool) {
 			var in boolean
 			in, env.vm.err = evalInExpr(collationsEnv, lhs, rhs)
 
-			env.vm.stack[env.vm.sp-2] = in.eval()
+			env.vm.stack[env.vm.sp-2] = env.vm.arena.newEvalBoolean(in)
 			env.vm.sp -= 1
 			return 1
 		}, "IN (SP-2), TUPLE(SP-1)")
@@ -4526,7 +4536,7 @@ func (asm *assembler) Interval(l int) {
 			return 1
 		}
 
-		args := env.vm.stack[env.vm.sp-l-1:]
+		args := env.vm.stack[env.vm.sp-l-1 : env.vm.sp]
 		idx, err := findInterval(args)
 		if err != nil {
 			env.vm.err = err
@@ -4892,6 +4902,7 @@ func (asm *assembler) Fn_REGEXP_LIKE(m *icuregex.Matcher, negate bool, c charset
 func (asm *assembler) Fn_REGEXP_LIKE_slow(negate bool, c colldata.Charset, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		var err error
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
@@ -4994,6 +5005,7 @@ func (asm *assembler) Fn_REGEXP_INSTR(m *icuregex.Matcher, c charset.Charset, of
 func (asm *assembler) Fn_REGEXP_INSTR_slow(c colldata.Charset, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 
@@ -5125,6 +5137,7 @@ func (asm *assembler) Fn_REGEXP_SUBSTR(m *icuregex.Matcher, merged collations.Ty
 func (asm *assembler) Fn_REGEXP_SUBSTR_slow(merged collations.TypedCollation, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 		c := colldata.Lookup(merged.Collation).Charset()
@@ -5245,6 +5258,7 @@ func (asm *assembler) Fn_REGEXP_REPLACE(m *icuregex.Matcher, merged collations.T
 func (asm *assembler) Fn_REGEXP_REPLACE_slow(merged collations.TypedCollation, flags icuregex.RegexpFlag, offset int) {
 	asm.adjustStack(-offset)
 	asm.emit(func(env *ExpressionEnv) int {
+		flags := flags
 		input := env.vm.stack[env.vm.sp-offset-1].(*evalBytes)
 		pattern := env.vm.stack[env.vm.sp-offset].(*evalBytes)
 		repl := env.vm.stack[env.vm.sp-offset+1].(*evalBytes)
@@ -5312,6 +5326,9 @@ func (asm *assembler) Introduce(offset int, t sqltypes.Type, col collations.Type
 	asm.emit(func(env *ExpressionEnv) int {
 		var arg *evalBytes
 		arg, env.vm.err = introducerCast(env.vm.stack[env.vm.sp-offset], col.Collation)
+		if env.vm.err != nil {
+			return 0
+		}
 		arg.tt = int16(t)
 		arg.col = col
 		env.vm.stack[env.vm.sp-offset] = arg

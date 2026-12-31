@@ -32,7 +32,7 @@ var Shutdown = &cobra.Command{
 	Short: "Shuts down mysqld, without removing any files.",
 	Long: "Stop a `mysqld` instance that was previously started with `init` or `start`.\n\n" +
 		"For large `mysqld` instances, you may need to extend the `wait-time` to shutdown cleanly.",
-	Example: `mysqlctl --tablet-uid 101 --alsologtostderr shutdown`,
+	Example: `mysqlctl --tablet-uid 101 shutdown`,
 	Args:    cobra.NoArgs,
 	RunE:    commandShutdown,
 }
@@ -47,7 +47,7 @@ func commandShutdown(cmd *cobra.Command, args []string) error {
 	// There ought to be an existing my.cnf, so use it to find mysqld.
 	mysqld, cnf, err := mysqlctl.OpenMysqldAndMycnf(tabletUID, collationEnv)
 	if err != nil {
-		return fmt.Errorf("failed to find mysql config: %v", err)
+		return fmt.Errorf("failed to load mysql config or connection settings: %v", err)
 	}
 	defer mysqld.Close()
 

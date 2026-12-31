@@ -167,8 +167,7 @@ func TestTLSClientDisabled(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -239,8 +238,7 @@ func TestTLSClientPreferredDefault(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -359,8 +357,7 @@ func TestTLSClientVerifyCA(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 
@@ -406,6 +403,35 @@ func TestTLSClientVerifyCA(t *testing.T) {
 	if conn != nil {
 		conn.Close()
 	}
+
+	// The deprecated TLSv1.2 lowers the client's floor, but a server that
+	// supports TLS 1.3 still negotiates it.
+	params.TLSMinVersion = "TLSv1.2"
+	conn, err = Connect(t.Context(), params)
+	require.NoError(t, err)
+	assert.Equal(t, "TLS 1.3", tls.VersionName(conn.conn.(*tls.Conn).ConnectionState().Version))
+	conn.Close()
+
+	// Against a server without TLS 1.3, the default floor fails the
+	// handshake, and only the deprecated TLSv1.2 connects, with TLS 1.2.
+	tls12Server := serverConfig.Clone()
+	tls12Server.MinVersion = tls.VersionTLS12
+	tls12Server.MaxVersion = tls.VersionTLS12
+	l.TLSConfig.Store(tls12Server)
+	params.TLSMinVersion = ""
+	_, err = Connect(t.Context(), params)
+	require.ErrorContains(t, err, "protocol version not supported")
+	params.TLSMinVersion = "TLSv1.2"
+	conn, err = Connect(t.Context(), params)
+	require.NoError(t, err)
+	assert.Equal(t, "TLS 1.2", tls.VersionName(conn.conn.(*tls.Conn).ConnectionState().Version))
+	conn.Close()
+
+	// A minimal TLS version older than TLS 1.2 fails the connection
+	// rather than being raised.
+	params.TLSMinVersion = "TLSv1.1"
+	_, err = Connect(t.Context(), params)
+	require.ErrorContains(t, err, "the minimum is TLSv1.3")
 }
 
 // TestTLSClientVerifyIdentity creates a Server with TLS support, then connects
@@ -442,8 +468,7 @@ func TestTLSClientVerifyIdentity(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		"",
 		"",
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err)
 	l.TLSConfig.Store(serverConfig)
 

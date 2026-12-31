@@ -36,6 +36,7 @@ import (
 	"vitess.io/vitess/go/test/endtoend/cluster"
 	"vitess.io/vitess/go/test/endtoend/throttler"
 	"vitess.io/vitess/go/vt/log"
+	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/wrangler"
 
@@ -350,6 +351,8 @@ func TestBasicV2Workflows(t *testing.T) {
 	defaultRdonly = 1
 	extraVTTabletArgs = []string{
 		parallelInsertWorkers,
+		// The Reshard test runs Online DDL migrations and waits for them: have the executor pick them up at once.
+		"--migration-check-interval=1s",
 	}
 	defer func() {
 		defaultRdonly = 0
@@ -525,6 +528,21 @@ func testReshardV2Workflow(t *testing.T) {
 	execMultipleQueries(t, vtgateConn, defaultTargetKs+"/-80", internalSchema)
 	execMultipleQueries(t, vtgateConn, defaultTargetKs+"/80-", internalSchema)
 
+	// A completed Online DDL leaves a stopped vreplication stream on each source
+	// shard until the Online DDL executor collects it, a day later by default.
+	// SwitchWrites must neither be blocked by those streams nor migrate them.
+	// (loadtest rather than customer: customer's zero-date defaults cannot be
+	// recreated under the strict sql_mode that the migration's shadow table
+	// is created with.)
+	onlineDDL := &reshardOnlineDDL{
+		completedUUID: submitOnlineDDL(t, "online", defaultTargetKs, "alter table loadtest add column reshard_online_ddl_done int"),
+	}
+	waitForOnlineDDLStatus(t, defaultTargetKs, onlineDDL.completedUUID, vtctldatapb.SchemaMigration_COMPLETE, 2)
+	for _, shard := range []string{"-80", "80-"} {
+		require.Equal(t, []string{"Stopped"}, onlineDDLStreamStates(t, defaultTargetKs, shard, onlineDDL.completedUUID),
+			"the completed migration leaves a stopped stream on source shard %s", shard)
+	}
+
 	createAdditionalTargetShards(t, "-40,40-80,80-c0,c0-")
 	createReshardWorkflow(t, "-80,80-", "-40,40-80,80-c0,c0-")
 	validateReadsRouteToSource(t, "replica")
@@ -538,7 +556,7 @@ func testReshardV2Workflow(t *testing.T) {
 	// Confirm that updating Reshard workflows works.
 	testWorkflowUpdate(t)
 
-	testRestOfWorkflow(t)
+	testRestOfWorkflow(t, onlineDDL)
 
 	// Confirm that we lost no customer related writes during the Reshard.
 	dataGenCancel()
@@ -616,7 +634,7 @@ func testMoveTablesV2Workflow(t *testing.T) {
 	// Confirm that updating MoveTable workflows works.
 	testWorkflowUpdate(t)
 
-	testRestOfWorkflow(t)
+	testRestOfWorkflow(t, nil)
 	// Create our primary intra-keyspace materialization.
 	materialize(t, materializeCustomerNameSpec)
 	// Create a second one to confirm that multiple ones get migrated correctly.
@@ -650,7 +668,90 @@ func testMoveTablesV2Workflow(t *testing.T) {
 	require.True(t, listOutputContainsWorkflow(output, "customer_name") && listOutputContainsWorkflow(output, "enterprise_customer") && !listOutputContainsWorkflow(output, "wf1"))
 }
 
-func testPartialSwitches(t *testing.T) {
+// reshardOnlineDDL is the Online DDL scenario of the Reshard test: a migration
+// that completed before the Reshard was created, whose stopped stream must not
+// block SwitchWrites, and one that is still running when writes are switched,
+// which must.
+type reshardOnlineDDL struct {
+	completedUUID string
+}
+
+// submitOnlineDDL submits the statement as an Online DDL migration and returns
+// its UUID, without waiting for it: see waitForOnlineDDLStatus.
+func submitOnlineDDL(t *testing.T, strategy, keyspace, sql string) string {
+	output, err := vc.VtctldClient.ExecuteCommandWithOutput("ApplySchema", "--ddl-strategy", strategy, "--sql", sql, keyspace)
+	require.NoError(t, err, output)
+	for line := range strings.SplitSeq(output, "\n") {
+		if line = strings.TrimSpace(line); schema.IsOnlineDDLUUID(line) {
+			return line
+		}
+	}
+	require.FailNow(t, "no migration UUID in the ApplySchema output", output)
+	return ""
+}
+
+// waitForOnlineDDLStatus waits for the migration to report the given status on
+// the given number of shards, logging each change of status on the way.
+func waitForOnlineDDLStatus(t *testing.T, keyspace, uuid string, status vtctldatapb.SchemaMigration_Status, shards int) {
+	summarize := func(response *vtctldatapb.GetSchemaMigrationsResponse) string {
+		parts := make([]string, 0, len(response.Migrations))
+		for _, migration := range response.Migrations {
+			parts = append(parts, fmt.Sprintf("%s: %s (stage %q, message %q)", migration.Shard, migration.Status, migration.Stage, migration.Message))
+		}
+		slices.Sort(parts)
+		return strings.Join(parts, "; ")
+	}
+	var last string
+	err := waitForCondition(fmt.Sprintf("Online DDL %s to be %s on %d shards", uuid, status, shards), func() bool {
+		response := onlineDDLShow(t, keyspace, uuid)
+		if summary := summarize(response); summary != last {
+			t.Logf("Online DDL %s: %s", uuid, summary)
+			last = summary
+		}
+		if len(response.Migrations) != shards {
+			return false
+		}
+		for _, migration := range response.Migrations {
+			if migration.Status != status {
+				return false
+			}
+		}
+		return true
+	}, workflowStateTimeout)
+	require.NoError(t, err, "Online DDL %s, last seen: %s", uuid, last)
+}
+
+// waitForOnlineDDLStreams waits for the migration to have a vreplication stream
+// on each of the given shards: the executor marks a migration running before
+// it creates the stream.
+func waitForOnlineDDLStreams(t *testing.T, keyspace, uuid string, shards []string) {
+	err := waitForCondition(fmt.Sprintf("Online DDL %s to have a stream on shards %v", uuid, shards), func() bool {
+		for _, shard := range shards {
+			if len(onlineDDLStreamStates(t, keyspace, shard, uuid)) == 0 {
+				return false
+			}
+		}
+		return true
+	}, workflowStateTimeout)
+	require.NoError(t, err)
+}
+
+// onlineDDLStreamStates returns the states of the migration's vreplication
+// streams on the shard's primary, sorted.
+func onlineDDLStreamStates(t *testing.T, keyspace, shard, uuid string) []string {
+	primary := vc.getPrimaryTablet(t, keyspace, shard)
+	require.NotNil(t, primary, "no primary for %s/%s", keyspace, shard)
+	result, err := primary.QueryTablet(fmt.Sprintf("select state from %s.vreplication where workflow = '%s'", sidecarDBIdentifier, uuid), "", false)
+	require.NoError(t, err)
+	states := make([]string, 0, len(result.Rows))
+	for _, row := range result.Rows {
+		states = append(states, row[0].ToString())
+	}
+	slices.Sort(states)
+	return states
+}
+
+func testPartialSwitches(t *testing.T, onlineDDL *reshardOnlineDDL) {
 	// nothing switched
 	require.Contains(t, getCurrentStatus(t), wrangler.WorkflowStateNotSwitched)
 	tstWorkflowSwitchReads(t, "replica,rdonly", "zone1")
@@ -671,10 +772,46 @@ func testPartialSwitches(t *testing.T) {
 	tstWorkflowSwitchReads(t, "", "")
 	checkStates(t, wrangler.WorkflowStateNotSwitched, wrangler.WorkflowStateReadsSwitched)
 
+	if onlineDDL != nil {
+		// A migration that is still running on the source shards is not
+		// migrated: SwitchWrites refuses it by name, before it changes
+		// anything, and goes ahead once the migration is done. A table
+		// rebuild is used so that the source and target shards' schemas
+		// stay the same whatever happens to it.
+		// The keyspace has its 2 source and 4 target shards by now, and a
+		// vtctldclient ApplySchema runs the migration on all 6 (one sent
+		// through VTGate would reach the serving primaries only, the source
+		// shards before the switch); the source shards' streams are the ones
+		// that matter to SwitchWrites.
+		runningUUID := submitOnlineDDL(t, "online --postpone-completion", defaultTargetKs, "alter table loadtest engine=innodb")
+		waitForOnlineDDLStatus(t, defaultTargetKs, runningUUID, vtctldatapb.SchemaMigration_RUNNING, 6)
+		waitForOnlineDDLStreams(t, defaultTargetKs, runningUUID, []string{"-80", "80-"})
+		err := tstWorkflowAction(t, workflowActionSwitchTraffic, "primary", "")
+		require.ErrorContains(t, err, fmt.Sprintf("cannot migrate while Online DDL migration %s is running on source shard", runningUUID))
+		require.Contains(t, getCurrentStatus(t), wrangler.WorkflowStateReadsSwitched, "the refused SwitchWrites changed nothing")
+		output, err := vc.VtctldClient.ExecuteCommandWithOutput("OnlineDDL", "cancel", defaultTargetKs, runningUUID)
+		require.NoError(t, err, output)
+		waitForOnlineDDLStatus(t, defaultTargetKs, runningUUID, vtctldatapb.SchemaMigration_CANCELLED, 6)
+	}
+
 	tstWorkflowSwitchWrites(t)
 	currentState = nextState
 	nextState = wrangler.WorkflowStateAllSwitched
 	checkStates(t, currentState, nextState)
+
+	if onlineDDL != nil {
+		// The completed migration's streams were neither migrated nor
+		// restarted: they stay stopped on the source shards, waiting for the
+		// executor, and the target shards have none.
+		for _, shard := range []string{"-80", "80-"} {
+			require.Equal(t, []string{"Stopped"}, onlineDDLStreamStates(t, defaultTargetKs, shard, onlineDDL.completedUUID),
+				"the completed migration's stream on source shard %s", shard)
+		}
+		for _, shard := range []string{"-40", "40-80", "80-c0", "c0-"} {
+			require.Empty(t, onlineDDLStreamStates(t, defaultTargetKs, shard, onlineDDL.completedUUID),
+				"the completed migration's stream must not be migrated to target shard %s", shard)
+		}
+	}
 
 	tstWorkflowSwitchWrites(t)
 	checkStates(t, nextState, nextState) // idempotency
@@ -700,7 +837,7 @@ func testPartialSwitches(t *testing.T) {
 	checkStates(t, currentState, nextState)
 }
 
-func testRestOfWorkflow(t *testing.T) {
+func testRestOfWorkflow(t *testing.T, onlineDDL *reshardOnlineDDL) {
 	// Relax the throttler so that it does not cause switches to fail because it can block
 	// the catchup for the intra-keyspace materialization.
 	req := &vtctldatapb.UpdateThrottlerConfigRequest{
@@ -711,7 +848,7 @@ func testRestOfWorkflow(t *testing.T) {
 	res, err := throttler.UpdateThrottlerTopoConfigRaw(vc.VtctldClient, defaultTargetKs, req, nil, nil)
 	require.NoError(t, err, res)
 
-	testPartialSwitches(t)
+	testPartialSwitches(t, onlineDDL)
 
 	// test basic forward and reverse flows
 	waitForLowLag(t, defaultTargetKs, "wf1")

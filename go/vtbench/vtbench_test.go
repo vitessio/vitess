@@ -280,8 +280,8 @@ func TestBenchClientLoopContinueOnError(t *testing.T) {
 }
 
 // TestBenchClientLoopLogsQueryError checks the level a failed query is logged
-// at: V(1) for each failure when the loop continues on error, so not at the
-// default verbosity, and ERROR when it stops. It also checks that error_code
+// at: DEBUG for each failure when the loop continues on error, so not at the
+// default level, and ERROR when it stops. It also checks that error_code
 // comes from vtbench's classification, which maps a MySQL error's code.
 func TestBenchClientLoopLogsQueryError(t *testing.T) {
 	queryErr := sqlerror.NewSQLError(sqlerror.ERDupEntry, "23000", "duplicate entry")
@@ -297,16 +297,20 @@ func TestBenchClientLoopLogsQueryError(t *testing.T) {
 	runClientLoop(t.Context(), b, conn)
 	assert.Empty(t, logs.Records(t))
 
-	logs = logtest.Capture(t, slog.Level(-1))
+	logs = logtest.Capture(t, slog.LevelDebug)
 	b = newBenchForTest(1, 2)
 	b.ContinueOnError = true
 	runClientLoop(t.Context(), b, conn)
 
-	records := logs.Records(t)
-	require.Len(t, records, 2)
-	for _, record := range records {
-		assert.Equal(t, "query error", record["msg"])
-		assert.Equal(t, "INFO", record["level"])
+	var queryErrorRecords []map[string]any
+	for _, record := range logs.Records(t) {
+		if record["msg"] == "query error" {
+			queryErrorRecords = append(queryErrorRecords, record)
+		}
+	}
+	require.Len(t, queryErrorRecords, 2)
+	for _, record := range queryErrorRecords {
+		assert.Equal(t, "DEBUG", record["level"])
 	}
 
 	logs.Reset()

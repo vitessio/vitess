@@ -116,11 +116,12 @@ func NoTestMycnfHook(t *testing.T) {
 	// this is not being passed, so it should be nil
 	os.Setenv("MY_VAR", "myvalue")
 
-	dbconfigs.GlobalDBConfigs.InitWithSocket(cnf.SocketFile, collations.MySQL8())
+	err := dbconfigs.GlobalDBConfigs.InitWithSocket(cnf.SocketFile, collations.MySQL8())
+	require.NoError(t, err)
 	mysqld := NewMysqld(&dbconfigs.GlobalDBConfigs)
 	servenv.OnClose(mysqld.Close)
 
-	err := mysqld.InitConfig(cnf)
+	err = mysqld.InitConfig(cnf)
 	require.NoError(t, err)
 
 	_, err = os.ReadFile(cnf.Path)

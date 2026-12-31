@@ -27,6 +27,7 @@ import (
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtorc/inst"
 )
 
@@ -67,13 +68,23 @@ func RefreshAllKeyspacesAndShards(ctx context.Context) error {
 		}
 
 		eg.Go(func() error {
-			return refreshKeyspaceHelper(egCtx, keyspace)
+			return ignoreNoNode(refreshKeyspaceHelper(egCtx, keyspace))
 		})
 		eg.Go(func() error {
-			return refreshAllShards(egCtx, keyspace)
+			return ignoreNoNode(refreshAllShards(egCtx, keyspace))
 		})
 	}
 	return eg.Wait()
+}
+
+// ignoreNoNode drops the error for a keyspace that is not in the topo, so that
+// one deleted or not yet created keyspace does not cancel the refresh of the
+// others. The refresh functions have already logged it.
+func ignoreNoNode(err error) error {
+	if topo.IsErrType(vterrors.RootCause(err), topo.NoNode) {
+		return nil
+	}
+	return err
 }
 
 // RefreshKeyspaceAndShard refreshes the keyspace record and shard record for the given keyspace and shard.
@@ -88,6 +99,9 @@ func RefreshKeyspaceAndShard(keyspaceName string, shardName string) error {
 // shouldWatchShard returns true if a shard is within the shardsToWatch
 // ranges for it's keyspace.
 func shouldWatchShard(shard *topo.ShardInfo) bool {
+	if ringSize > 1 && !isInRingSegment(shard.Keyspace(), shard.ShardName(), ringIndex, ringSize, ringWatchersPerShard) {
+		return false
+	}
 	if len(shardsToWatch) == 0 {
 		return true
 	}
@@ -137,9 +151,12 @@ func refreshKeyspaceHelper(ctx context.Context, keyspaceName string) error {
 func refreshAllShards(ctx context.Context, keyspaceName string) error {
 	// get all shards for keyspace name.
 	shardInfos, err := ts.FindAllShardsInKeyspace(ctx, keyspaceName, &topo.FindAllShardsInKeyspaceOptions{
-		// Fetch shard records concurrently to speed up discovery. A typical
-		// Vitess cluster will have 1-3 vtorc instances deployed, so there is
-		// little risk of a thundering herd.
+		// Fetch shard records concurrently to speed up discovery. Note that
+		// ring partitioning (--ring-size) filters shards only after this
+		// call, so every instance still fetches every shard record here on each
+		// refresh; a larger ring multiplies these topo reads rather than
+		// dividing them. Operators running many instances should size the ring
+		// against their topology server accordingly.
 		Concurrency: 8,
 	})
 	if err != nil {

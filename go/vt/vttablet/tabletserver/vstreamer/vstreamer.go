@@ -25,7 +25,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/prototext"
@@ -45,6 +44,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/schema"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/throttle/throttlerapp"
 
 	mysqlbinlog "vitess.io/vitess/go/mysql/binlog"
@@ -72,6 +72,16 @@ var HeartbeatTime = 900 * time.Millisecond
 // us a natural backoff period.
 var fullyThrottledTimeout = 10 * time.Minute
 
+// throttleRetryInterval is how often a throttled stream checks the throttler
+// again, the same pause as the throttler client's own wait.
+const throttleRetryInterval = 250 * time.Millisecond
+
+// FullyThrottledErrorPrefix starts the error a vstreamer returns when it has
+// been fully throttled for longer than fullyThrottledTimeout. VReplication
+// matches it in the error text, the only part of the error that reaches it
+// from a remote source tablet.
+const FullyThrottledErrorPrefix = "vstreamer has been fully throttled for more than"
+
 // vstreamer is for serving a single vreplication stream on the source side.
 type vstreamer struct {
 	ctx    context.Context
@@ -81,6 +91,7 @@ type vstreamer struct {
 	se           *schema.Engine
 	startPos     string
 	filter       *binlogdatapb.Filter
+	tableMatcher *tableRuleMatcher // built from filter on first use: see filterMatcher
 	send         func([]*binlogdatapb.VEvent) error
 	throttlerApp throttlerapp.Name
 
@@ -115,6 +126,10 @@ type vstreamer struct {
 	markHistorianRefreshedForStartup func()
 
 	eventTypesToStream map[binlogdatapb.VEventType]bool
+
+	// throttleCheckForTest, if set, replaces the throttler check, so a test
+	// can throttle and release a running stream.
+	throttleCheckForTest func() (*throttle.CheckResult, bool)
 }
 
 // streamerPlan extends the original plan to also include
@@ -413,66 +428,66 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 	}
 
 	logger := logutil.NewThrottledLogger(vs.vse.GetTabletInfo(), throttledLoggerInterval)
-	throttlerErrs := make(chan error, 1) // How we share the error when we've been fully throttled too long
-	defer close(throttlerErrs)
-	throttleEvents := func(throttledEvents chan mysql.BinlogEvent) {
-		throttledTime := atomic.Int64{}
-		for {
-			// Check throttler.
-			if checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOKOrWaitAppName(ctx, vs.throttlerApp); !ok {
-				// Make sure to leave if context is cancelled.
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					// Do nothing special.
+	// The throttler gates the events case of the select below. While
+	// throttled, the loop stops taking binlog events, which in turn blocks
+	// the binlog connection, but keeps serving vschema changes, errors,
+	// cancellation and heartbeats. Checking here rather than in a goroutine
+	// between the binlog connection and this loop saves a goroutine handoff
+	// per event.
+	var throttledSince time.Time
+	throttleRetry := time.NewTimer(throttleRetryInterval)
+	throttleRetry.Stop()
+	defer throttleRetry.Stop()
+	// retried is set when the last iteration only re-checked the throttler:
+	// the heartbeat timer then keeps running, so that a throttled stream
+	// still sends a heartbeat every HeartbeatTime.
+	retried := false
+	// allowed is set once the throttler has let the next event through, and
+	// cleared when that event is taken. The throttler is checked once per
+	// event, before taking it, and not again while the stream waits for it:
+	// a stream that is idle when it becomes throttled isn't counted as
+	// throttled and doesn't reach the fully-throttled timeout, as with the
+	// forwarding goroutine this replaced. Its heartbeats still report the
+	// throttler's state.
+	allowed := false
+
+	for {
+		if !retried {
+			// Since Go 1.23, Reset leaves no stale tick in the channel to drain.
+			hbTimer.Reset(HeartbeatTime)
+		}
+		retried = false
+
+		throttledEvents := events
+		var throttleRetryC <-chan time.Time
+		if !allowed {
+			checkResult, ok := vs.throttleCheckOK(ctx)
+			if ok {
+				allowed = true
+				if !throttledSince.IsZero() {
+					throttledSince = time.Time{} // We are no longer fully throttled
+					throttleRetry.Stop()
 				}
+			} else {
 				vs.vse.throttledCounts.Add(1)
-				curtime := time.Now().Unix()
-				if !throttledTime.CompareAndSwap(0, curtime) {
-					if curtime-throttledTime.Load() > int64(fullyThrottledTimeout.Seconds()) {
-						throttlerErrs <- vterrors.Errorf(vtrpcpb.Code_INTERNAL, "vstreamer has been fully throttled for more than %v, giving up so that we can retry", fullyThrottledTimeout)
-						return
-					}
+				now := time.Now()
+				if throttledSince.IsZero() {
+					throttledSince = now
+				} else if now.Sub(throttledSince) > fullyThrottledTimeout {
+					vs.vse.errorCounts.Add(fullyThrottledMetricLabel, 1)
+					return vterrors.Errorf(vtrpcpb.Code_INTERNAL, "%s %v, giving up so that we can retry", FullyThrottledErrorPrefix, fullyThrottledTimeout)
 				}
 				attrs := append([]slog.Attr{slog.String("workflow", vs.filter.GetWorkflowName())}, checkResult.LogAttrs()...)
 				logger.Info("vstreamer throttled", attrs...)
-				continue
+				throttledEvents = nil // Don't take events until the throttler allows it.
+				throttleRetry.Reset(throttleRetryInterval)
+				throttleRetryC = throttleRetry.C
 			}
-			throttledTime.Store(0) // We are no longer fully throttled
-			select {
-			case ev, ok := <-events:
-				if ok {
-					select {
-					case throttledEvents <- ev:
-					case <-ctx.Done():
-						return
-					}
-				} else {
-					close(throttledEvents)
-					return
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-	// throttledEvents can be read just like you would read from events
-	// throttledEvents pulls data from events, but throttles pulling data,
-	// which in turn blocks the BinlogConnection from pushing events to the channel
-	throttledEvents := make(chan mysql.BinlogEvent)
-	go throttleEvents(throttledEvents)
-
-	for {
-		hbTimer.Reset(HeartbeatTime)
-		// Drain event if timer fired before reset.
-		select {
-		case <-hbTimer.C:
-		default:
 		}
 
 		select {
 		case ev, ok := <-throttledEvents:
+			allowed = false
 			if !ok {
 				select {
 				case err := <-errs:
@@ -510,13 +525,12 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			}
 		case err := <-errs:
 			return err
-		case throttlerErr := <-throttlerErrs:
-			vs.vse.errorCounts.Add(fullyThrottledMetricLabel, 1)
-			return throttlerErr
 		case <-ctx.Done():
 			return nil
+		case <-throttleRetryC:
+			retried = true
 		case <-hbTimer.C:
-			checkResult, ok := vs.vse.throttlerClient.ThrottleCheckOK(ctx, vs.throttlerApp)
+			checkResult, ok := vs.throttleCheckOK(ctx)
 			if err := injectHeartbeat(!ok, checkResult.Summary()); err != nil {
 				if err == io.EOF {
 					return nil
@@ -526,6 +540,23 @@ func (vs *vstreamer) parseEvents(ctx context.Context, events <-chan mysql.Binlog
 			}
 		}
 	}
+}
+
+// filterMatcher returns the matcher for the stream's filter, which it builds
+// on first use.
+func (vs *vstreamer) filterMatcher() *tableRuleMatcher {
+	if vs.tableMatcher == nil {
+		vs.tableMatcher = newTableRuleMatcher(vs.filter)
+	}
+	return vs.tableMatcher
+}
+
+// throttleCheckOK checks the throttler for this stream, without waiting.
+func (vs *vstreamer) throttleCheckOK(ctx context.Context) (*throttle.CheckResult, bool) {
+	if vs.throttleCheckForTest != nil {
+		return vs.throttleCheckForTest()
+	}
+	return vs.vse.throttlerClient.ThrottleCheckOK(ctx, vs.throttlerApp)
 }
 
 // parseEvent parses an event from the binlog and converts it to a list of VEvents.
@@ -691,7 +722,7 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 					Gtid: replication.EncodePosition(vs.pos),
 				})
 			}
-			if mustSendDDL(q, vs.cp.DBName(), vs.filter, vs.vse.env.Environment().Parser()) {
+			if mustSendDDL(q, vs.cp.DBName(), vs.filterMatcher(), vs.vse.env.Environment().Parser()) {
 				vevents = append(vevents, &binlogdatapb.VEvent{
 					Type:      binlogdatapb.VEventType_DDL,
 					Statement: q.SQL,
@@ -803,7 +834,12 @@ func (vs *vstreamer) parseEvent(ev mysql.BinlogEvent, bufferAndTransmit func(vev
 			vs.plans[id] = nil
 			return nil, nil
 		}
-		if !ruleMatches(tm.Name, vs.filter) {
+		// Unlike the two cases above, an unmatched table gets no cached nil
+		// plan: a cached nil plan is reused for any later table with the same
+		// id, without checking its name. Table ids are reused after a mysqld
+		// restart, so a matching table could then get that id, and its rows
+		// would be skipped.
+		if !vs.filterMatcher().matches(tm.Name) {
 			return nil, nil
 		}
 

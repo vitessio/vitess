@@ -18,7 +18,6 @@ package mysql
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"path"
 	"reflect"
@@ -83,8 +82,7 @@ func TestValidCert(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		path.Join(root, "ca-crl.pem"),
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err, "TLSServerConfig failed: %v", err)
 
 	l.TLSConfig.Store(serverConfig)
@@ -147,8 +145,7 @@ func TestNoCert(t *testing.T) {
 		path.Join(root, "server-key.pem"),
 		path.Join(root, "ca-cert.pem"),
 		path.Join(root, "ca-crl.pem"),
-		"",
-		tls.VersionTLS12)
+		"")
 	require.NoError(t, err, "TLSServerConfig failed: %v", err)
 
 	l.TLSConfig.Store(serverConfig)
