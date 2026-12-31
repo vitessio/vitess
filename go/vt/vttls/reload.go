@@ -92,6 +92,11 @@ type clientCRLState struct {
 	// in an incomplete PEM block and that a config passed over, so that a
 	// client warns once per change of them, not on every config it builds.
 	incomplete [sha256.Size]byte
+	// loaded is the ClientCRLLoads of the read of the file that crls were
+	// kept from, so that credentials fall back to them only when they were
+	// loaded after the config the credentials use was built, see
+	// LastLoadedClientConfig.
+	loaded uint64
 }
 
 // clientFileContents are the contents of the files of a clientFilesKey.
@@ -137,6 +142,9 @@ var (
 	// each path once did before reloads.
 	clientFilesLocks      sync.Map
 	cachedFilesGeneration atomic.Uint64
+	// clientCRLLoads numbers the loads of the CRL files of client configs,
+	// see ClientCRLLoads.
+	clientCRLLoads atomic.Uint64
 
 	// readFile reads the certificate, key, CA and CRL files, see
 	// readTLSFile. Tests replace it to change the files between two reads.
@@ -281,6 +289,16 @@ func endsInCutOffBegin(rest []byte) bool {
 // ClientConfig before it changed may hold what the files held before.
 func CachedFilesGeneration() uint64 {
 	return cachedFilesGeneration.Load()
+}
+
+// ClientCRLLoads returns a number that grows whenever ClientConfig or
+// ReloadCachedFiles loads what the configs built from a CRL file check, and
+// stores it for LastLoadedClientConfig. Credentials that read it before they
+// build a config are no older than any such load that it counts: a read of a
+// CRL file that is not a regular file, such as a named pipe, which
+// ClientConfig takes as it is, stores nothing.
+func ClientCRLLoads() uint64 {
+	return clientCRLLoads.Load()
 }
 
 // loadClientFiles returns what the files of k hold, read on the first call
@@ -541,7 +559,7 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 	if err != nil {
 		return nil, nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest, loaded: clientCRLLoads.Add(1)}
 	if missing != nil {
 		state.missing = missing.Error()
 		if state.missing != previous.missing {
@@ -710,7 +728,7 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
 		return false, nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest, loaded: clientCRLLoads.Add(1)}
 	if missing != nil {
 		state.missing = missing.Error()
 	}

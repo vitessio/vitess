@@ -189,7 +189,14 @@ func clientConfig(mode SslMode, cert, key, ca, crl, name string, reloaded bool) 
 // a CA that a later reload added would otherwise be trusted with none of its
 // CRLs. It fails unless FilesReloaded, and for settings without a CRL file,
 // which have nothing that a config could fail on after the first one.
-func LastLoadedClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
+//
+// It also fails unless the CRLs were loaded after the ClientCRLLoads after,
+// which the caller read before it built the config it uses: a config built
+// since is no older than they are, and may be newer, as one built from a CRL
+// file that is a named pipe is, whose CRLs no load stores. Falling back to
+// CRLs loaded while the file was still a regular file would then drop the
+// revocations that only the pipe gave.
+func LastLoadedClientConfig(mode SslMode, cert, key, ca, crl, name string, after uint64) (*tls.Config, error) {
 	k := clientFilesKey{ca: ca}
 	if cert != "" && key != "" {
 		k.cert, k.key = cert, key
@@ -199,6 +206,9 @@ func LastLoadedClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls
 		return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "no CRLs of the CRL file %s were loaded with the files of its configuration", crl)
 	}
 	state := p.(*clientCRLState)
+	if state.loaded <= after {
+		return nil, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "the CRLs of the CRL file %s were last loaded with the files of its configuration before the config in use was built", crl)
+	}
 	checker, err := newCRLCheckerFrom(state.crls, state.files.caCertificates)
 	if err != nil {
 		return nil, err

@@ -494,7 +494,7 @@ func TestSecureCredentialsRebuildOnceACutOffCRLFileIsPutBack(t *testing.T) {
 
 // noFallback is the fallback of credentials for which no reload loaded
 // anything to fall back to.
-func noFallback() (*tls.Config, error) {
+func noFallback(uint64) (*tls.Config, error) {
 	return nil, errors.New("nothing was loaded to fall back to")
 }
 

@@ -46,15 +46,18 @@ type reloadingCreds struct {
 	// see vttls.ReloadedClientConfig.
 	rebuild func() (*tls.Config, error)
 	// fallback builds the config from what the last reload loaded, without
-	// reading the files, for when rebuild fails; see current.
-	fallback func() (*tls.Config, error)
+	// reading the files, for when rebuild fails, and fails unless that was
+	// loaded after the vttls.ClientCRLLoads it is given; see current.
+	fallback func(after uint64) (*tls.Config, error)
 
 	mu sync.Mutex
 	// generation is the vttls.CachedFilesGeneration creds was built
 	// at, and failedGeneration the last one creds failed to be built
 	// again at, which was logged.
 	generation, failedGeneration uint64
-	creds                        credentials.TransportCredentials
+	// loaded is the vttls.ClientCRLLoads read before creds was built.
+	loaded uint64
+	creds  credentials.TransportCredentials
 }
 
 // newReloadingCreds returns the credentials of the config that build builds,
@@ -62,13 +65,14 @@ type reloadingCreds struct {
 // connection dialed before reloads did. A first build that fails fails them,
 // as new connections fail while the files cannot be used. rebuild builds them
 // again after a reload, and fallback when rebuild fails.
-func newReloadingCreds(build, rebuild, fallback func() (*tls.Config, error)) (*reloadingCreds, error) {
+func newReloadingCreds(build, rebuild func() (*tls.Config, error), fallback func(after uint64) (*tls.Config, error)) (*reloadingCreds, error) {
 	generation := vttls.CachedFilesGeneration()
+	loaded := vttls.ClientCRLLoads()
 	config, err := build()
 	if err != nil {
 		return nil, err
 	}
-	return &reloadingCreds{rebuild: rebuild, fallback: fallback, generation: generation, creds: credentials.NewTLS(config)}, nil
+	return &reloadingCreds{rebuild: rebuild, fallback: fallback, generation: generation, loaded: loaded, creds: credentials.NewTLS(config)}, nil
 }
 
 // current returns the credentials built from what the files hold now.
@@ -79,18 +83,23 @@ func newReloadingCreds(build, rebuild, fallback func() (*tls.Config, error)) (*r
 // it was. The credentials built before are not kept instead: for a
 // connection that stays healthy, they can be the ones it was dialed with,
 // and miss every reload since, such as one that read a CRL revoking the
-// server, or removed the server's CA. Only when fallback fails too do they
-// stay in use.
+// server, or removed the server's CA. They stay in use only when fallback
+// fails too, as it does when nothing was loaded after they were built: they
+// are then no older than what was loaded last, and newer when they were built
+// from a CRL file that is a named pipe, which the first build reads as it is,
+// and whose CRLs no load stores.
 func (c *reloadingCreds) current() credentials.TransportCredentials {
 	generation := vttls.CachedFilesGeneration()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation != c.generation {
+		loaded := vttls.ClientCRLLoads()
 		config, err := c.rebuild()
 		if err != nil {
-			fallback, fallbackErr := c.fallback()
+			fallback, fallbackErr := c.fallback(c.loaded)
 			if fallbackErr == nil {
 				c.creds = credentials.NewTLS(fallback)
+				c.loaded = loaded
 			}
 			if c.failedGeneration != generation {
 				c.failedGeneration = generation
@@ -103,6 +112,7 @@ func (c *reloadingCreds) current() credentials.TransportCredentials {
 		} else {
 			c.creds = credentials.NewTLS(config)
 			c.generation = generation
+			c.loaded = loaded
 		}
 	}
 	return c.creds
@@ -130,7 +140,7 @@ func (c *reloadingCreds) Info() credentials.ProtocolInfo {
 func (c *reloadingCreds) Clone() credentials.TransportCredentials {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &reloadingCreds{rebuild: c.rebuild, fallback: c.fallback, generation: c.generation, creds: c.creds.Clone()}
+	return &reloadingCreds{rebuild: c.rebuild, fallback: c.fallback, generation: c.generation, loaded: c.loaded, creds: c.creds.Clone()}
 }
 
 // OverrideServerName is deprecated in gRPC, and not supported: the
