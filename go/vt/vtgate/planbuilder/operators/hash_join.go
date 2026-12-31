@@ -169,7 +169,7 @@ func (hj *HashJoin) planOffsets(ctx *plancontext.PlanningContext) Operator {
 		var column *ProjExpr
 		var pureOffset bool
 
-		if ctx.SemTable.RecursiveDeps(in.expr).IsEmpty() {
+		if sqlparser.IsLiteral(in.expr) {
 			// The join can't return a constant on its own, so the left input returns it.
 			offset := hj.LHS.AddColumn(ctx, true, false, aeWrap(in.expr))
 			hj.ColumnOffsets = append(hj.ColumnOffsets, ToLeftOffset(offset))

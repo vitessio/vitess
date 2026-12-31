@@ -5884,6 +5884,64 @@
     }
   },
   {
+    "comment": "hash join with a volatile function that is evaluated for each joined row",
+    "query": "select u.foo, uuid() from user u left join (select col, foo from music limit 10) m on m.col = u.col",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "select u.foo, uuid() from user u left join (select col, foo from music limit 10) m on m.col = u.col",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "u.foo as foo",
+          "uuid() as uuid()"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Join",
+            "Variant": "HashLeftJoin",
+            "Collation": "binary",
+            "ComparisonType": "FLOAT64",
+            "JoinColumnIndexes": "-2",
+            "Predicate": "u.col = m.col",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select u.col, u.foo from `user` as u where 1 != 1",
+                "Query": "select u.col, u.foo from `user` as u"
+              },
+              {
+                "OperatorType": "Limit",
+                "Count": "10",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select m.col, m.foo from (select col, foo from music where 1 != 1) as m where 1 != 1",
+                    "Query": "select m.col, m.foo from (select col, foo from music) as m limit 10"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "unexpanded columns are fine if we can push down into single route",
     "query": "select x from (select t.*, 1 as x from unsharded t union select t.*, 1 as x from unsharded t) as x",
     "plan": {
