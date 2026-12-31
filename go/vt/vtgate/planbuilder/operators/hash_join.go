@@ -111,21 +111,6 @@ func (hj *HashJoin) AddColumn(ctx *plancontext.PlanningContext, reuseExisting bo
 	}
 
 	hj.columns.add(expr.Expr)
-	if hj.offset {
-		// The offsets are planned already, so the inputs have to return the new column too.
-		if ctx.SemTable.RecursiveDeps(expr.Expr).IsSolvedBy(TableID(hj.LHS)) {
-			// This includes constants, which the join can't return on its own.
-			offset := hj.LHS.AddColumn(ctx, true, false, expr)
-			hj.ColumnOffsets = append(hj.ColumnOffsets, ToLeftOffset(offset))
-		} else if _, pureOffset := hj.addColumn(ctx, expr.Expr); !pureOffset {
-			panic(vterrors.VT12001("hash join: late column " + sqlparser.String(expr.Expr)))
-		}
-		// An expression over several input columns has one column but several offsets, so the two can be misaligned.
-		offset, last := len(hj.columns.columns)-1, len(hj.ColumnOffsets)-1
-		if offset > last || hj.ColumnOffsets[offset] != hj.ColumnOffsets[last] {
-			panic(vterrors.VT12001("hash join: late column " + sqlparser.String(expr.Expr)))
-		}
-	}
 	return len(hj.columns.columns) - 1
 }
 
@@ -134,6 +119,12 @@ func (hj *HashJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, un
 
 	if len(hj.ColumnOffsets) <= offset {
 		panic(vterrors.VT13001("offset out of range"))
+	}
+
+	// check if it already exists
+	wsExpr := weightStringFor(hj.columns.columns[offset].expr)
+	if index := hj.FindCol(ctx, wsExpr, false); index != -1 {
+		return index
 	}
 
 	i := hj.ColumnOffsets[offset]
@@ -145,7 +136,6 @@ func (hj *HashJoin) AddWSColumn(ctx *plancontext.PlanningContext, offset int, un
 		out = hj.RHS.AddWSColumn(ctx, FromRightOffset(i), underRoute)
 		out = ToRightOffset(out)
 	}
-	hj.columns.add(weightStringFor(hj.columns.columns[offset].expr))
 	hj.ColumnOffsets = append(hj.ColumnOffsets, out)
 	return len(hj.ColumnOffsets) - 1
 }
@@ -168,15 +158,6 @@ func (hj *HashJoin) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	eexprs := slice.Map(hj.columns.columns, func(in hashJoinColumn) *ProjExpr {
 		var column *ProjExpr
 		var pureOffset bool
-
-		if sqlparser.IsLiteral(in.expr) {
-			// The join can't return a constant on its own, so the left input returns it.
-			offset := hj.LHS.AddColumn(ctx, true, false, aeWrap(in.expr))
-			hj.ColumnOffsets = append(hj.ColumnOffsets, ToLeftOffset(offset))
-			column = newProjExpr(aeWrap(in.expr))
-			column.Info = Offset(len(hj.ColumnOffsets) - 1)
-			return column
-		}
 
 		switch in.side {
 		case Unknown:

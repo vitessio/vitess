@@ -184,8 +184,7 @@ var _ selectExpressions = (*Projection)(nil)
 // used to change the name and order of the columns in the final output
 func createSimpleProjection(ctx *plancontext.PlanningContext, selExprs []sqlparser.SelectExpr, src Operator) *Projection {
 	p := newAliasedProjection(src)
-	aligned := isUnion(src) && colNamesAlign(selExprs, src.GetSelectExprs(ctx))
-	for i, e := range selExprs {
+	for _, e := range selExprs {
 		ae, isAe := e.(*sqlparser.AliasedExpr)
 		if !isAe {
 			panic(vterrors.VT09015())
@@ -201,10 +200,7 @@ func createSimpleProjection(ctx *plancontext.PlanningContext, selExprs []sqlpars
 			}
 		}
 
-		offset := i
-		if !aligned {
-			offset = p.Source.AddColumn(ctx, true, false, ae)
-		}
+		offset := p.Source.AddColumn(ctx, true, false, ae)
 		expr := newProjExpr(ae)
 		expr.Info = Offset(offset)
 		p.addProjExpr(expr)
@@ -609,12 +605,4 @@ func (p *Projection) planOffsets(ctx *plancontext.PlanningContext) Operator {
 
 func (p *Projection) introducesTableID() semantics.TableSet {
 	return p.DT.introducesTableID()
-}
-
-func isUnion(op Operator) bool {
-	if limit, ok := op.(*Limit); ok {
-		op = limit.Source
-	}
-	_, ok := op.(*Union)
-	return ok
 }
