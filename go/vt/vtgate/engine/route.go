@@ -106,6 +106,10 @@ type Route struct {
 	// RoutingParameters parameters required for query routing.
 	*RoutingParameters
 
+	// NoRouteQuery optionally replaces Query only for the arbitrary-shard
+	// pass, when reusing the original SQL could include rows from that shard.
+	NoRouteQuery string
+
 	// NoRoutesSpecialHandling will make the route send a query to arbitrary shard if the routing logic can't find
 	// the correct shard. This is important for queries where no matches does not mean empty result - examples would be:
 	// select count(*) from tbl where lookupColumn = 'not there'
@@ -158,6 +162,7 @@ func (route *Route) executeShards(
 		ctx = context.WithValue(ctx, IgnoreReserveTxn, true)
 	}
 
+	query := route.Query
 	// No route.
 	if len(rss) == 0 {
 		if !route.NoRoutesSpecialHandling {
@@ -175,16 +180,19 @@ func (route *Route) executeShards(
 		// the query contains a predicate that make it not match any rows on that shard. (If they did,
 		// we should have gotten that shard back already from findRoute)
 		var err error
+		query = route.queryOnRouteMiss()
 		rss, bvs, err = route.anyShard(ctx, vcursor, bindVars)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	queries := getQueries(route.Query, bvs)
+	queries := getQueries(query, bvs)
 	result, errs := vcursor.ExecuteMultiShard(ctx, route, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, route.FetchLastInsertID)
 
-	route.executeWarmingReplicaRead(ctx, vcursor, bindVars, queries)
+	if query == route.Query {
+		route.executeWarmingReplicaRead(ctx, vcursor, bindVars, queries)
+	}
 
 	if errs != nil {
 		errs = filterOutNilErrors(errs)
@@ -251,6 +259,7 @@ func (route *Route) streamExecuteShards(
 	rss []*srvtopo.ResolvedShard,
 	bvs []map[string]*querypb.BindVariable,
 ) error {
+	query := route.Query
 	// No route.
 	if len(rss) == 0 {
 		if !route.NoRoutesSpecialHandling {
@@ -272,6 +281,7 @@ func (route *Route) streamExecuteShards(
 		// the query contains a predicate that make it not match any rows on that shard. (If they did,
 		// we should have gotten that shard back already from findRoute)
 		var err error
+		query = route.queryOnRouteMiss()
 		rss, bvs, err = route.anyShard(ctx, vcursor, bindVars)
 		if err != nil {
 			return err
@@ -279,7 +289,7 @@ func (route *Route) streamExecuteShards(
 	}
 
 	if len(route.OrderBy) == 0 || len(rss) == 1 {
-		errs := vcursor.StreamExecuteMulti(ctx, route, route.Query, rss, bvs, false /* rollbackOnError */, false /* autocommit */, route.FetchLastInsertID, func(qr *sqltypes.Result) error {
+		errs := vcursor.StreamExecuteMulti(ctx, route, query, rss, bvs, false /* rollbackOnError */, false /* autocommit */, route.FetchLastInsertID, func(qr *sqltypes.Result) error {
 			return callback(qr.Truncate(route.TruncateColumnCount))
 		})
 		if len(errs) > 0 {
@@ -379,6 +389,13 @@ func (route *Route) sort(in *sqltypes.Result) (*sqltypes.Result, error) {
 
 	err := route.OrderBy.SortResult(out)
 	return out, err
+}
+
+func (route *Route) queryOnRouteMiss() string {
+	if route.NoRouteQuery != "" {
+		return route.NoRouteQuery
+	}
+	return route.Query
 }
 
 func (route *Route) description() PrimitiveDescription {

@@ -1,0 +1,11 @@
+{
+  "sharded": false,
+  "foreignKeyMode": "managed",
+  "tables": {
+    "unsharded": {},
+    "join_22452_parent": {},
+    "join_22452_child": {},
+    "join_22452_middle": {},
+    "join_22452_edge": {}
+  }
+}

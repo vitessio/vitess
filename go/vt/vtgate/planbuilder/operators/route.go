@@ -52,6 +52,10 @@ type (
 		// this field will contain the conditions under which this route is valid
 		Conditions []engine.Condition
 
+		// PreserveReferenceRows requires a one-shard execution even if
+		// the nullable side of a reference LEFT JOIN maps to no shard.
+		PreserveReferenceRows bool
+
 		ResultColumns int
 	}
 
@@ -66,6 +70,10 @@ type (
 	VindexPlusPredicates struct {
 		TableID   semantics.TableSet
 		ColVindex *vindexes.ColumnVindex
+
+		// nullExtended marks a vindex in the nullable input of an outer join.
+		// Only supported null-rejecting filters may use it to narrow the merged route.
+		nullExtended bool
 
 		// during planning, we store the alternatives found for this route in this slice
 		Options []*VindexOption
@@ -544,8 +552,9 @@ func createAlternateRoutesFromVSchemaTable(
 
 func (r *Route) AddPredicate(ctx *plancontext.PlanningContext, expr sqlparser.Expr) Operator {
 	// first we see if the predicate changes how we route
-	newRouting := UpdateRoutingLogic(ctx, expr, r.Routing)
-	r.Routing = newRouting
+	if !r.PreserveReferenceRows {
+		r.Routing = UpdateRoutingLogic(ctx, expr, r.Routing)
+	}
 
 	// we also need to push the predicate down into the query
 	r.Source = r.Source.AddPredicate(ctx, expr)

@@ -302,13 +302,15 @@ func (v *VExplain) collectMySQLExplainTasks(ctx context.Context, vcursor VCursor
 		// marked for no-routes special handling (e.g. an aggregate SELECT whose
 		// predicate maps to no shard), the real query would still be sent to an
 		// arbitrary shard. Fall back to anyShard so EXPLAIN reflects that.
+		query := prim.Query
 		if len(rss) == 0 && prim.NoRoutesSpecialHandling {
+			query = prim.queryOnRouteMiss()
 			rss, bvs, err = prim.anyShard(ctx, vcursor, bindVars)
 			if err != nil {
 				return err
 			}
 		}
-		appendMySQLExplainTasks(tasks, prim, rss, getQueries(prim.Query, bvs))
+		appendMySQLExplainTasks(tasks, prim, rss, getQueries(query, bvs))
 	case *Send:
 		// A read Send targets an explicit shard/keyrange destination, so its shards
 		// resolve without executing the query. DML/DDL sends are rejected at plan

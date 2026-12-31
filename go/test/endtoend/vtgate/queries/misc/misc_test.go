@@ -55,6 +55,93 @@ func start(t *testing.T) (utils.MySQLCompare, func()) {
 	}
 }
 
+// TestNestedNullableJoin22443 compares null extension and a caller's outer
+// filter against MySQL. The literal disjunction also exercises VTGate's query
+// normalization, which turns the literals into bind variables.
+func TestNestedNullableJoin22443(t *testing.T) {
+	mcmp, closer := start(t)
+	t.Cleanup(closer)
+	t.Cleanup(func() {
+		mcmp.Exec("delete from join_22443_extra")
+		mcmp.Exec("delete from join_22443_user")
+	})
+	mcmp.Exec("insert into join_22443_user(id) values (1), (2), (3), (4)")
+	mcmp.Exec("insert into join_22443_extra(id, user_id) values (101, 1), (103, 3)")
+
+	const nested = "select u2.id, e.id, ue.id from join_22443_user u2 left join " +
+		"(join_22443_user e join join_22443_extra ue on ue.user_id = e.id"
+	const on = ") on e.id = u2.id"
+	const rows = "[[INT64(1) INT64(1) INT64(101)] [INT64(2) NULL NULL] [INT64(3) INT64(3) INT64(103)] [INT64(4) NULL NULL]]"
+	mcmp.AssertMatchesNoOrder(nested+on, rows)
+	mcmp.AssertMatchesNoOrder(nested+on+" where ue.user_id is null", "[[INT64(2) NULL NULL] [INT64(4) NULL NULL]]")
+	mcmp.AssertMatchesNoOrder(nested+" and (ue.id = 101 or e.id = 3)"+on, rows)
+
+	// IDs 1-3 hash to -80; ID 4 hashes to 80-. The nested vindex
+	// predicate must not prevent the preserved input from reaching 80-.
+	mcmp.AssertMatchesNoOrder(nested+" and e.id = 1"+on,
+		"[[INT64(1) INT64(1) INT64(101)] [INT64(2) NULL NULL] [INT64(3) NULL NULL] [INT64(4) NULL NULL]]")
+
+	// A provably empty nullable input must not make the whole route empty.
+	const unmatched = "[[INT64(1) NULL NULL] [INT64(2) NULL NULL] [INT64(3) NULL NULL] [INT64(4) NULL NULL]]"
+	mcmp.AssertMatchesNoOrder(nested+" and 1 = 0"+on, unmatched)
+	mcmp.AssertMatchesNoOrder(nested+" and ue.user_id = null"+on, unmatched)
+
+	const update = "update join_22443_user u2 left join " +
+		"(join_22443_user e join join_22443_extra ue on ue.user_id = e.id and e.id = 1)" +
+		" on e.id = u2.id set u2.mark = "
+	qr, err := mcmp.ExecAllowAndCompareError(update+"1", utils.CompareOptions{})
+	require.NoError(t, err)
+	require.EqualValues(t, 4, qr.RowsAffected)
+	mcmp.AssertMatchesNoOrder("select id, mark from join_22443_user",
+		"[[INT64(1) INT64(1)] [INT64(2) INT64(1)] [INT64(3) INT64(1)] [INT64(4) INT64(1)]]")
+
+	// A filter on the preserved input can still restrict the UPDATE.
+	qr, err = mcmp.ExecAllowAndCompareError(update+"2 where u2.id = 4", utils.CompareOptions{})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, qr.RowsAffected)
+	mcmp.AssertMatchesNoOrder("select id, mark from join_22443_user",
+		"[[INT64(1) INT64(1)] [INT64(2) INT64(1)] [INT64(3) INT64(1)] [INT64(4) INT64(2)]]")
+}
+
+// TestManagedFKUpdateEmptyNullableInput verifies that the rows selected for a
+// cascade still match the rows written by the parent UPDATE when the nested
+// nullable input cannot match.
+func TestManagedFKUpdateEmptyNullableInput(t *testing.T) {
+	vt := vtParams
+	vt.DbName = uks
+	mcmp, err := utils.NewMySQLCompare(t, vt, mysqlParams)
+	require.NoError(t, err)
+	t.Cleanup(mcmp.Close)
+	t.Cleanup(func() {
+		mcmp.Exec("delete from join_22452_child")
+		mcmp.Exec("delete from join_22452_parent")
+		mcmp.Exec("delete from join_22452_middle")
+		mcmp.Exec("delete from join_22452_edge")
+	})
+
+	require.NoError(t, utils.WaitForAuthoritative(t, uks, "join_22452_parent", clusterInstance.VtgateProcess.ReadVSchema))
+	mcmp.Exec("insert into join_22452_parent(id, code) values (1, 10), (2, 20)")
+	mcmp.Exec("insert into join_22452_child(id, parent_code) values (101, 10), (102, 10), (201, 20)")
+	mcmp.Exec("insert into join_22452_middle(parent_id, edge_id) values (1, 11), (2, 22)")
+	mcmp.Exec("insert into join_22452_edge(id) values (11), (22)")
+
+	const update = "update join_22452_parent p left join " +
+		"(join_22452_middle m join join_22452_edge e on e.id = m.edge_id and 1 = 0) " +
+		"on p.id = m.parent_id set p.code = 30 where p.id = 1"
+	plan := utils.Exec(t, mcmp.VtConn, "vexplain plan "+update)
+	require.Len(t, plan.Rows, 1)
+	require.Contains(t, plan.Rows[0][0].ToString(), "FkCascade", "test must exercise VTGate-managed foreign keys")
+
+	mysqlResult, vtResult := mcmp.ExecNoCompare(update)
+	assert.EqualValues(t, 1, mysqlResult.RowsAffected, "MySQL parent rows changed")
+	assert.Equal(t, mysqlResult.RowsAffected, vtResult.RowsAffected, "Vitess parent rows changed")
+
+	mcmp.AssertMatches("select id, code from join_22452_parent order by id",
+		"[[INT64(1) INT64(30)] [INT64(2) INT64(20)]]")
+	mcmp.AssertMatches("select id, parent_code from join_22452_child order by id",
+		"[[INT64(101) INT64(30)] [INT64(102) INT64(30)] [INT64(201) INT64(20)]]")
+}
+
 func TestBitVals(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()

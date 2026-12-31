@@ -567,6 +567,63 @@ func TestSelectNone(t *testing.T) {
 	expectResult(t, result, &sqltypes.Result{})
 }
 
+func TestRouteReferenceLeftJoinDispatch(t *testing.T) {
+	const query = "select r.id, u.id from ref as r left join (select id from u where id = :id) as u on r.id = u.id"
+	const fallback = "select r.id, u.id from ref as r left join (select id from u where id = :id) as u on false"
+	route := NewRoute(EqualUnique, &vindexes.Keyspace{Name: "ks", Sharded: true}, query, "")
+	route.Vindex = &vindexes.Hash{}
+	route.Values = []evalengine.Expr{evalengine.NewBindVar("id", evalengine.NewType(sqltypes.Unknown, collations.CollationBinaryID))}
+	route.NoRoutesSpecialHandling = true
+	route.NoRouteQuery = fallback
+	for _, tc := range []struct {
+		name  string
+		value sqltypes.Value
+		miss  bool
+	}{
+		{"NULL", sqltypes.NULL, true},
+		{"decimal coercion", sqltypes.NewDecimal("5.0"), true},
+		{"trailing text coercion", sqltypes.NewVarChar("5x"), true},
+		{"ordinary integer", sqltypes.NewInt64(5), false},
+	} {
+		for _, mode := range []string{"execute", "stream"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				bindVars := map[string]*querypb.BindVariable{"id": sqltypes.ValueBindVariable(tc.value)}
+				// Tablet results are stubbed; assert actual shard and query dispatch.
+				referenceID := sqltypes.NewInt64(5)
+				right := referenceID
+				if tc.miss {
+					right = sqltypes.NULL
+				}
+				rows := &sqltypes.Result{Rows: [][]sqltypes.Value{{referenceID, right}}}
+				vc := &loggingVCursor{shards: []string{"-20", "20-"}, results: []*sqltypes.Result{rows}}
+				var result *sqltypes.Result
+				var err error
+				if mode == "stream" {
+					result, err = wrapStreamExecute(route, vc, bindVars, false)
+				} else {
+					result, err = route.TryExecute(t.Context(), vc, bindVars, false)
+				}
+				require.NoError(t, err)
+				require.Equal(t, rows.Rows, result.Rows)
+				if tc.miss {
+					require.Len(t, vc.log, 3)
+					require.Contains(t, vc.log[0], "DestinationNone()")
+					require.Contains(t, vc.log[1], "DestinationAnyShard()")
+					require.Contains(t, vc.log[2], fallback)
+					require.NotContains(t, vc.log[2], query)
+					require.Contains(t, vc.log[2], "ks.-20")
+					require.NotContains(t, vc.log[2], "ks.20-")
+				} else {
+					require.Len(t, vc.log, 2)
+					require.Contains(t, vc.log[0], "DestinationKeyspaceID")
+					require.Contains(t, vc.log[1], query)
+					require.NotContains(t, vc.log[1], fallback)
+				}
+			})
+		}
+	}
+}
+
 func TestSelectEqualUniqueScatter(t *testing.T) {
 	vindex, _ := vindexes.CreateVindex("lookup_unique", "", map[string]string{
 		"table":      "lkp",

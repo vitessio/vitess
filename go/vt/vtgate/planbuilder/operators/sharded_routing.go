@@ -212,7 +212,7 @@ func (tr *ShardedRouting) resetRoutingLogic(ctx *plancontext.PlanningContext) Ro
 	tr.RouteOpCode = engine.Scatter
 	tr.Selected = nil
 	for i, vp := range tr.VindexPreds {
-		tr.VindexPreds[i] = &VindexPlusPredicates{ColVindex: vp.ColVindex, TableID: vp.TableID}
+		tr.VindexPreds[i] = &VindexPlusPredicates{ColVindex: vp.ColVindex, TableID: vp.TableID, nullExtended: vp.nullExtended}
 	}
 
 	var routing Routing = tr
@@ -411,9 +411,22 @@ func (tr *ShardedRouting) haveMatchingVindex(
 	newVindexFound := false
 
 	for _, v := range tr.VindexPreds {
-		// Check if the dependency is solved by the table ID.
-		if !ctx.SemTable.DirectDeps(column).IsSolvedBy(v.TableID) {
+		deps := ctx.SemTable.DirectDeps(column)
+		if !deps.IsSolvedBy(v.TableID) {
 			continue
+		}
+		if v.nullExtended {
+			// An ordinary equality on an exact column dependency rejects the NULL
+			// extension. For now, only restore single-column point lookups.
+			cmp, ok := node.(*sqlparser.ComparisonExpr)
+			if !ok || cmp.Operator != sqlparser.EqualOp || deps != v.TableID || len(v.ColVindex.Columns) != 1 {
+				continue
+			}
+			switch valueExpr.(type) {
+			case *sqlparser.Argument, *sqlparser.Literal:
+			default:
+				continue
+			}
 		}
 
 		switch v.ColVindex.Vindex.(type) {
