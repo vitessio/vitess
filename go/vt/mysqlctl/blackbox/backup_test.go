@@ -447,8 +447,8 @@ func TestExecuteBackupWithSafeUpgrade(t *testing.T) {
 	defer mysqld.Close()
 	mysqld.ExpectedExecuteSuperQueryList = []string{"STOP REPLICA", "START REPLICA"}
 	mysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{
-		"SET GLOBAL innodb_fast_shutdown=0":                                  {},
-		"SELECT FILE_NAME, TABLESPACE_NAME FROM information_schema.FILES .*": {},
+		"SET GLOBAL innodb_fast_shutdown=0": {},
+		`.*information_schema\.FILES.*`:     {},
 	}
 
 	backupResult, err := be.ExecuteBackup(ctx, mysqlctl.BackupParams{

@@ -1076,7 +1076,7 @@ func TestBackupRestoreWithBinlogs(t *testing.T) {
 			binlogLocationQuery: sqltypes.MakeTestResult(
 				sqltypes.MakeTestFields("log_bin_basename|log_bin_index", "varchar|varchar"),
 				srcBase+"|"+srcBase+".index"),
-			tablespacesQuery:   sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME", "varchar|varchar"), "./undo_001|innodb_undo_001"),
+			tablespacesQuery:   sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME|FILE_TYPE", "varchar|varchar|varchar"), "./undo_001|innodb_undo_001|UNDO LOG"),
 			undoDirectoryQuery: sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), "./"),
 		}
 	}

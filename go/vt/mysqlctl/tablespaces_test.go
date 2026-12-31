@@ -20,7 +20,6 @@ import (
 	"errors"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,8 +35,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-// TestFindFullBackupFiles checks which files a full backup reads, and where they are restored to, for the tablespace
-// locations that mysqld can report.
+// TestFindFullBackupFiles checks which files a full backup has for the tablespace locations that mysqld can report.
 func TestFindFullBackupFiles(t *testing.T) {
 	testCases := []struct {
 		name string
@@ -45,169 +43,116 @@ func TestFindFullBackupFiles(t *testing.T) {
 		// files are created relative to the root directory.
 		files []string
 
-		// undoDirectory and tablespaces are reported by mysqld, with ROOT standing for the root directory. A tablespace is
-		// its path and its name, separated by a pipe.
-		undoDirectory string
-		tablespaces   []string
+		// tablespaces are reported by mysqld. Each one is its path, name, and type, separated by pipes. ROOT stands for
+		// the root directory.
+		tablespaces []string
 
-		// want has the location that each file is restored to, in addition to the ones that every case has.
-		want    map[string]string
-		wantErr string
+		// want has the entries in addition to the ones that every case has.
+		want []string
+
+		wantWarning string
+		wantErr     string
 	}{
 		{
-			name:          "tablespaces in the data directory",
-			files:         []string{"data/undo_001", "data/custom.ibu", "data/general.ibd"},
-			undoDirectory: "./",
-			tablespaces:   []string{"./undo_001|innodb_undo_001", "./custom.ibu|custom", "./general.ibd|general"},
-			want: map[string]string{
-				"data/undo_001":    "Data/undo_001",
-				"data/custom.ibu":  "Data/custom.ibu",
-				"data/general.ibd": "Data/general.ibd",
-			},
+			name:        "data directory",
+			files:       []string{"data/undo_001", "data/custom.ibu", "data/general.ibd"},
+			tablespaces: []string{"./undo_001|undo_001|UNDO LOG", "./custom.ibu|custom|UNDO LOG", "./general.ibd|general|TABLESPACE"},
+			want:        []string{"Data/undo_001", "Data/custom.ibu", "Data/general.ibd"},
 		},
 		{
-			name:          "tablespaces outside of the data directories",
-			files:         []string{"external/undo_001", "external/custom.ibu", "data_other/general.ibd", "external/vt_db/dd.ibd"},
-			undoDirectory: "ROOT/external",
-			tablespaces: []string{
-				"ROOT/external/undo_001|innodb_undo_001",
-				"./custom.ibu|custom",
-				"ROOT/data_other/general.ibd|general",
-				"ROOT/external/vt_db/dd.ibd|vt_db/dd",
-			},
-			want: map[string]string{
-				"external/undo_001":      "Data/undo_001",
-				"external/custom.ibu":    "Data/custom.ibu",
-				"data_other/general.ibd": "Data/general.ibd",
-				"external/vt_db/dd.ibd":  "Data/vt_db/dd.ibd",
-			},
+			name:        "tablespace that mysqld has not opened",
+			files:       []string{"data/general.ibd"},
+			tablespaces: []string{"./general.ibd|general|null"},
+			want:        []string{"Data/general.ibd"},
 		},
 		{
-			name:          "symlinked data directory",
-			files:         []string{"data/undo_001"},
-			undoDirectory: "ROOT/data_symlink",
-			tablespaces:   []string{"ROOT/data_symlink/undo_001|innodb_undo_001"},
-			want:          map[string]string{"data/undo_001": "Data/undo_001"},
+			name:        "symlink to the data directory",
+			files:       []string{"data/undo_001"},
+			tablespaces: []string{"ROOT/data_symlink/undo_001|undo_001|UNDO LOG"},
+			want:        []string{"Data/undo_001"},
 		},
 		{
-			name:          "InnoDB directories",
-			files:         []string{"innodb/undo_001", "log/undo_002"},
-			undoDirectory: "ROOT/innodb",
-			tablespaces:   []string{"ROOT/innodb/undo_001|innodb_undo_001", "ROOT/log/undo_002|innodb_undo_002"},
-			want: map[string]string{
-				"innodb/undo_001": "InnoDBData/undo_001",
-				"log/undo_002":    "InnoDBLog/undo_002",
-			},
+			name:        "InnoDB data directory",
+			files:       []string{"innodb/undo_001", "innodb/general.ibd"},
+			tablespaces: []string{"ROOT/innodb/undo_001|undo_001|UNDO LOG", "ROOT/innodb/general.ibd|general|TABLESPACE"},
+			want:        []string{"InnoDBData/undo_001", "InnoDBData/general.ibd"},
 		},
 		{
-			name:          "symlinked database directory that mysqld reports by its target",
-			files:         []string{"link_target/t.ibd"},
-			undoDirectory: "./",
-			tablespaces:   []string{"ROOT/link_target/t.ibd|vt_link/t"},
-			want:          map[string]string{"data/vt_link/t.ibd": "Data/vt_link/t.ibd"},
+			name:        "undo tablespace outside of the data directory",
+			files:       []string{"data/undo_001", "data/general.ibd", "external/custom.ibu"},
+			tablespaces: []string{"./undo_001|undo_001|UNDO LOG", "ROOT/external/custom.ibu|custom|UNDO LOG", "./general.ibd|general|TABLESPACE"},
+			want:        []string{"Data/general.ibd"},
+			wantWarning: "Backing up without InnoDB undo tablespaces",
 		},
 		{
-			name:          "symlinked tablespace file",
-			files:         []string{"external/linked.ibu"},
-			undoDirectory: "./",
-			tablespaces:   []string{"./linked.ibu|linked"},
-			want:          map[string]string{"data/linked.ibu": "Data/linked.ibu"},
+			name:        "general tablespace outside of the data directory",
+			files:       []string{"data_other/general.ibd"},
+			tablespaces: []string{"ROOT/data_other/general.ibd|general|TABLESPACE"},
+			wantErr:     "can't back up tablespace general: ROOT/data_other/general.ibd is not in the data directory",
 		},
 		{
-			name:          "unused file where a tablespace is restored to",
-			files:         []string{"data/vt_db/dd.ibd", "external/vt_db/dd.ibd"},
-			undoDirectory: "./",
-			tablespaces:   []string{"ROOT/external/vt_db/dd.ibd|vt_db/dd"},
-			want:          map[string]string{"external/vt_db/dd.ibd": "Data/vt_db/dd.ibd"},
+			name:        "table in a subdirectory of the InnoDB data directory",
+			files:       []string{"innodb/vt_db/t.ibd"},
+			tablespaces: []string{"ROOT/innodb/vt_db/t.ibd|vt_db/t|TABLESPACE"},
+			wantErr:     "can't back up tablespace vt_db/t: ROOT/innodb/vt_db/t.ibd is not in the data directory",
 		},
 		{
-			name:          "two tablespaces that would be restored to the same file",
-			files:         []string{"data/general.ibd", "external/general.ibd"},
-			undoDirectory: "./",
-			tablespaces:   []string{"./general.ibd|a", "ROOT/external/general.ibd|b"},
-			wantErr:       "they would be restored to the same file",
-		},
-		{
-			name:          "relative path that matches two files",
-			files:         []string{"data/custom.ibu", "external/custom.ibu"},
-			undoDirectory: "ROOT/external",
-			tablespaces:   []string{"./custom.ibu|custom"},
-			wantErr:       "remove the unused file, or restart mysqld",
-		},
-		{
-			name:          "directory that only mysqld can see",
-			undoDirectory: "/not-mounted",
-			tablespaces:   []string{"/not-mounted/undo_001|innodb_undo_001"},
-			wantErr:       "can't find /not-mounted/undo_001",
-		},
-		{
-			name:          "system tablespace outside of the data directories",
-			files:         []string{"external/ibdata2"},
-			undoDirectory: "./",
-			tablespaces:   []string{"ROOT/external/ibdata2|innodb_system"},
-			wantErr:       "can't back up the system tablespace",
+			name:        "missing file",
+			tablespaces: []string{"./general.ibd|general|null"},
+			wantErr:     "can't back up tablespace file general.ibd",
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			for _, dir := range []string{"data/vt_db", "data_other", "innodb", "log/#innodb_redo", "external/vt_db", "link_target"} {
-				require.NoError(t, os.MkdirAll(path.Join(root, dir), 0o755))
-			}
-			require.NoError(t, os.Symlink(path.Join(root, "data"), path.Join(root, "data_symlink")))
-			require.NoError(t, os.Symlink(path.Join(root, "link_target"), path.Join(root, "data", "vt_link")))
-			require.NoError(t, os.Symlink(path.Join(root, "external", "linked.ibu"), path.Join(root, "data", "linked.ibu")))
-			for _, file := range append([]string{"data/vt_db/t.ibd", "innodb/ibdata1", "log/#innodb_redo/#ib_redo1"}, tc.files...) {
+			for _, file := range append([]string{"data/vt_db/t.ibd", "data/mysql.ibd", "innodb/ibdata1", "log/#innodb_redo/#ib_redo1"}, tc.files...) {
+				require.NoError(t, os.MkdirAll(path.Dir(path.Join(root, file)), 0o755))
 				require.NoError(t, os.WriteFile(path.Join(root, file), nil, 0o644))
 			}
-			cnf := &Mycnf{
-				DataDir:               path.Join(root, "data"),
-				InnodbDataHomeDir:     path.Join(root, "innodb"),
-				InnodbLogGroupHomeDir: path.Join(root, "log"),
-			}
+			require.NoError(t, os.Symlink(path.Join(root, "data"), path.Join(root, "data_symlink")))
 			mysqld := newBackupTestMysqld(t)
-			mysqld.FetchSuperQueryCallback = fakeTablespaces(t, root, tc.undoDirectory, tc.tablespaces)
+			mysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{tablespacesQuery: fakeTablespaces(root, tc.tablespaces...)}
+			logger := logutil.NewMemoryLogger()
+			params := BackupParams{
+				Logger: logger,
+				Mysqld: mysqld,
+				Cnf: &Mycnf{
+					DataDir:               path.Join(root, "data"),
+					InnodbDataHomeDir:     path.Join(root, "innodb"),
+					InnodbLogGroupHomeDir: path.Join(root, "log"),
+				},
+			}
 
-			tablespaces, err := findTablespacesToBackup(t.Context(), mysqld, cnf)
+			tablespaces, err := findTablespacesToBackup(t.Context(), params)
 			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, strings.ReplaceAll(tc.wantErr, "ROOT", root))
 				return
 			}
 			require.NoError(t, err)
-			fes, err := findFullBackupFiles(BackupParams{Cnf: cnf}, tablespaces)
+			fes, err := findFullBackupFiles(params, tablespaces)
 			require.NoError(t, err)
 
-			got := map[string]string{}
+			got := make([]string, 0, len(fes))
 			for _, fe := range fes {
-				source, err := fe.fullPath(cnf)
-				require.NoError(t, err)
-				source, err = filepath.Rel(root, source)
-				require.NoError(t, err)
-				got[source] = path.Join(fe.Base, fe.Name)
+				got = append(got, path.Join(fe.Base, fe.Name))
 			}
-			tc.want["data/vt_db/t.ibd"] = "Data/vt_db/t.ibd"
-			tc.want["innodb/ibdata1"] = "InnoDBData/ibdata1"
-			tc.want["log/#innodb_redo/#ib_redo1"] = "InnoDBLog/#innodb_redo/#ib_redo1"
-			assert.Equal(t, tc.want, got)
-			assert.Len(t, fes, len(tc.want), "a file must not be backed up twice")
+			assert.ElementsMatch(t, append([]string{"Data/vt_db/t.ibd", "Data/mysql.ibd", "InnoDBData/ibdata1", "InnoDBLog/#innodb_redo/#ib_redo1"}, tc.want...), got)
+			if tc.wantWarning == "" {
+				assert.Empty(t, logger.String())
+			}
+			assert.Contains(t, logger.String(), tc.wantWarning)
 		})
 	}
 }
 
-// fakeTablespaces returns a FetchSuperQueryCallback for a mysqld with the given undo directory and tablespaces. Each
-// tablespace is its path and its name, separated by a pipe. ROOT stands for the given root directory.
-func fakeTablespaces(t *testing.T, root, undoDirectory string, tablespaces []string) func(string) (*sqltypes.Result, error) {
-	return func(query string) (*sqltypes.Result, error) {
-		if query == undoDirectoryQuery {
-			return sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), strings.ReplaceAll(undoDirectory, "ROOT", root)), nil
-		}
-		assert.Equal(t, tablespacesQuery, query)
-		rows := make([]string, 0, len(tablespaces))
-		for _, tablespace := range tablespaces {
-			rows = append(rows, strings.ReplaceAll(tablespace, "ROOT", root))
-		}
-		return sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME", "varchar|varchar"), rows...), nil
+// fakeTablespaces returns the result of tablespacesQuery for the given tablespaces. Each one is its path, name, and type,
+// separated by pipes. ROOT stands for the given root directory.
+func fakeTablespaces(root string, tablespaces ...string) *sqltypes.Result {
+	rows := make([]string, 0, len(tablespaces))
+	for _, tablespace := range tablespaces {
+		rows = append(rows, strings.ReplaceAll(tablespace, "ROOT", root))
 	}
+	return sqltypes.MakeTestResult(sqltypes.MakeTestFields("FILE_NAME|TABLESPACE_NAME|FILE_TYPE", "varchar|varchar|varchar"), rows...)
 }
 
 // TestRestoreChecksTarget checks that a restore fails before it changes anything if mysqld would not start afterwards.
@@ -215,56 +160,45 @@ func TestRestoreChecksTarget(t *testing.T) {
 	testCases := []struct {
 		name string
 
-		// undoDirectory and tablespaces are reported by the target's mysqld, with ROOT standing for the root directory.
-		undoDirectory string
+		// tablespaces are reported by the source's mysqld, and undoDirectory by the target's. ROOT stands for the root
+		// directory.
 		tablespaces   []string
+		undoDirectory string
 
 		queryErr error
 		wantErr  string
 	}{
 		{
-			name:          "same layout as the backup",
+			name:          "undo in the data directory",
+			tablespaces:   []string{"./undo_001|undo_001|UNDO LOG"},
 			undoDirectory: "./",
-			tablespaces:   []string{"./undo_001|innodb_undo_001"},
 		},
 		{
 			name:          "symlink to the data directory",
+			tablespaces:   []string{"./undo_001|undo_001|UNDO LOG"},
 			undoDirectory: "ROOT/data_symlink",
-			tablespaces:   []string{"ROOT/data_symlink/undo_001|innodb_undo_001"},
 		},
 		{
-			name:          "tablespace whose file is missing",
-			undoDirectory: "./",
-			tablespaces:   []string{"./undo_001|innodb_undo_001", "./vt_db/missing.ibd|vt_db/missing"},
-		},
-		{
-			name:          "undo directory outside of the data directories",
+			name:          "undo outside of the data directory",
+			tablespaces:   []string{"./undo_001|undo_001|UNDO LOG"},
 			undoDirectory: "ROOT/external",
-			tablespaces:   []string{"ROOT/external/undo_001|innodb_undo_001"},
-			wantErr:       "move or drop ROOT/external/undo_001",
+			wantErr:       "innodb_undo_directory is ROOT/external",
 		},
 		{
-			name:          "table outside of the data directories",
-			undoDirectory: "./",
-			tablespaces:   []string{"./undo_001|innodb_undo_001", "ROOT/external/vt_db/dd.ibd|vt_db/dd"},
-			wantErr:       "move or drop ROOT/external/vt_db/dd.ibd",
+			name:          "undo outside of the data directory and a backup without undo",
+			undoDirectory: "ROOT/external",
 		},
 		{
-			name:          "different undo directory in the data directory",
-			undoDirectory: "./undo",
-			tablespaces:   []string{"./undo/undo_001|innodb_undo_001"},
-			wantErr:       "innodb_undo_directory is ROOT/data/undo",
-		},
-		{
-			name:     "mysqld is not running",
-			queryErr: errors.New("connection refused"),
+			name:        "mysqld is not running",
+			tablespaces: []string{"./undo_001|undo_001|UNDO LOG"},
+			queryErr:    errors.New("connection refused"),
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			filebackupstorage.FileBackupStorageRoot = root
-			for _, dir := range []string{"data/vt_db", "data/undo", "innodb", "log", "external/vt_db"} {
+			for _, dir := range []string{"data/vt_db", "innodb", "log", "external"} {
 				require.NoError(t, os.MkdirAll(path.Join(root, dir), 0o755))
 			}
 			require.NoError(t, os.Symlink(path.Join(root, "data"), path.Join(root, "data_symlink")))
@@ -281,7 +215,7 @@ func TestRestoreChecksTarget(t *testing.T) {
 				RelayLogInfoPath:      path.Join(root, "relayloginfo"),
 			}
 			mysqld := newBackupTestMysqld(t)
-			mysqld.FetchSuperQueryCallback = fakeTablespaces(t, root, "./", []string{"./undo_001|innodb_undo_001"})
+			mysqld.FetchSuperQueryMap = map[string]*sqltypes.Result{tablespacesQuery: fakeTablespaces(root, tc.tablespaces...)}
 			ts, keyspace, shard := newBackupTestTopo(t)
 			be := &BuiltinBackupEngine{}
 			_, err := be.ExecuteBackup(t.Context(), BackupParams{
@@ -300,9 +234,8 @@ func TestRestoreChecksTarget(t *testing.T) {
 
 			existing := path.Join(root, "data", "vt_db", "existing.ibd")
 			require.NoError(t, os.WriteFile(existing, []byte("existing"), 0o644))
-			mysqld.FetchSuperQueryCallback = fakeTablespaces(t, root, tc.undoDirectory, tc.tablespaces)
-			if tc.queryErr != nil {
-				mysqld.FetchSuperQueryCallback = func(string) (*sqltypes.Result, error) { return nil, tc.queryErr }
+			mysqld.FetchSuperQueryCallback = func(string) (*sqltypes.Result, error) {
+				return sqltypes.MakeTestResult(sqltypes.MakeTestFields("innodb_undo_directory", "varchar"), strings.ReplaceAll(tc.undoDirectory, "ROOT", root)), tc.queryErr
 			}
 
 			_, err = be.ExecuteRestore(t.Context(), RestoreParams{
@@ -323,7 +256,9 @@ func TestRestoreChecksTarget(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.NoFileExists(t, existing)
-			assert.FileExists(t, path.Join(root, "data", "undo_001"))
+			if len(tc.tablespaces) > 0 {
+				assert.FileExists(t, path.Join(root, "data", "undo_001"))
+			}
 		})
 	}
 }

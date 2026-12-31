@@ -94,7 +94,7 @@
     - **[Backup/Restore](#minor-changes-backup)**
         - [Chunked backup/restore for the builtinbackupengine](#backup-chunked-builtin)
         - [Slow clean mysqld shutdowns no longer fail backups](#backup-mysqld-shutdown-timeout)
-        - [Builtin backups include all InnoDB tablespaces](#backup-innodb-tablespaces)
+        - [Builtin backups include undo and general tablespaces](#backup-innodb-tablespaces)
         - [Parallel S3 downloads during restore](#vttablet-s3-parallel-downloads)
         - [AWS SDK retry changes in S3 backups and restores](#backup-s3-aws-retry-behavior)
         - [lz4 engine: library upgrade and `--compression-level` mapping](#backup-lz4-v4)
@@ -1215,29 +1215,23 @@ The builtin backup engine's shutdown deadline (`--builtinbackup-mysqld-timeout`)
 
 In addition, when `mysqladmin` gives up waiting for mysqld to stop, the shutdown is no longer failed immediately: the `SHUTDOWN` command has already been delivered at that point, so Vitess keeps waiting on the pid/socket files until the caller's deadline expires (or for a 30 second grace period, when the caller has no deadline). Slow-but-clean shutdowns, such as upgrade-safe backups running with `innodb_fast_shutdown=0` on large databases, previously failed with `Aborted waiting on pid file` even though mysqld was stopping normally.
 
-#### <a id="backup-innodb-tablespaces"/>Builtin backups include all InnoDB tablespaces</a>
+#### <a id="backup-innodb-tablespaces"/>Builtin backups include undo and general tablespaces</a>
 
-Full `builtin` backups now include every InnoDB tablespace that mysqld uses. Previously, they silently left out:
+Full `builtin` backups of MySQL now include the InnoDB undo and general tablespaces in the data directory. Previously, they silently left out both:
 
-- Undo tablespaces. A restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
-- General tablespaces, and tables with a `DATA DIRECTORY`. Their tables were lost.
+- Without the undo tablespaces, a restored tablet could never purge rows that were deleted shortly before the backup, and unfinished transactions were restored as committed.
+- Without the general tablespaces, their tables were lost.
 
-Take a new backup if you use general tablespaces or `DATA DIRECTORY`, because existing backups do not have those tables. Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
+Take a new backup if you use general tablespaces, because existing backups do not have their tables. With `vtbackup`, take it from a healthy tablet first, because `vtbackup` starts from the previous backup. Tables that are already bloated are not repaired. Rebuild them with `OPTIMIZE TABLE`.
 
-Backups:
+Tablespaces outside of the data directory are not supported:
 
-- They can grow by up to the size of the added tablespaces.
-- A backup fails before it stops mysqld if it can't include a tablespace. This happens if vttablet can't read the file, or if two tablespaces outside of the data directories have the same file name.
+- A backup fails before it stops mysqld if a general tablespace, or a table with a `DATA DIRECTORY`, is outside of the data directory. Previously, the backup succeeded without its tables. Move them into the data directory, or use another backup engine.
+- If `innodb_undo_directory` is outside of the data directory, backups still leave out the undo tablespaces, and log a warning. A backup that has them can't be restored onto such a tablet. The restore fails before it deletes any data. If mysqld is not running, it only logs a warning, and mysqld fails to start after the restore.
 
-Restores:
+After a restore, `XA PREPARE` transactions are still prepared, and keep their locks until they are committed or rolled back. The restored tablet needs the same keyring if undo is encrypted.
 
-- Tablespaces that were outside of the data directories are restored into the data directory, which needs room for them.
-- `builtin` backups can't be restored onto a tablet whose mysqld has tablespaces outside of its data directories, including an external `innodb_undo_directory`. The restore fails before it deletes any data. Move or drop those tablespaces first. If mysqld is not running, the restore only logs a warning.
-- If the tablet that took the backup has its `innodb_undo_directory` in a subdirectory of the data directory, the restored tablet must use the same one.
-- The restored tablet needs the same keyring if undo is encrypted.
-- `XA PREPARE` transactions are restored as prepared and keep their locks until they are committed or rolled back.
-
-Older Vitess versions can restore these backups, but they do not check the location of the undo tablespaces. If the tablet uses a different `innodb_undo_directory`, mysqld fails to start after the restore.
+Older Vitess versions can restore these backups. They do not check `innodb_undo_directory`, so mysqld fails to start if it is outside of the data directory and the backup has undo tablespaces.
 
 See [#22652](https://github.com/vitessio/vitess/issues/22652) and [#22786](https://github.com/vitessio/vitess/issues/22786) for details.
 

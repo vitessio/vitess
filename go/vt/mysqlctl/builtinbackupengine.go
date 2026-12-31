@@ -236,10 +236,6 @@ type FileEntry struct {
 	// We don't care about adding this information to the MANIFEST and also to not cause any compatibility issue
 	// we are adding the - json tag to let Go know it can ignore the field.
 	RetryCount int `json:"-"`
-
-	// sourcePath is the file to back up, if it is not the one that Base and Name describe.
-	// It is only set while taking a backup, and is not in the MANIFEST.
-	sourcePath string
 }
 
 // FileChunk describes one chunk of a large file that has been split for parallel backup/restore.
@@ -301,13 +297,10 @@ func registerBuiltinBackupEngineFlags(fs *pflag.FlagSet) {
 // errInvalidBinlogEntry is returned for a stripped binlog whose name is not binlog.<seq>.
 var errInvalidBinlogEntry = vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid binlog entry name")
 
-// fullPath returns the full path of the entry, based on its type, or of the file to back up if that is a different one.
+// fullPath returns the full path of the entry, based on its type.
 // It validates that the resolved path does not escape the base directory
 // via path traversal (e.g. "../../" sequences in fe.Name).
 func (fe *FileEntry) fullPath(cnf *Mycnf) (string, error) {
-	if fe.sourcePath != "" {
-		return fe.sourcePath, nil
-	}
 	if fe.Base == backupBinlogStripped {
 		seq, ok := strings.CutPrefix(fe.Name, "binlog.")
 		if !ok || !binlogSeqRE.MatchString(seq) {
@@ -690,7 +683,7 @@ func (be *BuiltinBackupEngine) executeFullBackup(ctx context.Context, params Bac
 		return BackupUnusable, vterrors.Wrap(err, "can't get MySQL version")
 	}
 
-	tablespaces, err := findTablespacesToBackup(ctx, params.Mysqld, params.Cnf)
+	tablespaces, err := findTablespacesToBackup(ctx, params)
 	if err != nil {
 		return BackupUnusable, err
 	}
@@ -833,7 +826,7 @@ func findFullBackupFiles(params BackupParams, tablespaces []FileEntry) ([]FileEn
 	if err != nil {
 		return nil, vterrors.Wrap(err, "can't find files to backup")
 	}
-	fes = addTablespaces(fes, tablespaces)
+	fes = append(fes, tablespaces...)
 	if !params.IncludeBinlogs {
 		return fes, nil
 	}
