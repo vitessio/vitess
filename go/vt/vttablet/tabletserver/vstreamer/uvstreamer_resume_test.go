@@ -160,15 +160,21 @@ func TestVStreamCopyResume(t *testing.T) {
 			"resume_a": ids("2", "3"), "resume_aa": ids("1", "2", "3"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
 		},
 	}, {
-		name:        "between two tables, with an empty Lastpk instead of none",
+		// An empty Lastpk must have the same effect as none, also for the events of the next table.
+		name:        "between two tables, with an empty Lastpk instead of none, and the next table is altered",
 		interruptAt: afterA,
-		changes:     []string{"delete from resume_a where id = 1"},
+		changes: []string{
+			"delete from resume_a where id = 1",
+			"alter table resume_aa add column x int first",
+			"insert into resume_aa values (104, 4)",
+			"alter table resume_aa modify column id int first",
+		},
 		client: func(t *testing.T, c *copyClient) {
 			require.Nil(t, c.tablePKs[0].Lastpk)
 			c.tablePKs[0].Lastpk = &querypb.QueryResult{}
 		},
 		want: map[string]map[string]bool{
-			"resume_a": ids("2", "3"), "resume_aa": ids("1", "2", "3"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
+			"resume_a": ids("2", "3"), "resume_aa": ids("1", "2", "3", "4"), "resume_b": ids("1", "2", "3"), "resume_c": ids("1", "2", "3"),
 		},
 	}, {
 		// The copy of resume_a is repeated, so the TablePKs are resume_b and then resume_aa, which is also complete.
