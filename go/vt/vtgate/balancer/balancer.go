@@ -174,7 +174,7 @@ func NewTabletBalancer(mode Mode, localCell string, vtGateCells []string) (Table
 func newFlowBalancer(localCell string, vtGateCells []string) TabletBalancer {
 	// Only listed cells get outflows, so an unlisted local cell would have nothing to pick from.
 	if !slices.Contains(vtGateCells, localCell) {
-		log.Warn("Local cell is missing from --balancer-vtgate-cells, adding it; the list should name every cell that has vtgates and be the same on every vtgate",
+		log.Warn("Local cell is missing from --balancer-vtgate-cells, adding it; the list should name all the cells that have vtgates, and only those, and be the same on every vtgate",
 			slog.String("cell", localCell), slog.Any("balancer_vtgate_cells", vtGateCells))
 		vtGateCells = append(slices.Clone(vtGateCells), localCell)
 	}
