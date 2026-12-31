@@ -501,8 +501,14 @@ func (r *TLSReloader) readCRL() (vttls.TLSFileContents, error) {
 // so that the contents it returns are of one set of files rather than of
 // two that were each half-replaced, and a certificate is never paired with
 // another certificate's key. Only a reload reads this way, never the load at
-// startup, see load. It gives up after maxReadAttempts reads.
+// startup, see load. It gives up after maxReadAttempts reads. A file that is
+// not a regular file is refused before it is opened, see
+// vttls.CheckReloadable: a named pipe whose writer has exited would block the
+// reload, and Stop with it, for good.
 func (r *TLSReloader) readStable(files vttls.ServerTLSFiles) (vttls.ServerFileContents, [sha256.Size]byte, error) {
+	if err := files.Reloadable(); err != nil {
+		return vttls.ServerFileContents{}, [sha256.Size]byte{}, err
+	}
 	// Only the digest of the read before the current one is kept: what two
 	// reads agreed on is what the later of them holds.
 	_, fingerprint, err := r.read(files)

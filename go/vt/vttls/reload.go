@@ -150,6 +150,49 @@ func FilesReloaded() bool {
 	return filesReloaded.Load()
 }
 
+// Reloadable returns an error naming the first of the files of f that is set,
+// exists and is not a regular file, see CheckReloadable.
+func (f ServerTLSFiles) Reloadable() error {
+	return CheckReloadable(f.Cert, f.Key, f.CA, f.CRL, f.ServerCA)
+}
+
+// CheckReloadable returns an error naming the first of paths that is set,
+// exists, and is not a regular file once its symbolic links are followed: a
+// named pipe, a device or a socket. A reload checks its files with it before
+// it opens them, and refuses such a file. Opening a named pipe whose one-shot
+// writer has exited blocks until another writer comes, which would hold up the
+// reload, and every reload after it, for good; a file of process
+// substitution, such as `<(vault kv get -field=key secret/tls)`, holds
+// nothing the second time it is read. What such a file held at startup is in
+// the config in use, and a reload has no way to read it again. The load at
+// startup reads such files as it did before reloads. A path that cannot be
+// examined is left to the read that follows, which reports why.
+func CheckReloadable(paths ...string) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().IsRegular() {
+			continue
+		}
+		kind := "special file"
+		switch mode := info.Mode(); {
+		case mode&os.ModeNamedPipe != 0:
+			kind = "named pipe"
+		case mode&os.ModeDevice != 0:
+			kind = "device"
+		case mode&os.ModeSocket != 0:
+			kind = "socket"
+		case mode.IsDir():
+			kind = "directory"
+		}
+		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
+			"the TLS file %s is a %s, not a regular file, so a reload cannot read it again: what it held at startup stays in use. Point the flag at a regular file to have the file reloaded", path, kind)
+	}
+	return nil
+}
+
 // IncompletePEM returns an error when the PEM contents of f end in a block
 // that is cut off: a file read while it is being written holds the blocks
 // written so far, and is used as if they were all of it. A reload that finds
@@ -213,8 +256,12 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 // that the contents it returns are of one set of files, rather than, say, the
 // old key pair and the new CA of a rotation that replaced the files between
 // the reads. ReloadCachedFiles reads this way; the load at startup does not,
-// see loadClientFiles.
+// see loadClientFiles. A file that is not a regular file is refused before it
+// is opened, see CheckReloadable.
 func (k clientFilesKey) readConsistently() (clientFileContents, error) {
+	if err := CheckReloadable(k.cert, k.key, k.ca); err != nil {
+		return clientFileContents{}, err
+	}
 	contents, err := k.read()
 	if err != nil {
 		return contents, err
@@ -483,10 +530,17 @@ func ReloadCachedFiles() (changed bool, err error) {
 // built from it check from then on, under the lock of the file, as
 // loadClientCRL does. It reports whether the file changed since a reload last
 // saw it, or a config was built from contents a reload has not seen. A file
-// that changed since and ends in an incomplete PEM block is refused. It also
-// returns the error of the issuers whose last CRL stays in force, if any. The
-// caller holds reloadMu.
+// that changed since and ends in an incomplete PEM block is refused, and so is
+// one that is not a regular file, see CheckReloadable. It also returns the
+// error of the issuers whose last CRL stays in force, if any. The caller holds
+// reloadMu.
 func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
+	// Before the lock: a config built from a named pipe holds the lock while
+	// it waits for a writer, as each config built from one waited on its
+	// own read before reloads, and the caller holds reloadMu.
+	if err := CheckReloadable(w.crl); err != nil {
+		return false, nil, err
+	}
 	mu := clientCRLLock(w)
 	mu.Lock()
 	defer mu.Unlock()

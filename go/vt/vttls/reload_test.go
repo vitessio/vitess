@@ -26,6 +26,7 @@ import (
 	"path"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -164,6 +165,71 @@ func TestReloadCachedFilesKeepsAConfigWhole(t *testing.T) {
 	res = handshake(t, serverRequiringClientsOf(t, newCerts), config)
 	require.NoError(t, res.clientErr)
 	require.NoError(t, res.serverErr)
+}
+
+// replaceWithNamedPipe replaces the file at path with a named pipe that no
+// process writes to, as one whose one-shot writer has exited is.
+func replaceWithNamedPipe(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+}
+
+// returnsWithin runs reload, which may read the named pipe pipe, and returns
+// its error, failing the test if it does not return within 30 seconds. It then
+// releases the reads that reload waits on, one by one, so that a reload left
+// waiting on the pipe does not hold up the tests after this one.
+func returnsWithin(t *testing.T, pipe string, reload func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- reload() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		t.Errorf("a reload must not wait on the named pipe %s", pipe)
+	}
+	for {
+		// Opening a named pipe to write without waiting succeeds only while
+		// a reader waits on it, and closing it ends that reader's read.
+		if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// TestReloadCachedFilesRefusesANamedPipe checks that ReloadCachedFiles refuses
+// a CA or CRL file that is a named pipe rather than open it: opening one whose
+// one-shot writer has exited waits for another writer, and would hold
+// reloadMu, and with it every reload and first load of a client, for good. The
+// configs keep what they loaded at startup.
+func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := newLiveClientFiles(t)
+	files.install(certs)
+	_, err := files.clientConfig(certs.ServerName)
+	require.NoError(t, err)
+
+	replaceWithNamedPipe(t, files.ca)
+	err = returnsWithin(t, files.ca, func() error { _, err := ReloadCachedFiles(); return err })
+	require.ErrorContains(t, err, files.ca+" is a named pipe, not a regular file", "a reload must refuse a CA file that is a named pipe, naming it")
+	config, err := files.clientConfig(certs.ServerName)
+	require.NoError(t, err)
+	res := handshake(t, serverRequiringClientsOf(t, certs), config)
+	require.NoError(t, res.clientErr, "the client must keep the CA it loaded")
+
+	require.NoError(t, os.Remove(files.ca))
+	copyFile(t, files.ca, certs.ServerCA)
+	replaceWithNamedPipe(t, files.crl)
+	err = returnsWithin(t, files.crl, func() error { _, err := ReloadCachedFiles(); return err })
+	require.ErrorContains(t, err, files.crl+" is a named pipe, not a regular file", "a reload must refuse a CRL file that is a named pipe, naming it")
 }
 
 // TestClientConfigFailsOnABrokenCRL checks that a client's CRL file

@@ -419,6 +419,67 @@ func TestTLSReloaderReloadCRLKeepsTheLastCRLOnlyWhileFilesAreReloaded(t *testing
 	}
 }
 
+// replaceWithNamedPipe replaces the file at path with a named pipe that no
+// process writes to, as one whose one-shot writer has exited is.
+func replaceWithNamedPipe(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+}
+
+// returnsWithin runs reload, which may read the named pipe pipe, and returns
+// its error, failing the test if it does not return within 30 seconds. It then
+// releases the reads that reload waits on, one by one, so that a reload left
+// waiting on the pipe does not hold up the tests after this one.
+func returnsWithin(t *testing.T, pipe string, reload func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- reload() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		t.Errorf("a reload must not wait on the named pipe %s", pipe)
+	}
+	for {
+		// Opening a named pipe to write without waiting succeeds only while
+		// a reader waits on it, and closing it ends that reader's read.
+		if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// TestTLSReloaderRefusesANamedPipe checks that a reload, of every file or of
+// the CRL alone, refuses a file that is a named pipe rather than open it:
+// opening one whose one-shot writer has exited waits for another writer, and
+// would hold up that reload, every reload after it, and Stop, for good.
+func TestTLSReloaderRefusesANamedPipe(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+
+	replaceWithNamedPipe(t, files.Key)
+	err = returnsWithin(t, files.Key, func() error { return reloader.Reload(false) })
+	require.ErrorContains(t, err, files.Key+" is a named pipe, not a regular file", "a reload must refuse a key file that is a named pipe, naming it")
+
+	require.NoError(t, os.Remove(files.Key))
+	copyFile(t, files.Key, certs.ServerKey)
+	replaceWithNamedPipe(t, files.CRL)
+	configs := sink.count()
+	err = returnsWithin(t, files.CRL, reloader.ReloadCRL)
+	require.ErrorContains(t, err, files.CRL+" is a named pipe, not a regular file", "a CRL-only reload must refuse a CRL file that is a named pipe, naming it")
+	require.Equal(t, configs, sink.count(), "a CRL-only reload that refuses the CRL file must keep the config in use")
+}
+
 // TestTLSReloaderRefusesAFileCutOffMidWrite checks that a reload that finds a
 // file that ends in an incomplete PEM block, as one read while it is written
 // does, keeps the previous config. Loaded as it is, a CA file for two CAs cut
