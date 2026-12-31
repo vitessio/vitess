@@ -1375,7 +1375,7 @@ func TestDetectErrantGTIDsWithSourceMissingFromAncestry(t *testing.T) {
 		SourceHost:      "old-primary-host",
 		SourcePort:      6720,
 		SourceUUID:      oldPrimaryUUID,
-		ExecutedGtidSet: oldPrimaryUUID + ":1-100",
+		ExecutedGtidSet: fmt.Sprintf("%s:1-100,%s:1-25", oldPrimaryUUID, newPrimaryUUID),
 		ServerUUID:      replicaUUID,
 	}
 	require.NoError(t, ReadInstanceClusterAttributes(replicaInstance))
@@ -1388,8 +1388,20 @@ func TestDetectErrantGTIDsWithSourceMissingFromAncestry(t *testing.T) {
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	assert.Empty(t, replicaInstance.GtidErrant)
 
-	// The replica has one additional transaction from the former primary.
-	replicaInstance.ExecutedGtidSet = oldPrimaryUUID + ":1-101"
+	// The replica has one additional transaction from the former primary,
+	// while retaining the current primary's own GTIDs.
+	replicaInstance.ExecutedGtidSet = fmt.Sprintf("%s:1-101,%s:1-25", oldPrimaryUUID, newPrimaryUUID)
+
+	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
+	assert.Equal(t, oldPrimaryUUID+":101", replicaInstance.GtidErrant)
+
+	// A replica without a configured source must ignore the current
+	// primary's own GTIDs while still reporting an extra former-primary GTID.
+	replicaInstance.SourceHost = ""
+	replicaInstance.SourcePort = 0
+	replicaInstance.SourceUUID = ""
+	replicaInstance.primaryExecutedGtidSet = ""
+	replicaInstance.ExecutedGtidSet = fmt.Sprintf("%s:1-101,%s:1-25", oldPrimaryUUID, newPrimaryUUID)
 
 	require.NoError(t, detectErrantGTIDs(replicaInstance, replicaTablet))
 	assert.Equal(t, oldPrimaryUUID+":101", replicaInstance.GtidErrant)

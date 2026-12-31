@@ -453,6 +453,8 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		}
 	}
 
+	usingPrimaryInstanceGTIDSet := false
+
 	// Only run errant GTID detection if we are sure that the data read of the current primary
 	// is up-to-date enough to reflect that it has been promoted. This is needed to prevent
 	// flagging incorrect errant GTIDs. If we were to use old data, we could have some GTIDs
@@ -462,6 +464,7 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 		// source is not the primary, use the shard primary's executed GTID set for comparison.
 		if (instance.SourceHost == "" && instance.primaryExecutedGtidSet == "") || !sourceIsPrimary(instance, primaryInstance) {
 			instance.primaryExecutedGtidSet = primaryInstance.ExecutedGtidSet
+			usingPrimaryInstanceGTIDSet = true
 		}
 	}
 
@@ -484,6 +487,12 @@ func detectErrantGTIDs(instance *Instance, tablet *topodatapb.Tablet) (err error
 				// If this is a co-primary, then this server is likely to show its own generated GTIDs as errant,
 				// because its co-primary has not applied them yet
 				redactedExecutedGtidSet = redactedExecutedGtidSet.RemoveUUID(uuidSID)
+			}
+		}
+		if usingPrimaryInstanceGTIDSet && primaryInstance.ServerUUID != "" {
+			primarySID, err := replication.ParseSID(primaryInstance.ServerUUID)
+			if err == nil {
+				redactedExecutedGtidSet = redactedExecutedGtidSet.RemoveUUID(primarySID)
 			}
 		}
 		if !redactedExecutedGtidSet.Empty() {
