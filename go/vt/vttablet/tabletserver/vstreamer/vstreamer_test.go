@@ -1369,6 +1369,7 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 		getLastPKEvent("t1", "id1", sqltypes.Int32, []sqltypes.Value{sqltypes.NewInt32(1)}, collations.CollationBinaryID, uint32(53251)),
 		"commit",
 		"begin",
+		getCopyNextEvent("t2a"),
 		getCopyCompletedEvent("t1"),
 		"commit",
 		"begin",
@@ -1377,6 +1378,7 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 		getLastPKEvent("t2a", "id1", sqltypes.Int32, []sqltypes.Value{sqltypes.NewInt32(1)}, collations.CollationBinaryID, uint32(53251)),
 		"commit",
 		"begin",
+		getCopyNextEvent("t2b"),
 		getCopyCompletedEvent("t2a"),
 		"commit",
 		"begin",
@@ -1390,6 +1392,9 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 		"commit",
 	}
 
+	// Tables that other tests dropped may still be in the schema, and /t2.* would match them.
+	require.NoError(t, engine.se.Reload(ctx))
+
 	var allEvents []*binlogdatapb.VEvent
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -1397,9 +1402,10 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 	defer cancel2()
 
 	var errGoroutine error
+	compared := false
 	go func() {
 		defer wg.Done()
-		engine.Stream(ctx2, "", nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
+		err := engine.Stream(ctx2, "", nil, filter, throttlerapp.VStreamerName, func(evs []*binlogdatapb.VEvent) error {
 			for _, ev := range evs {
 				if ev.Type == binlogdatapb.VEventType_HEARTBEAT {
 					continue
@@ -1410,6 +1416,7 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 				allEvents = append(allEvents, ev)
 			}
 			if len(allEvents) == len(expectedEvents) {
+				compared = true
 				log.Info(fmt.Sprintf("Got %d events as expected", len(allEvents)))
 				for i, ev := range allEvents {
 					ev.Timestamp = 0
@@ -1447,6 +1454,9 @@ func TestVStreamCopyWithDifferentFilters(t *testing.T) {
 			}
 			return nil
 		}, nil)
+		if !compared {
+			errGoroutine = fmt.Errorf("got %d events, want %d, the stream returned: %v", len(allEvents), len(expectedEvents), err)
+		}
 	}()
 	wg.Wait()
 	require.NoError(t, errGoroutine)

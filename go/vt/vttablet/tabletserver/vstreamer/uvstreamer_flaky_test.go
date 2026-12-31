@@ -162,6 +162,9 @@ func TestVStreamCopyFilterValidations(t *testing.T) {
 	}}
 	testCases = append(testCases, &TestCase{[]*binlogdatapb.Rule{{Match: "t1"}}, tablePKs, []string{"t1"}, ""})
 
+	noFields := []*binlogdatapb.TableLastPK{{TableName: "t1", Lastpk: &query.QueryResult{Rows: tablePKs[0].Lastpk.Rows}}}
+	testCases = append(testCases, &TestCase{[]*binlogdatapb.Rule{{Match: "t1"}}, noFields, nil, "lastpk for table t1 has no fields defined"})
+
 	testCases = append(testCases, &TestCase{[]*binlogdatapb.Rule{{Match: "/.*"}, {Match: "xyz"}}, nil, []string{""}, "table xyz is not present in the database"})
 	testCases = append(testCases, &TestCase{[]*binlogdatapb.Rule{{Match: "/x.*"}}, nil, []string{""}, "stream needs a position or a table to copy"})
 
@@ -253,6 +256,7 @@ func TestVStreamCopyCompleteFlow(t *testing.T) {
 	}
 
 	numCopyEvents := 3 /*t1,t2,t3*/ * (numInitialRows + 1 /*FieldEvent*/ + 1 /*LastPKEvent*/ + 1 /*TestEvent: Copy Start*/ + 2 /*begin,commit*/ + 3 /* LastPK Completed*/)
+	numCopyEvents++                                       /* LastPK for t2, sent when t1 completes. t3 already has one */
 	numCopyEvents += 2                                    /* GTID + Event after all copy is done */
 	numCatchupEvents := 4 * 5                             /* 3 t1, 1 t2 : BEGIN+FIELD+ROW+GTID+COMMIT */
 	numFastForwardEvents := 5                             /*t1:FIELD+ROW*/
@@ -512,6 +516,7 @@ var expectedEvents = []string{
 	"type:LASTPK last_p_k_event:{table_last_p_k:{table_name:\"t1\" lastpk:{fields:{name:\"id11\" type:INT32 charset:63 flags:53251} rows:{lengths:2 values:\"10\"}}}}",
 	"type:COMMIT",
 	"type:BEGIN",
+	"type:LASTPK last_p_k_event:{table_last_p_k:{table_name:\"t2\"}}", // t2 is next, and it has no lastpk yet
 	"type:LASTPK last_p_k_event:{table_last_p_k:{table_name:\"t1\"} completed:true}",
 	"type:COMMIT",
 	"type:BEGIN",

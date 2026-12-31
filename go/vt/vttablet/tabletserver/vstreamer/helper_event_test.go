@@ -770,6 +770,17 @@ func getLastPKEvent(table, colName string, colType query.Type, colValue []sqltyp
 	return ev.String()
 }
 
+// getCopyNextEvent returns the event that marks the table as the next one to copy.
+func getCopyNextEvent(table string) string {
+	ev := &binlogdatapb.VEvent{
+		Type: binlogdatapb.VEventType_LASTPK,
+		LastPKEvent: &binlogdatapb.LastPKEvent{
+			TableLastPK: &binlogdatapb.TableLastPK{TableName: table},
+		},
+	}
+	return ev.String()
+}
+
 func getCopyCompletedEvent(table string) string {
 	ev := &binlogdatapb.VEvent{
 		Type: binlogdatapb.VEventType_LASTPK,
