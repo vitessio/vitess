@@ -895,7 +895,9 @@ func TestPlayerTargetAutoIncrement(t *testing.T) {
 // the streamed columns with the target's columns as they are after a DDL. If it
 // kept the ones from the start of the stream, it would run the transactions of a
 // table alone although both sides have the same column types again, or run them in
-// parallel although only the target's collation has changed.
+// parallel although only the target's collation has changed. If the parser rejects
+// the target's new definition, the applier doesn't know the table's keys, so it
+// must run the table's transactions alone and not fail.
 func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 	doNotLogDBQueries = true
 	t.Cleanup(func() { doNotLogDBQueries = false })
@@ -916,7 +918,7 @@ func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 		// the source runs alter.
 		targetFirst string
 		alter       string
-		// wantReason is why the table's transactions must run alone, or "".
+		// wantReason matches why the table's transactions must run alone, or is "".
 		wantReason string
 	}{{
 		name:  "key type changed on both sides",
@@ -938,6 +940,15 @@ func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 		onDDL:      binlogdatapb.OnDDLAction_EXEC,
 		alter:      "modify email varchar(64)",
 		wantReason: writesetReasonUniqueKeyCollation,
+	}, {
+		// MySQL accepts STORAGE DISK for InnoDB tables, but the parser doesn't.
+		// The target has the new key already, so the stream's ALTER fails there.
+		name:  "target definition can't be parsed",
+		onDDL: binlogdatapb.OnDDLAction_EXEC_IGNORE,
+		targetFirst: "modify email varchar(64) collate utf8mb4_bin storage disk, " +
+			"add unique key uk_email_id(email, id)",
+		alter:      "add unique key uk_email_id(email, id)",
+		wantReason: writesetReasonUnparsedDefinition + `syntax error at position \d+ near 'STORAGE'`,
 	}}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -954,7 +965,7 @@ func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 			// The mock doesn't see the DDLs that the stream runs, so let the
 			// stream read the real information_schema.
 			deleteMockTable(vrepldb, "column_ddl")
-			cancel, _ := startVReplication(t, &binlogdatapb.BinlogSource{
+			cancel, id := startVReplication(t, &binlogdatapb.BinlogSource{
 				Keyspace: env.KeyspaceName,
 				Shard:    env.ShardName,
 				Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: "column_ddl"}}},
@@ -989,6 +1000,11 @@ func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 			execStatements(t, []string{"flush tables column_ddl"})
 			insertRow()
 			insertRow()
+			// The rows also arrive if the stream fails and then goes on after the DDL.
+			globalStats.mu.Lock()
+			errorCounts := globalStats.controllers[int32(id)].blpStats.ErrorCounts.Counts()
+			globalStats.mu.Unlock()
+			assert.Empty(t, errorCounts)
 
 			reasons := []any{}
 			for _, record := range logs.Records(t) {
@@ -996,11 +1012,12 @@ func TestPlayerParallelApplyAfterColumnDDL(t *testing.T) {
 					reasons = append(reasons, record["reason"])
 				}
 			}
-			wantReasons := []any{}
-			if tc.wantReason != "" {
-				wantReasons = append(wantReasons, tc.wantReason)
+			if tc.wantReason == "" {
+				assert.Empty(t, reasons)
+				return
 			}
-			assert.Equal(t, wantReasons, reasons)
+			require.Len(t, reasons, 1)
+			assert.Regexp(t, "^"+tc.wantReason+"$", reasons[0])
 		})
 	}
 }

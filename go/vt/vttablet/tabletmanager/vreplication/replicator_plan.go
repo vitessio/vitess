@@ -428,11 +428,11 @@ type TablePlan struct {
 	// HasExtraUniqueSecondary means the table has uniqueness the writeset
 	// hasher cannot reason about (prefix/expression unique indexes, PK/identity
 	// mismatch), or neither a PK nor a PK equivalent, or that the target can
-	// generate AUTO_INCREMENT values for it; transactions touching it
-	// force-serialize.
+	// generate AUTO_INCREMENT values for it, or that its definition can't be
+	// parsed; transactions touching it force-serialize.
 	HasExtraUniqueSecondary bool
 	// ExtraUniqueSecondaryReason says why HasExtraUniqueSecondary is set, for
-	// the log (see writesetUniqueKeysFromSpec).
+	// the log (see writesetUniqueKeysFromDefinition).
 	ExtraUniqueSecondaryReason string
 	// UniqueKeyColumns holds, per hashable unique secondary index, the ordered
 	// column names whose values get extra writeset keys (MySQL-WRITESET-style)

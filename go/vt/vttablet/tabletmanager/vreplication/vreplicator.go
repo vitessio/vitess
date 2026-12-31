@@ -1209,7 +1209,14 @@ func (vr *vreplicator) getTargetTableDefinition(
 		return nil, fmt.Errorf("unexpected number of table definitions returned from GetSchema call for table %q: %d",
 			tableName, len(schema.TableDefinitions))
 	}
-	return schema.TableDefinitions[0], nil
+	definition := schema.TableDefinitions[0]
+	if definition.Schema == "" {
+		// GetSchema leaves the statement out, without an error, for a table that is
+		// dropped while it reads the schema. The stream retries on this code.
+		return nil, vterrors.Errorf(vtrpcpb.Code_NOT_FOUND,
+			"no CREATE TABLE statement returned from GetSchema call for table %q", tableName)
+	}
+	return definition, nil
 }
 
 // parseTableSpec parses the CREATE TABLE statement of a table's definition.
@@ -1272,13 +1279,16 @@ func (vr *vreplicator) writesetUniqueKeys(
 }
 
 // writesetUniqueKeysFromDefinition is writesetUniqueKeys for a table definition
-// that was just read.
+// that was just read. If the parser rejects the definition, the table's keys are
+// unknown, so its transactions must run alone.
 func (vr *vreplicator) writesetUniqueKeysFromDefinition(
 	ctx context.Context, definition *tabletmanagerdatapb.TableDefinition, plan *TablePlan,
 ) (uniqueKeys [][]string, serializeReason string, err error) {
 	tableSpec, err := vr.parseTableSpec(definition)
 	if err != nil {
-		return nil, "", err
+		// Don't fail: MySQL has accepted the definition, so a retry would fail in
+		// the same way, and the serial applier can replicate the table.
+		return nil, writesetReasonUnparsedDefinition + err.Error(), nil
 	}
 	// Read the deferred keys after the schema. A stream saves its keys before it
 	// drops them, and deletes the saved ones after it has added them again. So a
@@ -1336,6 +1346,11 @@ func (vr *vreplicator) deferredSecondaryKeys(
 	}
 	return keys, nil
 }
+
+// writesetReasonUnparsedDefinition, followed by the parser's error, is why a
+// table whose definition on the target the parser rejects serializes (see
+// writesetUniqueKeysFromDefinition).
+const writesetReasonUnparsedDefinition = "the target table's definition can't be parsed: "
 
 // The reasons that writesetUniqueKeysFromSpec returns.
 const (

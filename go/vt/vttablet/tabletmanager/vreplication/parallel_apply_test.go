@@ -4356,11 +4356,13 @@ func targetCharsetField(t *testing.T, vp *vplayer, tableName, colName string, fi
 
 // keyReadHookMysqld calls afterFirstRead, if set, once the target's schema or
 // its deferred keys have been read, whichever comes first. deferredKeysErr, if
-// set, fails the read of the deferred keys.
+// set, fails the read of the deferred keys. noDefinition leaves the tables'
+// definitions out of the schema, as when they are dropped while it is read.
 type keyReadHookMysqld struct {
 	mysqlctl.MysqlDaemon
 	afterFirstRead  func()
 	deferredKeysErr error
+	noDefinition    bool
 }
 
 func (m *keyReadHookMysqld) callHook() {
@@ -4374,7 +4376,13 @@ func (m *keyReadHookMysqld) GetSchema(
 	ctx context.Context, dbName string, request *tabletmanagerdatapb.GetSchemaRequest,
 ) (*tabletmanagerdatapb.SchemaDefinition, error) {
 	defer m.callHook()
-	return m.MysqlDaemon.GetSchema(ctx, dbName, request)
+	schema, err := m.MysqlDaemon.GetSchema(ctx, dbName, request)
+	if err == nil && m.noDefinition {
+		for _, definition := range schema.TableDefinitions {
+			definition.Schema = ""
+		}
+	}
+	return schema, err
 }
 
 func (m *keyReadHookMysqld) FetchSuperQuery(ctx context.Context, query string) (*sqltypes.Result, error) {
@@ -4393,7 +4401,8 @@ func (m *keyReadHookMysqld) FetchSuperQuery(ctx context.Context, query string) (
 // values serialize against each other while non-colliding rows run in
 // parallel), rather than being marked forceGlobal.
 // The same holds for a key that another stream dropped for its copy phase.
-// If the keys dropped that way can't be read, the FIELD event fails instead.
+// If the keys dropped that way or the table's definition can't be read, the
+// FIELD event fails instead, and the stream retries.
 func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 	tests := []struct {
 		name string
@@ -4427,6 +4436,16 @@ func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 			},
 			wantErr: "failed to read the deferred secondary keys of table " +
 				"parallel_apply_unique_secondary_idx: injected read error",
+		},
+		{
+			// The parser rejects an empty definition too, but the next read can
+			// return the definition.
+			name: "unreadable definition",
+			prepare: func(_ *testing.T, _ *vreplicator, mysqld *keyReadHookMysqld, _ string) {
+				mysqld.noDefinition = true
+			},
+			wantErr: "no CREATE TABLE statement returned from GetSchema call for table " +
+				`"parallel_apply_unique_secondary_idx"`,
 		},
 	}
 	for _, tc := range tests {
@@ -4514,6 +4533,7 @@ func TestScheduleItems_UniqueSecondaryIndexEmitsWritesetKey(t *testing.T) {
 			require.NoError(t, vp.dbClient.Rollback())
 			if tc.wantErr != "" {
 				require.EqualError(t, err, tc.wantErr)
+				require.False(t, isUnrecoverableError(err))
 				require.NotContains(t, vp.tablePlans, tableName)
 				return
 			}
