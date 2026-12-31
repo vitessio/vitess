@@ -30,6 +30,7 @@ import (
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/vtenv"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -514,6 +515,39 @@ func TestSelectEqualUnique(t *testing.T) {
 		`StreamExecuteMulti dummy_select ks.-20: {} `,
 	})
 	expectResult(t, result, defaultSelectResult)
+}
+
+// TestSelectEqualUniqueNegatedUnsigned checks that negating an unsigned bind variable routes like the BIGINT it is.
+func TestSelectEqualUniqueNegatedUnsigned(t *testing.T) {
+	vindex, _ := vindexes.CreateVindex("hash", "", nil)
+	sel := NewRoute(
+		EqualUnique,
+		&vindexes.Keyspace{
+			Name:    "ks",
+			Sharded: true,
+		},
+		"dummy_select",
+		"dummy_select_field",
+	)
+	sel.Vindex = vindex.(vindexes.SingleColumn)
+
+	venv := vtenv.NewTestEnv()
+	ast, err := venv.Parser().ParseExpr("-:u")
+	require.NoError(t, err)
+	negated, err := evalengine.Translate(ast, &evalengine.Config{Collation: collations.CollationUtf8mb4ID, Environment: venv})
+	require.NoError(t, err)
+
+	run := func(value evalengine.Expr) []string {
+		sel.Values = []evalengine.Expr{value}
+		vc := &loggingVCursor{shards: []string{"-20", "20-"}, results: []*sqltypes.Result{defaultSelectResult}}
+		_, err := sel.TryExecute(t.Context(), vc, map[string]*querypb.BindVariable{"u": sqltypes.Uint64BindVariable(5)}, false)
+		require.NoError(t, err)
+		return vc.log
+	}
+	want := run(evalengine.NewLiteralInt(-5))
+	got := run(negated)
+	require.Len(t, got, len(want))
+	assert.Equal(t, want[0], got[0])
 }
 
 func TestSelectNone(t *testing.T) {

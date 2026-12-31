@@ -2157,3 +2157,70 @@ func TestJSONColumnDecimals(t *testing.T) {
 		})
 	}
 }
+
+// TestNegateUnsigned checks that negating a UINT64 column or bind variable stays
+// a BIGINT, as in MySQL, and fails when the value does not fit.
+func TestNegateUnsigned(t *testing.T) {
+	testCases := []struct {
+		value      uint64
+		expression string
+		result     string
+	}{
+		{5, `-column0`, `INT64(-5)`},
+		{9223372036854775808, `-column0`, `INT64(-9223372036854775808)`},
+		{9223372036854775809, `-column0`, ``},
+		{18446744073709551615, `-:u`, ``},
+		{0, `-18446744073709551615`, `DECIMAL(-18446744073709551615)`},
+		{0, `-CAST(18446744073709551615 AS UNSIGNED)`, `DECIMAL(-18446744073709551615)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		for _, noFolding := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s %d %v", tc.expression, tc.value, noFolding), func(t *testing.T) {
+				values := []sqltypes.Value{sqltypes.NewUint64(tc.value)}
+
+				expr, err := venv.Parser().ParseExpr(tc.expression)
+				require.NoError(t, err)
+
+				fields := evalengine.FieldResolver(makeFields(values))
+				translated, err := evalengine.Translate(expr, &evalengine.Config{
+					ResolveColumn:     fields.Column,
+					Collation:         collations.CollationUtf8mb4ID,
+					Environment:       venv,
+					NoConstantFolding: noFolding,
+				})
+				require.NoError(t, err)
+
+				env := evalengine.NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"u": sqltypes.Uint64BindVariable(tc.value)}, evalengine.NewEmptyVCursor(venv, time.UTC))
+				env.Row = values
+				env.Fields = makeFields(values)
+
+				// Translate returns an UntypedExpr when it cannot type the expression yet.
+				compiled := translated
+				if untyped, ok := translated.(*evalengine.UntypedExpr); ok {
+					compiled, err = untyped.Compile(env)
+					require.NoError(t, err)
+				}
+				if strings.HasPrefix(tc.expression, "-column") || tc.expression == "-:u" {
+					typ, err := env.TypeOf(translated)
+					require.NoError(t, err)
+					assert.Equal(t, sqltypes.Int64, typ.Type())
+				}
+				run := []func() (evalengine.EvalResult, error){
+					func() (evalengine.EvalResult, error) { return env.EvaluateAST(translated) },
+					func() (evalengine.EvalResult, error) { return env.Evaluate(compiled) },
+				}
+				for _, evaluate := range run {
+					res, err := evaluate()
+					if tc.result == "" {
+						assert.ErrorContains(t, err, "BIGINT value is out of range")
+						continue
+					}
+					require.NoError(t, err)
+					assert.Equal(t, tc.result, res.String())
+				}
+			})
+		}
+	}
+}

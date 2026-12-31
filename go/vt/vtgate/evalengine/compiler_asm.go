@@ -3524,13 +3524,16 @@ func (asm *assembler) Neg_i() {
 	}, "NEG INT64(SP-1)")
 }
 
-func (asm *assembler) Neg_u() {
+func (asm *assembler) Neg_u(constant bool) {
 	asm.emit(func(env *ExpressionEnv) int {
 		arg := env.vm.stack[env.vm.sp-1].(*evalUint64)
-		if arg.u > math.MaxInt64+1 {
-			env.vm.err = errDeoptimize
-		} else {
+		switch {
+		case arg.u <= math.MaxInt64+1:
 			env.vm.stack[env.vm.sp-1] = env.vm.arena.newEvalInt64(-int64(arg.u))
+		case constant:
+			env.vm.err = errDeoptimize
+		default:
+			env.vm.err = errNegateOutOfRange
 		}
 		return 1
 	}, "NEG UINT64(SP-1)")

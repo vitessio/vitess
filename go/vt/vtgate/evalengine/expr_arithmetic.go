@@ -17,6 +17,8 @@ limitations under the License.
 package evalengine
 
 import (
+	"math"
+
 	"vitess.io/vitess/go/sqltypes"
 )
 
@@ -498,7 +500,12 @@ func (n *NegateExpr) eval(env *ExpressionEnv) (eval, error) {
 	if e == nil {
 		return nil, nil
 	}
-	return evalToNumeric(e, false).negate(), nil
+	num := evalToNumeric(e, false)
+	// As in MySQL, only a constant widens to DECIMAL when its negation does not fit in a BIGINT.
+	if u, ok := num.(*evalUint64); ok && !u.hexLiteral && u.u > math.MaxInt64+1 && !n.Inner.constant() {
+		return nil, errNegateOutOfRange
+	}
+	return num.negate(), nil
 }
 
 func (expr *NegateExpr) compile(c *compiler) (ctype, error) {
@@ -526,7 +533,7 @@ func (expr *NegateExpr) compile(c *compiler) (ctype, error) {
 			c.asm.Neg_hex()
 		} else {
 			neg = sqltypes.Int64
-			c.asm.Neg_u()
+			c.asm.Neg_u(expr.Inner.constant())
 		}
 	case sqltypes.Float64:
 		neg = sqltypes.Float64

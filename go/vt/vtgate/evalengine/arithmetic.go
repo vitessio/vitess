@@ -317,6 +317,8 @@ func mathAdd_uu0(v1, v2 uint64) (uint64, error) {
 	return result, nil
 }
 
+var errNegateOutOfRange = vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.DataOutOfRange, "BIGINT value is out of range")
+
 var errDecimalOutOfRange = vterrors.NewErrorf(vtrpcpb.Code_INVALID_ARGUMENT, vterrors.DataOutOfRange, "DECIMAL value is out of range")
 
 func mathAdd_fx(v1 float64, v2 evalNumeric) (*evalFloat, error) {
