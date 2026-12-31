@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -208,8 +209,34 @@ type (
 		// execution time, so that downstream consumers (e.g. GetRoutingIndexes)
 		// don't have to re-evaluate PlanSwitcher conditions.
 		executedPrimitive engine.Primitive
+
+		// The fields below record the effects of this execution attempt that
+		// VTGate cannot undo. They are kept here and not in the session, because
+		// a rollback resets the session's autocommit state.
+
+		// mayHaveAutocommitted is set if a shard may have committed a DML in
+		// autocommit mode.
+		mayHaveAutocommitted atomic.Bool
+		// mayHaveRunOutsideTx is set if a shard may have run a query while the
+		// session had no transaction. That includes reads.
+		mayHaveRunOutsideTx atomic.Bool
+		// resultSent is set once a part of the result went to the client.
+		resultSent atomic.Bool
+		// committedTx is set if the statement itself committed the session's
+		// transaction, as a DDL does.
+		committedTx atomic.Bool
+		// lookupMayHaveCommitted is set if a shard may have committed a write to
+		// a lookup vindex table on its own, unless that write is an upsert.
+		lookupMayHaveCommitted atomic.Bool
 	}
 )
+
+// IsDeniedTablesError returns true if a tablet rejected the query because of
+// its denied tables, which it does before it runs the query.
+func IsDeniedTablesError(err error) bool {
+	cause := vterrors.RootCause(err)
+	return cause != nil && strings.Contains(cause.Error(), "enforce denied tables")
+}
 
 // NewVCursorImpl creates a VCursorImpl. Before creating this object, you have to separate out any marginComments that came with
 // the query and supply it here. Trailing comments are typically sent by the application for various reasons,
@@ -897,6 +924,11 @@ func (vc *VCursorImpl) Execute(ctx context.Context, method string, query string,
 	}
 
 	qr, err := vc.executor.Execute(ctx, nil, method, session, vc.marginComments.Leading+query+vc.marginComments.Trailing, bindVars, false)
+	if session != vc.SafeSession && session.mayHaveCommitted.Load() {
+		if write, _ := vindexes.LookupWriteFromContext(ctx); !write.Upsert {
+			vc.lookupMayHaveCommitted.Store(true)
+		}
+	}
 	// If there is no error, it indicates at least one successful execution,
 	// meaning a rollback should be triggered if a failure occurs later.
 	vc.setRollbackOnPartialExecIfRequired(err == nil, rollbackOnError)
@@ -932,7 +964,9 @@ func (vc *VCursorImpl) ExecuteMultiShard(ctx context.Context, primitive engine.P
 		return nil, []error{err}
 	}
 
+	inTx := vc.SafeSession.InTransaction()
 	qr, errs := vc.executor.ExecuteMultiShard(ctx, primitive, rss, commentedShardQueries(queries, vc.marginComments), vc.SafeSession, canAutocommit, vc.ignoreMaxMemoryRows, vc.observer, fetchLastInsertID)
+	vc.recordLastingEffects(noOfShards, errs, canAutocommit, inTx)
 	vc.setRollbackOnPartialExecIfRequired(len(errs) != len(rss), rollbackOnError)
 	vc.logShardsQueried(primitive, len(rss))
 	if qr != nil && qr.InsertIDUpdated() {
@@ -971,7 +1005,9 @@ func (vc *VCursorImpl) StreamExecuteMulti(ctx context.Context, primitive engine.
 		return []error{err}
 	}
 
+	inTx := vc.SafeSession.InTransaction()
 	errs := vc.executor.StreamExecuteMulti(ctx, primitive, vc.marginComments.Leading+query+vc.marginComments.Trailing, rss, bindVars, vc.SafeSession, autocommit, callback, vc.observer, fetchLastInsertID)
+	vc.recordLastingEffects(noOfShards, errs, autocommit, inTx)
 	vc.setRollbackOnPartialExecIfRequired(len(errs) != len(rss), rollbackOnError)
 
 	return errs
@@ -1051,6 +1087,75 @@ func (vc *VCursorImpl) LookupRowLockShardSession() vtgatepb.CommitOrder {
 // AutocommitApproval is part of the engine.VCursor interface.
 func (vc *VCursorImpl) AutocommitApproval() bool {
 	return vc.SafeSession.AutocommitApproval()
+}
+
+// provesNotRun returns true if err is the denied-tables error of a tablet, which
+// proves that the shard did not run the query. The text alone is no proof: a
+// tablet adds the query, with its values, to an error from MySQL, and MySQL can
+// fail a query after it kept a part of its effects. Such an error has the MySQL
+// error number, which the denied-tables error never has. If the tablet cut the
+// error, the number can be missing, so that is no proof either.
+func provesNotRun(err error) bool {
+	return vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION &&
+		IsDeniedTablesError(err) &&
+		!strings.Contains(err.Error(), "(errno ") &&
+		!strings.Contains(err.Error(), "[TRUNCATED]")
+}
+
+// recordLastingEffects records whether a shard may have kept the effects of a
+// query. Only a denied-tables error proves that a shard did not run it: after
+// any other error, such as a timeout, the shard may still have committed.
+// errs holds the errors of the shards that failed, and inTx is whether the
+// session was in a transaction before the query.
+func (vc *VCursorImpl) recordLastingEffects(noOfShards int, errs []error, autocommit, inTx bool) {
+	mayHaveRun := len(errs) < noOfShards || slices.ContainsFunc(errs, func(err error) bool {
+		return !provesNotRun(err)
+	})
+	if !mayHaveRun {
+		return
+	}
+	if autocommit {
+		vc.mayHaveAutocommitted.Store(true)
+		vc.SafeSession.SetMayHaveCommitted()
+	}
+	if !inTx {
+		vc.mayHaveRunOutsideTx.Store(true)
+	}
+}
+
+// MayHaveAutocommitted returns true if a shard may have committed a DML of this
+// execution attempt in autocommit mode.
+func (vc *VCursorImpl) MayHaveAutocommitted() bool {
+	return vc.mayHaveAutocommitted.Load()
+}
+
+// MayHaveRunOutsideTx returns true if a shard may have run a query of this
+// execution attempt while the session had no transaction.
+func (vc *VCursorImpl) MayHaveRunOutsideTx() bool {
+	return vc.mayHaveRunOutsideTx.Load()
+}
+
+// SetResultSent records that a part of the result went to the client.
+func (vc *VCursorImpl) SetResultSent() {
+	vc.resultSent.Store(true)
+}
+
+// ResultSent returns true if a part of the result went to the client.
+func (vc *VCursorImpl) ResultSent() bool {
+	return vc.resultSent.Load()
+}
+
+// MayHavePartialLookupWrites returns true if a shard may have committed lookup
+// vindex rows of this execution attempt on its own, and those rows can conflict
+// with the ones of another attempt. Upserted rows can't.
+func (vc *VCursorImpl) MayHavePartialLookupWrites() bool {
+	return vc.lookupMayHaveCommitted.Load()
+}
+
+// CommittedTx returns true if the statement itself committed the session's
+// transaction, as a DDL does.
+func (vc *VCursorImpl) CommittedTx() bool {
+	return vc.committedTx.Load()
 }
 
 // setRollbackOnPartialExecIfRequired sets the value on SafeSession.rollbackOnPartialExec
@@ -1473,7 +1578,11 @@ func (vc *VCursorImpl) InTransaction() bool {
 }
 
 func (vc *VCursorImpl) Commit(ctx context.Context) error {
-	return vc.executor.Commit(ctx, vc.SafeSession)
+	if err := vc.executor.Commit(ctx, vc.SafeSession); err != nil {
+		return err
+	}
+	vc.committedTx.Store(true)
+	return nil
 }
 
 // GetDBDDLPluginName implements the VCursor interface

@@ -352,6 +352,9 @@ func (e *Executor) StreamExecute(
 	var err error
 
 	resultHandler := func(ctx context.Context, plan *engine.Plan, vc *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, execStart time.Time) error {
+		// A retry starts the result again.
+		srr.rowsAffected, srr.rowsReturned = 0, 0
+
 		var seenResults atomic.Bool
 		var resultMu sync.Mutex
 		result := &sqltypes.Result{}
@@ -398,6 +401,7 @@ func (e *Executor) StreamExecute(
 					}
 
 					if byteCount >= e.config.StreamSize {
+						vc.SetResultSent()
 						err := callback(result)
 						seenResults.Store(true)
 						result = &sqltypes.Result{}
@@ -412,7 +416,19 @@ func (e *Executor) StreamExecute(
 		}
 
 		// 4: Execute!
+		var columnNamesSent atomic.Bool
 		err := vc.StreamExecutePrimitive(ctx, plan.Instructions, bindVars, true, func(qr *sqltypes.Result) error {
+			if !canReturnRows(plan.QueryType) {
+				// This goes to the client as is. An empty chunk, which a join can
+				// send, adds nothing to the result after the column names. Without
+				// them, it is the OK packet of the statement.
+				if len(qr.Fields) > 0 {
+					columnNamesSent.Store(true)
+				}
+				if len(qr.Rows) > 0 || hasOKData(qr) || !columnNamesSent.Load() {
+					vc.SetResultSent()
+				}
+			}
 			return srr.storeResultStats(plan.QueryType, qr)
 		})
 
@@ -460,7 +476,7 @@ func (e *Executor) StreamExecute(
 				return err
 			}
 			if !canReturnRows(plan.QueryType) {
-				return e.rollbackExecIfNeeded(ctx, safeSession, bindVars, logStats, err)
+				return e.rollbackExecIfNeeded(ctx, safeSession, vc, bindVars, logStats, err)
 			}
 			return err
 		}
@@ -474,9 +490,7 @@ func (e *Executor) StreamExecute(
 		// result must also go out when it carries OK-packet data with no rows —
 		// e.g. an affected-row count that arrived after a result set was already
 		// sent — so that data is not dropped.
-		hasOKData := result.RowsAffected > 0 || result.InsertIDUpdated() ||
-			result.SessionStateChanges != "" || result.Info != ""
-		if len(result.Rows) > 0 || hasOKData || !seenResults.Load() {
+		if len(result.Rows) > 0 || hasOKData(result) || !seenResults.Load() {
 			if err := callback(result); err != nil {
 				// The query executed; only the delivery to the client failed.
 				// Record it as an error, like a mid-stream send failure that
@@ -528,6 +542,11 @@ func canReturnRows(stmtType sqlparser.StatementType) bool {
 	default:
 		return false
 	}
+}
+
+// hasOKData returns true if the result has data that MySQL sends in an OK packet.
+func hasOKData(qr *sqltypes.Result) bool {
+	return qr.RowsAffected > 0 || qr.InsertIDUpdated() || qr.SessionStateChanges != "" || qr.Info != ""
 }
 
 func saveSessionStats(safeSession *econtext.SafeSession, stmtType sqlparser.StatementType, rowsAffected uint64, rowsReturned int, err error) {
@@ -1311,6 +1330,11 @@ func (e *Executor) fetchOrCreatePlan(
 		e.countDoubleSlashComment()
 	}
 	query, comments := e.env.Parser().SplitMarginComments(queryString)
+
+	// Read the epoch before newVCursor reads the vschema. SaveVSchema changes
+	// them in the opposite order, so a plan that is built here from an old
+	// vschema isn't cached for the new epoch.
+	epoch := e.epoch.Load()
 	vcursor, _ = e.newVCursor(safeSession, comments, logStats)
 
 	var setVarComment string
@@ -1321,7 +1345,7 @@ func (e *Executor) fetchOrCreatePlan(
 	var planKey engine.PlanKey
 	if preparedPlan {
 		planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
-		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), e.epoch.Load())
+		plan, logStats.CachedPlan = e.plans.Get(planKey.Hash(), epoch)
 	}
 
 	// The request's own hints and normalized SQL. A cached plan holds those
@@ -1329,10 +1353,10 @@ func (e *Executor) fetchOrCreatePlan(
 	var qh sqlparser.QueryHints
 	var normalized string
 	if plan == nil {
-		plan, logStats.CachedPlan, stmt, qh, normalized, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false)
+		plan, logStats.CachedPlan, stmt, qh, normalized, err = e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, false, epoch)
 		if err != nil && preparedPlan && isExecutePath {
 			// The baseline plan failed to build, try to build an optimized plan
-			plan, err = e.tryOptimizedPlan(ctx, vcursor, bindVars, query, setVarComment, parameterize, planKey, plan, err)
+			plan, err = e.tryOptimizedPlan(ctx, vcursor, bindVars, query, setVarComment, parameterize, planKey, plan, err, epoch)
 		}
 	}
 	if err != nil {
@@ -1341,12 +1365,12 @@ func (e *Executor) fetchOrCreatePlan(
 
 	if shouldOptimizePlan(preparedPlan, isExecutePath, plan) {
 		vcursor.SetBindVars(bindVars)
-		optimizedPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true)
+		optimizedPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, query, bindVars, setVarComment, parameterize, planKey, true, epoch)
 		if err == nil {
 			if sp, ok := optimizedPlan.Instructions.(*engine.PlanSwitcher); ok {
 				sp.Baseline = plan.Instructions
 				optimizedPlan.Optimized.Store(true)
-				e.plans.Set(planKey.Hash(), optimizedPlan, 0, e.epoch.Load())
+				e.plans.Set(planKey.Hash(), optimizedPlan, 0, epoch)
 				plan = optimizedPlan
 			}
 		}
@@ -1384,14 +1408,15 @@ func (e *Executor) tryOptimizedPlan(
 	planKey engine.PlanKey,
 	fallbackPlan *engine.Plan,
 	prevErr error,
+	epoch uint32,
 ) (*engine.Plan, error) {
 	vcursor.SetBindVars(bindVars)
-	sPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true)
+	sPlan, _, _, _, _, err := e.getCachedOrBuildPlan(ctx, vcursor, baseQuery, bindVars, setVarComment, parameterize, planKey, true, epoch)
 	if err == nil {
 		if sp, ok := sPlan.Instructions.(*engine.PlanSwitcher); ok {
 			sp.BaselineErr = prevErr
 			sPlan.Optimized.Store(true)
-			e.plans.Set(planKey.Hash(), sPlan, 0, e.epoch.Load())
+			e.plans.Set(planKey.Hash(), sPlan, 0, epoch)
 			return sPlan, nil
 		}
 	}
@@ -1429,6 +1454,7 @@ func (e *Executor) getCachedOrBuildPlan(
 	parameterize bool,
 	planKey engine.PlanKey,
 	ignoreCache bool,
+	epoch uint32,
 ) (plan *engine.Plan, cached bool, stmt sqlparser.Statement, qh sqlparser.QueryHints, normalized string, err error) {
 	stmt, reservedVars, err := parseAndValidateQuery(query, e.env.Parser())
 	if err != nil {
@@ -1505,7 +1531,7 @@ func (e *Executor) getCachedOrBuildPlan(
 			// build Plan key
 			planKey = buildPlanKey(ctx, vcursor, query, setVarComment)
 		}
-		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), e.epoch.Load(), func() (*engine.Plan, error) {
+		plan, cached, err = e.plans.GetOrLoad(planKey.Hash(), epoch, func() (*engine.Plan, error) {
 			return e.buildStatement(ctx, vcursor, query, stmt, reservedVars, bindVarNeeds, qh, paramsCount)
 		})
 		return plan, cached, stmt, qh, query, err

@@ -33,6 +33,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/engine"
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vtgate/logstats"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
 	"vitess.io/vitess/go/vt/vtgate/vtgateservice"
 )
 
@@ -94,6 +95,9 @@ func (e *Executor) newExecute(
 	parentOptions, _ := econtext.StatementOptionsFromContext(ctx)
 
 	for try := range MaxBufferingRetries {
+		// Read this first, as the attempt can start, commit or roll back a transaction.
+		wasInTx := safeSession.InTransaction()
+
 		if try > 0 && !vs.GetCreated().After(lastVSchemaCreated) { // We need to wait for a vschema update
 			// Without a wait we fail non-deterministically since the previous vschema will not have
 			// the updated routing rules.
@@ -201,8 +205,15 @@ func (e *Executor) newExecute(
 		}
 
 		// Retry if needed.
-		rootCause := vterrors.RootCause(err)
-		if rootCause != nil && strings.Contains(rootCause.Error(), "enforce denied tables") {
+		if econtext.IsDeniedTablesError(err) {
+			if !canRunAgain(ctx, plan, vcursor, wasInTx) {
+				// The client must know about the lookup rows before it retries. The
+				// error of a lookup write that was itself partial says it already.
+				if vcursor.MayHavePartialLookupWrites() && !strings.Contains(err.Error(), vterrors.PartialLookupExecCommitted) {
+					return vterrors.Wrap(err, vterrors.PartialLookupExecCommitted)
+				}
+				return err
+			}
 			log.Debug("Retry: will retry query due to error",
 				slog.Int("attempt", try),
 				slog.String("query", sql),
@@ -213,8 +224,7 @@ func (e *Executor) newExecute(
 					// Prevent any plan cache pollution from queries planned against the wrong keyspace during a MoveTables
 					// traffic switching operation.
 					if err != nil { // The error we're checking here is the return value from the newExecute function
-						cause := vterrors.RootCause(err)
-						if cause != nil && strings.Contains(cause.Error(), "enforce denied tables") {
+						if econtext.IsDeniedTablesError(err) {
 							// The executor's VSchemaManager clears the plan cache when it receives a new vschema via its
 							// SrvVSchema watcher (it calls executor.SaveVSchema() in its watch's subscriber callback). This
 							// happens concurrently with the KeyspaceEventWatcher also receiving the new vschema in its
@@ -237,12 +247,52 @@ func (e *Executor) newExecute(
 					}
 				}()
 			}
+			safeSession.ResetSavepointState()
 			continue
 		}
 
 		return err
 	}
 	return vterrors.New(vtrpcpb.Code_INTERNAL, fmt.Sprintf("query %s failed after retries: %v ", sql, err))
+}
+
+// canRunAgain returns true if a statement that some shard rejected can safely
+// run again on all shards: no shard may have kept its effects, unless repeating
+// them is harmless, and no part of its result went to the client. The column
+// names don't count as a part of the result, because each shard sends them
+// anyway, and neither do empty chunks after them. wasInTx is whether the
+// session was in a transaction before the statement.
+func canRunAgain(ctx context.Context, plan *engine.Plan, vcursor *econtext.VCursorImpl, wasInTx bool) bool {
+	if vcursor.ResultSent() {
+		return false
+	}
+	if write, _ := vindexes.LookupWriteFromContext(ctx); vcursor.MayHaveAutocommitted() && !write.Repeatable {
+		return false
+	}
+	if vcursor.MayHavePartialLookupWrites() {
+		// Another attempt can conflict with the lookup rows that are already
+		// committed, whichever table was denied. With the same values, an INSERT
+		// fails with a duplicate entry. With others, such as new sequence values,
+		// an INSERT IGNORE adds no row and still succeeds.
+		return false
+	}
+	if wasInTx && !vcursor.CommittedTx() {
+		// The session's transaction was rolled back, and its earlier statements
+		// with it. The client must know that, and this statement must not be
+		// committed without them.
+		return false
+	}
+	queryType := plan.QueryType
+	if execStmt, ok := plan.Instructions.(*engine.ExecStmt); ok {
+		queryType = execStmt.InputType
+	}
+	switch queryType {
+	case sqlparser.StmtSelect, sqlparser.StmtShow, sqlparser.StmtExplain:
+		return true
+	default:
+		// Statements such as DDLs take effect on each shard without a transaction.
+		return !vcursor.MayHaveRunOutsideTx()
+	}
 }
 
 // handleTransactions deals with transactional queries: begin, commit, rollback and savepoint management
@@ -409,6 +459,7 @@ func (e *Executor) insideTransaction(ctx context.Context, safeSession *econtext.
 
 	if mustCommit {
 		commitStart := time.Now()
+		safeSession.SetMayHaveCommitted()
 		if err := e.txConn.Commit(ctx, safeSession); err != nil {
 			return err
 		}
@@ -434,13 +485,20 @@ func (e *Executor) executePlan(
 
 	// Check if there was partial DML execution. If so, rollback the effect of the partially executed query.
 	if err != nil {
-		return nil, e.rollbackExecIfNeeded(ctx, safeSession, bindVars, logStats, err)
+		return nil, e.rollbackExecIfNeeded(ctx, safeSession, vcursor, bindVars, logStats, err)
 	}
 	return qr, nil
 }
 
 // rollbackExecIfNeeded rollbacks the partial execution if earlier it was detected that it needs partial query execution to be rolled back.
-func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
+func (e *Executor) rollbackExecIfNeeded(ctx context.Context, safeSession *econtext.SafeSession, vcursor *econtext.VCursorImpl, bindVars map[string]*querypb.BindVariable, logStats *logstats.LogStats, err error) error {
+	if vcursor.MayHaveAutocommitted() && safeSession.IsRollbackSet() {
+		// Each shard ran the DML in autocommit mode, so there is nothing to roll back.
+		if _, isLookupWrite := vindexes.LookupWriteFromContext(ctx); isLookupWrite {
+			return vterrors.Wrap(err, vterrors.PartialLookupExecCommitted)
+		}
+		return vterrors.Wrap(err, vterrors.PartialExecCommitted)
+	}
 	if !safeSession.InTransaction() {
 		return err
 	}

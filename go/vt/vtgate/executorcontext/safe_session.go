@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -70,6 +71,10 @@ type (
 		// This causes all queries to route to the specified tablet until cleared.
 		// Note: This is stored in the Go wrapper, not in the protobuf Session.
 		targetTabletAlias *topodatapb.TabletAlias
+
+		// mayHaveCommitted is set once a shard may have committed a write of
+		// this session.
+		mayHaveCommitted atomic.Bool
 
 		*vtgatepb.Session
 	}
@@ -343,6 +348,21 @@ func (session *SafeSession) SetSavepointState(spNeed bool) {
 	} else {
 		session.savepointState = savepointNotNeeded
 	}
+}
+
+// SetMayHaveCommitted records that a shard may have committed a write of this
+// session.
+func (session *SafeSession) SetMayHaveCommitted() {
+	session.mayHaveCommitted.Store(true)
+}
+
+// ResetSavepointState forgets the savepoint and the pending rollback of an
+// execution attempt whose transaction is gone, before the query runs again.
+func (session *SafeSession) ResetSavepointState() {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	session.savepointState = savepointStateNotSet
 }
 
 // CanAddSavepoint returns true if we should insert savepoint and there is no existing savepoint.

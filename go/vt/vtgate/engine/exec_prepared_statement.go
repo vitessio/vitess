@@ -32,6 +32,8 @@ var _ Primitive = (*ExecStmt)(nil)
 type ExecStmt struct {
 	Params []*sqlparser.Variable
 	Input  Primitive
+	// InputType is the type of the prepared statement.
+	InputType sqlparser.StatementType
 }
 
 func (e *ExecStmt) NeedsTransaction() bool {

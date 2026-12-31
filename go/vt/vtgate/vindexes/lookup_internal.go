@@ -74,6 +74,30 @@ var (
 	}
 )
 
+type (
+	// lookupWriteKey is the context key of LookupWrite.
+	lookupWriteKey struct{}
+
+	// LookupWrite describes a statement that adds rows to a lookup table and
+	// commits them on its own.
+	LookupWrite struct {
+		// Repeatable is set if the statement can run again, with the same rows,
+		// on a shard that already committed it.
+		Repeatable bool
+		// Upsert is set if the statement upserts the rows. Only the lookup
+		// vindexes that aren't unique do that. For them a row that is left over
+		// from other values is harmless, as they never delete rows in this mode.
+		Upsert bool
+	}
+)
+
+// LookupWriteFromContext returns the lookup table write that ctx belongs to, and
+// whether there is one.
+func LookupWriteFromContext(ctx context.Context) (LookupWrite, bool) {
+	write, ok := ctx.Value(lookupWriteKey{}).(LookupWrite)
+	return write, ok
+}
+
 // lookupInternal implements the functions for the Lookup vindexes.
 type lookupInternal struct {
 	Table                   string   `json:"table"`
@@ -347,6 +371,11 @@ nextRow:
 		fmt.Fprintf(&buf, "%s=values(%s)", lkp.To, lkp.To)
 	}
 
+	if lkp.Autocommit {
+		// An upsert writes the same rows again if it is repeated, and an INSERT
+		// IGNORE keeps those that are already there.
+		ctx = context.WithValue(ctx, lookupWriteKey{}, LookupWrite{Repeatable: lkp.Upsert || ignoreMode, Upsert: lkp.Upsert})
+	}
 	if _, err := vcursor.Execute(ctx, "VindexCreate", buf.String(), bindVars, true /* rollbackOnError */, co); err != nil {
 		return vterrors.Wrap(err, "lookup.Create")
 	}
