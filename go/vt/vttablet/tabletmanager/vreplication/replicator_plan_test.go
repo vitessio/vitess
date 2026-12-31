@@ -2379,6 +2379,9 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 			{colName: sqlparser.NewIdentifierCI("total"), expr: sqlparser.NewColName("a"), operation: opSum, isGrouped: true},
 			{colName: sqlparser.NewIdentifierCI("g"), expr: parse("json_length(a)"), isGenerated: true},
 		}}, field: "a", want: "a"},
+		{name: "transformed in place", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("A"), expr: parse("json_remove(a, '$.secret')")},
+		}}, field: "a", want: "a"},
 		{name: "not used at all", tpb: &tablePlanBuilder{colExprs: []*colExpr{
 			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("b")},
 		}}, field: "a", want: "a"},
@@ -2400,6 +2403,14 @@ func TestPartialJSONBaseColumn(t *testing.T) {
 	}}}
 	_, err := tp.partialJSONBaseColumn(&querypb.Field{Name: "b", Type: querypb.Type_JSON})
 	require.ErrorContains(t, err, "cannot apply the partial JSON value of column b to table t: no target column copies it")
+
+	// Without a target column with the field's name, there is nothing the diff
+	// could be applied to.
+	tp = &TablePlan{TargetName: "t", TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("n"), expr: parse("json_length(a)")},
+	}}}
+	_, err = tp.partialJSONBaseColumn(&querypb.Field{Name: "a", Type: querypb.Type_JSON})
+	require.ErrorContains(t, err, "cannot apply the partial JSON value of column a to table t: no target column copies it")
 
 	// A conversion to another character set can change the document, so it
 	// isn't a copy.

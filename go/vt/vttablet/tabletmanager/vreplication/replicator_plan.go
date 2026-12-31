@@ -631,12 +631,16 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 // conversion to another character set doesn't, because it can change the
 // document, for example by replacing characters that ASCII lacks with '?'.
 //
-// If no target column copies the field, the target has no copy of the old
-// document, and a target column with the field's name, if there is one, holds
-// something else. If a column that the partial UPDATE assigns uses the field,
-// applying the diff to it would give a wrong value without any error, so an
-// error is returned instead. If none does, the diff isn't used, and the
-// field's name is returned, as it is without a table plan builder.
+// If no target column copies the field, the field's name is used when the
+// target column with that name is built from the field, as in
+// "select id, json_remove(a, '$.secret') as a", where the diff is applied to
+// the transformed document, as before. Otherwise, if a column that the
+// partial UPDATE assigns uses the field, the target column with the field's
+// name, if there is one, holds something else, as in
+// "select id, json_length(b) as n, a as b", and applying the diff to it would
+// give a wrong value without any error, so an error is returned instead. If
+// no assigned column uses the field, the diff isn't used, and the field's
+// name is returned, as it is without a table plan builder.
 //
 // When more than one target column copies the field, as in
 // "select id, a, a as c", they share the diff, and MySQL applies an UPDATE's
@@ -650,20 +654,26 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 		return field.Name, nil
 	}
 	base := ""
-	used := false
+	used := false        // An assigned column uses the field.
+	transformed := false // The assigned column with the field's name uses the field.
 	for _, cexpr := range tp.TablePlanBuilder.colExprs {
 		// The partial UPDATE doesn't assign these columns (see
 		// createPartialUpdateQuery).
 		if cexpr.operation != opExpr || cexpr.isPK || cexpr.isGrouped || cexpr.isGenerated {
 			continue
 		}
-		if !used {
-			_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
-				if col, ok := node.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
-					used = true
-				}
-				return !used, nil
-			}, cexpr.expr)
+		usesField := false
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			if col, ok := node.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+				usesField = true
+			}
+			return !usesField, nil
+		}, cexpr.expr)
+		if usesField {
+			used = true
+			if cexpr.colName.EqualString(field.Name) {
+				transformed = true
+			}
 		}
 		expr := cexpr.expr
 		for {
@@ -678,7 +688,7 @@ func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error)
 		}
 	}
 	if base == "" {
-		if !used {
+		if !used || transformed {
 			return field.Name, nil
 		}
 		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,

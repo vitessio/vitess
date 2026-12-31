@@ -4788,6 +4788,22 @@ func TestPlayerPartialJSONRenamedColumns(t *testing.T) {
 			data:    []string{"1", `["aaaaaaaaaaaaaaaaaaaa", 3]`, `["aaaaaaaaaaaaaaaaaaaa", 3]`},
 		}},
 	}, {
+		// A column transformed in place, as a Materialize filter that leaves
+		// out a key would: the diff is applied to the transformed document.
+		name:   "transformed in place",
+		src:    "id int, a json, primary key(id)",
+		dst:    "id int, a json, primary key(id)",
+		filter: "select id, json_remove(a, _utf8mb4'$.secret') as a from src_pjr",
+		steps: []step{{
+			input:   `insert into src_pjr values (1, '{"x": "aaaaaaaaaaaaaaaaaaaa", "secret": "s", "k": 1}')`,
+			queries: []string{"/insert into dst_pjr"},
+			data:    []string{"1", `{"k": 1, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}, {
+			input:   `update src_pjr set a = json_replace(a, '$.k', 10) where id = 1`,
+			queries: []string{"/update dst_pjr set a=json_remove\\(JSON_REPLACE\\(`a`, "},
+			data:    []string{"1", `{"k": 10, "x": "aaaaaaaaaaaaaaaaaaaa"}`},
+		}},
+	}, {
 		// A change to the primary key in the same statement applies the
 		// diff to the BEFORE image in a DELETE and an INSERT, so no target
 		// column has to copy the field.
