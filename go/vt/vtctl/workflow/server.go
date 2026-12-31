@@ -3739,7 +3739,13 @@ func (s *Server) canSwitch(ctx context.Context, ts *trafficSwitcher, maxAllowedR
 		return "", err
 	}
 	if wf.MaxVReplicationTransactionLag > maxAllowedReplLagSecs {
-		return fmt.Sprintf(cannotSwitchHighLag, wf.MaxVReplicationTransactionLag, maxAllowedReplLagSecs), nil
+		journalsExist, _, err := ts.checkJournals(ctx)
+		if err != nil {
+			return "", vterrors.Wrapf(err, "failed to read journal in the %s keyspace", ts.SourceKeyspaceName())
+		}
+		if !journalsExist {
+			return fmt.Sprintf(cannotSwitchHighLag, wf.MaxVReplicationTransactionLag, maxAllowedReplLagSecs), nil
+		}
 	}
 	for _, stream := range wf.ShardStreams {
 		for _, st := range stream.GetStreams() {
