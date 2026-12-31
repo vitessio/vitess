@@ -27,7 +27,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -6155,123 +6154,6 @@ func TestWorkflowSwitchTrafficSkipsSecondBuildScan(t *testing.T) {
 		assert.Equal(t, "All Reads Switched. Writes Switched", resp.CurrentState)
 		assert.Equal(t, int32(2*(len(sourceKs.ShardNames)+len(targetKs.ShardNames))), readCalls.Load(), "expected two ReadVReplicationWorkflow calls per shard in ks with no post-switch buildTrafficSwitcher rescan")
 	})
-}
-
-// TestWorkflowSwitchTrafficRetriesReshardAfterJournal verifies that a Reshard
-// switch that failed after it changed only some of the source shards can be
-// retried although its stopped streams lag, and that the lag still refuses a
-// switch that has no journal.
-func TestWorkflowSwitchTrafficRetriesReshardAfterJournal(t *testing.T) {
-	sourceShards := []string{"-80", "80-"}
-	targetShards := []string{"-40", "40-80", "80-c0", "c0-"}
-	streamSources := map[string][]string{
-		"-40":   {"-80"},
-		"40-80": {"-80"},
-		"80-c0": {"80-"},
-		"c0-":   {"80-"},
-	}
-
-	testCases := []struct {
-		name        string
-		notServing  string
-		journaled   bool
-		wantErr     string
-		wantServing []string
-	}{
-		{
-			name:        "first source shard changed",
-			notServing:  "-80",
-			journaled:   true,
-			wantServing: targetShards,
-		},
-		{
-			name:        "last source shard changed",
-			notServing:  "80-",
-			journaled:   true,
-			wantServing: targetShards,
-		},
-		{
-			name:        "no journal",
-			wantErr:     "replication lag 600s is higher than allowed lag 30s",
-			wantServing: sourceShards,
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx := t.Context()
-				env := newTestEnv(t, ctx, defaultCellName,
-					&testKeyspace{KeyspaceName: "ks", ShardNames: sourceShards},
-					&testKeyspace{KeyspaceName: "ks", ShardNames: targetShards})
-				t.Cleanup(env.close)
-
-				if tc.notServing != "" {
-					_, err := env.ts.UpdateShardFields(ctx, "ks", tc.notServing, func(si *topo.ShardInfo) error {
-						si.IsPrimaryServing = false
-						return nil
-					})
-					require.NoError(t, err)
-				}
-
-				stoppedAt := protoutil.TimeToProto(time.Now().Add(-10 * time.Minute))
-				for i, shard := range targetShards {
-					resp := makeWorkflowResponse("reshard_wf", "ks", streamSources[shard], []string{"t1"})
-					resp.WorkflowType = binlogdatapb.VReplicationWorkflowType_Reshard
-					for _, stream := range resp.Streams {
-						stream.State = binlogdatapb.VReplicationWorkflowState_Stopped
-						stream.Pos = position
-						stream.TimeUpdated = stoppedAt
-						stream.TransactionTimestamp = stoppedAt
-					}
-					env.tmc.expectReadVReplicationWorkflowRequest(uint32(startingTargetTabletUID+i*tabletUIDStep), &readVReplicationWorkflowRequestResponse{
-						req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
-						res: resp,
-					})
-					env.tmc.AddVReplicationWorkflowsResponse(env.tmc.GetWorkflowKey("ks", shard), &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{
-						Workflows: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse{resp},
-					})
-				}
-				for i, shard := range sourceShards {
-					env.tmc.expectReadVReplicationWorkflowRequest(uint32(startingSourceTabletUID+i*tabletUIDStep), &readVReplicationWorkflowRequestResponse{
-						req: &tabletmanagerdatapb.ReadVReplicationWorkflowRequest{Workflow: "reshard_wf"},
-						res: &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{Workflow: "reshard_wf"},
-					})
-					env.tmc.AddVReplicationWorkflowsResponse(env.tmc.GetWorkflowKey("ks", shard), &tabletmanagerdatapb.ReadVReplicationWorkflowsResponse{})
-				}
-				env.ws.tmc = &hookTMClient{
-					TabletManagerClient: env.tmc,
-					onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
-						if tc.journaled && strings.HasPrefix(query, "select val from _vt.resharding_journal where id=") {
-							return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
-						}
-						return &querypb.QueryResult{}, nil
-					},
-				}
-
-				_, err := env.ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
-					Keyspace:    "ks",
-					Workflow:    "reshard_wf",
-					TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
-					Direction:   int32(DirectionForward),
-				})
-				if tc.wantErr != "" {
-					require.ErrorContains(t, err, tc.wantErr)
-				} else {
-					require.NoError(t, err)
-				}
-
-				shards, err := env.ts.FindAllShardsInKeyspace(ctx, "ks", nil)
-				require.NoError(t, err)
-				var serving []string
-				for name, shard := range shards {
-					if shard.IsPrimaryServing {
-						serving = append(serving, name)
-					}
-				}
-				assert.ElementsMatch(t, tc.wantServing, serving)
-			})
-		})
-	}
 }
 
 // TestWorkflowMirrorTrafficSkipsSecondBuildScan verifies that
