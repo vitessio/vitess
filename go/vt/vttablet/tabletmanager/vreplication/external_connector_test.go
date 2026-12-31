@@ -17,6 +17,7 @@ limitations under the License.
 package vreplication
 
 import (
+	"expvar"
 	"fmt"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/dbconfigs"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
@@ -173,6 +175,20 @@ func TestExternalConnectorPlay(t *testing.T) {
 	}, pos)
 }
 
+func externalConnectorGauge(t *testing.T, name, connector string) int64 {
+	t.Helper()
+	gauges, ok := expvar.Get(name).(*stats.GaugesFuncWithMultiLabels)
+	require.Truef(t, ok, "gauge %q should be exported as a multi-label gauge", name)
+	value, ok := gauges.Counts()[connector]
+	require.Truef(t, ok, "gauge %q should have a value for connector %q", name, connector)
+	return value
+}
+
+// TestExternalConnectorConfigPropagation verifies that an external MySQL
+// connector inherits the parent tablet's schema reload and RowStreamer
+// settings, that the schema and vstreamer engines it constructs expose those
+// settings, and that runtime RowStreamer limit updates reach the vstreamer
+// engine without recreating the connector.
 func TestExternalConnectorConfigPropagation(t *testing.T) {
 	parentConfig := tabletenv.NewDefaultConfig()
 	parentConfig.SchemaReloadInterval = 5 * time.Minute
@@ -204,6 +220,12 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	assert.Equal(t, parentConfig.SchemaChangeReloadTimeout, config.SchemaChangeReloadTimeout)
 	assert.Equal(t, parentConfig.RowStreamer, config.RowStreamer)
 
+	// Verify that the engines constructed with the connector's env also read
+	// the propagated settings, not just conn.env.Config().
+	assert.Equal(t, parentConfig.SchemaReloadInterval.Nanoseconds(), externalConnectorGauge(t, "SchemaReloadTime", "external_config_prop"))
+	assert.Equal(t, int64(123), externalConnectorGauge(t, "RowStreamerMaxInnoDBTrxHistLen", "external_config_prop"))
+	assert.Equal(t, int64(456), externalConnectorGauge(t, "RowStreamerMaxMySQLReplLagSecs", "external_config_prop"))
+
 	// TrackSchemaVersions must retain its default value because external
 	// MySQL databases do not necessarily have Vitess schema-version tables
 	defaultConfig := tabletenv.NewDefaultConfig()
@@ -219,6 +241,10 @@ func TestExternalConnectorConfigPropagation(t *testing.T) {
 	assert.Same(t, dbConfig, updatedConfig.DB)
 	assert.Equal(t, int64(789), updatedConfig.RowStreamer.MaxInnoDBTrxHistLen)
 	assert.Equal(t, int64(987), updatedConfig.RowStreamer.MaxMySQLReplLagSecs)
+
+	// The vstreamer engine's gauges must reflect the same live updates.
+	assert.Equal(t, int64(789), externalConnectorGauge(t, "RowStreamerMaxInnoDBTrxHistLen", "external_config_prop"))
+	assert.Equal(t, int64(987), externalConnectorGauge(t, "RowStreamerMaxMySQLReplLagSecs", "external_config_prop"))
 
 	_, err = vre.ec.Get("missing")
 	require.Error(t, err)
