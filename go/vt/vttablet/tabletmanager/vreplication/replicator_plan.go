@@ -621,7 +621,88 @@ func (tp *TablePlan) clearEmptyPartialJSONDataColumns(rowChange *binlogdatapb.Ro
 	}
 }
 
-func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable) error {
+// partialJSONBaseColumn returns the name of the target column whose document
+// a partial JSON diff in the streamed field applies to. The UPDATE sets the
+// target columns that the filter maps the field to, so the diff has to start
+// from the document of a target column that copies the field. Its name can
+// differ from the field's, which is the source column's name, when the filter
+// renames columns, as in "select id, b as a, a as b". Online DDL copies JSON
+// columns as convert(a using utf8mb4), which counts as a copy too. A
+// conversion to another character set doesn't, because it can change the
+// document, for example by replacing characters that ASCII lacks with '?'.
+//
+// If no target column copies the field, the field's name is used when the
+// target column with that name is built from the field, as in
+// "select id, json_remove(a, '$.secret') as a", where the diff is applied to
+// the transformed document, as before. Otherwise, if a column that the
+// partial UPDATE assigns uses the field, the target column with the field's
+// name, if there is one, holds something else, as in
+// "select id, json_length(b) as n, a as b", and applying the diff to it would
+// give a wrong value without any error, so an error is returned instead. If
+// no assigned column uses the field, the diff isn't used, and the field's
+// name is returned, as it is without a table plan builder.
+//
+// When more than one target column copies the field, as in
+// "select id, a, a as c", they share the diff, and MySQL applies an UPDATE's
+// assignments from left to right, each one seeing the ones before it. The
+// partial UPDATE assigns the columns in the order of colExprs, so the last
+// assigned copy is the one that still holds the old document when the copies
+// are assigned. An expression on the field that is assigned after it, as in
+// "select id, a, json_length(a) as n", still sees the new document.
+func (tp *TablePlan) partialJSONBaseColumn(field *querypb.Field) (string, error) {
+	if tp.TablePlanBuilder == nil {
+		return field.Name, nil
+	}
+	base := ""
+	used := false        // An assigned column uses the field.
+	transformed := false // The assigned column with the field's name uses the field.
+	for _, cexpr := range tp.TablePlanBuilder.colExprs {
+		// The partial UPDATE doesn't assign these columns (see
+		// createPartialUpdateQuery).
+		if cexpr.operation != opExpr || cexpr.isPK || cexpr.isGrouped || cexpr.isGenerated {
+			continue
+		}
+		usesField := false
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			if col, ok := node.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+				usesField = true
+			}
+			return !usesField, nil
+		}, cexpr.expr)
+		if usesField {
+			used = true
+			if cexpr.colName.EqualString(field.Name) {
+				transformed = true
+			}
+		}
+		expr := cexpr.expr
+		for {
+			convert, ok := expr.(*sqlparser.ConvertUsingExpr)
+			if !ok || !strings.EqualFold(convert.Type, "utf8mb4") {
+				break
+			}
+			expr = convert.Expr
+		}
+		if col, ok := expr.(*sqlparser.ColName); ok && col.Name.EqualString(field.Name) {
+			base = cexpr.colName.String()
+		}
+	}
+	if base == "" {
+		if !used || transformed {
+			return field.Name, nil
+		}
+		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION,
+			"cannot apply the partial JSON value of column %s to table %s: no target column copies it", field.Name, tp.TargetName)
+	}
+	return base, nil
+}
+
+// bindAfterJSONFieldVals binds the AFTER values of the JSON columns. inPlace
+// says whether they are for an in-place UPDATE, the only statement that
+// applies a partial JSON diff to a target column's document. An INSERT that
+// follows a DELETE applies it to the BEFORE value instead, replacing the
+// bindvar set here.
+func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, afterVals []sqltypes.Value, bindvars map[string]*querypb.BindVariable, inPlace bool) error {
 	jsonIndex := 0
 	for i, field := range tp.Fields {
 		if field.Type != querypb.Type_JSON {
@@ -657,8 +738,14 @@ func (tp *TablePlan) bindAfterJSONFieldVals(rowChange *binlogdatapb.RowChange, a
 				tp.clearEmptyPartialJSONDataColumns(rowChange, afterVals)
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION, nil))
 			} else {
+				base := field.Name
+				if inPlace {
+					if base, err = tp.partialJSONBaseColumn(field); err != nil {
+						return err
+					}
+				}
 				newVal = new(sqltypes.MakeTrusted(querypb.Type_EXPRESSION,
-					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(field.Name))))
+					fmt.Appendf(nil, afterVals[i].RawStr(), sqlescape.EscapeID(base))))
 			}
 		default: // A JSON value (which may be a JSON null literal value)
 			newVal, err = vjson.MarshalSQLValue(afterVals[i].Raw())
@@ -771,7 +858,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 				return nil, err
 			}
 		}
-		if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+		if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, false); err != nil {
 			return nil, err
 		}
 		if tp.isPartial(rowChange) {
@@ -796,7 +883,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 					return nil, err
 				}
 			}
-			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, true); err != nil {
 				return nil, err
 			}
 			if tp.isPartial(rowChange) {
@@ -823,7 +910,7 @@ func (tp *TablePlan) applyChange(rowChange *binlogdatapb.RowChange, executor fun
 			}
 		}
 		if !skipInsert {
-			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars); err != nil {
+			if err := tp.bindAfterJSONFieldVals(rowChange, afterVals, bindvars, false); err != nil {
 				return nil, err
 			}
 		}

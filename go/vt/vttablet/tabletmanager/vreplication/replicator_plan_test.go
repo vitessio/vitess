@@ -2333,6 +2333,151 @@ func TestApplyChangeChecksPartialJSONDiffSizeForDeleteInsert(t *testing.T) {
 	require.Empty(t, executed)
 }
 
+// TestPartialJSONBaseColumn checks which column's document a partial JSON
+// diff is applied to: the target column that copies the streamed field, which
+// can be named differently when the filter renames columns.
+func TestPartialJSONBaseColumn(t *testing.T) {
+	parse := func(sql string) sqlparser.Expr {
+		expr, err := sqlparser.NewTestParser().ParseExpr(sql)
+		require.NoError(t, err)
+		return expr
+	}
+	swapped := &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id")},
+		{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("b")},
+		{colName: sqlparser.NewIdentifierCI("b"), expr: sqlparser.NewColName("a")},
+	}}
+	for _, tc := range []struct {
+		name  string
+		tpb   *tablePlanBuilder
+		field string
+		want  string
+	}{
+		{name: "renamed", tpb: swapped, field: "b", want: "a"},
+		{name: "renamed, field in another case", tpb: swapped, field: "B", want: "a"},
+		{name: "renamed by Online DDL", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using utf8mb4)")},
+		}}, field: "a", want: "c"},
+		{name: "converted to another character set", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using ascii)")},
+		}}, field: "a", want: "a"},
+		{name: "copied twice, the copy assigned last", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+		}}, field: "a", want: "c"},
+		{name: "copied twice, the source's name last", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("a"), expr: sqlparser.NewColName("a")},
+		}}, field: "a", want: "a"},
+		{name: "a copy the UPDATE doesn't assign", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a")},
+			{colName: sqlparser.NewIdentifierCI("g"), expr: sqlparser.NewColName("a"), isGenerated: true},
+		}}, field: "a", want: "c"},
+		{name: "used only by columns the UPDATE doesn't assign", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id"), isPK: true},
+			{colName: sqlparser.NewIdentifierCI("total"), expr: sqlparser.NewColName("a"), operation: opSum, isGrouped: true},
+			{colName: sqlparser.NewIdentifierCI("g"), expr: parse("json_length(a)"), isGenerated: true},
+		}}, field: "a", want: "a"},
+		{name: "transformed in place", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("A"), expr: parse("json_remove(a, '$.secret')")},
+		}}, field: "a", want: "a"},
+		{name: "not used at all", tpb: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("b")},
+		}}, field: "a", want: "a"},
+		{name: "no table plan builder", field: "b", want: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := &TablePlan{TablePlanBuilder: tc.tpb}
+			base, err := tp.partialJSONBaseColumn(&querypb.Field{Name: tc.field, Type: querypb.Type_JSON})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, base)
+		})
+	}
+
+	// Without a copy, the diff would be applied to a target column that holds
+	// something else, such as the target's b, which copies the source's a.
+	tp := &TablePlan{TargetName: "t", TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("n"), expr: parse("json_length(b)")},
+		{colName: sqlparser.NewIdentifierCI("b"), expr: sqlparser.NewColName("a")},
+	}}}
+	_, err := tp.partialJSONBaseColumn(&querypb.Field{Name: "b", Type: querypb.Type_JSON})
+	require.ErrorContains(t, err, "cannot apply the partial JSON value of column b to table t: no target column copies it")
+
+	// Without a target column with the field's name, there is nothing the diff
+	// could be applied to.
+	tp = &TablePlan{TargetName: "t", TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("n"), expr: parse("json_length(a)")},
+	}}}
+	_, err = tp.partialJSONBaseColumn(&querypb.Field{Name: "a", Type: querypb.Type_JSON})
+	require.ErrorContains(t, err, "cannot apply the partial JSON value of column a to table t: no target column copies it")
+
+	// A conversion to another character set can change the document, so it
+	// isn't a copy.
+	tp = &TablePlan{TargetName: "t", TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+		{colName: sqlparser.NewIdentifierCI("c"), expr: parse("convert(a using ascii)")},
+	}}}
+	_, err = tp.partialJSONBaseColumn(&querypb.Field{Name: "a", Type: querypb.Type_JSON})
+	require.ErrorContains(t, err, "cannot apply the partial JSON value of column a to table t: no target column copies it")
+}
+
+// TestApplyChangePartialJSONWithoutPrimaryKey tests a partial JSON update to a
+// target without a primary key. Every column is then part of the key, so the
+// change is applied as a DELETE and an INSERT that applies the diff to the
+// BEFORE value, and no target column has to be looked up as the diff's base.
+func TestApplyChangePartialJSONWithoutPrimaryKey(t *testing.T) {
+	beforeJSON := []byte(`["x", 2, 3]`)
+	diff := []byte(`JSON_REMOVE(%s, _utf8mb4'$[1]')`)
+	tp := &TablePlan{
+		TargetName: "t",
+		TablePlanBuilder: &tablePlanBuilder{colExprs: []*colExpr{
+			{colName: sqlparser.NewIdentifierCI("id"), expr: sqlparser.NewColName("id"), isPK: true},
+			{colName: sqlparser.NewIdentifierCI("c"), expr: sqlparser.NewColName("a"), isPK: true},
+		}},
+		Insert: sqlparser.BuildParsedQuery("insert into t(id, c) values (%a, %a)",
+			":a_id", ":a_a",
+		),
+		Delete: sqlparser.BuildParsedQuery("delete from t where id=%a",
+			":b_id",
+		),
+		Fields: []*querypb.Field{
+			{Name: "id", Type: querypb.Type_INT64},
+			{Name: "a", Type: querypb.Type_JSON},
+		},
+		PKReferences:   []string{"id", "a"},
+		WorkflowConfig: &vttablet.VReplicationConfig{},
+	}
+	rowChange := &binlogdatapb.RowChange{
+		Before: &querypb.Row{
+			Lengths: []int64{1, int64(len(beforeJSON))},
+			Values:  append([]byte("1"), beforeJSON...),
+		},
+		After: &querypb.Row{
+			Lengths: []int64{1, int64(len(diff))},
+			Values:  append([]byte("1"), diff...),
+		},
+		DataColumns: &binlogdatapb.RowChange_Bitmap{
+			Count: 2,
+			Cols:  []byte{0x03},
+		},
+		JsonPartialValues: &binlogdatapb.RowChange_Bitmap{
+			Count: 1,
+			Cols:  []byte{0x01},
+		},
+	}
+
+	var executed []string
+	_, err := tp.applyChange(rowChange, func(sql string) (*sqltypes.Result, error) {
+		executed = append(executed, sql)
+		return &sqltypes.Result{RowsAffected: 1}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"delete from t where id=1",
+		`insert into t(id, c) values (1, JSON_REMOVE(_utf8mb4'["x", 2, 3]', _utf8mb4'$[1]'))`,
+	}, executed)
+}
+
 func TestApplyChangeChecksJSONSizeBeforeMarshalling(t *testing.T) {
 	raw := []byte(`{"big":"` + strings.Repeat("x", 64))
 	tp := &TablePlan{
