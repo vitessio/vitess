@@ -3334,6 +3334,32 @@
     }
   },
   {
+    "comment": "derived table column holding the result of a predicate, read for its truth and as a value",
+    "query": "select id from (select id, id = 5 as flag from user) t where flag and json_array(flag) = json_array(1)",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "select id from (select id, id = 5 as flag from user) t where flag and json_array(flag) = json_array(1)",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select id from (select id, id = 5 as flag from `user` where 1 != 1) as t where 1 != 1",
+        "Query": "select id from (select id, id = 5 as flag from `user` where id = 5 and json_array(cast(id = 5 as SIGNED)) = json_array(1)) as t",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "derived table with aliased columns and a join that requires pushProjection",
     "query": "select i+1 from (select user.id from user join user_extra) t(i)",
     "plan": {
