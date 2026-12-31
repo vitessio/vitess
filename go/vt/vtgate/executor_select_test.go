@@ -4902,6 +4902,27 @@ func TestWarmingReads(t *testing.T) {
 	require.Nil(t, replica.GetQueries())
 }
 
+// TestWarmingReadsUnionReservedConn runs a UNION ALL whose branches execute in
+// parallel on a session with reserved connections, so that one branch clones
+// the session for its warming read while another one is still updating it.
+func TestWarmingReadsUnionReservedConn(t *testing.T) {
+	cfg := createExecutorConfig()
+	cfg.WarmingReadsPercent = 100
+	executor, _, _, _, ctx := createExecutorEnvWithConfig(t, cfg)
+
+	for range 30 {
+		session := econtext.NewSafeSession(&vtgatepb.Session{
+			TargetString:         "@primary",
+			Autocommit:           true,
+			InReservedConn:       true,
+			EnableSystemSettings: true,
+			SystemVariables:      map[string]string{"default_week_format": "1"},
+		})
+		_, err := executorExecSession(ctx, executor, session, "select id from user where id = 1 union all select id from user where id = 3 union all select id from user where id = 5", nil)
+		require.NoError(t, err)
+	}
+}
+
 // waitUntilQueryCount waits until the number of queries run on the tablet reach the specified count.
 func waitUntilQueryCount(t *testing.T, tab *sandboxconn.SandboxConn, count int) {
 	t.Helper()
@@ -5060,4 +5081,51 @@ func BenchmarkSelectMirror(b *testing.B) {
 			b.StopTimer()
 		})
 	}
+}
+
+// TestSelectMirrorInTransaction runs a mirrored select inside a transaction.
+// The primary query opens a shard session on the source keyspace while the
+// mirror goroutine runs against the target keyspace, so cloning the session
+// without holding its mutex races with AppendOrUpdate on ShardSessions.
+func TestSelectMirrorInTransaction(t *testing.T) {
+	currentSandboxMirrorRules := sandboxMirrorRules
+	t.Cleanup(func() {
+		setSandboxMirrorRules(currentSandboxMirrorRules)
+	})
+	setSandboxMirrorRules(fmt.Sprintf(`{
+		"rules": [
+			{
+				"from_table": "%s.user",
+				"to_table": "%s.user",
+				"percent": 100
+			}
+		]
+	}`, KsTestUnsharded, KsTestSharded))
+
+	sql := fmt.Sprintf("select id from %s.user where id = 1", KsTestUnsharded)
+
+	t.Run("execute", func(t *testing.T) {
+		executor, _, _, _, ctx := createExecutorEnv(t)
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+		_, err := executorExecSession(ctx, executor, session, "begin", nil)
+		require.NoError(t, err)
+		_, err = executorExecSession(ctx, executor, session, sql, nil)
+		require.NoError(t, err)
+		require.True(t, session.InTransaction())
+		require.Len(t, session.ShardSessions, 1)
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		executor, _, _, _, ctx := createExecutorEnv(t)
+		session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+
+		_, err := executorExecSession(ctx, executor, session, "begin", nil)
+		require.NoError(t, err)
+		err = executor.StreamExecute(ctx, nil, "TestExecuteStream", session, sql, nil, false,
+			func(*sqltypes.Result) error { return nil })
+		require.NoError(t, err)
+		require.True(t, session.InTransaction())
+		require.Len(t, session.ShardSessions, 1)
+	})
 }

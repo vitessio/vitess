@@ -227,9 +227,17 @@ func (session *SafeSession) resetCommonLocked() {
 // NewAutocommitSession returns a SafeSession based on the original
 // session, but with autocommit enabled.
 func (session *SafeSession) NewAutocommitSession() *SafeSession {
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	ss := NewAutocommitSession(session.Session)
 	ss.logging = session.logging
 	return ss
+}
+
+func (session *SafeSession) cloneAutocommitSession() *SafeSession {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return NewAutocommitSession(session.Session)
 }
 
 // IsFoundRowsHandled returns the foundRowsHandled.

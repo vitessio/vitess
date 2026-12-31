@@ -307,3 +307,42 @@ func TestShardSessionSnapshots(t *testing.T) {
 	assert.EqualValues(t, 20, snapshots[0].TransactionID,
 		"a snapshot must not observe later in-place updates of the live shard session")
 }
+
+// TestNewAutocommitSessionConcurrent verifies that cloning a SafeSession into
+// an autocommit session holds the session mutex while cloning the underlying
+// protobuf, so concurrent shard session and system variable mutations do not race.
+func TestNewAutocommitSessionConcurrent(t *testing.T) {
+	session := NewSafeSession(&vtgatepb.Session{InTransaction: true})
+	session.EnableLogging(nil)
+
+	var wg sync.WaitGroup
+	for i := range 100 {
+		shard := fmt.Sprintf("shard-%d", i%4)
+		target := &querypb.Target{Keyspace: "ks", Shard: shard, TabletType: topodatapb.TabletType_PRIMARY}
+		actionInfo := info(i+1, i)
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_ = session.AppendOrUpdate(target, actionInfo, nil, vtgatepb.TransactionMode_MULTI)
+		}()
+		go func() {
+			defer wg.Done()
+			session.SetSystemVariable("sql_mode", "'STRICT_TRANS_TABLES'")
+		}()
+		go func() {
+			defer wg.Done()
+			cloned := session.NewAutocommitSession()
+			assert.True(t, cloned.Autocommit)
+			assert.False(t, cloned.InTransaction())
+			assert.NotNil(t, cloned.GetLogger())
+		}()
+		go func() {
+			defer wg.Done()
+			cloned := session.cloneAutocommitSession()
+			assert.True(t, cloned.Autocommit)
+			assert.False(t, cloned.InTransaction())
+			assert.Nil(t, cloned.GetLogger())
+		}()
+	}
+	wg.Wait()
+}
