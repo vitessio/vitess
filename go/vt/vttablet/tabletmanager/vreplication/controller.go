@@ -108,6 +108,12 @@ type controller struct {
 	lastWorkflowError *vterrors.LastError
 	WorkflowConfig    *vttablet.VReplicationConfig
 
+	// serialApplyFallback is set once the parallel applier fails with a
+	// duplicate-key or FK error, or gets stuck (see
+	// vreplicator.parallelApplyStuck). The controller's later streams then
+	// apply serially; a new controller starts parallel again.
+	serialApplyFallback bool
+
 	// Used to ignore tablets with non-transient errors.
 	ignoreTablets []*topodatapb.TabletAlias
 
@@ -314,6 +320,17 @@ func isVStreamerThrottleGiveUp(err error) bool {
 	return err != nil && strings.Contains(err.Error(), vstreamer.FullyThrottledErrorPrefix)
 }
 
+// fallBackToSerialApply makes the controller's next streams apply serially,
+// after the parallel applier failed or got stuck.
+func (ct *controller) fallBackToSerialApply() {
+	ct.serialApplyFallback = true
+	// The serial applier can hit the same error once and still get further, as
+	// when it stalls and then commits. So the time that the parallel applier
+	// spent on it doesn't count towards MaxTimeToRetryError.
+	ct.lastWorkflowError.Record(nil)
+	ct.blpStats.ErrorCounts.Add([]string{"ParallelApplyFallback"}, 1)
+}
+
 func setDBClientSettings(dbClient binlogplayer.DBClient, workflowConfig *vttablet.VReplicationConfig) error {
 	if workflowConfig == nil {
 		return vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "vreplication controller: workflowConfig is nil")
@@ -408,19 +425,52 @@ func (ct *controller) runBlp(ctx context.Context) (err error) {
 		}
 		defer vsClient.Close(ctx)
 
-		vr := newVReplicator(ct.id, ct.source, vsClient, ct.blpStats, dbClient, ct.mysqld, ct.vre, ct.WorkflowConfig)
+		workflowConfig := ct.WorkflowConfig
+		if ct.serialApplyFallback {
+			serialConfig := *workflowConfig
+			serialConfig.ParallelReplicationWorkers = 1
+			workflowConfig = &serialConfig
+		}
+		vr := newVReplicator(ct.id, ct.source, vsClient, ct.blpStats, dbClient, ct.mysqld, ct.vre, workflowConfig)
 		// On a retry, keep the previous run's error visible until this run
 		// makes progress. A first run clears the message as before.
 		vr.preserveMessage.Store(ct.retrying)
 		err = vr.Replicate(ctx)
 		ct.lastWorkflowError.Record(err)
 
+		// The parallel scheduler reads unique keys and FKs from the target
+		// schema, which can change outside the stream. A duplicate-key or FK
+		// error from the parallel applier can then be a conflict it missed,
+		// so retry with the serial applier, which classifies the error as
+		// usual if it hits it too.
+		if err != nil && isParallelApplyConflictError(vr.parallelApplyErr) {
+			ct.fallBackToSerialApply()
+			log.Warn("parallel apply failed with a duplicate-key or foreign key error, retrying with the serial applier", ct.logAttrs(slog.Any("error", err), slog.String("error_code", vterrors.Code(err).String()))...)
+			return err
+		}
+		if err != nil && vr.parallelApplyStuck {
+			ct.fallBackToSerialApply()
+			log.Warn("parallel apply stalled without committing any row changes, retrying with the serial applier",
+				ct.logAttrs(slog.Any("error", err),
+					slog.String("error_code", vterrors.Code(err).String()))...)
+			return err
+		}
+
 		// If this is a MySQL error that we know needs manual intervention or
 		// it's a FAILED_PRECONDITION vterror, OR we cannot identify this as
 		// non-recoverable BUT it has persisted beyond the retry limit
 		// (maxTimeToRetryError). In addition, we cannot restart a workflow
 		// started with AtomicCopy which has _any_ error during copy phase.
-		unrecoverable := (err != nil && vr.WorkflowSubType == int32(binlogdatapb.VReplicationWorkflowSubType_AtomicCopy) && vr.state == binlogdatapb.VReplicationWorkflowState_Copying) ||
+		// The copy-phase check consults both signals: vr.getState() is only
+		// updated by setState calls, and AtomicCopy's copy path (copyAll)
+		// never calls setState(Copying) — only initTablesForCopy does, on
+		// first start — so after a tablet restart the in-memory state stays
+		// at its zero value for the whole remaining copy and a copy-phase
+		// error would be misclassified as retryable. isInCopyPhase() is
+		// refreshed from the durable _vt.copy_state contents on every
+		// loadSettings call and covers the restarted-copy case.
+		unrecoverable := (err != nil && vr.WorkflowSubType == int32(binlogdatapb.VReplicationWorkflowSubType_AtomicCopy) &&
+			(vr.getState() == binlogdatapb.VReplicationWorkflowState_Copying || vr.isInCopyPhase())) ||
 			isUnrecoverableError(err)
 		if unrecoverable || !ct.lastWorkflowError.ShouldRetry() {
 			err = terminalVReplicationError(err, unrecoverable, ct.WorkflowConfig.MaxTimeToRetryError)
