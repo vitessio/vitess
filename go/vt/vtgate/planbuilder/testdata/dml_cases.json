@@ -7531,5 +7531,11 @@
         "user.user"
       ]
     }
+  },
+  {
+    "comment": "DELETE through a view in a sharded keyspace is not updatable",
+    "query": "delete from user.user_details_view where id = 99",
+    "plan": "VT03004: the target table user_details_view of the DELETE is not updatable",
+    "skip_e2e": true
   }
 ]

@@ -221,15 +221,19 @@ func createDeleteOperator(ctx *plancontext.PlanningContext, del *sqlparser.Delet
 		panic(err)
 	}
 
-	vTbl := tblInfo.GetVindexTable()
-	// Reference table should delete from the source table.
-	if vTbl.Type == vindexes.TypeReference && vTbl.Source != nil {
-		vTbl = updateQueryGraphWithSource(ctx, op, tblID, vTbl)
-	}
-
 	name, err := tblInfo.Name()
 	if err != nil {
 		panic(err)
+	}
+
+	vTbl := tblInfo.GetVindexTable()
+	if vTbl == nil {
+		panic(vterrors.VT03004(name.Name.String()))
+	}
+
+	// Reference table should delete from the source table.
+	if vTbl.Type == vindexes.TypeReference && vTbl.Source != nil {
+		vTbl = updateQueryGraphWithSource(ctx, op, tblID, vTbl)
 	}
 
 	targetTbl := TargetTable{
