@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -3921,4 +3922,70 @@ func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
 		IncludeTables:  []string{"t1"},
 	})
 	require.ErrorContains(t, err, "found an entry from a previous run for migration id "+wantID, "checked ids: %v", checkedIDs)
+}
+
+// TestMoveTablesCreateChecksJournalOfRecreatedStreams verifies that
+// MoveTablesCreate looks for a previous journal entry of the streams that exist
+// once it holds the locks, when another command recreates the workflow while it
+// waits for them.
+func TestMoveTablesCreateChecksJournalOfRecreatedStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		ms := &vtctldatapb.MaterializeSettings{
+			Workflow:       "workflow",
+			SourceKeyspace: "sourceks",
+			TargetKeyspace: "targetks",
+			TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+				TargetTable:      "t1",
+				SourceExpression: "select * from t1",
+			}},
+		}
+		env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, []string{"0"})
+		t.Cleanup(env.close)
+		env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
+
+		const recreatedStreamID = 2
+		recreatedID := HashStreams(ms.TargetKeyspace, map[string]*MigrationTarget{
+			"0": {Sources: map[int32]*binlogdatapb.BinlogSource{recreatedStreamID: nil}},
+		})
+
+		var recreated atomic.Bool
+		env.ws.tmc = &hookTMClient{
+			TabletManagerClient: env.tmc,
+			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+				resp := makeWorkflowResponse(req.Workflow, ms.SourceKeyspace, []string{"0"}, []string{"t1"})
+				if recreated.Load() {
+					resp.Streams[0].Id = recreatedStreamID
+				}
+				return resp, nil
+			},
+			onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+				if query == fmt.Sprintf("select val from _vt.resharding_journal where id=%d", recreatedID) {
+					return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
+				}
+				return &querypb.QueryResult{}, nil
+			},
+		}
+
+		_, unlock, err := env.topoServ.LockName(ctx, "targetks/workflow", "WorkflowDelete")
+		require.NoError(t, err)
+
+		createErr := make(chan error, 1)
+		go func() {
+			_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+				Workflow:       ms.Workflow,
+				SourceKeyspace: ms.SourceKeyspace,
+				TargetKeyspace: ms.TargetKeyspace,
+				IncludeTables:  []string{"t1"},
+			})
+			createErr <- err
+		}()
+
+		synctest.Wait()
+		recreated.Store(true)
+		unlock(&err)
+		require.NoError(t, err)
+
+		require.ErrorContains(t, <-createErr, fmt.Sprintf("found an entry from a previous run for migration id %d", recreatedID))
+	})
 }
