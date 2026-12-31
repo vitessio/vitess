@@ -24,7 +24,9 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1213,31 +1215,14 @@ func TestMoveTablesCreateShardedVSchemaRollback(t *testing.T) {
 	env.tmc.expectVRQuery(startingSourceTabletUID, sourceDeleteQuery, &sqltypes.Result{})
 	env.tmc.expectVRQuery(startingTargetTabletUID, targetDeleteQuery, &sqltypes.Result{})
 
-	readCalls := 0
-	env.tmc.readVReplicationWorkflow = func(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-		readCalls++
-		if readCalls == 1 {
-			return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-				Workflow:     request.Workflow,
-				WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
-				Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-					{
-						Id: 1,
-						Bls: &binlogdatapb.BinlogSource{
-							Keyspace: ms.SourceKeyspace,
-							Shard:    "-",
-							Filter: &binlogdatapb.Filter{
-								Rules: []*binlogdatapb.Rule{{
-									Match:  "t1",
-									Filter: "select * from t1",
-								}},
-							},
-						},
-					},
-				},
-			}, nil
-		}
-		return nil, errors.New("read vreplication failed")
+	env.ws.tmc = &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			if strings.HasPrefix(query, "select val from _vt.resharding_journal where id=") {
+				return nil, errors.New("journal check failed")
+			}
+			return env.tmc.VReplicationExec(ctx, tablet, query)
+		},
 	}
 
 	_, err = env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
@@ -1246,7 +1231,7 @@ func TestMoveTablesCreateShardedVSchemaRollback(t *testing.T) {
 		TargetKeyspace: ms.TargetKeyspace,
 		IncludeTables:  []string{"t1"},
 	})
-	require.ErrorContains(t, err, "read vreplication failed")
+	require.ErrorContains(t, err, "journal check failed")
 
 	got, err := env.ws.ts.GetVSchema(ctx, ms.TargetKeyspace)
 	require.NoError(t, err)
@@ -1296,32 +1281,15 @@ func TestMoveTablesCreateUnshardedVSchemaRollback(t *testing.T) {
 	}
 
 	failCh := make(chan struct{})
-	readCalls := 0
-	env.tmc.readVReplicationWorkflow = func(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-		readCalls++
-		if readCalls == 1 {
-			return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-				Workflow:     request.Workflow,
-				WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
-				Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-					{
-						Id: 1,
-						Bls: &binlogdatapb.BinlogSource{
-							Keyspace: ms.SourceKeyspace,
-							Shard:    "-",
-							Filter: &binlogdatapb.Filter{
-								Rules: []*binlogdatapb.Rule{{
-									Match:  "t1",
-									Filter: "select * from t1",
-								}},
-							},
-						},
-					},
-				},
-			}, nil
-		}
-		<-failCh
-		return nil, errors.New("read vreplication failed")
+	env.ws.tmc = &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			if strings.HasPrefix(query, "select val from _vt.resharding_journal where id=") {
+				<-failCh
+				return nil, errors.New("journal check failed")
+			}
+			return env.tmc.VReplicationExec(ctx, tablet, query)
+		},
 	}
 
 	errCh := make(chan error, 1)
@@ -1364,7 +1332,7 @@ func TestMoveTablesCreateUnshardedVSchemaRollback(t *testing.T) {
 
 	close(failCh)
 	err = <-errCh
-	require.ErrorContains(t, err, "read vreplication failed")
+	require.ErrorContains(t, err, "journal check failed")
 
 	got, err := env.ws.ts.GetVSchema(ctx, ms.TargetKeyspace)
 	require.NoError(t, err)
@@ -3850,4 +3818,174 @@ func TestValidateEmptyTables(t *testing.T) {
 	assert.NotContains(t, err.Error(), "table2")
 	// Check if the error message doesn't include duplicate tables
 	assert.Equal(t, 1, strings.Count(err.Error(), "table3"))
+}
+
+// TestMoveTablesCreateReusesTrafficSwitcher verifies that MoveTablesCreate
+// reads the new workflow from each target shard once, reusing what it read
+// for the journal check and the status it returns.
+func TestMoveTablesCreateReusesTrafficSwitcher(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+	targetShards := []string{"-80", "80-"}
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, targetShards)
+	t.Cleanup(env.close)
+
+	env.tmc.expectVRQuery(startingSourceTabletUID, mzCheckJournal, &sqltypes.Result{})
+	for i := range targetShards {
+		uid := startingTargetTabletUID + i*tabletUIDStep
+		env.tmc.expectFetchAsAllPrivsQuery(uid, getNonEmptyTable, &sqltypes.Result{})
+		env.tmc.expectVRQuery(uid, mzGetCopyState, &sqltypes.Result{})
+		env.tmc.expectVRQuery(uid, mzGetLatestCopyState, &sqltypes.Result{})
+	}
+
+	var readWorkflowCalls atomic.Int32
+	env.ws.tmc = &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+			readWorkflowCalls.Add(1)
+			return env.tmc.ReadVReplicationWorkflow(ctx, tablet, req)
+		},
+	}
+
+	resp, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+		AutoStart:      true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.Equal(t, int32(len(targetShards)), readWorkflowCalls.Load(), "expected one ReadVReplicationWorkflow call per target shard with no redundant scan")
+}
+
+// TestMoveTablesCreateFindsPreviousJournal verifies that MoveTablesCreate
+// refuses to continue when a source primary holds a resharding journal entry
+// for the migration ID that SwitchTraffic would journal for the new streams.
+func TestMoveTablesCreateFindsPreviousJournal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+	targetShards := []string{"-80", "80-"}
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, targetShards)
+	t.Cleanup(env.close)
+
+	// The migration ID of stream 1 on each target shard of targetks.
+	const wantID = "4528384173335605428"
+
+	env.tmc.expectVRQuery(startingSourceTabletUID, fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow))), &sqltypes.Result{})
+	for i := range targetShards {
+		uid := startingTargetTabletUID + i*tabletUIDStep
+		env.tmc.expectFetchAsAllPrivsQuery(uid, getNonEmptyTable, &sqltypes.Result{})
+		env.tmc.expectVRQuery(uid, fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_targetks"), encodeString(ms.Workflow)), &sqltypes.Result{})
+	}
+
+	var checkedIDs []string
+	env.ws.tmc = &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			if id, ok := strings.CutPrefix(query, "select val from _vt.resharding_journal where id="); ok {
+				checkedIDs = append(checkedIDs, id)
+				if id != wantID {
+					return &querypb.QueryResult{}, nil
+				}
+				return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
+			}
+			return env.tmc.VReplicationExec(ctx, tablet, query)
+		},
+	}
+
+	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+	})
+	require.ErrorContains(t, err, "found an entry from a previous run for migration id "+wantID, "checked ids: %v", checkedIDs)
+}
+
+// TestMoveTablesCreateChecksJournalOfRecreatedStreams verifies that
+// MoveTablesCreate looks for a previous journal entry of the streams that exist
+// once it holds the locks, when another command recreates the workflow while it
+// waits for them.
+func TestMoveTablesCreateChecksJournalOfRecreatedStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		ms := &vtctldatapb.MaterializeSettings{
+			Workflow:       "workflow",
+			SourceKeyspace: "sourceks",
+			TargetKeyspace: "targetks",
+			TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+				TargetTable:      "t1",
+				SourceExpression: "select * from t1",
+			}},
+		}
+		env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, []string{"0"})
+		t.Cleanup(env.close)
+		env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
+
+		const recreatedStreamID = 2
+		recreatedID := HashStreams(ms.TargetKeyspace, map[string]*MigrationTarget{
+			"0": {Sources: map[int32]*binlogdatapb.BinlogSource{recreatedStreamID: nil}},
+		})
+
+		var recreated atomic.Bool
+		env.ws.tmc = &hookTMClient{
+			TabletManagerClient: env.tmc,
+			onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+				resp := makeWorkflowResponse(req.Workflow, ms.SourceKeyspace, []string{"0"}, []string{"t1"})
+				if recreated.Load() {
+					resp.Streams[0].Id = recreatedStreamID
+				}
+				return resp, nil
+			},
+			onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+				if query == fmt.Sprintf("select val from _vt.resharding_journal where id=%d", recreatedID) {
+					return sqltypes.ResultToProto3(sqltypes.MakeTestResult(sqltypes.MakeTestFields("val", "varbinary"), "")), nil
+				}
+				return &querypb.QueryResult{}, nil
+			},
+		}
+
+		_, unlock, err := env.topoServ.LockName(ctx, "targetks/workflow", "WorkflowDelete")
+		require.NoError(t, err)
+
+		createErr := make(chan error, 1)
+		go func() {
+			_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+				Workflow:       ms.Workflow,
+				SourceKeyspace: ms.SourceKeyspace,
+				TargetKeyspace: ms.TargetKeyspace,
+				IncludeTables:  []string{"t1"},
+			})
+			createErr <- err
+		}()
+
+		synctest.Wait()
+		recreated.Store(true)
+		unlock(&err)
+		require.NoError(t, err)
+
+		require.ErrorContains(t, <-createErr, fmt.Sprintf("found an entry from a previous run for migration id %d", recreatedID))
+	})
 }
