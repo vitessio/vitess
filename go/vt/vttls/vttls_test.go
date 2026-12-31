@@ -717,6 +717,17 @@ func TestIncompletePEM(t *testing.T) {
 	cut := TLSFileContents{Path: whole.Path, Contents: whole.Contents[:len(whole.Contents)-40]}
 	require.ErrorContains(t, IncompletePEM(cut), "incomplete PEM block")
 	require.ErrorContains(t, IncompletePEM(cut), whole.Path)
+
+	// A CA file cut off in the opening line of its second certificate, before
+	// that line says -----BEGIN in full, holds its first certificate alone.
+	first := fileContents(t, certs.ServerCA)
+	bundle := append(append([]byte(nil), first.Contents...), fileContents(t, certs.ClientCA).Contents...)
+	for n := 1; n <= len("-----BEGIN"); n++ {
+		cut := TLSFileContents{Path: first.Path, Contents: bundle[:len(first.Contents)+n]}
+		require.ErrorContains(t, IncompletePEM(cut), "incomplete PEM block", "a CA file cut off after %q of its second certificate", bundle[len(first.Contents):len(first.Contents)+n])
+	}
+	require.NoError(t, IncompletePEM(TLSFileContents{Path: first.Path, Contents: bundle}))
+	require.NoError(t, IncompletePEM(TLSFileContents{Path: first.Path, Contents: append(append([]byte(nil), first.Contents...), "-----\n"...)}), "a line of dashes that ends the file is not a cut-off opening line")
 }
 
 // crlsThatRevokeNothing returns the CRL of the given number that the CA file ca

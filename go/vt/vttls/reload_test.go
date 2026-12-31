@@ -287,8 +287,9 @@ func TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe(t *testing.T) {
 	_, err = writer.Write(crl)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
-	require.NoError(t, <-built, "a config must take what a named pipe gives once a writer comes")
-	built <- nil
+	err = <-built
+	built <- nil // for the cleanup, which waits on built, before require can end the test
+	require.NoError(t, err, "a config must take what a named pipe gives once a writer comes")
 }
 
 // TestClientConfigFailsOnABrokenCRL checks that a client's CRL file

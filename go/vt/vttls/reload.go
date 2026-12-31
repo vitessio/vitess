@@ -224,10 +224,22 @@ func IncompletePEM(f TLSFileContents) error {
 			break
 		}
 	}
-	if bytes.Contains(rest, []byte("-----BEGIN")) {
+	if bytes.Contains(rest, pemBegin) || endsInCutOffBegin(rest) {
 		return vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION, "the file %s ends in an incomplete PEM block, as a file read while it is written does", f.Path)
 	}
 	return nil
+}
+
+var pemBegin = []byte("-----BEGIN")
+
+// endsInCutOffBegin reports whether rest, what follows the last whole PEM
+// block of a file, ends in the opening line of a block cut off before it says
+// -----BEGIN in full, such as "-----BEGI": the file holds a block that is
+// still being written, though rest does not contain -----BEGIN. A file cut off
+// where one block ends and the next begins cannot be told from a whole one.
+func endsInCutOffBegin(rest []byte) bool {
+	last := rest[bytes.LastIndexByte(rest, '\n')+1:]
+	return len(last) > 0 && bytes.HasPrefix(pemBegin, last)
 }
 
 // CachedFilesGeneration returns a number that changes whenever
