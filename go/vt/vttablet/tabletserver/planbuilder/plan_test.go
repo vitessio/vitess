@@ -425,3 +425,65 @@ func iterateExecFile(name string) (testCaseIterator chan testCase) {
 func locateFile(name string) string {
 	return "testdata/" + name
 }
+
+func tableNames(tables []*schema.Table) (names []string) {
+	for _, table := range tables {
+		names = append(names, table.Name.String())
+	}
+	return names
+}
+
+// TestPlanTableNames verifies that a plan names every table of the tablet's
+// database in the statement's table expressions, whether the name was quoted or
+// qualified with that database, and no table of another database.
+func TestPlanTableNames(t *testing.T) {
+	const dbName = "vt_ks"
+	tables := make(map[string]*schema.Table)
+	for _, name := range []string{"t1", "order", "a.b"} {
+		tables[name] = &schema.Table{Name: sqlparser.NewIdentifierCS(name)}
+	}
+	parser := sqlparser.NewTestParser()
+
+	tcases := []struct {
+		query string
+		want  []string
+	}{
+		{"select * from t1 join `order`", []string{"t1", "order"}},
+		{"select * from t1 join `a.b`", []string{"t1", "a.b"}},
+		// Table b of database a, not the table named "a.b".
+		{"select * from t1 join `a`.`b`", []string{"t1"}},
+		{"select * from t1 join vt_ks.`order`", []string{"t1", "order"}},
+		{"select * from t1 join other.`order`", []string{"t1"}},
+		{"select * from t1 join vt_ks.t1", []string{"t1"}},
+		{"select * from vt_ks.`order`", []string{"order"}},
+		{"select * from other.`order`", nil},
+		// Database names compare exactly: VT_KS is another database.
+		{"select * from VT_KS.`order`", nil},
+		{"select * from `order` union select * from `order`", []string{"order"}},
+		{"select (select 1 from `order`)", []string{"order"}},
+		{"with x as (select 1 from `order`) select * from x", []string{"order"}},
+		// The CTE reads the table it is named after.
+		{"with `order` as (select id from `order`) select id from `order`", []string{"order"}},
+		// Known over-match: a CTE counts as the table of the same name, even
+		// when the statement doesn't read that table.
+		{"with `order` as (select id from t1) select id from `order`", []string{"t1", "order"}},
+		{"update vt_ks.`order` set id = 1", []string{"order"}},
+		{"insert into t1 select * from `order`", []string{"t1", "order"}},
+		{"delete from t1 where id in (select id from vt_ks.`order`)", []string{"t1", "order"}},
+	}
+	for _, tcase := range tcases {
+		t.Run(tcase.query, func(t *testing.T) {
+			statement, err := parser.Parse(tcase.query)
+			require.NoError(t, err)
+			plan, err := Build(vtenv.NewTestEnv(), statement, tables, dbName, false)
+			require.NoError(t, err)
+			assert.Equal(t, tcase.want, tableNames(plan.AllTables), "Build")
+
+			statement, err = parser.Parse(tcase.query)
+			require.NoError(t, err)
+			plan, err = BuildStreaming(vtenv.NewTestEnv(), statement, tables, dbName)
+			require.NoError(t, err)
+			assert.Equal(t, tcase.want, tableNames(plan.AllTables), "BuildStreaming")
+		})
+	}
+}

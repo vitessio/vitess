@@ -209,39 +209,48 @@ func TestColumns_Indexes(t *testing.T) {
 
 // TestExtractTables verifies the functionality of extracting all the tables from the SQLNode.
 func TestExtractTables(t *testing.T) {
+	a, b, c := NewTableName("a"), NewTableName("b"), NewTableName("c")
 	tcases := []struct {
 		sql      string
-		expected []string
+		expected []TableName
 	}{{
 		sql:      "select 1 from a",
-		expected: []string{"a"},
+		expected: []TableName{a},
 	}, {
 		sql:      "select 1 from a, b",
-		expected: []string{"a", "b"},
+		expected: []TableName{a, b},
 	}, {
 		sql:      "select 1 from a join b on a.id = b.id",
-		expected: []string{"a", "b"},
+		expected: []TableName{a, b},
 	}, {
 		sql:      "select 1 from a join b on a.id = b.id join c on b.id = c.id",
-		expected: []string{"a", "b", "c"},
+		expected: []TableName{a, b, c},
 	}, {
 		sql:      "select 1 from a join (select id from b) as c on a.id = c.id",
-		expected: []string{"a", "b"},
+		expected: []TableName{a, b},
 	}, {
 		sql:      "(select 1 from a) union (select 1 from b)",
-		expected: []string{"a", "b"},
+		expected: []TableName{a, b},
 	}, {
 		sql:      "select 1 from a where exists (select 1 from (select id from c) b where a.id = b.id)",
-		expected: []string{"a", "c"},
+		expected: []TableName{a, c},
 	}, {
 		sql:      "select 1 from k.a join k.b on a.id = b.id",
-		expected: []string{"k.a", "k.b"},
+		expected: []TableName{NewTableNameWithQualifier("a", "k"), NewTableNameWithQualifier("b", "k")},
 	}, {
 		sql:      "select 1 from k.a join l.a on k.a.id = l.a.id",
-		expected: []string{"k.a", "l.a"},
+		expected: []TableName{NewTableNameWithQualifier("a", "k"), NewTableNameWithQualifier("a", "l")},
 	}, {
 		sql:      "select 1 from a join (select id from a) as c on a.id = c.id",
-		expected: []string{"a"},
+		expected: []TableName{a},
+	}, {
+		// Names the formatter quotes come back unquoted.
+		sql:      "select 1 from a join `order` join `$x` join `cube`",
+		expected: []TableName{a, NewTableName("order"), NewTableName("$x"), NewTableName("cube")},
+	}, {
+		// A table named "k.a" is not table a of database k.
+		sql:      "select 1 from `k.a` join `k`.`a` join k.a",
+		expected: []TableName{NewTableName("k.a"), NewTableNameWithQualifier("a", "k")},
 	}}
 	parser := NewTestParser()
 	for _, tcase := range tcases {
