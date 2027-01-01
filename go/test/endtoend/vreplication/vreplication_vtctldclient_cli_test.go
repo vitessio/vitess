@@ -283,6 +283,9 @@ func testMoveTablesFlags2(t *testing.T, mt *iMoveTables, sourceKeyspace, targetK
 	require.NoError(t, waitForWorkflowState(vc, ksWorkflow, binlogdatapb.VReplicationWorkflowState_Stopped.String()))
 	(*mt).Start()
 	require.NoError(t, waitForWorkflowState(vc, ksWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
+	// The workflow was created with --tablet-types-in-preference-order,
+	// which a stop and start must not change.
+	confirmTabletSelectionPreference(t, targetKeyspace, defaultWorkflowName, tabletmanagerdatapb.TabletSelectionPreference_INORDER)
 
 	t.Run("Test --shards flag in MoveTables start/stop", func(t *testing.T) {
 		// This subtest expects workflow to be running at the start and restarts it at the end.
@@ -638,6 +641,9 @@ func splitShard(t *testing.T, keyspace, defaultWorkflowName, sourceShards, targe
 	require.NoError(t, waitForWorkflowState(vc, ksWorkflow, binlogdatapb.VReplicationWorkflowState_Stopped.String()))
 	rs.Start()
 	require.NoError(t, waitForWorkflowState(vc, fmt.Sprintf("%s.%s", keyspace, defaultWorkflowName), binlogdatapb.VReplicationWorkflowState_Running.String()))
+	// The workflow was created with --tablet-types-in-preference-order,
+	// which a stop and start must not change.
+	confirmTabletSelectionPreference(t, keyspace, defaultWorkflowName, tabletmanagerdatapb.TabletSelectionPreference_INORDER)
 
 	t.Run("Test --shards in workflow start/stop", func(t *testing.T) {
 		// This subtest expects workflow to be running at the start and restarts it at the end.
@@ -882,6 +888,18 @@ func getReshardResponse(rs iReshard) *vtctldatapb.WorkflowStatusResponse {
 }
 
 // helper functions
+
+// confirmTabletSelectionPreference confirms that every stream of the workflow
+// has the given tablet selection preference.
+func confirmTabletSelectionPreference(t *testing.T, keyspace, workflow string, want tabletmanagerdatapb.TabletSelectionPreference) {
+	workflowResponse := getWorkflow(keyspace, workflow)
+	require.Len(t, workflowResponse.Workflows, 1)
+	for _, shardStreams := range workflowResponse.Workflows[0].ShardStreams {
+		for _, stream := range shardStreams.Streams {
+			require.Equal(t, want, stream.TabletSelectionPreference, "stream %d", stream.Id)
+		}
+	}
+}
 
 func getWorkflow(targetKeyspace, workflow string) *vtctldatapb.GetWorkflowsResponse {
 	workflowOutput, err := vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", targetKeyspace, "show", "--workflow", workflow)
