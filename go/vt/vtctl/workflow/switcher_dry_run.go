@@ -76,13 +76,17 @@ func (dr *switcherDryRun) mirrorTableTraffic(ctx context.Context, types []topoda
 	return nil
 }
 
-func (dr *switcherDryRun) switchKeyspaceReads(ctx context.Context, types []topodatapb.TabletType) error {
+func (dr *switcherDryRun) switchKeyspaceReads(ctx context.Context, types []topodatapb.TabletType, direction TrafficSwitchDirection) error {
 	tabletTypes := make([]string, 0, len(types))
 	for _, servedType := range types {
 		tabletTypes = append(tabletTypes, servedType.String())
 	}
+	fromKeyspace, toKeyspace := dr.ts.SourceKeyspaceName(), dr.ts.TargetKeyspaceName()
+	if direction == DirectionBackward {
+		fromKeyspace, toKeyspace = toKeyspace, fromKeyspace
+	}
 	dr.drLog.Logf("Switch reads from keyspace %s to keyspace %s for tablet types [%s]",
-		dr.ts.SourceKeyspaceName(), dr.ts.TargetKeyspaceName(), strings.Join(tabletTypes, ","))
+		fromKeyspace, toKeyspace, strings.Join(tabletTypes, ","))
 	return nil
 }
 
