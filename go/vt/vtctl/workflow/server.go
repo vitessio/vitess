@@ -1333,12 +1333,15 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			// Only publish once the original target vschema has been restored.
 			// Rebuilding earlier sends cells a target vschema that lists the new
 			// tables without routing rules for them, temporarily making
-			// unqualified table names ambiguous. If the restore failed, rebuilding
-			// would publish that broken state, so leave the cells untouched.
-			if !restoreFailed {
-				if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
-					err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
+			// unqualified table names ambiguous. If the restore failed, rebuild
+			// would publish that broken state, so only remove the mirror rules
+			// from the cells without publishing the unrestored vschema.
+			if restoreFailed {
+				if cerr := ts.deleteMirrorRules(ctx); cerr != nil {
+					err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
 				}
+			} else if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
+				err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
 			}
 		}
 	}()

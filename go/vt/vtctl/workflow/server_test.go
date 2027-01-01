@@ -6282,6 +6282,7 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 	cell2BeforeRoutingRules := topotools.GetRoutingRulesMap(cell2BeforeSrvVSchema.GetRoutingRules())
 
 	var (
+		cell1RoutingRules map[string][]string
 		cell1MirrorRules  map[string]map[string]float32
 		cell2RoutingRules map[string][]string
 		cell2MirrorRules  map[string]map[string]float32
@@ -6301,6 +6302,7 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 				hookErr = err
 				return
 			}
+			cell1RoutingRules = topotools.GetRoutingRulesMap(cell1SrvVSchema.GetRoutingRules())
 			cell1MirrorRules = topotools.GetMirrorRulesMap(cell1SrvVSchema.GetMirrorRules())
 			cell2RoutingRules = topotools.GetRoutingRulesMap(cell2SrvVSchema.GetRoutingRules())
 			cell2MirrorRules = topotools.GetMirrorRulesMap(cell2SrvVSchema.GetMirrorRules())
@@ -6321,6 +6323,8 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 	require.NoError(t, hookErr)
 	require.Empty(t, cell1MirrorRules, "cell1's mirror rules should be removed before drop table")
 	require.Empty(t, cell2MirrorRules)
+	assert.Equal(t, []string{targetKeyspaceName + "." + tableName},
+		cell1RoutingRules[tableName+"@replica"], "cell1's switched read route should be preserved")
 	require.Equal(t, cell2BeforeRoutingRules, cell2RoutingRules, "cell2's routing rules should be unchanged")
 	for key, targets := range cell2RoutingRules {
 		for _, target := range targets {
@@ -6331,9 +6335,9 @@ func TestWorkflowDeleteDoesNotPublishPartialSwitchToOtherCells(t *testing.T) {
 }
 
 // TestWorkflowDeleteMirroredPartialSwitchPreservesRouting verifies that
-// removing mirror rules from cells whose SrvVSchema still has them updates
-// those cells in place, preserving each cell's routing rules, including
-// unrelated destinations and disabled rules.
+// cancel updates mirror-bearing cells in place, removing the workflow's mirror
+// rules while preserving each cell's routing rules, including unrelated
+// destinations and disabled (empty) rules.
 func TestWorkflowDeleteMirroredPartialSwitchPreservesRouting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -6432,8 +6436,11 @@ func TestWorkflowDeleteMirroredPartialSwitchPreservesRouting(t *testing.T) {
 	assert.NotContains(t, cell2RoutingRules, tableName+"@replica")
 	assert.Len(t, cell2RoutingRules, 2)
 
-	// cell1 keeps its switched replica rule and the unrelated rdonly rules.
+	// cell1 keeps its switched replica rules, the unrelated rdonly rule, and the
+	// disabled (empty) rule.
 	assert.Equal(t, []string{targetKeyspaceName + "." + tableName}, cell1RoutingRules[tableName+"@replica"])
+	assert.Equal(t, []string{targetKeyspaceName + "." + tableName}, cell1RoutingRules[sourceKeyspaceName+"."+tableName+"@replica"])
+	assert.Equal(t, []string{targetKeyspaceName + "." + tableName}, cell1RoutingRules[targetKeyspaceName+"."+tableName+"@replica"])
 	assert.Equal(t, []string{"otherks.t1"}, cell1RoutingRules[tableName+"@rdonly"])
 	assert.Empty(t, cell1RoutingRules[sourceKeyspaceName+"."+tableName+"@rdonly"])
 }

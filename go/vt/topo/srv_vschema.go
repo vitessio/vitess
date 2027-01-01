@@ -112,6 +112,48 @@ func (ts *Server) UpdateSrvVSchema(ctx context.Context, cell string, srvVSchema 
 	return err
 }
 
+// UpdateSrvVSchemaFields is a high level helper method to read a cell's
+// SrvVSchema object, update its fields, and then write it back. If the write
+// fails due to a version mismatch, it will re-read the record and retry the
+// update. If the update method returns ErrNoUpdateNeeded, nothing is written,
+// and nil is returned.
+func (ts *Server) UpdateSrvVSchemaFields(ctx context.Context, cell string, update func(*vschemapb.SrvVSchema) error) error {
+	conn, err := ts.ConnForCell(ctx, cell)
+	if err != nil {
+		return err
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		data, version, err := conn.Get(ctx, SrvVSchemaFile)
+		if err != nil {
+			return err
+		}
+		srvVSchema := &vschemapb.SrvVSchema{}
+		if err := srvVSchema.UnmarshalVT(data); err != nil {
+			return vterrors.Wrapf(err, "SrvVSchema unmarshal failed: %v", data)
+		}
+
+		if err := update(srvVSchema); err != nil {
+			if IsErrType(err, NoUpdateNeeded) {
+				return nil
+			}
+			return err
+		}
+
+		newData, err := srvVSchema.MarshalVT()
+		if err != nil {
+			return err
+		}
+		if _, err := conn.Update(ctx, SrvVSchemaFile, newData, version); !IsErrType(err, BadVersion) {
+			return err
+		}
+	}
+}
+
 // GetSrvVSchema returns the SrvVSchema for a cell.
 func (ts *Server) GetSrvVSchema(ctx context.Context, cell string) (*vschemapb.SrvVSchema, error) {
 	conn, err := ts.ConnForCell(ctx, cell)

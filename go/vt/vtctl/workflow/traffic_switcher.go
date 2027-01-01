@@ -501,9 +501,10 @@ func (ts *trafficSwitcher) removeMirrorRules(ctx context.Context) error {
 
 // deleteMirrorRules removes any mirror rules created for this workflow's tables
 // from the global topology and from the cells whose SrvVSchema still contains
-// them. Each affected cell's SrvVSchema is updated in place so its other fields,
-// such as its routing rules, are preserved rather than rebuilt from the global
-// topology. It skips Reshard workflows, which cannot have mirror rules.
+// them. Each affected cell's SrvVSchema is updated in place using a
+// version-checked update so its other fields, such as its routing rules, are
+// preserved rather than rebuilt from the global topology. It skips Reshard
+// workflows, which cannot have mirror rules.
 func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
 		return nil
@@ -516,25 +517,39 @@ func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 		return err
 	}
 	for _, cell := range cells {
-		srvVSchema, err := ts.TopoServer().GetSrvVSchema(ctx, cell)
+		err := ts.TopoServer().UpdateSrvVSchemaFields(ctx, cell, func(srvVSchema *vschemapb.SrvVSchema) error {
+			if !ts.updateCellMirrorRules(srvVSchema) {
+				return topo.NewError(topo.NoUpdateNeeded, cell)
+			}
+			return nil
+		})
 		if err != nil {
 			if topo.IsErrType(err, topo.NoNode) {
+				// A missing SrvVSchema does not mean vtgate stopped mirroring:
+				// VSchemaManager keeps its cached schema on NoNode, so publish a
+				// fresh schema without this workflow's rules before destructive
+				// cleanup instead of skipping the cell.
+				if rerr := ts.TopoServer().RebuildSrvVSchema(ctx, []string{cell}); rerr != nil {
+					return vterrors.Wrapf(rerr, "failed to rebuild SrvVSchema in cell %s", cell)
+				}
 				continue
 			}
-			return err
-		}
-		// GetMirrorRulesMap returns a fresh map, so removing from it does not
-		// mutate the SrvVSchema until the update below succeeds.
-		mrs := topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules())
-		if ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) == 0 {
-			continue
-		}
-		srvVSchema.MirrorRules = mirrorRulesFromMap(mrs)
-		if err := ts.TopoServer().UpdateSrvVSchema(ctx, cell, srvVSchema); err != nil {
-			return err
+			return vterrors.Wrapf(err, "failed to update SrvVSchema in cell %s", cell)
 		}
 	}
 	return nil
+}
+
+// updateCellMirrorRules removes this workflow's mirror rules from the
+// SrvVSchema, preserving its other fields. It reports whether the SrvVSchema
+// changed.
+func (ts *trafficSwitcher) updateCellMirrorRules(srvVSchema *vschemapb.SrvVSchema) bool {
+	mrs := topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules())
+	if ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) == 0 {
+		return false
+	}
+	srvVSchema.MirrorRules = mirrorRulesFromMap(mrs)
+	return true
 }
 
 // mirrorRulesFromMap converts a mirror rules map back to its protobuf form.

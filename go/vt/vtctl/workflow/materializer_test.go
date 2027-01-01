@@ -1222,6 +1222,58 @@ func TestMoveTablesCreateClearsOrphanedMirrorRules(t *testing.T) {
 	require.Equal(t, wantRules, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
 }
 
+// TestMoveTablesCreateMirrorRulesCleanupErrorPropagates verifies that an error
+// removing orphaned mirror rules on a successful MoveTablesCreate is reported
+// rather than ignored. The queries of a successful create are set up so that
+// the test fails if the cleanup error is ignored and the create simply
+// continues.
+func TestMoveTablesCreateMirrorRulesCleanupErrorPropagates(t *testing.T) {
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+
+	ctx := t.Context()
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"0"}, []string{"0"})
+	defer env.close()
+
+	// Seed an orphaned workflow rule and an unrelated rule so saving the
+	// cleanup uses an Update operation, which we make fail.
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.topoServ, map[string]map[string]float32{
+		ms.SourceKeyspace + ".t1": {ms.TargetKeyspace + ".t1": 100},
+		"otherks.unrelated":       {"anotherks.unrelated": 25},
+	}))
+	require.NoError(t, env.topoServ.RebuildSrvVSchema(ctx, nil))
+
+	mirrorErr := errors.New("mirror rules update failed")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.MirrorRulesFile, mirrorErr)
+
+	// Queries for a successful create (journal/copy-state reads) and for the
+	// rollback (stream deletes) are accepted in either order with wildcards, so
+	// that if the cleanup error is ignored the create succeeds and the test
+	// fails on require.ErrorContains below.
+	env.tmc.expectVRQuery(100, "/.*", &sqltypes.Result{})
+	env.tmc.expectVRQuery(100, "/.*", &sqltypes.Result{})
+	env.tmc.expectFetchAsAllPrivsQuery(200, getNonEmptyTable, &sqltypes.Result{})
+	for range 3 {
+		env.tmc.expectVRQuery(200, "/.*", &sqltypes.Result{})
+	}
+
+	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+	})
+	require.ErrorContains(t, err, mirrorErr.Error())
+	require.ErrorContains(t, err, "failed to cleanup mirror rules")
+}
+
 func TestMoveTablesCreateShardedVSchemaRollback(t *testing.T) {
 	ms := &vtctldatapb.MaterializeSettings{
 		Workflow:       "workflow",
@@ -1477,6 +1529,10 @@ func TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails(t *testing.
 	defer env.close()
 
 	originalVSchema := &vschemapb.Keyspace{
+		MultiTenantSpec: &vschemapb.MultiTenantSpec{
+			TenantIdColumnName: "tenant_id",
+			TenantIdColumnType: sqltypes.Int64,
+		},
 		Tables: map[string]*vschemapb.Table{
 			"t0": {},
 		},
@@ -1486,6 +1542,14 @@ func TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails(t *testing.
 		Keyspace: originalVSchema,
 	}))
 
+	// Seed a stale mirror rule in the global topo and in the cell so the
+	// restore-failure path must remove the cell rule without rebuilding the
+	// cell from the unrestored target vschema.
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.topoServ, map[string]map[string]float32{
+		ms.SourceKeyspace + ".t1": {ms.TargetKeyspace + ".t1": 100},
+	}))
+	require.NoError(t, env.topoServ.RebuildSrvVSchema(ctx, nil))
+
 	env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
 	sourceDeleteQuery := fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow)))
 	targetDeleteQuery := fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_targetks"), encodeString(ms.Workflow))
@@ -1493,34 +1557,29 @@ func TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails(t *testing.
 	env.tmc.expectVRQuery(startingTargetTabletUID, targetDeleteQuery, &sqltypes.Result{})
 
 	saveErr := errors.New("vschema save failed")
-	rebuildErr := errors.New("cell unavailable")
-	readCalls := 0
 	env.tmc.readVReplicationWorkflow = func(ctx context.Context, tablet *topodatapb.Tablet, request *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
-		readCalls++
-		if readCalls == 1 {
-			return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
-				Workflow:     request.Workflow,
-				WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
-				Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
-					{
-						Id: 1,
-						Bls: &binlogdatapb.BinlogSource{
-							Keyspace: ms.SourceKeyspace,
-							Shard:    "-",
-							Filter: &binlogdatapb.Filter{
-								Rules: []*binlogdatapb.Rule{{
-									Match:  "t1",
-									Filter: "select * from t1",
-								}},
-							},
+		// The target vschema has been saved by the time the workflow state is
+		// read; make the rollback's attempt to restore it fail.
+		env.topoFactory.AddOperationError(memorytopo.Update, "^keyspaces/"+ms.TargetKeyspace+"/VSchema$", saveErr)
+		return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
+			Workflow:     request.Workflow,
+			WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+			Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
+				{
+					Id: 1,
+					Bls: &binlogdatapb.BinlogSource{
+						Keyspace: ms.SourceKeyspace,
+						Shard:    "-",
+						Filter: &binlogdatapb.Filter{
+							Rules: []*binlogdatapb.Rule{{
+								Match:  "t1",
+								Filter: "select * from t1",
+							}},
 						},
 					},
 				},
-			}, nil
-		}
-		env.topoFactory.AddOperationError(memorytopo.Update, "^keyspaces/"+ms.TargetKeyspace+"/VSchema$", saveErr)
-		env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
-		return nil, errors.New("read vreplication failed")
+			},
+		}, nil
 	}
 
 	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
@@ -1528,13 +1587,23 @@ func TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails(t *testing.
 		SourceKeyspace: ms.SourceKeyspace,
 		TargetKeyspace: ms.TargetKeyspace,
 		IncludeTables:  []string{"t1"},
+		NoRoutingRules: true,
+		WorkflowOptions: &vtctldatapb.WorkflowOptions{
+			TenantId: "123",
+		},
 	})
-	require.ErrorContains(t, err, "read vreplication failed")
+	require.ErrorContains(t, err, "cannot use --no-routing-rules in a multi-tenant migration")
 	require.ErrorContains(t, err, "failed to restore original target vschema")
 	require.ErrorContains(t, err, saveErr.Error())
 	require.NotContains(t, err.Error(), "failed to rebuild SrvVSchema")
-	require.NotContains(t, err.Error(), rebuildErr.Error())
 	env.tmc.verifyQueries(t)
+
+	srvVSchema, err := env.ws.ts.GetSrvVSchema(ctx, env.cell)
+	require.NoError(t, err)
+	require.Empty(t, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()),
+		"cell mirror rules should be removed even when the vschema restore fails")
+	require.NotContains(t, srvVSchema.GetKeyspaces()[ms.TargetKeyspace].GetTables(), "t1",
+		"the cell must not be rebuilt with the unrestored target vschema")
 }
 
 func TestMoveTablesCreateUnshardedVSchemaRollback(t *testing.T) {
