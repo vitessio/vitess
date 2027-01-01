@@ -18,7 +18,6 @@ package vreplication
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -63,22 +62,17 @@ func TestMoveTablesBuffering(t *testing.T) {
 	err = vc.VtctldClient.ExecuteCommand("SetShardTabletControl", "--denied-tables=a_unowned_table",
 		defaultSourceKs+"/0", "primary")
 	require.NoError(t, err)
-	slowSwitch := false
-	timeSwitch := func(switchTraffic func(*testing.T)) {
-		start := time.Now()
-		switchTraffic(t)
-		slowSwitch = slowSwitch || switchOutlastsBuffering(time.Since(start))
-	}
+	bufferings := newSwitchBufferings(defaultSourceKs, defaultTargetKs)
 	for range 10 {
-		timeSwitch(tstWorkflowSwitchReadsAndWrites)
-		lg.waitForTrafficToResume()
-		timeSwitch(tstWorkflowReverseReadsAndWrites)
-		lg.waitForTrafficToResume()
+		bufferings.switchAndSettle(t, func() { tstWorkflowSwitchReadsAndWrites(t) },
+			lg.waitForTrafficToResume)
+		bufferings.switchAndSettle(t, func() { tstWorkflowReverseReadsAndWrites(t) },
+			lg.waitForTrafficToResume)
 	}
 	log.Info("SwitchWrites done")
 	lg.stop()
-	assertBufferEndsBeforeMaxDuration(t, defaultSourceKs, slowSwitch)
-	assertBufferEndsBeforeMaxDuration(t, defaultTargetKs, slowSwitch)
+	bufferings.assertBufferEndsBeforeMaxDuration(t, defaultSourceKs)
+	bufferings.assertBufferEndsBeforeMaxDuration(t, defaultTargetKs)
 
 	log.Info("TestMoveTablesBuffering: done")
 }

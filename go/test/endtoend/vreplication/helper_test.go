@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -684,24 +683,112 @@ func switchOutlastsBuffering(switchDuration time.Duration) bool {
 	return switchDuration > loadTestBufferingWindowDuration-5*time.Second
 }
 
+// switchBufferings counts, per keyspace, the bufferings that reached their
+// maximum duration during a MoveTables switch slow enough to let them do so
+// legitimately (switchOutlastsBuffering). Counting per switch keeps one slow
+// switch from excusing the bufferings of every other switch in the test.
+type switchBufferings struct {
+	keyspaces []string
+	excused   map[string]int
+}
+
+func newSwitchBufferings(keyspaces ...string) *switchBufferings {
+	return &switchBufferings{keyspaces: keyspaces, excused: make(map[string]int)}
+}
+
+// switchAndSettle runs switchTraffic and then settle, which waits for traffic
+// to flow again, and waits for every buffering the switch started to end. If
+// the switch was slow, it excuses the bufferings of its keyspaces that
+// reached their maximum duration meanwhile.
+func (b *switchBufferings) switchAndSettle(t *testing.T, switchTraffic, settle func()) {
+	t.Helper()
+	before := make(map[string]int, len(b.keyspaces))
+	for _, keyspace := range b.keyspaces {
+		before[keyspace] = bufferStops(t, keyspace)["MaxDurationExceeded"]
+	}
+	start := time.Now()
+	switchTraffic()
+	slow := switchOutlastsBuffering(time.Since(start))
+	settle()
+	// Traffic can flow again while another shard still buffers: each shard
+	// reaches its maximum duration on its own timer. Waiting for them all
+	// keeps a stop from being counted against the next switch.
+	waitForBufferingsToEnd(t, b.keyspaces...)
+	if !slow {
+		return
+	}
+	for _, keyspace := range b.keyspaces {
+		count := bufferStops(t, keyspace)["MaxDurationExceeded"] - before[keyspace]
+		if count > 0 {
+			t.Logf("a slow MoveTables switch let %d bufferings of %s reach their maximum duration",
+				count, keyspace)
+			b.excused[keyspace] += count
+		}
+	}
+}
+
 // assertBufferEndsBeforeMaxDuration asserts that the vtgates buffered the
-// keyspace's writes during its MoveTables switches and never kept a buffering
-// to its maximum duration, as a denied table no workflow owns (#22416) or a
-// shard-by-shard switch read backwards (#22417) did. slowSwitch is set when a
-// switch command took so long that a buffering could also reach its maximum
-// duration legitimately (switchOutlastsBuffering).
-func assertBufferEndsBeforeMaxDuration(t *testing.T, keyspace string, slowSwitch bool) {
+// keyspace's writes during its MoveTables switches and kept no buffering to
+// its maximum duration outside a slow switch, as a denied table no workflow
+// owns (#22416) or a shard-by-shard switch read backwards (#22417) did.
+func (b *switchBufferings) assertBufferEndsBeforeMaxDuration(t *testing.T, keyspace string) {
 	t.Helper()
 	stops := bufferStops(t, keyspace)
-	if slowSwitch && stops["MaxDurationExceeded"] > 0 {
-		log.Info("a slow MoveTables switch ended buffering at its maximum duration",
-			slog.Int("count", stops["MaxDurationExceeded"]))
-	} else {
-		assert.Zero(t, stops["MaxDurationExceeded"],
-			"MoveTables buffering of %s ran to its maximum duration", keyspace)
-	}
+	assert.Equal(t, b.excused[keyspace], stops["MaxDurationExceeded"],
+		"MoveTables buffering of %s ran to its maximum duration outside a slow switch", keyspace)
 	assert.Positive(t, stops["NewPrimarySeen"]+stops["MoveTablesSwitchedTraffic"],
 		"no buffering of %s's writes ended during its MoveTables switches", keyspace)
+}
+
+// waitForBufferingsToEnd waits until no vtgate is buffering any of the
+// keyspaces' shards. A vtgate counts a buffering's start and its stop under
+// the same lock, and stops it at most once, so equal totals mean none is in
+// progress. The stops are read first: both only grow, so equal readings prove
+// that no buffering was in progress when the starts were read. It polls on
+// the test goroutine, since the reads fail the test.
+func waitForBufferingsToEnd(t *testing.T, keyspaces ...string) {
+	t.Helper()
+	deadline := time.Now().Add(defaultTimeout)
+	for {
+		buffering := ""
+		for _, keyspace := range keyspaces {
+			stopped := 0
+			for _, count := range bufferStops(t, keyspace) {
+				stopped += count
+			}
+			if bufferStarts(t, keyspace) != stopped {
+				buffering = keyspace
+				break
+			}
+		}
+		if buffering == "" {
+			return
+		}
+		require.False(t, time.Now().After(deadline),
+			"a vtgate was still buffering %s after %s", buffering, defaultTimeout)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// bufferStarts returns the number of times the vtgates started buffering the
+// keyspace's requests, over all its shards.
+func bufferStarts(t *testing.T, keyspace string) int {
+	t.Helper()
+	started := 0
+	for _, cell := range vc.Cells {
+		for _, vtgate := range cell.Vtgates {
+			vars, err := getDebugVar(t, vtgate.Port, []string{"BufferStarts"})
+			require.NoError(t, err)
+			counts := make(map[string]int)
+			require.NoError(t, json.Unmarshal([]byte(vars), &counts))
+			for key, count := range counts {
+				if strings.HasPrefix(key, keyspace+".") {
+					started += count
+				}
+			}
+		}
+	}
+	return started
 }
 
 // bufferStops returns the number of times the vtgates stopped buffering the

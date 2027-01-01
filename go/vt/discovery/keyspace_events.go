@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
+	"vitess.io/vitess/go/sqlescape"
 	"vitess.io/vitess/go/vt/key"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/sidecardb"
@@ -532,12 +533,12 @@ func (mts MoveTablesState) String() string {
 //
 // This is safe to use as a MoveTables gate because the traffic switcher always
 // writes keyspace-qualified rule variants naming both the source and the
-// target keyspace, unquoted (see trafficSwitcher's routing rule handling, and
-// getMoveTablesStatus below, which already matches rules against the same
-// unquoted keyspace.table form), for regular as well as shard-by-shard
-// workflows, at every stage from Create until Complete deletes the rules and
-// the denied tables together. A keyspace not referenced by any rule therefore
-// cannot be part of an in-progress MoveTables.
+// target keyspace, unquoted (see trafficSwitcher's routing rule handling), for
+// regular as well as shard-by-shard workflows, at every stage from Create until
+// Complete deletes the rules and the denied tables together. A keyspace not
+// referenced by any rule therefore cannot be part of an in-progress MoveTables.
+// A to-table backticked by hand counts too, since vtgate unescapes it. A
+// from-table doesn't: vtgate looks it up as written.
 //
 // Four deliberate limits of this gate:
 //
@@ -590,12 +591,13 @@ func (mts MoveTablesState) String() string {
 //     signal that would close it for free.
 func rulesReferenceKeyspace(vs *vschemapb.SrvVSchema, keyspace string) bool {
 	prefix := keyspace + "."
+	quotedPrefix := sqlescape.EscapeID(keyspace) + "."
 	for _, rule := range vs.GetRoutingRules().GetRules() {
 		if strings.HasPrefix(rule.GetFromTable(), prefix) {
 			return true
 		}
 		for _, toTable := range rule.GetToTables() {
-			if strings.HasPrefix(toTable, prefix) {
+			if strings.HasPrefix(toTable, prefix) || strings.HasPrefix(toTable, quotedPrefix) {
 				return true
 			}
 		}
@@ -727,11 +729,15 @@ func moveTablesStatusFromShards(
 	}
 
 	// Check if any shard has denied tables and if so, record one of these to
-	// check where it currently points to using the (shard) routing rules.
+	// check where it currently points to using the (shard) routing rules. Only
+	// PRIMARY denials reject writes, so the others say nothing about a switch.
 	var shardsWithDeniedTables []string
 	var oneDeniedTable string
 	for _, si := range shardInfos {
 		for _, tc := range si.TabletControls {
+			if tc.TabletType != topodatapb.TabletType_PRIMARY {
+				continue
+			}
 			if len(tc.DeniedTables) > 0 {
 				oneDeniedTable = tc.DeniedTables[0]
 				shardsWithDeniedTables = append(shardsWithDeniedTables, si.ShardName())
@@ -809,7 +815,7 @@ func moveTablesStatusFromShards(
 			r, ok := rr[oneDeniedTable]
 			// If a rule exists for the table and points to the target
 			// keyspace, writes have been switched.
-			if ok && len(r) > 0 && r[0] != fmt.Sprintf("%s.%s", keyspace, oneDeniedTable) {
+			if ok && len(r) > 0 && normalizeToTable(r[0]) != keyspace+"."+oneDeniedTable {
 				mtState.State = MoveTablesSwitched
 				log.Info("getMoveTablesStatus: writes have been switched for table",
 					slog.String("keyspace", keyspace), slog.String("table", oneDeniedTable),
@@ -850,6 +856,12 @@ func moveTablesStatusFromShards(
 // keeps the keyspace switching, as it always has. It is only consulted when no primary keyspace
 // routing rule sends the keyspace elsewhere. It covers the rule shapes the
 // MoveTables workflows write, not every rule an operator can apply by hand.
+// It takes the denied tables as written, while the tablet matches them
+// case-insensitively and as /regexp/ patterns, so a denial of T1 or /^t1$/
+// reads as a table without a rule. It doesn't follow another table's rule
+// into this keyspace through a shard routing rule either (other.alias ->
+// middle.t1 with middle.-80 -> this keyspace). With such hand-made denials or
+// rules, buffering can end while the tablet still denies writes it receives.
 // Shard routing rules count only on a vtgate that follows them
 // (--enable-partial-keyspace-migration), and the keyspace's own ones not under
 // a self route, which rules out a shard-by-shard migration of it.
@@ -880,7 +892,12 @@ func moveTablesStatusFromShards(
 // is skipped only on a shard where another denied table's writes are routed
 // elsewhere, and a shard that denies only such tables holds the keyspace, as
 // it always has. Rules for other tablet types, such as replica and rdonly
-// reads, say nothing about writes and are ignored.
+// reads, aren't followed as write routes: they only mark the table as a
+// workflow's, which counts it as routed here.
+//
+// Only PRIMARY denials count: they are the ones that reject writes, and vtgate
+// buffers only PRIMARY requests. A denial for another tablet type neither
+// holds a shard nor shows that its writes have moved.
 //
 // It runs under kss.mu on each SrvVSchema update classified as switching, for
 // every shard and every denied table, so each table is resolved once and
@@ -891,11 +908,11 @@ type writeRoutes struct {
 	// keyspace to itself.
 	selfRouted bool
 	// tables maps each primary table rule's from-table, without an
-	// @primary suffix, to its first to-table. An @primary rule takes
-	// precedence over the untyped one.
+	// @primary suffix, to its first to-table as normalizeToTable reads it.
+	// An @primary rule takes precedence over the untyped one.
 	tables map[string]string
-	// targeted holds the first to-table of every primary table rule,
-	// untyped or @primary.
+	// targeted holds the first to-table, as normalizeToTable reads it, of
+	// every primary table rule, untyped or @primary.
 	targeted map[string]bool
 	// shards maps a shard routing rule's from-keyspace and shard to its
 	// to-keyspace.
@@ -944,14 +961,15 @@ func newWriteRoutes(
 		if len(toTables) == 0 || (typed && !isPrimary) {
 			continue
 		}
-		r.targeted[toTables[0]] = true
+		toTable := normalizeToTable(toTables[0])
+		r.targeted[toTable] = true
 		if primaryRules[fromTable] && !isPrimary {
 			continue
 		}
 		if isPrimary {
 			primaryRules[fromTable] = true
 		}
-		r.tables[fromTable] = toTables[0]
+		r.tables[fromTable] = toTable
 	}
 	if !shardRouting {
 		return r
@@ -985,14 +1003,18 @@ func (r *writeRoutes) heldShard(shardInfos []*topo.ShardInfo) (string, string) {
 	return "", ""
 }
 
-// shardHoldsWrites reports whether the shard's denied tables may still be
-// taking a switch's writes: the rules route one of them to this keyspace,
-// which it also returns, or the shard denies tables and the rules route none
-// of them elsewhere.
+// shardHoldsWrites reports whether the shard's PRIMARY denied tables may still
+// be taking a switch's writes: the rules route one of them to this keyspace,
+// which it also returns, or its primary denies tables and the rules route
+// none of them elsewhere.
 func (r *writeRoutes) shardHoldsWrites(si *topo.ShardInfo) (bool, string) {
 	denied := false
 	routedAway := false
 	for _, tc := range si.TabletControls {
+		if tc.TabletType != topodatapb.TabletType_PRIMARY {
+			// Another tablet type's denial rejects no writes.
+			continue
+		}
 		for _, table := range tc.DeniedTables {
 			denied = true
 			if r.targetedHere(table, si.ShardName()) {
@@ -1090,7 +1112,8 @@ func (r *writeRoutes) resolveTable(table string) tableRoute {
 }
 
 // ruleKeyspace returns the keyspace of the first to-table of the table rule
-// for fromTable. MoveTables writes keyspace-qualified to-tables.
+// for fromTable, and false if there is no rule or its to-table names no
+// keyspace.
 func (r *writeRoutes) ruleKeyspace(fromTable string) (string, bool) {
 	toTable, ok := r.tables[fromTable]
 	if !ok {
@@ -1101,6 +1124,28 @@ func (r *writeRoutes) ruleKeyspace(fromTable string) (string, bool) {
 		return "", false
 	}
 	return keyspace, true
+}
+
+// normalizeToTable reads a rule's to-table as vtgate does
+// (vindexes.buildRoutingRule): split on the dot into a keyspace and a table,
+// each unescaped, so that `source`.`t1` names source.t1. Unlike vtgate, it
+// accepts more dots after the first: MoveTables writes such a to-table for a
+// table with a dot in its name, and its keyspace still tells whether the writes
+// switched. Any other to-table vtgate can't parse is returned unchanged.
+func normalizeToTable(toTable string) string {
+	keyspace, table, qualified := strings.Cut(toTable, ".")
+	if !qualified {
+		return toTable
+	}
+	keyspace, err := sqlescape.UnescapeID(keyspace)
+	if err != nil {
+		return toTable
+	}
+	table, err = sqlescape.UnescapeID(table)
+	if err != nil {
+		return toTable
+	}
+	return keyspace + "." + table
 }
 
 // onSrvKeyspace is the callback that updates this keyspace with fresh topology data from our
