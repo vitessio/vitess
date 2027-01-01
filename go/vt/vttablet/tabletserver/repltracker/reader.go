@@ -128,6 +128,7 @@ func (r *heartbeatReader) Close() {
 	r.pool.Close()
 
 	currentLagNs.Set(0)
+	replicationLagSeconds.Reset()
 
 	r.isOpen = false
 	log.Info("Heartbeat Reader: closed")
@@ -173,6 +174,7 @@ func (r *heartbeatReader) readHeartbeat() {
 	cumulativeLagNs.Add(lag.Nanoseconds())
 	currentLagNs.Set(lag.Nanoseconds())
 	heartbeatLagNsHistogram.Add(lag.Nanoseconds())
+	replicationLagSeconds.Set(int64(lag.Seconds()))
 	reads.Add(1)
 
 	r.lagMu.Lock()
