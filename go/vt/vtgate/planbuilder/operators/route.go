@@ -695,6 +695,15 @@ func addWSColumnToInput(ctx *plancontext.PlanningContext, source Operator, offse
 	case *Aggregator:
 		return true, op.AddWSColumn(ctx, offset, true)
 	case *Union:
+		// A nested UNION is a Horizon whose query is not a SELECT. Pushing a
+		// weight-string column into that Horizon fails with VT13001. Decline
+		// before any arm is mutated so Route.AddWSColumn uses the derived
+		// projection fallback. See vitessio/vitess#22552.
+		for _, src := range op.Sources {
+			if hasNonSelectHorizon(src) {
+				return false, -1
+			}
+		}
 		cloned := slice.Map(op.Sources, func(src Operator) Operator {
 			return Clone(src)
 		})
@@ -706,6 +715,25 @@ func addWSColumnToInput(ctx *plancontext.PlanningContext, source Operator, offse
 		return true, wsOffset
 	}
 	return false, -1
+}
+
+// hasNonSelectHorizon reports whether op contains a Horizon whose query is
+// not a SELECT, such as a Horizon wrapped around a nested UNION.
+func hasNonSelectHorizon(op Operator) bool {
+	if op == nil {
+		return false
+	}
+	if h, ok := op.(*Horizon); ok && h.Query != nil {
+		if _, isSelect := h.Query.(*sqlparser.Select); !isSelect {
+			return true
+		}
+	}
+	for _, in := range op.Inputs() {
+		if hasNonSelectHorizon(in) {
+			return true
+		}
+	}
+	return false
 }
 
 // wrapInDerivedProjection wraps the input in a derived table projection named "dt"
