@@ -881,6 +881,14 @@ func TestIsTwoPCAllowed(t *testing.T) {
 	}
 }
 
+// TestTwoPCDisallowedUnknownReason tests that a reason without its own
+// message still disallows two-phase commit.
+func TestTwoPCDisallowedUnknownReason(t *testing.T) {
+	te := &TxEngine{twopcAllowed: []bool{true, true, false}}
+	assert.Equal(t, "two-pc is not allowed", te.twoPCDisallowedReason())
+	assert.False(t, te.IsTwoPCAllowed())
+}
+
 // TestPrepareTx tests prepareTx function in transaction engine.
 func TestPrepareTx(t *testing.T) {
 	testcases := []struct {

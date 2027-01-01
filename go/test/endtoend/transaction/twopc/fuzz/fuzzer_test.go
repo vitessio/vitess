@@ -364,10 +364,18 @@ func (fz *fuzzer) generateAndExecuteTransaction(t *testing.T, threadId int) erro
 	_, err = conn.ExecuteFetch(finalCommand, 0, false)
 	// We don't care about the following case of errors here as the transaction is aborted, which is what we ultimately wanted:
 	// target: ks.80-.primary: vttablet: rpc error: code = Aborted desc = transaction 1771351525769549550: in use: for query (CallerID: userData1) (errno 1317) (sqlstate 70100) during query: rollback
-	if finalCommand != "rollback" {
+	if finalCommand != "rollback" && !isPrepareRefusedForSwitch(err) {
 		assert.NoError(t, err)
 	}
 	return nil
+}
+
+// isPrepareRefusedForSwitch returns whether err is the error of a commit that a
+// shard's primary refused to prepare because its query service is being
+// disabled, which a Reshard does to the source shards when it switches writes.
+// The transaction is then rolled back on all shards, which the fuzzer verifies.
+func isPrepareRefusedForSwitch(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "VT10002: atomic distributed transaction not allowed: the primary's query service is being disabled")
 }
 
 func getUpdateQuery(incrementVal int32, id int) string {
