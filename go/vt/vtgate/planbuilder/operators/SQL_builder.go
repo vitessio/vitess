@@ -17,6 +17,7 @@ limitations under the License.
 package operators
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -59,6 +60,35 @@ func ToSQL(ctx *plancontext.PlanningContext, op Operator) (_ sqlparser.Statement
 	return q.stmt, q.dmlOperator, nil
 }
 
+// BindRecursionColumns turns the columns of a table that includeTable leaves out of a query into arguments.
+// It is for the query that a route sends: one that is still being planned can be merged with that table.
+func BindRecursionColumns(ctx *plancontext.PlanningContext, stmt sqlparser.SelectStatement) (_ sqlparser.SelectStatement, err error) {
+	defer PanicHandler(&err)
+
+	if ctx.SemTable == nil || !slices.ContainsFunc(ctx.SemTable.Tables, plancontext.IsRecursionTable) {
+		return stmt, nil
+	}
+	return sqlparser.CopyOnRewrite(stmt, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+		col, isCol := cursor.Node().(*sqlparser.ColName)
+		if !isCol || !ctx.IsRecursionColumn(col) {
+			return
+		}
+		switch cursor.Parent().(type) {
+		case *sqlparser.Order, *sqlparser.GroupBy, *sqlparser.WindowSpecification, *sqlparser.Limit, *sqlparser.MatchExpr, *sqlparser.ValuesFuncExpr:
+			// a value is not a column here: MySQL reads it as a position, takes it where it takes no column, or does not take it
+			panic(vterrors.VT12001("cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: " + sqlparser.String(col)))
+		}
+		cursor.Replace(sqlparser.NewArgument(ctx.GetReservedArgumentFor(col)))
+	}, func(before, after sqlparser.SQLNode) {
+		// an outer query can read the column by its name
+		if ae, ok := before.(*sqlparser.AliasedExpr); ok && ae.As.IsEmpty() {
+			if col, isCol := ae.Expr.(*sqlparser.ColName); isCol {
+				after.(*sqlparser.AliasedExpr).As = col.Name
+			}
+		}
+	}).(sqlparser.SelectStatement), nil
+}
+
 // includeTable will return false if the table is a CTE, and it is not merged
 // it will return true if the table is not a CTE or if it is a CTE and it is merged
 func (qb *queryBuilder) includeTable(op *Table) bool {
@@ -85,7 +115,7 @@ func (qb *queryBuilder) addTable(db, tableName, alias string, tableID semantics.
 		}
 		cte, isCTE := tblInfo.(*semantics.CTETable)
 		if isCTE {
-			tableName = cte.TableName
+			tableName = cte.CTE.Name
 			db = ""
 		}
 	}
@@ -152,7 +182,12 @@ func (qb *queryBuilder) addPredicate(expr sqlparser.Expr) {
 	}
 
 	for _, exp := range sqlparser.SplitAndExpression(nil, expr) {
-		addPred(exp)
+		if jp, ok := exp.(*predicates.JoinPredicate); ok {
+			exp = jp.Current()
+		}
+		if exp != nil {
+			addPred(exp)
+		}
 	}
 }
 
@@ -167,6 +202,11 @@ func (qb *queryBuilder) setWithRollup() {
 }
 
 func (qb *queryBuilder) addProjection(projection sqlparser.SelectExpr) {
+	if qb.stmt == nil {
+		// this would happen if we are selecting from a dual query.
+		// we use this when building recursive CTE queries
+		qb.stmt = &sqlparser.Select{}
+	}
 	switch stmt := qb.stmt.(type) {
 	case *sqlparser.Select:
 		stmt.AddSelectExpr(projection)
@@ -252,8 +292,9 @@ func (qb *queryBuilder) unionWith(other *queryBuilder, distinct bool) {
 	}
 }
 
-func (qb *queryBuilder) recursiveCteWith(other *queryBuilder, name, alias string, distinct bool, columns sqlparser.Columns) {
+func (qb *queryBuilder) recursiveCteWith(other *queryBuilder, name, alias string, distinct bool, columns sqlparser.Columns, limit *sqlparser.Limit) {
 	cteUnion := &sqlparser.Union{
+		Limit:    limit,
 		Left:     qb.stmt.(sqlparser.TableStatement),
 		Right:    other.stmt.(sqlparser.TableStatement),
 		Distinct: distinct,
@@ -286,6 +327,12 @@ var (
 	_ FromStatement = (*sqlparser.Delete)(nil)
 )
 
+// hasTable returns whether the query has a table. A recursive CTE that is not merged is not part of it.
+func (qb *queryBuilder) hasTable() bool {
+	stmt, ok := qb.stmt.(FromStatement)
+	return ok && len(stmt.GetFrom()) > 0
+}
+
 func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr, joinType sqlparser.JoinType) {
 	stmt := qb.stmt.(FromStatement)
 	otherStmt := other.stmt.(FromStatement)
@@ -295,6 +342,7 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 		for _, expr := range otherSel.GetColumns() {
 			sel.AddSelectExpr(expr)
 		}
+		sel.With = mergeWith(sel.With, otherSel.With)
 	}
 
 	qb.mergeWhereClauses(stmt, otherStmt)
@@ -311,6 +359,18 @@ func (qb *queryBuilder) joinWith(other *queryBuilder, onCondition sqlparser.Expr
 	}
 
 	stmt.SetFrom(newFromClause)
+}
+
+func mergeWith(with, other *sqlparser.With) *sqlparser.With {
+	if with == nil || other == nil {
+		return cmp.Or(with, other)
+	}
+	for _, cte := range other.CTEs {
+		if !slices.ContainsFunc(with.CTEs, func(c *sqlparser.CommonTableExpr) bool { return c.ID == cte.ID }) {
+			with.CTEs = append(with.CTEs, cte)
+		}
+	}
+	return with
 }
 
 func (qb *queryBuilder) mergeWhereClauses(stmt, otherStmt FromStatement) {
@@ -627,14 +687,24 @@ func buildApplyJoin(op *ApplyJoin, qb *queryBuilder) {
 	qbR := &queryBuilder{ctx: qb.ctx}
 	buildQuery(op.RHS, qbR)
 
+	joinType := op.JoinType
+	if !qb.hasTable() || !qbR.hasTable() {
+		// the side without a table is a recursive CTE whose columns are arguments, so the join with it is a filter
+		if !joinType.IsInner() {
+			panic(vterrors.VT12001("cross-shard recursive CTE with an outer join between the CTE and a table in the same route"))
+		}
+		joinType = sqlparser.NormalJoinType
+	}
+
 	switch {
 	// if we have a recursive cte, we might be missing a statement from one of the sides
 	case qbR.stmt == nil:
-		// do nothing
+		qb.addPredicate(pred)
 	case qb.stmt == nil:
 		qb.stmt = qbR.stmt
+		qb.addPredicate(pred)
 	default:
-		qb.joinWith(qbR, pred, op.JoinType)
+		qb.joinWith(qbR, pred, joinType)
 	}
 }
 
@@ -726,7 +796,7 @@ func buildRecursiveCTE(op *RecurseCTE, qb *queryBuilder) {
 		panic(err)
 	}
 
-	qb.recursiveCteWith(qbR, op.Def.Name, infoFor.GetAliasedTableExpr().As.String(), op.Distinct, op.Def.Columns)
+	qb.recursiveCteWith(qbR, op.Def.Name, infoFor.GetAliasedTableExpr().As.String(), op.Distinct, op.Def.Columns, op.Def.Query.GetLimit())
 }
 
 func mergeHaving(h1, h2 *sqlparser.Where) *sqlparser.Where {

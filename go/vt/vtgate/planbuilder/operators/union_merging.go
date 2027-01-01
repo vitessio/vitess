@@ -155,9 +155,9 @@ func mergeUnionRoutings(
 	// if either side is a dual query, we can always merge them together
 	// an unsharded/reference route can be merged with anything going to that keyspace
 	case b == dual || (b == anyShard && sameKeyspace):
-		return createMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingA, nil)
+		return createTrivialMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingA, lhsRoute)
 	case a == dual || (a == anyShard && sameKeyspace):
-		return createMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingB, nil)
+		return createTrivialMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routingB, rhsRoute)
 
 	case a == sharded && b == sharded && sameKeyspace:
 		res, exprs := tryMergeUnionShardedRouting(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct)
@@ -189,7 +189,10 @@ func tryMergeNoneUnion(
 	}
 	noneKeyspaces := realTableKeyspaces(noneRoute.Source)
 
+	// owner is the route whose Pinned must survive the merge, so that the
+	// join above can still merge with the result.
 	var routing Routing
+	owner := otherRoute
 	switch {
 	case otherType == none:
 		// both sides are empty. They can collapse into a single none route as
@@ -225,16 +228,84 @@ func tryMergeNoneUnion(
 			return nil, nil
 		}
 		routing = &AnyShardRouting{keyspace: noneKeyspaces[0]}
+		owner = noneRoute
 	default:
-		// the other side's routing is retained, but only when it targets the
-		// keyspace holding the none side's tables: they exist nowhere else.
+		// the other side's routing is retained when it targets the keyspace
+		// holding the none side's tables — or, failing that, when every real
+		// table of the none side has a reference copy there: the branch is
+		// then rewritten to read those copies, so the merged query text only
+		// names tables that exist in that keyspace.
 		if len(noneKeyspaces) != 1 || noneKeyspaces[0] != otherRouting.Keyspace() {
-			return nil, nil
+			rewrittenNone := rewriteNoneBranchToKeyspace(ctx, noneRoute, otherRouting.Keyspace())
+			if rewrittenNone == nil {
+				return nil, nil
+			}
+			if noneRoute == lhsRoute {
+				lhsRoute = rewrittenNone
+			} else {
+				rhsRoute = rewrittenNone
+			}
 		}
 		routing = otherRouting
 	}
 
-	return createMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routing, nil)
+	return createTrivialMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routing, owner)
+}
+
+// rewriteNoneBranchToKeyspace points the none route's tables at the reference
+// copies living in ks, or returns nil if any table has none. A routing
+// degrades to none before alternates are attached, so each copy is resolved
+// from the vschema through the same lookup that builds alternate routes,
+// keeping routing rules in effect. Only leaf routes are moved, for the same
+// normalization reasons as tryAlternateUnionMerge.
+func rewriteNoneBranchToKeyspace(ctx *plancontext.PlanningContext, route *Route, ks *vindexes.Keyspace) *Route {
+	if ks == nil {
+		return nil
+	}
+	if !ctx.SemTable.DMLTargets.IsEmpty() && TableID(route).IsOverlapping(ctx.SemTable.DMLTargets) {
+		return nil
+	}
+	// a merged subquery's SQL is already embedded in an expression, so its
+	// tables, tracked only through MergedWith, cannot be swapped below
+	if !TableID(route).IsSolvedBy(TableID(route.Source)) {
+		return nil
+	}
+
+	type tableSwap struct {
+		tbl       *Table
+		altQTable *QueryTable
+		altVTable *vindexes.BaseTable
+	}
+	var swaps []tableSwap
+	resolvable := true
+	_ = Visit(route.Source, func(op Operator) error {
+		if _, ok := op.(*Union); ok {
+			resolvable = false
+			return io.EOF
+		}
+		tbl, ok := op.(*Table)
+		if !ok || tbl.VTable == nil || tbl.QTable == nil {
+			return nil
+		}
+		alt, _ := resolveTableCopyIn(ctx, tbl, ks)
+		if alt == nil {
+			resolvable = false
+			return io.EOF
+		}
+		swaps = append(swaps, tableSwap{tbl: tbl, altQTable: alt.QTable, altVTable: alt.VTable})
+		return nil
+	})
+	if !resolvable || len(swaps) == 0 {
+		return nil
+	}
+
+	for _, s := range swaps {
+		s.tbl.QTable, s.tbl.VTable = s.altQTable, s.altVTable
+	}
+
+	rewritten := *route
+	rewritten.Routing = &NoneRouting{keyspace: ks}
+	return &rewritten
 }
 
 // tryAlternateUnionMerge retries a declined cross-keyspace pairing by moving
@@ -441,6 +512,11 @@ func tryMergeUnionShardedRouting(
 		return createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, tblB, nil)
 
 	case tblA.RouteOpCode == engine.EqualUnique && tblB.RouteOpCode == engine.EqualUnique:
+		if tblA.hasJoinPredicates() || tblB.hasJoinPredicates() {
+			if op, exprs := tryMergePinnedUnion(ctx, routeA, routeB, tblA, tblB, exprsA, exprsB, distinct); op != nil {
+				return op, exprs
+			}
+		}
 		fallthrough
 	case tblA.RouteOpCode == engine.Equal && tblB.RouteOpCode == engine.Equal:
 		fallthrough
@@ -452,14 +528,84 @@ func tryMergeUnionShardedRouting(
 		if aVdx == bVdx {
 			equal, conditions := gen4ValuesEqual(ctx, aExpr, bExpr)
 			if equal {
-				allCond := append(routeA.Conditions, routeB.Conditions...)
-				allCond = append(allCond, conditions...)
-				return createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, tblA, allCond)
+				return createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, tblA, conditions)
 			}
 		}
 	}
 
 	return nil, nil
+}
+
+// tryMergePinnedUnion merges two sources that run on one shard without the join predicates pushed into them.
+// The route records that routing in Pinned, so that the join producing the predicates can merge with it later.
+func tryMergePinnedUnion(
+	ctx *plancontext.PlanningContext,
+	routeA, routeB *Route,
+	tblA, tblB *ShardedRouting,
+	exprsA, exprsB []sqlparser.SelectExpr,
+	distinct bool,
+) (Operator, []sqlparser.SelectExpr) {
+	pinA, pinB := routeA.pinned(ctx), routeB.pinned(ctx)
+	if pinA == nil || pinB == nil || pinA.SelectedVindex() != pinB.SelectedVindex() {
+		return nil, nil
+	}
+	equal, conditions := gen4ValuesEqual(ctx, pinA.VindexExpressions(), pinB.VindexExpressions())
+	if !equal {
+		return nil, nil
+	}
+
+	// The union is still routed by the join predicates where they send both sources to one shard.
+	routing := pinA
+	if tblA.SelectedVindex() == tblB.SelectedVindex() {
+		if same, more := gen4ValuesEqual(ctx, tblA.VindexExpressions(), tblB.VindexExpressions()); same && len(more) == 0 {
+			routing = tblA
+		}
+	}
+	op, exprs := createMergedUnion(ctx, routeA, routeB, exprsA, exprsB, distinct, routing, conditions)
+	op.(*Route).Pinned = pinA.Clone().(*ShardedRouting)
+	return op, exprs
+}
+
+// pinned returns the routing that sends the route to one shard without the join predicates pushed into it.
+// The routing of a merged UNION has the predicates of one source only, so there it is what the merge found.
+func (r *Route) pinned(ctx *plancontext.PlanningContext) *ShardedRouting {
+	if r.Pinned != nil {
+		return r.Pinned
+	}
+	tr, ok := r.Routing.(*ShardedRouting)
+	if !ok || tr.RouteOpCode != engine.EqualUnique || tr.hasJoinPredicates() && containsUnion(r.Source) {
+		return nil
+	}
+	if tr = tr.withoutJoinPredicates(ctx); tr == nil || tr.RouteOpCode != engine.EqualUnique {
+		return nil
+	}
+	return tr
+}
+
+func containsUnion(op Operator) bool {
+	if _, ok := op.(*Union); ok {
+		return true
+	}
+	return slices.ContainsFunc(op.Inputs(), containsUnion)
+}
+
+// createTrivialMergedUnion merges a union pair where one side trivially adopts
+// the owning side's routing: the dual, anyShard and none cases. The owning
+// route's Pinned must survive the merge, so that the join above can
+// still merge with the result.
+func createTrivialMergedUnion(
+	ctx *plancontext.PlanningContext,
+	lhsRoute, rhsRoute *Route,
+	lhsExprs, rhsExprs []sqlparser.SelectExpr,
+	distinct bool,
+	routing Routing,
+	owner *Route,
+) (Operator, []sqlparser.SelectExpr) {
+	op, exprs := createMergedUnion(ctx, lhsRoute, rhsRoute, lhsExprs, rhsExprs, distinct, routing, nil)
+	if route, ok := op.(*Route); ok {
+		route.Pinned = owner.Pinned
+	}
+	return op, exprs
 }
 
 func createMergedUnion(
@@ -520,7 +666,7 @@ func createMergedUnion(
 		unaryOperator: newUnaryOp(union),
 		MergedWith:    []*Route{rhsRoute},
 		Routing:       routing,
-		Conditions:    conditions,
+		Conditions:    slices.Concat(lhsRoute.Conditions, rhsRoute.Conditions, conditions),
 	}, selectExprs
 }
 
