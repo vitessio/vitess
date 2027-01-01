@@ -659,7 +659,7 @@ func (tr *ShardedRouting) extraInfo() string {
 		)
 	}
 
-	if len(tr.Selected.ValueExprs) == 0 {
+	if !slices.ContainsFunc(tr.Selected.ValueExprs, func(e sqlparser.Expr) bool { return e != nil }) {
 		return fmt.Sprintf(
 			"Vindex[%s] Seen:[%s]",
 			tr.Selected.FoundVindex.String(),
