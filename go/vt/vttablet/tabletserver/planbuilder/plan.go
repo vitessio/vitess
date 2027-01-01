@@ -189,11 +189,12 @@ type Plan struct {
 	// TablesUndetermined is set for a statement whose tables the parser
 	// discards or leaves opaque (DO, CALL, REPAIR, OPTIMIZE, LOAD DATA, a
 	// partially parsed CREATE TABLE, ALTER TABLE or CREATE INDEX, and a
-	// CREATE or ALTER TABLE that sets a CONNECTION string):
+	// CREATE or ALTER TABLE that sets a CONNECTION string), and for one
+	// whose CTEs the planner doesn't follow to the end, as they are used
+	// too many times or nested too deep (see BuildPermissions):
 	// Permissions does not cover everything the statement touches, whether
-	// it is empty or names the tables the parser did keep. Under strict
-	// table ACL the executor denies such a statement rather than skip the
-	// check.
+	// it is empty or names the tables the planner did find. Under strict table ACL the executor denies such a
+	// statement rather than skip the check.
 	TablesUndetermined bool
 
 	// FullQuery will be set for all plans.

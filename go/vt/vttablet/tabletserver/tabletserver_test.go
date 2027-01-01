@@ -3457,7 +3457,7 @@ func enableAlwaysThrottle(t *testing.T, tsv *TabletServer) {
 // are skipped: on the execute, stream and streamed DML paths, and the statements that
 // BeginExecute and ReserveBeginExecute replay when a shard joins a transaction late. Outside
 // a transaction, statements that take or release an advisory lock and SELECTs that read no
-// table are skipped too. Everything else is still throttled, including on a reserved
+// table are skipped too, but not a SELECT whose tables the planner can't determine. Everything else is still throttled, including on a reserved
 // connection. Sequence fetches are covered by TestQueryExecutorThrottlerSkipsNextval.
 func TestTabletServerQueryThrottlerSkippedStatements(t *testing.T) {
 	ctx := t.Context()
@@ -3513,6 +3513,16 @@ func TestTabletServerQueryThrottlerSkippedStatements(t *testing.T) {
 	require.ErrorContains(t, err, "always throttle SELECT on PRIMARY with priority 20: "+selectTable)
 	_, err = tsv.Execute(ctx, nil, target, "flush logs", nil, 0, 0, options)
 	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a statement other than SELECT must be throttled even if it names no table")
+	// The CTEs of this SELECT nest deeper than the planner follows them, so it leaves the tables
+	// undetermined, with no permission to name.
+	var nestedCTEs strings.Builder
+	nestedCTEs.WriteString("with a0 as (select 1 from test_table)")
+	for i := range 100 {
+		fmt.Fprintf(&nestedCTEs, ", a%d as (select 1 from a%d)", i+1, i)
+	}
+	nestedCTEs.WriteString(" select 1 from a100")
+	_, err = tsv.Execute(ctx, nil, target, nestedCTEs.String(), nil, 0, 0, options)
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "a SELECT whose tables are undetermined must be throttled even if it names no table")
 	err = tsv.StreamExecute(ctx, nil, target, selectTable, nil, 0, 0, options, noop)
 	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err), "an autocommit streamed statement must be throttled")
 	require.ErrorContains(t, err, "always throttle SELECT")
