@@ -405,9 +405,32 @@ func TestDeleteMirrorRulesDryRun(t *testing.T) {
 	require.Len(t, drLog.logs, 1)
 	assert.Contains(t, drLog.logs[0], "Mirror rules")
 
+	// After a failed partial cleanup the global rules can already be gone
+	// while a cell's SrvVSchema still has them. Publish the saved rules to the
+	// cells and then clear only the global rules.
+	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
+	require.NoError(t, topotools.SaveMirrorRules(ctx, env.ts, nil))
+	cellDrLog := NewLogRecorder()
+	cellDr := switcherDryRun{
+		ts:    ts,
+		drLog: cellDrLog,
+	}
+	err = cellDr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, cellDrLog.logs, 1)
+	assert.Contains(t, cellDrLog.logs[0], "Mirror rules")
+
+	// A missing cell SrvVSchema fails dry run the same way as real cleanup.
+	require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
+	err = cellDr.deleteMirrorRules(ctx)
+	require.ErrorContains(t, err, "node doesn't exist")
+
 	// Reshard workflows are skipped even if matching mirror rules exist.
 	ts.migrationType = binlogdatapb.MigrationType_SHARDS
 	err = dr.deleteMirrorRules(ctx)
 	require.NoError(t, err)
 	require.Len(t, drLog.logs, 1)
+	err = cellDr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, cellDrLog.logs, 1)
 }

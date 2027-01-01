@@ -30,6 +30,7 @@ import (
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/topotools"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -66,6 +67,23 @@ func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
 	}
 	if dr.ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) > 0 {
 		dr.drLog.Log("Mirror rules for participating tables will be deleted")
+		return nil
+	}
+	// The global rules may already be gone after a failed partial cleanup
+	// while a cell's SrvVSchema still has them, so check cells too.
+	cells, err := dr.ts.TopoServer().GetKnownCells(ctx)
+	if err != nil {
+		return err
+	}
+	for _, cell := range cells {
+		srvVSchema, err := dr.ts.TopoServer().GetSrvVSchema(ctx, cell)
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to read SrvVSchema in cell %s", cell)
+		}
+		if dr.ts.removeMirrorRulesFromMap(topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()), mirrorTabletTypes) > 0 {
+			dr.drLog.Log("Mirror rules for participating tables will be deleted")
+			return nil
+		}
 	}
 	return nil
 }
