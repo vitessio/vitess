@@ -29,8 +29,10 @@ import (
 	"vitess.io/vitess/go/vt/schema"
 	"vitess.io/vitess/go/vt/schemadiff"
 	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 // This file contains helper methods to deal with Schema information.
@@ -195,17 +197,19 @@ const DatabaseNamePlaceholder = "{{.DatabaseName}}"
 // values. It must therefore never be interpreted as a template: only the
 // exact placeholder is substituted and everything else is copied as is.
 // As the result is applied as a script on the destination, it is also
-// verified to still be a single statement.
+// verified to still be a single statement. Its errors are FAILED_PRECONDITION:
+// the source's definition or the destination's database name must change
+// before a retry can succeed.
 func FillDatabaseNamePlaceholder(parser *sqlparser.Parser, sql, dbName string) (string, error) {
 	filled := strings.ReplaceAll(sql, DatabaseNamePlaceholder, dbName)
 	pieces, err := parser.SplitStatementToPieces(filled)
 	if err != nil {
-		return "", fmt.Errorf("could not split copied schema statement: %w", err)
+		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "could not split copied schema statement: %v", err)
 	}
 	if len(pieces) > 1 {
 		// CopySchemaShard reports this behind advice to remove tables on the
 		// destination, which doesn't apply here, so say where to look.
-		return "", fmt.Errorf("the definition copied from the source must be a single statement"+
+		return "", vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "the definition copied from the source must be a single statement"+
 			" but splits into %d once the database name %q is filled in;"+
 			" tables on the destination are not the cause,"+
 			" check the source's definition and the destination's database name: %q",
