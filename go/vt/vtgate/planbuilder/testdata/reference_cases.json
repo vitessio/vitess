@@ -1111,8 +1111,8 @@
                   "Name": "main",
                   "Sharded": false
                 },
-                "FieldQuery": "select id, weight_string(id) from source_of_ref where 1 != 1",
-                "Query": "select distinct id, weight_string(id) from source_of_ref where id in (select id from source_of_ref)"
+                "FieldQuery": "select dt.c0 as id, weight_string(dt.c0) from (select id from source_of_ref where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as id, weight_string(dt.c0) from (select distinct id from source_of_ref where id in (select id from source_of_ref)) as dt(c0)"
               },
               {
                 "OperatorType": "Route",
@@ -1121,8 +1121,8 @@
                   "Name": "user",
                   "Sharded": true
                 },
-                "FieldQuery": "select id, weight_string(id) from `user` where 1 != 1",
-                "Query": "select distinct id, weight_string(id) from `user`"
+                "FieldQuery": "select dt.c0 as id, weight_string(dt.c0) from (select id from `user` where 1 != 1) as dt(c0) where 1 != 1",
+                "Query": "select dt.c0 as id, weight_string(dt.c0) from (select distinct id from `user`) as dt(c0)"
               }
             ]
           }

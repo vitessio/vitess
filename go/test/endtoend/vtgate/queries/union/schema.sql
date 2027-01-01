@@ -23,3 +23,10 @@ create table t2_id4_idx(
                            primary key(id),
                            key idx_id4(id4)
 ) Engine=InnoDB;
+
+create table t3(
+                   id bigint,
+                   kind enum('z', 'm', 'a'),
+                   name varchar(10),
+                   primary key(id)
+) Engine=InnoDB;

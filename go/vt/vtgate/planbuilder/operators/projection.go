@@ -344,13 +344,6 @@ func (p *Projection) addColumn(
 ) int {
 	expr := p.DT.RewriteExpression(ctx, ae.Expr)
 
-	if reuse {
-		offset := p.FindCol(ctx, expr, false)
-		if offset >= 0 {
-			return offset
-		}
-	}
-
 	// ok, we need to add the expression. let's check if we should rewrite a ws expression first
 	ws, ok := expr.(*sqlparser.WeightStringFuncExpr)
 	if ok {
@@ -364,6 +357,13 @@ func (p *Projection) addColumn(
 				// we need push down the ws of the eval expression
 				ws.Expr = projExpr.EvalExpr
 			}
+		}
+	}
+
+	if reuse {
+		offset := p.FindCol(ctx, expr, false)
+		if offset >= 0 {
+			return offset
 		}
 	}
 
