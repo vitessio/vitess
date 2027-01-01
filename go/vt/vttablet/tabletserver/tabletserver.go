@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/mysql"
@@ -2536,7 +2537,16 @@ func queryAsString(sql string, bindVariables map[string]*querypb.BindVariable, s
 		if maxLen <= 12 {
 			bv = sqlparser.TruncationText
 		} else {
-			bv = bv[:maxLen-(len(sqlparser.TruncationText)+1)] + " " + sqlparser.TruncationText
+			end := maxLen - (len(sqlparser.TruncationText) + 1)
+			// Inspect only the character that could straddle the byte cutoff.
+			start := end
+			for start > 0 && end-start < utf8.UTFMax-1 && !utf8.RuneStart(bv[start]) {
+				start--
+			}
+			if _, size := utf8.DecodeRuneInString(bv[start:]); start+size > end {
+				end = start
+			}
+			bv = bv[:end] + " " + sqlparser.TruncationText
 		}
 	}
 
