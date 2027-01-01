@@ -4292,3 +4292,37 @@ func TestExecutorShowReplicationStatusNoResult(t *testing.T) {
 	assert.NotContains(t, record, "error_code")
 	assert.NotContains(t, logs.String(), "<nil>")
 }
+
+// TestUnshardedShortcutUnknownDatabase checks that a statement naming a table
+// in a database that is neither a keyspace nor a system schema fails, even when
+// its other tables are all in one unsharded keyspace. The table must not be
+// sent to that keyspace without its database.
+func TestUnshardedShortcutUnknownDatabase(t *testing.T) {
+	executor, sbc1, sbc2, sbclookup, ctx := createExecutorEnv(t)
+
+	statements := []struct {
+		target string
+		sql    string
+	}{
+		{KsTestUnsharded, "select * from simple join %s.accounts using (id)"},
+		{KsTestUnsharded, "delete from %s.accounts where id in (select id from simple)"},
+		{KsTestUnsharded, "update %s.accounts set a = 1 where id in (select id from simple)"},
+		{KsTestUnsharded, "select id from simple union select id from %s.accounts"},
+		{"", "select * from TestUnsharded.simple join %s.accounts using (id)"},
+	}
+	for _, db := range []string{"missing", "MYSQL", "`myſql`"} {
+		for _, stmt := range statements {
+			sql := fmt.Sprintf(stmt.sql, db)
+			t.Run(sql, func(t *testing.T) {
+				sbc1.Queries, sbc2.Queries, sbclookup.Queries = nil, nil, nil
+				session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: stmt.target})
+
+				_, err := executorExecSession(ctx, executor, session, sql, nil)
+				require.ErrorContains(t, err, "VT05003: unknown database")
+				assert.Empty(t, sbc1.Queries)
+				assert.Empty(t, sbc2.Queries)
+				assert.Empty(t, sbclookup.Queries)
+			})
+		}
+	}
+}

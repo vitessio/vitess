@@ -42,10 +42,14 @@ func (k *keyword) match(input []byte) bool {
 }
 
 func (k *keyword) matchStr(input string) bool {
-	return keywordASCIIMatch(input, k.name)
+	return EqualFoldASCII(input, k.name)
 }
 
-func keywordASCIIMatch(input string, expected string) bool {
+// EqualFoldASCII reports whether input equals expected, ignoring the case of
+// ASCII letters only. expected must be lowercase. Unlike strings.EqualFold,
+// it never matches a non-ASCII character with an ASCII letter, such as
+// U+017F (long s) with "s".
+func EqualFoldASCII(input string, expected string) bool {
 	if len(input) != len(expected) {
 		return false
 	}

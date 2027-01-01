@@ -84,6 +84,22 @@ func TestInformationSchemaColumnInfo(t *testing.T) {
 	assert.Equal(t, files, semTable.DirectDeps(extract(sel, 1)))
 }
 
+// TestInformationSchemaColumnInfoASCIIQualifier checks that only ASCII case
+// variants of information_schema get the information_schema column list:
+// "information_ſchema" (U+017F, long s) is an ordinary database in MySQL.
+func TestInformationSchemaColumnInfoASCIIQualifier(t *testing.T) {
+	si := newSchemaInfo(&FakeSI{})
+
+	tbl, _, _, _, _, err := si.FindTableOrVindex(sqlparser.NewTableNameWithQualifier("TABLES", "INFORMATION_SCHEMA"))
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	assert.NotEmpty(t, tbl.Columns)
+
+	tbl, _, _, _, _, err = si.FindTableOrVindex(sqlparser.NewTableNameWithQualifier("TABLES", "information_ſchema"))
+	require.NoError(t, err)
+	assert.Nil(t, tbl)
+}
+
 func TestBindingSingleAliasedTablePositive(t *testing.T) {
 	queries := []string{
 		"select col from tabl as X",

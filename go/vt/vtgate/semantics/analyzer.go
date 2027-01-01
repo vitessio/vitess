@@ -406,6 +406,10 @@ func (a *analyzer) reAnalyze(statement sqlparser.SQLNode) error {
 // canShortCut checks if we are dealing with a single unsharded keyspace and no tables that have managed foreign keys
 // if so, we can stop the analyzer early
 func (a *analyzer) canShortCut(statement sqlparser.Statement) (canShortCut bool) {
+	if a.earlyTables.unresolvedTable {
+		// The full analysis resolves the table, or fails on it.
+		return false
+	}
 	var ks *vindexes.Keyspace
 	switch statement.(type) {
 	case sqlparser.SelectStatement:
