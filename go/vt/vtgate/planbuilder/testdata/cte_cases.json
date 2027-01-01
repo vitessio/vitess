@@ -2197,6 +2197,103 @@
     }
   },
   {
+    "comment": "Merged recursive CTE with a LIMIT of its own",
+    "query": "with recursive cte as (select 1 as n union all select n + 1 from cte limit 10) select n from cte",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select 1 as n union all select n + 1 from cte limit 10) select n from cte",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "Reference",
+        "Keyspace": {
+          "Name": "main",
+          "Sharded": false
+        },
+        "FieldQuery": "with recursive cte as (select 1 as n from dual where 1 != 1 union all select n + 1 from cte where 1 != 1) select n from cte where 1 != 1",
+        "Query": "with recursive cte as (select 1 as n from dual union all select n + 1 from cte limit 10) select n from cte"
+      }
+    }
+  },
+  {
+    "comment": "Merged recursive CTE on the right side of a join",
+    "query": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select u.id, r.n from user u, r where u.id = 5",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select u.id, r.n from user u, r where u.id = 5",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive r as (select 1 as n from dual where 1 != 1 union all select n + 1 from r where 1 != 1) select u.id, r.n from r, `user` as u where 1 != 1",
+        "Query": "with recursive r as (select 1 as n from dual union all select n + 1 from r where n < 3) select u.id, r.n from r, `user` as u where u.id = 5",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Merged recursive CTE read twice in a join",
+    "query": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select u.id from user u, r join r as s on r.n = s.n where u.id = 5",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select u.id from user u, r join r as s on r.n = s.n where u.id = 5",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "with recursive r as (select 1 as n from dual where 1 != 1 union all select n + 1 from r where 1 != 1) select u.id from r, r as s, `user` as u where 1 != 1",
+        "Query": "with recursive r as (select 1 as n from dual union all select n + 1 from r where n < 3) select u.id from r, r as s, `user` as u where u.id = 5 and r.n = s.n",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Merged recursive CTE on the right side of a UNION",
+    "query": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select id from user where id = 5 union all select n from r",
+    "plan": {
+      "Type": "Passthrough",
+      "QueryType": "SELECT",
+      "Original": "with recursive r as (select 1 as n union all select n + 1 from r where n < 3) select id from user where id = 5 union all select n from r",
+      "Instructions": {
+        "OperatorType": "Route",
+        "Variant": "EqualUnique",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "FieldQuery": "select id from `user` where 1 != 1 union all (with recursive r as (select 1 as n from dual where 1 != 1 union all select n + 1 from r where 1 != 1) select n from r where 1 != 1)",
+        "Query": "select id from `user` where id = 5 union all (with recursive r as (select 1 as n from dual union all select n + 1 from r where n < 3) select n from r)",
+        "Values": [
+          "5"
+        ],
+        "Vindex": "user_index"
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
     "comment": "Recursive CTE with star projection",
     "query": "WITH RECURSIVE cte (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT * FROM cte",
     "plan": {
@@ -2229,8 +2326,8 @@
           "Name": "user",
           "Sharded": true
         },
-        "FieldQuery": "with recursive emp_cte as (select id, 1 as `level` from `user` where 1 != 1 union all select e.id, cte.`level` + 1 from cte as cte, `user` as e where 1 != 1) select id, `level` from emp_cte where 1 != 1",
-        "Query": "with recursive emp_cte as (select id, 1 as `level` from `user` where manager_id is null and id = 6 union all select e.id, cte.`level` + 1 from cte as cte, `user` as e where e.manager_id = cte.id and e.id = 6) select id, `level` from emp_cte",
+        "FieldQuery": "with recursive emp_cte as (select id, 1 as `level` from `user` where 1 != 1 union all select e.id, cte.`level` + 1 from emp_cte as cte, `user` as e where 1 != 1) select id, `level` from emp_cte where 1 != 1",
+        "Query": "with recursive emp_cte as (select id, 1 as `level` from `user` where manager_id is null and id = 6 union all select e.id, cte.`level` + 1 from emp_cte as cte, `user` as e where e.manager_id = cte.id and e.id = 6) select id, `level` from emp_cte",
         "Values": [
           "6"
         ],
