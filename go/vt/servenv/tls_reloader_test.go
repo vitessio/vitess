@@ -1416,12 +1416,18 @@ func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	require.Equal(t, readCert(t, newCerts.ServerCert).Raw, sink.leaf())
 }
 
+// TestNewTLSReloaderFailsOnInvalidFiles checks that a load at startup that
+// cannot build a config fails, and that its error, which the process fails
+// to start with, does not count as a failed reload or claim that a previous
+// config stays in place: there is none.
 func TestNewTLSReloaderFailsOnInvalidFiles(t *testing.T) {
 	files := liveTLSFiles(t)
 	_, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, func(*tls.Config) {
 		require.FailNow(t, "no config must be handed over")
 	})
-	require.Error(t, err)
+	require.ErrorContains(t, err, files.Cert)
+	require.NotContains(t, err.Error(), "previous config")
+	require.Zero(t, tlsReloadErrors.Counts()[t.Name()], "a load at startup is not a reload")
 }
 
 // TestTLSReloaderSessionResumption checks, through real handshakes

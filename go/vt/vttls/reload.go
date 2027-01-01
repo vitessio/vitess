@@ -531,6 +531,16 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 		if reloaded {
 			return nil, nil, err
 		}
+		// A config built from files older than the ones a reload cached since
+		// is one built from contents no reload has seen, so the next reload
+		// that takes the file whole counts a change, even when the file is
+		// put back as it was, see watchCRL: credentials first built from this
+		// config, as a gRPC connection's are, are then built again from the
+		// files that reload cached, rather than keep the older ones until
+		// another file changes.
+		if files != previous.files {
+			watchedCRLs.Store(w, [sha256.Size]byte{})
+		}
 		files = previous.files
 		checker, checkerErr := newCRLCheckerFrom(previous.crls, files.caCertificates)
 		if checkerErr != nil {

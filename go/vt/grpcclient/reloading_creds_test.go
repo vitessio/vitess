@@ -380,6 +380,34 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 		require.Error(t, err, "new credentials must fail while the CRL file cannot be used")
 	})
 
+	t.Run("two reloads in a row, each followed by a handshake while the CRL file is empty", func(t *testing.T) {
+		t.Cleanup(vttls.ResetCachedFilesForTest)
+		oldRoot, _ := roots(t)
+		live := t.TempDir()
+		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
+		addr := serve(t, oldRoot)
+		creds, err := newCreds(live)
+		require.NoError(t, err)
+
+		// The first reload reads a CRL that revokes another certificate, and
+		// the credentials fall back to it.
+		tlstest.RevokeCertAndRegenerateCRL(oldRoot, tlstest.CA, "client")
+		install(t, live, oldRoot, "ca-crl.pem")
+		_, err = vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		install(t, live, "", "ca-crl.pem")
+		require.NoError(t, check(addr, creds), "the server must be accepted after the first reload for this test to be meaningful")
+
+		// The second reads a CRL that revokes the server.
+		tlstest.RevokeCertAndRegenerateCRL(oldRoot, tlstest.CA, "server")
+		install(t, live, oldRoot, "ca-crl.pem")
+		_, err = vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		install(t, live, "", "ca-crl.pem")
+		require.ErrorContains(t, check(addr, creds), "Certificate revoked: CommonName=server.example.com",
+			"credentials that fell back to what one reload loaded must fall back to what the next reload loaded")
+	})
+
 	t.Run("a reload that removed the server's CA", func(t *testing.T) {
 		t.Cleanup(vttls.ResetCachedFilesForTest)
 		oldRoot, newRoot := roots(t)
@@ -425,71 +453,108 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 }
 
 // TestSecureCredentialsRebuildOnceACutOffCRLFileIsPutBack checks that
-// credentials built again after a reload that took a new key pair but refused
-// the CRL file, cut off mid-write, try again on their next handshake, rather
-// than count the reload as done with the old key pair and the CRLs it was
-// loaded with: the CRL file may be put back as it was, which no reload counts
-// as a change, and they would present the old certificate until the files
-// change again.
+// credentials present the key pair that a reload took while it refused the
+// CRL file, cut off mid-write, once the file is whole again, even when it is
+// put back as it was:
+//   - credentials built before the reload try the files again on their next
+//     handshake, rather than keep what they fell back to, since no reload
+//     counts a file put back as it was as a change;
+//   - credentials first built while the file is cut off, which ClientConfig
+//     builds from the files that its CRLs were loaded with, have the next
+//     reload that takes the file whole count a change, rather than record the
+//     files the reload cached as the ones they were built from.
 func TestSecureCredentialsRebuildOnceACutOffCRLFileIsPutBack(t *testing.T) {
 	vttls.SetFilesReloadedForTest(t, true)
-	vttls.ResetCachedFilesForTest()
-	t.Cleanup(vttls.ResetCachedFilesForTest)
-	// The server requires a client certificate of certs' client CA, which the
-	// client presents only once it reloads its key pair.
-	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
-	other := tlstest.CreateClientServerCertPairs(t.TempDir())
-	config, err := vttls.ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "")
-	require.NoError(t, err)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
-	healthpb.RegisterHealthServer(server, health.NewServer())
-	go server.Serve(ln)
-	t.Cleanup(server.Stop)
-	check := func(creds credentials.TransportCredentials) error {
-		conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(creds))
+	// cutOff starts a server that requires a client certificate of a client
+	// CA, and files that hold another CA's client key pair, which it
+	// refuses, and a CRL file, and calls before with them. It then replaces
+	// the key pair with one of the server's client CA, and cuts the CRL file
+	// off, which the reload it runs refuses.
+	type cutOffFiles struct {
+		// check checks credentials against the server.
+		check                    func(credentials.TransportCredentials) error
+		cert, key, ca, crl, name string
+		// whole is what the CRL file held before it was cut off.
+		whole []byte
+	}
+	cutOff := func(t *testing.T, before func(f cutOffFiles)) cutOffFiles {
+		vttls.ResetCachedFilesForTest()
+		t.Cleanup(vttls.ResetCachedFilesForTest)
+		certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+		other := tlstest.CreateClientServerCertPairs(t.TempDir())
+		config, err := vttls.ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "")
 		require.NoError(t, err)
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(false))
-		return err
-	}
-	live := t.TempDir()
-	cert, key, ca, crl := path.Join(live, "cert.pem"), path.Join(live, "key.pem"), path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
-	install := func(dst, src string) {
-		b, err := os.ReadFile(src)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(dst, b, 0o600))
-	}
-	install(cert, other.ClientCert)
-	install(key, other.ClientKey)
-	install(ca, certs.ServerCA)
-	install(crl, certs.ServerCRL)
-	creds, err := secureCredentials(cert, key, ca, crl, certs.ServerName)
-	require.NoError(t, err)
-	require.Error(t, check(creds), "the server must refuse the old certificate for this test to be meaningful")
+		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
+		healthpb.RegisterHealthServer(server, health.NewServer())
+		go server.Serve(ln)
+		t.Cleanup(server.Stop)
+		check := func(creds credentials.TransportCredentials) error {
+			conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(creds))
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(false))
+			return err
+		}
+		live := t.TempDir()
+		f := cutOffFiles{check: check, cert: path.Join(live, "cert.pem"), key: path.Join(live, "key.pem"), ca: path.Join(live, "ca.pem"), crl: path.Join(live, "crl.pem"), name: certs.ServerName}
+		install := func(dst, src string) {
+			b, err := os.ReadFile(src)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dst, b, 0o600))
+		}
+		install(f.cert, other.ClientCert)
+		install(f.key, other.ClientKey)
+		install(f.ca, certs.ServerCA)
+		install(f.crl, certs.ServerCRL)
+		before(f)
 
-	// The key pair is replaced, and the reload finds the CRL file cut off.
-	install(cert, certs.ClientCert)
-	install(key, certs.ClientKey)
-	whole, err := os.ReadFile(certs.ServerCRL)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(crl, whole[:len(whole)/2], 0o600))
-	_, err = vttls.ReloadCachedFiles()
-	require.ErrorContains(t, err, crl)
-	require.Error(t, check(creds), "while the CRL file is cut off, the credentials keep the key pair its CRLs were loaded with")
-
-	// The CRL file is put back as it was: no reload counts a change.
-	require.NoError(t, os.WriteFile(crl, whole, 0o600))
-	generation := vttls.CachedFilesGeneration()
-	_, err = vttls.ReloadCachedFiles()
-	if err != nil {
-		require.NotContains(t, err.Error(), live)
+		install(f.cert, certs.ClientCert)
+		install(f.key, certs.ClientKey)
+		f.whole, err = os.ReadFile(certs.ServerCRL)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(f.crl, f.whole[:len(f.whole)/2], 0o600))
+		_, err = vttls.ReloadCachedFiles()
+		require.ErrorContains(t, err, f.crl)
+		return f
 	}
-	require.Equal(t, generation, vttls.CachedFilesGeneration(), "a CRL file put back as it was must not count as a change for this test to be meaningful")
-	require.NoError(t, check(creds), "credentials must present the new certificate once the CRL file is whole again")
+
+	t.Run("credentials built before the CRL file was cut off", func(t *testing.T) {
+		var creds credentials.TransportCredentials
+		f := cutOff(t, func(f cutOffFiles) {
+			var err error
+			creds, err = secureCredentials(f.cert, f.key, f.ca, f.crl, f.name)
+			require.NoError(t, err)
+			require.Error(t, f.check(creds), "the server must refuse the old certificate for this test to be meaningful")
+		})
+		require.Error(t, f.check(creds), "while the CRL file is cut off, the credentials keep the key pair its CRLs were loaded with")
+
+		// The CRL file is put back as it was: no reload counts a change.
+		require.NoError(t, os.WriteFile(f.crl, f.whole, 0o600))
+		generation := vttls.CachedFilesGeneration()
+		_, err := vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		require.Equal(t, generation, vttls.CachedFilesGeneration(), "a CRL file put back as it was must not count as a change for this test to be meaningful")
+		require.NoError(t, f.check(creds), "credentials must present the new certificate once the CRL file is whole again")
+	})
+
+	t.Run("credentials first built while the CRL file is cut off", func(t *testing.T) {
+		f := cutOff(t, func(f cutOffFiles) {
+			_, err := vttls.ClientConfig(vttls.VerifyIdentity, f.cert, f.key, f.ca, f.crl, f.name)
+			require.NoError(t, err)
+		})
+		creds, err := secureCredentials(f.cert, f.key, f.ca, f.crl, f.name)
+		require.NoError(t, err, "credentials built while the CRL file is cut off must use the CRLs loaded before")
+		require.Error(t, f.check(creds), "credentials built while the CRL file is cut off must present the key pair its CRLs were loaded with for this test to be meaningful")
+
+		require.NoError(t, os.WriteFile(f.crl, f.whole, 0o600))
+		_, err = vttls.ReloadCachedFiles()
+		require.NoError(t, err)
+		require.NoError(t, f.check(creds), "credentials first built while the CRL file was cut off must present the new certificate once the CRL file is whole again")
+	})
 }
 
 // noFallback is the fallback of credentials for which no reload loaded

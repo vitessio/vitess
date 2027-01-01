@@ -210,10 +210,10 @@ func (r *TLSReloader) load() error {
 
 	contents, fingerprint, err := r.read(r.files, false)
 	if err != nil {
-		return r.failed(err)
+		return r.failedLoad(err)
 	}
 	if err := r.build(contents, fingerprint); err != nil {
-		return r.failed(err)
+		return r.failedLoad(err)
 	}
 	return nil
 }
@@ -452,6 +452,13 @@ func (r *TLSReloader) failedCRL(err error) error {
 	err = vterrors.Wrapf(err, "the %s server's CRL file %s", r.name, r.files.CRL)
 	log.Error("A server's CRL file holds no CRL of an issuer it still trusts; that issuer's last CRL stays in force", slog.String("server", r.name), slog.Any("error", err))
 	return err
+}
+
+// failedLoad returns err, the error of the load at startup, with the files it
+// was loading. Unlike failed, it neither counts a failed reload nor says that
+// the previous config stays in place: there is none, and the caller fails.
+func (r *TLSReloader) failedLoad(err error) error {
+	return vterrors.Wrapf(err, "cannot load the %s server's TLS config from cert %s, key %s, ca %s, crl %s, server-ca %s", r.name, r.files.Cert, r.files.Key, r.files.CA, r.files.CRL, r.files.ServerCA)
 }
 
 func (r *TLSReloader) failed(err error) error {
