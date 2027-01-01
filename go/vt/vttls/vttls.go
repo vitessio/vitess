@@ -381,7 +381,16 @@ func (files ServerTLSFiles) read(regularOnly bool) (ServerFileContents, error) {
 		if !file.file.used() {
 			continue
 		}
-		body, err := readTLSFile(file.file.Path, regularOnly)
+		var body []byte
+		var err error
+		if regularOnly || file.file == &contents.CRL {
+			body, err = readTLSFile(file.file.Path, regularOnly)
+		} else {
+			// A first load: a certificate, key or CA file that is not a
+			// regular file is read once per process, and shared with the
+			// clients that name it, see readSharedTLSFile.
+			body, err = readSharedTLSFile(file.file.Path, readTLSFile)
+		}
 		if _, notRegular := errors.AsType[*notRegularFileError](err); notRegular {
 			return ServerFileContents{}, err
 		}

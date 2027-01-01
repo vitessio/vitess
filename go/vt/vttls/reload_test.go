@@ -327,6 +327,62 @@ func TestFirstLoadsDoNotWaitOnAFirstLoadReadingANamedPipe(t *testing.T) {
 	}
 }
 
+// TestFirstLoadsShareTheReadOfAKeyFileThatIsANamedPipe checks that a server
+// and a client given the same key file, a named pipe that is written once, as
+// `--grpc-key` and `--tablet-grpc-key` can be, both load, whichever loads
+// first, in a process that does not reload its files: the second load shares
+// the first one's read of the pipe, as Vitess shared the load of each path
+// before these files could be reloaded, rather than wait on the pipe for good.
+func TestFirstLoadsShareTheReadOfAKeyFileThatIsANamedPipe(t *testing.T) {
+	loadServer := func(cert, key string) error {
+		_, err := ServerConfig(cert, key, "", "", "")
+		return err
+	}
+	loadClient := func(cert, key string) error {
+		_, err := ClientConfig(VerifyIdentity, cert, key, "", "", "")
+		return err
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second func(cert, key string) error
+	}{
+		{name: "the server first", first: loadServer, second: loadClient},
+		{name: "the client first", first: loadClient, second: loadServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetFilesReloadedForTest(t, false)
+			ResetCachedFilesForTest()
+			t.Cleanup(ResetCachedFilesForTest)
+			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+			live := t.TempDir()
+			cert, key := path.Join(live, "cert.pem"), path.Join(live, "key.pem")
+			copyFile(t, cert, certs.ServerCert)
+			copyFile(t, key, certs.ServerKey)
+			contents, err := os.ReadFile(key)
+			require.NoError(t, err)
+			replaceWithNamedPipe(t, key)
+			written := make(chan error, 1)
+			go func() {
+				w, err := os.OpenFile(key, os.O_WRONLY, 0)
+				if err != nil {
+					written <- err
+					return
+				}
+				_, err = w.Write(contents)
+				if closeErr := w.Close(); err == nil {
+					err = closeErr
+				}
+				written <- err
+			}()
+
+			require.NoError(t, tc.first(cert, key), "the first load must take what the named pipe gives")
+			require.NoError(t, <-written)
+			require.NoError(t, returnsWithin(t, key, func() error { return tc.second(cert, key) }),
+				"the second load must share the first one's read of the named pipe")
+		})
+	}
+}
+
 // TestReloadCachedFilesRefusesANamedPipe checks that ReloadCachedFiles refuses
 // a CA or CRL file that is a named pipe rather than open it: opening one whose
 // one-shot writer has exited waits for another writer, and would hold

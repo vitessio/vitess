@@ -230,6 +230,48 @@ func readTLSFile(path string, regularOnly bool) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+// sharedRead is what the first read of a certificate, key or CA file that is
+// not a regular file read, see readSharedTLSFile.
+type sharedRead struct {
+	mu   sync.Mutex
+	done bool
+	body []byte
+}
+
+// sharedReads maps the path of each certificate, key or CA file that is not a
+// regular file to its *sharedRead.
+var sharedReads sync.Map
+
+// readSharedTLSFile reads the certificate, key or CA file at path, with read,
+// for a first load, as the load of a server at startup and the first load of a
+// client's files read them. A file that is not a regular file, such as a named
+// pipe that is written once or a file of process substitution, is read once
+// per process, and every setting that names it shares that read, as Vitess
+// shared the load of each path before these files could be reloaded: a second
+// read would wait on the pipe for good, or find nothing, so a server and a
+// client given the same such key, as `--grpc-key` and `--tablet-grpc-key` can
+// be, would no longer both load. A read that fails is not shared, and is made
+// again by the next load. A regular file is read on every call, and a CRL file
+// is not read with this: the configs built from a CRL file read what it holds
+// when they are built, as they did before.
+func readSharedTLSFile(path string, read func(path string, regularOnly bool) ([]byte, error)) ([]byte, error) {
+	if info, err := os.Stat(path); err != nil || info.Mode().IsRegular() {
+		return read(path, false)
+	}
+	r, _ := sharedReads.LoadOrStore(path, &sharedRead{})
+	shared := r.(*sharedRead)
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if !shared.done {
+		body, err := read(path, false)
+		if err != nil {
+			return nil, err
+		}
+		shared.body, shared.done = body, true
+	}
+	return shared.body, nil
+}
+
 // regularFile returns a notRegularFileError when info, of the file at path,
 // is not that of a regular file.
 func regularFile(path string, info os.FileInfo) error {
@@ -384,22 +426,29 @@ func (k clientFilesKey) readConsistently() (clientFileContents, error) {
 }
 
 // read reads the files of k, refusing a file that is not a regular file with
-// regularOnly, see readTLSFile.
+// regularOnly, see readTLSFile. Without it, as a first load reads them, a file
+// that is not a regular file is read once per process, see readSharedTLSFile.
 func (k clientFilesKey) read(regularOnly bool) (clientFileContents, error) {
 	var (
 		c   clientFileContents
 		err error
 	)
+	readOne := func(path string) ([]byte, error) {
+		if regularOnly {
+			return readFile(path, true)
+		}
+		return readSharedTLSFile(path, readFile)
+	}
 	if k.cert != "" {
-		if c.cert, err = readFile(k.cert, regularOnly); err != nil {
+		if c.cert, err = readOne(k.cert); err != nil {
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
 		}
-		if c.key, err = readFile(k.key, regularOnly); err != nil {
+		if c.key, err = readOne(k.key); err != nil {
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
 		}
 	}
 	if k.ca != "" {
-		if c.ca, err = readFile(k.ca, regularOnly); err != nil {
+		if c.ca, err = readOne(k.ca); err != nil {
 			// The cause, as for the certificate and the key above: the path
 			// alone leaves an operator looking for a file that is there.
 			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s: %v", k.ca, err)

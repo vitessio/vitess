@@ -21,7 +21,8 @@ import "testing"
 // ResetCachedFilesForTest forgets every file that ClientConfig loaded,
 // so that ReloadCachedFiles reloads, and reports on, only the files of
 // the tests that run after it, not those of a test whose files are
-// gone. It panics outside a test binary.
+// gone, and every read of a file that is not a regular file that first
+// loads share, see readSharedTLSFile. It panics outside a test binary.
 func ResetCachedFilesForTest() {
 	if !testing.Testing() {
 		panic("vttls.ResetCachedFilesForTest called outside a test")
@@ -31,6 +32,7 @@ func ResetCachedFilesForTest() {
 	cachedClientFiles.Clear()
 	watchedCRLs.Clear()
 	clientCRLsInForce.Clear()
+	sharedReads.Clear()
 }
 
 // SetFilesReloadedForTest sets what FilesReloaded returns for the rest of
