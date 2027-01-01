@@ -711,9 +711,6 @@ func TestExecuteRestoreDirectChecksBeforeRemovingData(t *testing.T) {
 func TestRestoreIncrementalBackupBuffered(t *testing.T) {
 	const fileSize = 4*64*1024 + 1000
 	setRestoreWriteMode(t, restoreWriteModeDirect)
-	oldRestorePath := builtinIncrementalRestorePath
-	t.Cleanup(func() { builtinIncrementalRestorePath = oldRestorePath })
-	builtinIncrementalRestorePath = t.TempDir()
 
 	// O_DIRECT is rejected, so that the restore fails if it tries to use it.
 	var directOpens, fallocateCalls atomic.Int32
@@ -761,7 +758,8 @@ func TestRestoreIncrementalBackupBuffered(t *testing.T) {
 	}
 
 	be := &BuiltinBackupEngine{}
-	createdDir, err := be.restoreFiles(t.Context(), params, bh, bm)
+	createdDir := t.TempDir()
+	err = be.restoreFiles(t.Context(), params, bh, bm, createdDir)
 	require.NoError(t, err)
 
 	fe.ParentPath = createdDir
