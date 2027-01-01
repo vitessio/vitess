@@ -319,6 +319,11 @@ func (c *ZkConn) withRetry(ctx context.Context, action func(conn *zk.Conn) error
 		var conn *zk.Conn
 		conn, err = c.getConn(ctx)
 		if err != nil {
+			// An unusable auth file fails every attempt until the host
+			// fixes it, so return its error without waiting to retry.
+			if vterrors.Code(err) == vtrpcpb.Code_FAILED_PRECONDITION {
+				return
+			}
 			// We can't connect, try again.
 			continue
 		}
@@ -384,7 +389,8 @@ func (c *ZkConn) getConn(ctx context.Context) (*zk.Conn, error) {
 // could authenticate as that identity; an empty user is malformed too.
 //
 // Its errors are FAILED_PRECONDITION: the file belongs to the host, not to
-// any request, and it must be fixed before a retry can succeed.
+// any request, and it must be fixed before a retry can succeed, so withRetry
+// returns them without retrying.
 func readAuthFile() (scheme string, auth []byte, err error) {
 	if authFile == "" {
 		return "", nil, nil
