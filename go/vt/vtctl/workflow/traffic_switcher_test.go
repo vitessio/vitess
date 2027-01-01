@@ -602,6 +602,7 @@ func TestReverseTrafficFrozenMessageWithoutReverseReplication(t *testing.T) {
 			}, ts, state, 30*time.Second, false)
 			if loseLock {
 				require.ErrorContains(t, err, "locks were lost: targetks keyspace lock was lost: lock lease expired")
+				require.NotContains(t, err.Error(), "cancel migration failed")
 			} else {
 				require.NoError(t, err)
 			}
