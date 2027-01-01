@@ -193,13 +193,13 @@ func TestWeightStringFallBack(t *testing.T) {
 	checkCols := []CheckCol{{
 		Col:   0,
 		WsCol: &offsetOne,
-		Type:  evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID),
+		Type:  evalengine.NewUnknownType(),
 	}}
 	input := r("myid|weightstring(myid)",
 		"varchar|varbinary",
 		"monkey|monkey",
 		"horse|horse",
-		"horse|horse")
+		"Horse|horse")
 
 	distinct := &Distinct{
 		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
@@ -218,6 +218,108 @@ func TestWeightStringFallBack(t *testing.T) {
 	utils.MustMatch(t, []CheckCol{{
 		Col:   0,
 		WsCol: &offsetOne,
-		Type:  evalengine.NewType(sqltypes.VarBinary, collations.CollationBinaryID),
+		Type:  evalengine.NewUnknownType(),
 	}}, distinct.CheckCols, "checkCols should not be updated")
+}
+
+func TestDistinctUnknownType(t *testing.T) {
+	// as floats the three numbers are the same, as integers the last one is the first
+	input := &sqltypes.Result{
+		Fields: sqltypes.MakeTestFields("myid", "int64"),
+		Rows: []sqltypes.Row{
+			{sqltypes.NULL},
+			{sqltypes.NewInt64(9007199254740992)},
+			{sqltypes.NewInt64(9007199254740993)},
+			{sqltypes.NewFloat64(9007199254740992)},
+		},
+	}
+
+	distinct := &Distinct{
+		Source:    &fakePrimitive{results: []*sqltypes.Result{input}},
+		CheckCols: []CheckCol{{Col: 0, Type: evalengine.NewUnknownType()}},
+	}
+
+	qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, true)
+	require.NoError(t, err)
+
+	got := fmt.Sprintf("%v", qr.Rows)
+	expected := fmt.Sprintf("%v", r("myid", "int64", "null", "9007199254740992", "9007199254740993").Rows)
+	utils.MustMatch(t, expected, got)
+}
+
+func TestDistinctUnknownTypeOfMixedValues(t *testing.T) {
+	offsetOne := 1
+	text := func(s string) sqltypes.Value { return sqltypes.NewVarChar(s) }
+	weight := func(s string) sqltypes.Value { return sqltypes.NewVarBinary(s) }
+
+	tests := []struct {
+		name     string
+		rows     []sqltypes.Row
+		expected []sqltypes.Row
+	}{{
+		name:     "an integer followed by a decimal",
+		rows:     []sqltypes.Row{{sqltypes.NewInt64(1)}, {sqltypes.NewDecimal("1.4")}, {sqltypes.NewDecimal("1.0")}},
+		expected: []sqltypes.Row{{sqltypes.NewInt64(1)}, {sqltypes.NewDecimal("1.4")}},
+	}, {
+		name:     "an integer followed by a float",
+		rows:     []sqltypes.Row{{sqltypes.NewInt64(1)}, {sqltypes.NewFloat64(1.5)}, {sqltypes.NewFloat64(1)}},
+		expected: []sqltypes.Row{{sqltypes.NewInt64(1)}, {sqltypes.NewFloat64(1.5)}},
+	}, {
+		name:     "a date followed by a datetime",
+		rows:     []sqltypes.Row{{sqltypes.NewDate("2024-01-02")}, {sqltypes.NewDatetime("2024-01-02 03:04:05")}, {sqltypes.NewDatetime("2024-01-02 00:00:00")}},
+		expected: []sqltypes.Row{{sqltypes.NewDate("2024-01-02")}, {sqltypes.NewDatetime("2024-01-02 03:04:05")}},
+	}, {
+		name:     "a bit",
+		rows:     []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Bit, []byte{1})}, {sqltypes.MakeTrusted(sqltypes.Bit, []byte{0})}, {sqltypes.MakeTrusted(sqltypes.Bit, []byte{1})}},
+		expected: []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Bit, []byte{1})}, {sqltypes.MakeTrusted(sqltypes.Bit, []byte{0})}},
+	}, {
+		name:     "a geometry",
+		rows:     []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Geometry, []byte{1})}, {sqltypes.MakeTrusted(sqltypes.Geometry, []byte{2})}, {sqltypes.MakeTrusted(sqltypes.Geometry, []byte{1})}},
+		expected: []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Geometry, []byte{1})}, {sqltypes.MakeTrusted(sqltypes.Geometry, []byte{2})}},
+	}, {
+		name:     "a vector",
+		rows:     []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Vector, []byte{1, 2, 3, 4})}, {sqltypes.MakeTrusted(sqltypes.Vector, []byte{1, 2, 3, 5})}, {sqltypes.MakeTrusted(sqltypes.Vector, []byte{1, 2, 3, 4})}},
+		expected: []sqltypes.Row{{sqltypes.MakeTrusted(sqltypes.Vector, []byte{1, 2, 3, 4})}, {sqltypes.MakeTrusted(sqltypes.Vector, []byte{1, 2, 3, 5})}},
+	}, {
+		name:     "decimals that a UNION made text of, without a weight string",
+		rows:     []sqltypes.Row{{text("1.4"), sqltypes.NULL}, {text("2.0"), sqltypes.NULL}, {text("a"), weight("\x00A")}, {text("1.4"), weight("\x001\x00.\x004")}, {text("A"), weight("\x00A")}},
+		expected: []sqltypes.Row{{text("1.4")}, {text("2.0")}, {text("a")}},
+	}, {
+		name:     "dates and times that a UNION made text of, with the weight string of the date or time",
+		rows:     []sqltypes.Row{{text("2024-01-02"), weight("\x99\xb2\x44\x00\x00\x00\x00\x00")}, {text("2024-01-02"), weight("2024-01-02")}, {text("2024-01-02 03:04:05"), weight("\x99\xb2\x44\x31\x05\x00\x00\x00")}, {text("2024-01-02 03:04:05"), weight("2024-01-02 03:04:05")}, {text("01:02:03"), weight("\x80\x00\x00\x10\x83\x00\x00\x00")}, {text("01:02:03"), weight("01:02:03")}},
+		expected: []sqltypes.Row{{text("2024-01-02")}, {text("2024-01-02 03:04:05")}, {text("01:02:03")}},
+	}, {
+		name:     "a number and a text whose weight string has the bytes of the number",
+		rows:     []sqltypes.Row{{text("11"), weight("\x001\x001")}, {text("ㄱ"), weight("11")}, {text("11"), weight("\x001\x001")}},
+		expected: []sqltypes.Row{{text("11")}, {text("ㄱ")}},
+	}, {
+		name:     "text that starts as a number",
+		rows:     []sqltypes.Row{{text("1a"), weight("1A")}, {text("1A"), weight("1A")}},
+		expected: []sqltypes.Row{{text("1a")}},
+	}, {
+		name:     "JSON that a UNION made text of, without a weight string",
+		rows:     []sqltypes.Row{{text(`{"a": 1}`), sqltypes.NULL}, {text(`{"a": 2}`), sqltypes.NULL}, {text(`{"a": 1}`), sqltypes.NULL}},
+		expected: []sqltypes.Row{{text(`{"a": 1}`)}, {text(`{"a": 2}`)}},
+	}, {
+		name:     "integers that a UNION made text of, with the weight string of the integer",
+		rows:     []sqltypes.Row{{text("1"), weight("\x80\x00\x00\x00\x00\x00\x00\x01")}, {text("-5"), weight("\x7f\xff\xff\xff\xff\xff\xff\xfb")}, {text("1"), weight("1")}, {text("01"), weight("01")}},
+		expected: []sqltypes.Row{{text("1")}, {text("-5")}, {text("01")}},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkCol := CheckCol{Col: 0, Type: evalengine.NewUnknownType()}
+			if len(tt.rows[0]) == 2 {
+				checkCol.WsCol = &offsetOne
+			}
+			distinct := &Distinct{
+				Source:    &fakePrimitive{results: []*sqltypes.Result{{Rows: tt.rows}}},
+				CheckCols: []CheckCol{checkCol},
+				Truncate:  1,
+			}
+
+			qr, err := distinct.TryExecute(t.Context(), &noopVCursor{}, nil, false)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%v", tt.expected), fmt.Sprintf("%v", qr.Rows))
+		})
+	}
 }

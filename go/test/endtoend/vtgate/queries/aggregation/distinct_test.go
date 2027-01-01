@@ -67,6 +67,19 @@ func TestDistinctIt(t *testing.T) {
 	mcmp.AssertMatchesNoOrder("select distinct count(*) from aggr_test group by val1", `[[INT64(2)] [INT64(1)]]`)
 }
 
+// TestDistinctUnknownType tests columns that VTGate does not know the type of.
+func TestDistinctUnknownType(t *testing.T) {
+	mcmp, closer := start(t)
+	defer closer()
+
+	mcmp.Exec("insert into aggr_test(id, val1, val2) values(1,'a',1), (2,'A',1), (3,'b',1), (4,'c',3), (5,'c',4)")
+	mcmp.Exec("insert into aggr_test(id, val1, val2) values(6,'d',null), (7,'e',null), (8,'E',1)")
+
+	mcmp.AssertMatchesNoOrder("select distinct x from (select concat(val1, 'x') as x from aggr_test where id in (1, 3, 4, 5)) t", `[[VARCHAR("ax")] [VARCHAR("bx")] [VARCHAR("cx")]]`)
+	// VTGate gets the decimals as text, and MySQL has no weight string for them
+	mcmp.AssertMatchesNoOrder("select x from (select cast(val2 / 2 as decimal(5, 1)) as x from aggr_test where id < 6) t union select y from (select if(id = 6, '1.5', val1) as y from aggr_test where id in (5, 6, 7)) t2", `[[VARCHAR("0.5")] [VARCHAR("1.5")] [VARCHAR("2.0")] [VARCHAR("c")] [VARCHAR("e")]]`)
+}
+
 func TestWindowFunctionWithGroupByError(t *testing.T) {
 	mcmp, closer := start(t)
 	defer closer()
