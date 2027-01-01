@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -42,6 +43,7 @@ import (
 	"vitess.io/vitess/go/vt/logutil"
 	"vitess.io/vitess/go/vt/mysqlctl/tmutils"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/topotools"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -3661,4 +3663,55 @@ func TestMaterializeAddTables(t *testing.T) {
 			assert.Empty(t, te.tmc.updateVReplicationWorklowRequests[210])
 		})
 	}
+}
+
+// TestWorkflowSwitchTrafficReportsMultiTenantReloadError verifies that when
+// reloading the state of a multi-tenant migration fails after its traffic has
+// switched, the response reports the reload error.
+func TestWorkflowSwitchTrafficReportsMultiTenantReloadError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	env := newTestEnv(t, ctx, defaultCellName,
+		&testKeyspace{KeyspaceName: "sourceks", ShardNames: []string{"0"}},
+		&testKeyspace{KeyspaceName: "targetks", ShardNames: []string{"0"}},
+	)
+	t.Cleanup(env.close)
+	require.NoError(t, env.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name: "targetks",
+		Keyspace: &vschemapb.Keyspace{
+			MultiTenantSpec: &vschemapb.MultiTenantSpec{TenantIdColumnName: "tenant_id", TenantIdColumnType: querypb.Type_INT64},
+		},
+	}))
+	for range lockTablesCycles {
+		env.tmc.expectVRQuery(startingSourceTabletUID, "LOCK TABLES `t1` READ", &sqltypes.Result{})
+	}
+
+	tmc := &hookTMClient{
+		TabletManagerClient: env.tmc,
+		onReadWorkflow: func(ctx context.Context, tablet *topodatapb.Tablet, req *tabletmanagerdatapb.ReadVReplicationWorkflowRequest) (*tabletmanagerdatapb.ReadVReplicationWorkflowResponse, error) {
+			resp := makeWorkflowResponse(req.Workflow, "sourceks", []string{"0"}, []string{"t1"})
+			resp.Options = `{"tenant_id":"1"}`
+			return resp, nil
+		},
+		onVReplicationExec: func(ctx context.Context, tablet *topodatapb.Tablet, query string) (*querypb.QueryResult, error) {
+			lastSwitchStep := strings.Contains(query, "message = 'FROZEN'")
+			if lastSwitchStep {
+				env.topoFactory.AddOperationError(memorytopo.Get, path.Join(topo.KeyspacesPath, "sourceks", topo.VSchemaFile), errors.New("injected source vschema reload error"))
+			}
+			return &querypb.QueryResult{}, nil
+		},
+	}
+	ws := NewServer(vtenv.NewTestEnv(), env.ts, tmc)
+
+	resp, err := ws.WorkflowSwitchTraffic(ctx, &vtctldatapb.WorkflowSwitchTrafficRequest{
+		Keyspace:    "targetks",
+		Workflow:    "mt_tenant_wf",
+		TabletTypes: []topodatapb.TabletType{topodatapb.TabletType_PRIMARY},
+		Direction:   int32(DirectionForward),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Contains(t, resp.CurrentState, "Error reloading workflow state after switching traffic:")
+	assert.Contains(t, resp.CurrentState, "injected source vschema reload error")
 }
