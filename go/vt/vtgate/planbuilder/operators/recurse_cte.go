@@ -25,6 +25,7 @@ import (
 	"vitess.io/vitess/go/slice"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vtgate/planbuilder/operators/predicates"
 	"vitess.io/vitess/go/vt/vtgate/planbuilder/plancontext"
 	"vitess.io/vitess/go/vt/vtgate/semantics"
 )
@@ -96,11 +97,9 @@ func (r *RecurseCTE) AddPredicate(_ *plancontext.PlanningContext, e sqlparser.Ex
 }
 
 func (r *RecurseCTE) AddColumn(ctx *plancontext.PlanningContext, _, _ bool, expr *sqlparser.AliasedExpr) int {
-	r.makeSureWeHaveTableInfo(ctx)
-	e := semantics.RewriteDerivedTableExpression(expr.Expr, r.MyTableInfo)
-	offset := r.Seed().FindCol(ctx, e, false)
+	offset := r.offsetFor(ctx, expr.Expr)
 	if offset == -1 {
-		panic(vterrors.VT13001("CTE column not found"))
+		panic(vterrors.VT12001("cross-shard recursive CTE with an expression that has to be a column of the CTE, as in ORDER BY, GROUP BY or an aggregate, and that not every part of the CTE selects"))
 	}
 	return offset
 }
@@ -124,18 +123,95 @@ func (r *RecurseCTE) makeSureWeHaveTableInfo(ctx *plancontext.PlanningContext) {
 }
 
 func (r *RecurseCTE) AddWSColumn(ctx *plancontext.PlanningContext, offset int, underRoute bool) int {
+	// a part returns one weight string for all the columns that it fills with the same expression
+	if common := r.commonOffset(ctx, func(columns []sqlparser.SelectExpr) sqlparser.Expr {
+		return columns[offset].(*sqlparser.AliasedExpr).Expr
+	}); common != -1 {
+		offset = common
+	}
 	seed := r.Seed().AddWSColumn(ctx, offset, underRoute)
 	term := r.Term().AddWSColumn(ctx, offset, underRoute)
 	if seed != term {
-		panic(vterrors.VT13001("CTE columns don't match"))
+		panic(vterrors.VT12001("cross-shard recursive CTE whose parts return the weight string of a column at different positions"))
 	}
 	return seed
 }
 
 func (r *RecurseCTE) FindCol(ctx *plancontext.PlanningContext, expr sqlparser.Expr, underRoute bool) int {
+	if !underRoute {
+		return r.offsetFor(ctx, expr)
+	}
+	// a merged CTE keeps the lookup in its seed
 	r.makeSureWeHaveTableInfo(ctx)
 	expr = semantics.RewriteDerivedTableExpression(expr, r.MyTableInfo)
 	return r.Seed().FindCol(ctx, expr, underRoute)
+}
+
+func (r *RecurseCTE) offsetFor(ctx *plancontext.PlanningContext, expr sqlparser.Expr) int {
+	if col, ok := expr.(*sqlparser.ColName); ok {
+		return r.columnOffset(col.Name)
+	}
+	return r.commonOffset(ctx, func(columns []sqlparser.SelectExpr) sqlparser.Expr {
+		return r.inlineColumns(expr, columns)
+	})
+}
+
+// commonOffset returns the first column that holds the wanted expression, written the same way, in
+// every SELECT of the CTE, or -1. A column that only some of them fill with it holds other values.
+func (r *RecurseCTE) commonOffset(ctx *plancontext.PlanningContext, wanted func(columns []sqlparser.SelectExpr) sqlparser.Expr) int {
+	selects := sqlparser.GetAllSelects(r.Def.Query)
+	for _, sel := range selects {
+		if slices.ContainsFunc(sel.GetColumns(), func(column sqlparser.SelectExpr) bool {
+			_, isStar := column.(*sqlparser.StarExpr)
+			return isStar
+		}) {
+			// the columns after a star have no known position
+			return -1
+		}
+	}
+	wants := slice.Map(selects, func(sel sqlparser.TableStatement) sqlparser.Expr {
+		return wanted(sel.GetColumns())
+	})
+outer:
+	for offset := range r.Def.Query.GetColumnCount() {
+		for i, sel := range selects {
+			columns := sel.GetColumns()
+			// a seed that is a UNION adds the weight strings it needs to its own SELECTs
+			if offset >= len(columns) || !ctx.SemTable.EqualsExprWithDeps(columns[offset].(*sqlparser.AliasedExpr).Expr, wants[i]) {
+				continue outer
+			}
+		}
+		return offset
+	}
+	return -1
+}
+
+func (r *RecurseCTE) columnOffset(name sqlparser.IdentifierCI) int {
+	if len(r.Def.Columns) > 0 {
+		return slices.IndexFunc(r.Def.Columns, name.Equal)
+	}
+	return slices.IndexFunc(r.Def.Query.GetColumns(), func(column sqlparser.SelectExpr) bool {
+		ae, ok := column.(*sqlparser.AliasedExpr)
+		return ok && name.EqualString(ae.ColumnName())
+	})
+}
+
+func (r *RecurseCTE) inlineColumns(expr sqlparser.Expr, columns []sqlparser.SelectExpr) sqlparser.Expr {
+	return sqlparser.CopyOnRewrite(expr, func(node, _ sqlparser.SQLNode) bool {
+		// a join predicate would be rewritten in place
+		_, isJoinPredicate := node.(*predicates.JoinPredicate)
+		return !isJoinPredicate
+	}, func(cursor *sqlparser.CopyOnWriteCursor) {
+		col, ok := cursor.Node().(*sqlparser.ColName)
+		if !ok {
+			return
+		}
+		if offset := r.columnOffset(col.Name); offset != -1 {
+			if ae, ok := columns[offset].(*sqlparser.AliasedExpr); ok {
+				cursor.Replace(ae.Expr)
+			}
+		}
+	}, nil).(sqlparser.Expr)
 }
 
 func (r *RecurseCTE) GetColumns(ctx *plancontext.PlanningContext) []*sqlparser.AliasedExpr {
@@ -171,23 +247,20 @@ func (r *RecurseCTE) expressions() []*plancontext.RecurseExpression {
 
 func (r *RecurseCTE) planOffsets(ctx *plancontext.PlanningContext) Operator {
 	r.Vars = make(map[string]int)
-	columns := r.Seed().GetColumns(ctx)
+	// fails if a SELECT of the seed has a star that could not be expanded
+	r.Seed().GetColumns(ctx)
 	for _, expr := range r.expressions() {
-	outer:
 		for _, lhsExpr := range expr.LeftExprs {
 			_, found := r.Vars[lhsExpr.Name]
 			if found {
 				continue
 			}
 
-			for offset, column := range columns {
-				if lhsExpr.Expr.Name.EqualString(column.ColumnName()) {
-					r.Vars[lhsExpr.Name] = offset
-					continue outer
-				}
+			offset := r.columnOffset(lhsExpr.Expr.Name)
+			if offset == -1 {
+				panic(vterrors.VT13001("couldn't find column"))
 			}
-
-			panic(vterrors.VT13001("couldn't find column"))
+			r.Vars[lhsExpr.Name] = offset
 		}
 	}
 	return r
