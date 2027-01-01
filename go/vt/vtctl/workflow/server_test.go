@@ -964,6 +964,9 @@ func TestWorkflowDelete(t *testing.T) {
 					},
 				})
 				require.NoError(t, err)
+				// Multi-tenant workflows cannot have mirror rules, so cancel
+				// must not require a readable SrvVSchema in every cell.
+				require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
 			},
 			want: &vtctldatapb.WorkflowDeleteResponse{
 				Summary: fmt.Sprintf("Successfully cancelled the %s workflow in the %s keyspace",

@@ -54,7 +54,7 @@ func (dr *switcherDryRun) deleteRoutingRules(ctx context.Context) error {
 }
 
 func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
-	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" || dr.ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" || dr.ts.MigrationType() == binlogdatapb.MigrationType_SHARDS || dr.ts.IsPartialMigration() || dr.ts.IsMultiTenantMigration() {
 		return nil
 	}
 	// Only log when there is something to delete: MoveTables workflows that

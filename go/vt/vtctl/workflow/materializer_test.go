@@ -1483,30 +1483,71 @@ func TestMoveTablesCreateRollbackRestoresVSchemaBeforeRebuild(t *testing.T) {
 	env.tmc.expectVRQuery(startingSourceTabletUID, sourceDeleteQuery, &sqltypes.Result{})
 	env.tmc.expectVRQuery(startingTargetTabletUID, targetDeleteQuery, &sqltypes.Result{})
 
-	rebuildErr := errors.New("cell unavailable")
-	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
+	// Watch the cell SrvVSchema so a rebuild before the target vschema is
+	// restored would be observed publishing the new target tables.
+	cellConn, err := env.topoServ.ConnForCell(ctx, env.cell)
+	require.NoError(t, err)
+	_, srvVSchemaChanges, err := cellConn.Watch(ctx, topo.SrvVSchemaFile)
+	require.NoError(t, err)
 
-	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
-		Workflow:       ms.Workflow,
-		SourceKeyspace: ms.SourceKeyspace,
-		TargetKeyspace: ms.TargetKeyspace,
-		IncludeTables:  []string{"t1"},
-		NoRoutingRules: true,
-		WorkflowOptions: &vtctldatapb.WorkflowOptions{
-			TenantId: "123",
-		},
-	})
-	require.ErrorContains(t, err, "cannot use --no-routing-rules in a multi-tenant migration")
-	require.ErrorContains(t, err, rebuildErr.Error())
-	// The rollback must only remove mirror rules from the global topo; an
-	// early rebuild would fail here and be reported as a mirror-rule cleanup
-	// failure.
-	require.NotContains(t, err.Error(), "failed to cleanup mirror rules")
+	checkSrvVSchemaUpdate := func(wd *topo.WatchData) {
+		if wd == nil || wd.Err != nil || wd.Contents == nil {
+			return
+		}
+		srvVSchema := &vschemapb.SrvVSchema{}
+		require.NoError(t, srvVSchema.UnmarshalVT(wd.Contents))
+		assert.NotContains(t, srvVSchema.GetKeyspaces()[ms.TargetKeyspace].GetTables(), "t1",
+			"SrvVSchema must not be rebuilt with the new target tables before the vschema is restored")
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+			Workflow:       ms.Workflow,
+			SourceKeyspace: ms.SourceKeyspace,
+			TargetKeyspace: ms.TargetKeyspace,
+			IncludeTables:  []string{"t1"},
+			NoRoutingRules: true,
+			WorkflowOptions: &vtctldatapb.WorkflowOptions{
+				TenantId: "123",
+			},
+		})
+		errCh <- err
+	}()
+
+	var createErr error
+	for createDone := false; !createDone; {
+		select {
+		case wd := <-srvVSchemaChanges:
+			checkSrvVSchemaUpdate(wd)
+		case createErr = <-errCh:
+			createDone = true
+		}
+	}
+	// Drain any SrvVSchema updates that were queued before create returned.
+	for draining := true; draining; {
+		select {
+		case wd := <-srvVSchemaChanges:
+			checkSrvVSchemaUpdate(wd)
+		default:
+			draining = false
+		}
+	}
+
+	require.ErrorContains(t, createErr, "cannot use --no-routing-rules in a multi-tenant migration")
+	// The rollback must only remove mirror rules from the global topo and wait
+	// to rebuild until the vschema has been restored.
+	require.NotContains(t, createErr.Error(), "failed to cleanup mirror rules")
 	env.tmc.verifyQueries(t)
 
 	got, err := env.ws.ts.GetVSchema(ctx, ms.TargetKeyspace)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(got.Keyspace, originalVSchema), "got: %v, want: %v", got.Keyspace, originalVSchema)
+
+	cellSrvVSchema, err := env.ws.ts.GetSrvVSchema(ctx, env.cell)
+	require.NoError(t, err)
+	require.NotContains(t, cellSrvVSchema.GetKeyspaces()[ms.TargetKeyspace].GetTables(), "t1")
+	require.Empty(t, topotools.GetMirrorRulesMap(cellSrvVSchema.GetMirrorRules()))
 }
 
 // TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails verifies

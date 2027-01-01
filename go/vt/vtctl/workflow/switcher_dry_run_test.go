@@ -28,6 +28,7 @@ import (
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vtctldatapb "vitess.io/vitess/go/vt/proto/vtctldata"
 	"vitess.io/vitess/go/vt/topotools"
 )
 
@@ -424,6 +425,20 @@ func TestDeleteMirrorRulesDryRun(t *testing.T) {
 	require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
 	err = cellDr.deleteMirrorRules(ctx)
 	require.ErrorContains(t, err, "node doesn't exist")
+
+	// Partial and multi-tenant workflows cannot have mirror rules, so they are
+	// skipped even when a cell SrvVSchema is missing.
+	ts.isPartialMigration = true
+	err = cellDr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, cellDrLog.logs, 1)
+	ts.isPartialMigration = false
+
+	ts.options = &vtctldatapb.WorkflowOptions{TenantId: "123"}
+	err = cellDr.deleteMirrorRules(ctx)
+	require.NoError(t, err)
+	require.Len(t, cellDrLog.logs, 1)
+	ts.options = nil
 
 	// Reshard workflows are skipped even if matching mirror rules exist.
 	ts.migrationType = binlogdatapb.MigrationType_SHARDS

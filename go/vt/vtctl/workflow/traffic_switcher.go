@@ -503,10 +503,10 @@ func (ts *trafficSwitcher) removeMirrorRules(ctx context.Context) error {
 // from the global topology and from the cells whose SrvVSchema still contains
 // them. Each affected cell's SrvVSchema is updated in place using a
 // version-checked update so its other fields, such as its routing rules, are
-// preserved rather than rebuilt from the global topology. It skips Reshard
-// workflows, which cannot have mirror rules.
+// preserved rather than rebuilt from the global topology. It skips Reshard,
+// partial, and multi-tenant workflows, which cannot have mirror rules.
 func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
-	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS || ts.IsPartialMigration() || ts.IsMultiTenantMigration() {
 		return nil
 	}
 	if err := ts.removeMirrorRules(ctx); err != nil {

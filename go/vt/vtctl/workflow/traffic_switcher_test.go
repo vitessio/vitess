@@ -947,6 +947,29 @@ func TestDeleteMirrorRulesSaveError(t *testing.T) {
 	}, got)
 }
 
+// TestDeleteMirrorRulesSkipsPartialAndMultiTenant verifies that mirror-rule
+// cleanup is skipped for partial and multi-tenant workflows, which cannot have
+// mirror rules, even when a cell's SrvVSchema is missing.
+func TestDeleteMirrorRulesSkipsPartialAndMultiTenant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
+	defer env.close()
+
+	require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
+
+	ts.isPartialMigration = true
+	require.NoError(t, ts.deleteMirrorRules(ctx))
+	dr := switcherDryRun{ts: ts, drLog: NewLogRecorder()}
+	require.NoError(t, dr.deleteMirrorRules(ctx))
+	ts.isPartialMigration = false
+
+	ts.options = &vtctldatapb.WorkflowOptions{TenantId: "123"}
+	require.NoError(t, ts.deleteMirrorRules(ctx))
+	require.NoError(t, dr.deleteMirrorRules(ctx))
+}
+
 func TestDeleteShardRoutingRulesPreservesUnrelated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
