@@ -345,8 +345,13 @@ func (collector *TableGC) operate(ctx context.Context) {
 				log.Error("TableGC: error reading and checking tables", slog.Any("error", err))
 			}
 		case <-purgeReentranceTicker.C:
-			// relay the request
-			go func() { purgeRequestsChan <- true }()
+			// relay the request, unless operate exits first and nothing will ever read it
+			go func() {
+				select {
+				case purgeRequestsChan <- true:
+				case <-ctx.Done():
+				}
+			}()
 		case <-purgeRequestsChan:
 			go func() {
 				tableName, err := collector.purge(ctx)
@@ -424,7 +429,10 @@ func (collector *TableGC) submitTransitionRequest(ctx context.Context, transitio
 	go func() {
 		transition := collector.generateTansition(ctx, fromState, fromTableName, isBaseTable, uuid)
 		if transition != nil {
-			transitionRequestsChan <- transition
+			select {
+			case transitionRequestsChan <- transition:
+			case <-ctx.Done():
+			}
 		}
 	}()
 }
@@ -539,7 +547,10 @@ func (collector *TableGC) checkTables(ctx context.Context, gcTables []*gcTable, 
 		if state == schema.DropTableGCState {
 			// This table needs to be dropped immediately.
 			go func() {
-				dropTablesChan <- table
+				select {
+				case dropTablesChan <- table:
+				case <-ctx.Done():
+				}
 			}()
 		}
 	}

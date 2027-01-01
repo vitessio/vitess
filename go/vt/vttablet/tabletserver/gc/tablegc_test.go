@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"vitess.io/vitess/go/mysql/capabilities"
 	"vitess.io/vitess/go/mysql/fakesqldb"
@@ -510,6 +511,34 @@ func TestCheckTables(t *testing.T) {
 	}
 	assert.ElementsMatch(t, expectDropTables, foundDropTables)
 	assert.ElementsMatch(t, expectTransitionRequests, foundTransitionRequests)
+}
+
+// TestCheckTablesSendsStopWhenContextIsDone verifies that the goroutines that checkTables starts to hand
+// work to operate return once operate's context is done, rather than blocking forever on channels that
+// nothing reads anymore.
+func TestCheckTablesSendsStopWhenContextIsDone(t *testing.T) {
+	collector := &TableGC{purgingTables: map[string]bool{}}
+	var err error
+	collector.lifecycleStates, err = schema.ParseGCLifecycle("hold,purge,evac,drop")
+	require.NoError(t, err)
+
+	gcTables := []*gcTable{
+		{tableName: "_vt_hld_22222222222222222222222222222222_20200920093324_", isBaseTable: true}, // transition request
+		{tableName: "_vt_drp_33333333333333333333333333333333_20200919083451_", isBaseTable: true}, // drop request
+	}
+
+	ignoreRunning := goleak.IgnoreCurrent()
+	hasLeakedGoroutines := func() bool { return goleak.Find(ignoreRunning) != nil }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	// Nobody reads from these channels, so each send blocks until ctx is done.
+	err = collector.checkTables(ctx, gcTables, make(chan *gcTable), make(chan *transitionRequest))
+	require.NoError(t, err)
+	require.Eventually(t, hasLeakedGoroutines, 30*time.Second, 10*time.Millisecond, "the sending goroutines should be blocked")
+
+	cancel()
+	assert.Eventually(t, func() bool { return !hasLeakedGoroutines() }, 30*time.Second, 10*time.Millisecond, "the sending goroutines should return once ctx is done")
 }
 
 type fakeGCConn struct {
