@@ -1162,6 +1162,20 @@ func (asm *assembler) Convert_xu(offset int) {
 	}, "CONV (SP-%d), UINT64", offset)
 }
 
+func (asm *assembler) Convert_xicast(offset int) {
+	asm.emit(func(env *ExpressionEnv) int {
+		env.vm.stack[env.vm.sp-offset] = evalCastToInt64(env.vm.stack[env.vm.sp-offset])
+		return 1
+	}, "CONV (SP-%d), CAST INT64", offset)
+}
+
+func (asm *assembler) Convert_xucast(offset int) {
+	asm.emit(func(env *ExpressionEnv) int {
+		env.vm.stack[env.vm.sp-offset] = evalCastToUint64(env.vm.stack[env.vm.sp-offset])
+		return 1
+	}, "CONV (SP-%d), CAST UINT64", offset)
+}
+
 func (asm *assembler) Convert_xD(offset int, allowZero bool) {
 	asm.emit(func(env *ExpressionEnv) int {
 		// Need to explicitly check here or we otherwise
