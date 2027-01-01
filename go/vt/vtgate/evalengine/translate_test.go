@@ -17,11 +17,13 @@ limitations under the License.
 package evalengine
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/mysql/json"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/sqlparser"
 	"vitess.io/vitess/go/vt/vtenv"
@@ -92,6 +94,7 @@ func TestTranslateSimplification(t *testing.T) {
 		{"coalesce(NULL, 2, NULL, 4)", ok("coalesce(null, 2, null, 4)"), ok("2")},
 		{"coalesce(NULL, NULL)", ok("coalesce(null, null)"), ok("null")},
 		{"coalesce(NULL)", ok("coalesce(null)"), ok("null")},
+		{"case coalesce(null, 2) when 2 then 1 end", ok(`case when coalesce(null, 2) = 2 then 1`), ok(`1`)},
 		{"lower(json_array('A'))", ok("lower(JSON_ARRAY('A'))"), ok(`'["a"]'`)},
 		{"upper(json_array(null))", ok("upper(JSON_ARRAY(null))"), ok(`'[NULL]'`)},
 		{"upper(json_array(true)) < '[true]'", ok("upper(JSON_ARRAY(1)) < '[true]'"), ok("1")},
@@ -113,9 +116,9 @@ func TestTranslateSimplification(t *testing.T) {
 		{"ifnull(null, 23)", ok(`case when null is null then 23 else null`), ok(`23`)},
 		{"nullif(1, 1)", ok(`case when 1 = 1 then null else 1`), ok(`null`)},
 		{"nullif(1, 2)", ok(`case when 1 = 2 then null else 1`), ok(`1`)},
-		{"12 between 5 and 20", ok("12 >= 5 and 12 <= 20"), ok(`1`)},
-		{"12 not between 5 and 20", ok("12 < 5 or 12 > 20"), ok(`0`)},
-		{"2 not between 5 and 20", ok("2 < 5 or 2 > 20"), ok(`1`)},
+		{"12 between 5 and 20", ok("12 between 5 and 20"), ok(`1`)},
+		{"12 not between 5 and 20", ok("12 not between 5 and 20"), ok(`0`)},
+		{"2 not between 5 and 20", ok("2 not between 5 and 20"), ok(`1`)},
 		{"json->\"$.c\"", ok("JSON_EXTRACT(`json`, '$.c')"), ok("JSON_EXTRACT(`json`, '$.c')")},
 		{"json->>\"$.c\"", ok("JSON_UNQUOTE(JSON_EXTRACT(`json`, '$.c'))"), ok("JSON_UNQUOTE(JSON_EXTRACT(`json`, '$.c'))")},
 	}
@@ -616,6 +619,57 @@ func TestTranslationFailures(t *testing.T) {
 		}, {
 			expression:  "cast('3.4' as FLOAT(3))",
 			expectedErr: "Unsupported type conversion: FLOAT(3)",
+		}, {
+			expression:  "((1, 1) BETWEEN (1, NULL) AND (2, 2)) + 1",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "(1, 2) BETWEEN (1, 2) AND (1, 2)",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "(1, 2) BETWEEN 1 AND 2",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "1 BETWEEN (1, 2) AND 2",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "1 BETWEEN 0 AND (1, 2)",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE JSON_ARRAY() WHEN (TRUE, FALSE) THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE (1, 2) WHEN (1, 2) THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE COALESCE((1, 2), 1) WHEN 1 THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE WHEN (1, 2) THEN TRUE END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE WHEN (1, 2) = (1, 2, 3) THEN TRUE END",
+			expectedErr: "Operand should contain 2 column(s)",
+		}, {
+			expression:  "CASE WHEN TRUE THEN (1, 2) END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "CASE WHEN TRUE THEN 1 ELSE (1, 2) END",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "'a' COLLATE utf8mb4_bin BETWEEN 'b' AND 'a' COLLATE utf8mb4_general_ci",
+			expectedErr: "Illegal mix of collations (utf8mb4_bin,EXPLICIT) and (utf8mb4_general_ci,EXPLICIT)",
+		}, {
+			expression:  "0 IN (0 BETWEEN ((1, 2, 3) = (1, 2)) AND 2)",
+			expectedErr: "Operand should contain 3 column(s)",
+		}, {
+			expression:  "0 IN (JSON_EXTRACT('{}', (1, 2, 3) = (1, 2)))",
+			expectedErr: "Operand should contain 3 column(s)",
+		}, {
+			expression:  "FALSE IN (REGEXP_LIKE(NULL, SPACE(TRUE), (TRUE, FALSE)))",
+			expectedErr: "Operand should contain 1 column(s)",
+		}, {
+			expression:  "0 IN ('1', JSON_VALID('1'))",
+			expectedErr: "expr cannot be translated, not supported: json_valid('1')",
 		},
 	}
 
@@ -696,4 +750,708 @@ func TestBindVarType(t *testing.T) {
 		Environment: venv,
 	})
 	require.NoError(t, err)
+}
+
+// TestInExprJSONScanPrefix pins the translation-time IN type-scan prefix:
+// MySQL inspects RHS elements in order and stops after the first one that is
+// not constant for one execution, the stopper included. Bind parameters and
+// statement-stable functions continue the scan; columns and volatile
+// functions stop it, alone or inside another expression.
+func TestInExprJSONScanPrefix(t *testing.T) {
+	testCases := []struct {
+		expression string
+		prefix     int
+		domain     inJSONDomain
+	}{
+		{`0 IN (1, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (:v, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (:v + 1, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (NOW(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (CURDATE(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (USER(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (DATABASE(), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (1 IN (1), '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (CASE WHEN TRUE THEN 1 ELSE 2 END, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (CASE WHEN TRUE THEN 1 END, '0', JSON_ARRAY())`, 3, inJSONYes},
+		{`0 IN (column0, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0 + 1, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (1 + column0, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (-column0, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (ABS(column0), '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (CASE WHEN column0 THEN 1 ELSE 2 END, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (CASE WHEN TRUE THEN column0 ELSE 1 END, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (CASE WHEN TRUE THEN 1 ELSE column0 END, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0 IN (1), '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0 BETWEEN 1 AND 2, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (1 BETWEEN column0 AND 2, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (1 BETWEEN 0 AND column0, '0', JSON_ARRAY())`, 1, inJSONUnknown},
+		{`0 IN (column0, JSON_ARRAY(), column0)`, 1, inJSONUnknown},
+		{`0 IN (SYSDATE(), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN (UUID(), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN (RANDOM_BYTES(8), '0', JSON_ARRAY())`, 1, inJSONNo},
+		{`0 IN ('0', 1)`, 2, inJSONNo},
+		{`JSON_ARRAY() IN (column0, '0')`, 1, inJSONYes},
+	}
+
+	venv := vtenv.NewTestEnv()
+	fields := []*querypb.Field{{Name: "column0", Type: sqltypes.Int64, ColumnType: "BIGINT"}}
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			translated, err := Translate(expr, &Config{
+				ResolveColumn:     FieldResolver(fields).Column,
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+				NoCompilation:     true,
+			})
+			require.NoError(t, err)
+
+			in, ok := translated.(*UntypedExpr).ir.(*InExpr)
+			require.True(t, ok, "expected an InExpr translation")
+			assert.Equal(t, tc.prefix, in.JSONScanRHS, "wrong type-scan prefix")
+			assert.Equal(t, tc.domain, in.PrefixJSON, "wrong declared-JSON tri-state")
+		})
+	}
+}
+
+// TestInExprJSONScanPrefixOffsets pins the type-scan prefix over planner
+// offsets: an aggregation pushes the constants of the expression it projects
+// into its input, and an offset reading such a constant continues the scan as
+// the constant itself does.
+func TestInExprJSONScanPrefixOffsets(t *testing.T) {
+	testCases := []struct {
+		expression string
+		prefix     int
+	}{
+		{`0 IN ('0', JSON_ARRAY(), column0)`, 3},
+		{`0 IN (:v, JSON_ARRAY(), column0)`, 3},
+		{`0 IN (CONCAT('a', 'b') IN ('ab', JSON_ARRAY()), JSON_ARRAY(), column0)`, 3},
+		{`0 IN (column0, '0', JSON_ARRAY())`, 1},
+		{`0 IN (UUID(), '0', JSON_ARRAY())`, 1},
+		{`0 IN (COUNT(*), '0', JSON_ARRAY())`, 1},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			cmp := expr.(*sqlparser.ComparisonExpr)
+			cmp.Left = sqlparser.NewOffset(0, cmp.Left)
+			tuple := cmp.Right.(sqlparser.ValTuple)
+			for idx, el := range tuple {
+				tuple[idx] = sqlparser.NewOffset(idx+1, el)
+			}
+
+			translated, err := Translate(expr, &Config{
+				Collation:         collations.CollationUtf8mb4ID,
+				Environment:       venv,
+				NoConstantFolding: true,
+				NoCompilation:     true,
+			})
+			require.NoError(t, err)
+
+			in, ok := translated.(*UntypedExpr).ir.(*InExpr)
+			require.True(t, ok, "expected an InExpr translation")
+			assert.Equal(t, tc.prefix, in.JSONScanRHS, "wrong type-scan prefix")
+		})
+	}
+}
+
+// TestBooleanOffsets checks that a planner offset over a constant is a
+// boolean where the constant is one, whatever is computed from it: the input
+// returns a boolean as an integer.
+func TestBooleanOffsets(t *testing.T) {
+	testCases := []struct {
+		constant string
+		column   int64
+		result   string
+	}{
+		{`TRUE`, 1, `INT64(1)`},
+		{`(:v IN (:w, 3))`, 0, `INT64(2)`},
+		{`YEAR(NOW())`, 1, `INT64(0)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.constant, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(`case JSON_ARRAY(` + tc.constant + ` + column0, ` + tc.constant + `) when '[2, true]' then 1 when '[1, false]' then 2 else 0 end`)
+			require.NoError(t, err)
+			params := expr.(*sqlparser.CaseExpr).Expr.(*sqlparser.JSONArrayExpr).Params
+			sum := params[0].(*sqlparser.BinaryExpr)
+			sum.Left = sqlparser.NewOffset(1, sum.Left)
+			params[1] = sqlparser.NewOffset(1, params[1])
+
+			fields := FieldResolver([]*querypb.Field{{Name: "column0", Type: sqltypes.Int64}})
+			translated, err := Translate(expr, &Config{
+				ResolveColumn: fields.Column,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+
+			env := EmptyExpressionEnv(venv)
+			env.BindVars = map[string]*querypb.BindVariable{"v": sqltypes.Int64BindVariable(1), "w": sqltypes.Int64BindVariable(2)}
+			env.Row = []sqltypes.Value{sqltypes.NewInt64(1), sqltypes.NewInt64(tc.column)}
+			res, err := env.EvaluateAST(translated)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+
+			compiled, err := translated.(*UntypedExpr).Compile(env)
+			require.NoError(t, err)
+			res, err = env.Evaluate(compiled)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
+// TestUntypedExprReadsFields pins which expressions read the declared type of
+// a column during evaluation: an IN over a written list and a BETWEEN, for an
+// operand whose value does not carry its type, a list element or a bound that
+// is NULL or a composite, and a simple CASE, for a composite operand that can
+// meet a JSON value.
+func TestUntypedExprReadsFields(t *testing.T) {
+	testCases := []struct {
+		expression string
+		reads      bool
+	}{
+		{`0 IN (column0, '0')`, true},
+		{`0 NOT IN (column0, '0')`, true},
+		{`column0 + 1 IN (1, 2)`, true},
+		{`:v IN (:w, column0 + 1)`, true},
+		{`column0 + 1`, false},
+		{`column0 IN (1, 2)`, false},
+		{`column0 IN (:v, :w)`, false},
+		{`column0 IN (:v + 1, 2)`, false},
+		{`:v + 1 IN (UUID(), column0)`, false},
+		{`(:v, 1) IN ((column0, 1), (2, 3))`, false},
+		{`column0 + 1 IN ::vals`, false},
+		{`:v IN (:w, 1)`, false},
+		{`:v IN (1, typed0)`, false},
+		{`COALESCE(column0, :v) IN (JSON_ARRAY(), 1)`, true},
+		{`column0 + 1 IN (JSON_ARRAY(), 1)`, false},
+		{`1 IN (typed0, COALESCE(column0, 2))`, false},
+		{`0 BETWEEN column0 AND 2`, true},
+		{`column0 + 1 BETWEEN 1 AND 2`, true},
+		{`column0 BETWEEN 1 AND 2`, false},
+		{`:v BETWEEN :w AND 2`, false},
+		{`CASE column0 + 1 WHEN column0 THEN 1 END`, true},
+		{`CASE :v WHEN column0 + 1 THEN 1 END`, true},
+		{`CASE JSON_ARRAY() WHEN column0 + 1 THEN 1 END`, true},
+		{`CASE column0 + 1 WHEN 1 THEN 1 END`, false},
+		{`CASE typed0 WHEN column0 + 1 THEN 1 END`, false},
+		{`CASE SUBSTRING(LAST_DAY(typed0), 1) WHEN column0 + 1 THEN 1 END`, false},
+		{`CASE :v + 1 WHEN column0 THEN 1 END`, false},
+		{`CASE column0 WHEN :v + 1 THEN 1 END`, false},
+		{`CASE column0 WHEN :v THEN 1 END`, false},
+	}
+
+	venv := vtenv.NewTestEnv()
+	// Only typed0 has its type at plan time.
+	fields := []*querypb.Field{
+		{Name: "column0", Type: sqltypes.Int64, ColumnType: "BIGINT"},
+		{Name: "typed0", Type: sqltypes.Int64, ColumnType: "BIGINT"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+
+			translated, err := Translate(expr, &Config{
+				ResolveColumn: FieldResolver(fields).Column,
+				ResolveType:   FieldResolver(fields[1:]).Type,
+				Collation:     collations.CollationUtf8mb4ID,
+				Environment:   venv,
+			})
+			require.NoError(t, err)
+
+			untyped, ok := translated.(*UntypedExpr)
+			require.True(t, ok, "expected an untyped translation")
+			assert.Equal(t, tc.reads, untyped.ReadsFields())
+		})
+	}
+}
+
+// TestBetweenEqualBoundsOffsets pins the equal-bound rule over planner
+// offsets: an aggregation pushes the constants of the expression it projects
+// into its input, and bounds read back through offsets are the same constant
+// exactly when the pushed constants are.
+func TestBetweenEqualBoundsOffsets(t *testing.T) {
+	jsonArray := sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`[]`))
+	text := sqltypes.NewVarChar(`[]`)
+
+	testCases := []struct {
+		expression string
+		row        []sqltypes.Value
+		result     string
+	}{
+		{`column0 BETWEEN '[]' AND '[]'`, []sqltypes.Value{jsonArray, text, text}, `INT64(0)`},
+		{`column0 BETWEEN '[]' AND _utf8mb4'[]'`, []sqltypes.Value{jsonArray, text, text}, `INT64(0)`},
+		{`column0 BETWEEN :v AND :v`, []sqltypes.Value{jsonArray, text, text}, `INT64(0)`},
+		{`column0 BETWEEN :v AND :w`, []sqltypes.Value{jsonArray, text, text}, `INT64(0)`},
+		{`column0 BETWEEN CONCAT('[', ']') AND CONCAT('[', ']')`, []sqltypes.Value{jsonArray, text, text}, `INT64(0)`},
+		{`column0 BETWEEN '[]' AND CONCAT('[', ']')`, []sqltypes.Value{jsonArray, text, text}, `INT64(1)`},
+		{`column0 BETWEEN column1 AND column1`, []sqltypes.Value{jsonArray, text, text}, `INT64(1)`},
+		{
+			`column0 BETWEEN 1 AND 1.0`,
+			[]sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`"1"`)), sqltypes.NewInt64(1), sqltypes.NewDecimal(`1.0`)},
+			`INT64(1)`,
+		},
+	}
+
+	venv := vtenv.NewTestEnv()
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			between := expr.(*sqlparser.BetweenExpr)
+			between.Left = sqlparser.NewOffset(0, between.Left)
+			between.From = sqlparser.NewOffset(1, between.From)
+			between.To = sqlparser.NewOffset(2, between.To)
+
+			translated, err := Translate(expr, &Config{
+				Collation:   collations.CollationUtf8mb4ID,
+				Environment: venv,
+			})
+			require.NoError(t, err)
+
+			env := EmptyExpressionEnv(venv)
+			env.Row = tc.row
+			res, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
+// TestBetweenExprFormatRoundTrip checks that formatting a translated BETWEEN
+// preserves the parentheses of equal- and lower-precedence operands: the
+// formatted SQL must reparse to the same value.
+func TestBetweenExprFormatRoundTrip(t *testing.T) {
+	testCases := []struct {
+		expression string
+		formatted  string
+		result     string
+	}{
+		{`(0 AND 1) BETWEEN 0 AND 1`, `(0 and 1) between 0 and 1`, `INT64(1)`},
+		{`(5 BETWEEN 0 AND 10) BETWEEN 0 AND 1`, `(5 between 0 and 10) between 0 and 1`, `INT64(1)`},
+		{`(1 BETWEEN 0 AND 2) = 1`, `(1 between 0 and 2) = 1`, `INT64(1)`},
+		{`1 BETWEEN (0 BETWEEN 0 AND 1) AND 2`, `1 between (0 between 0 and 1) and 2`, `INT64(1)`},
+		{`5 NOT BETWEEN (0 BETWEEN 0 AND 1) AND 2`, `5 not between (0 between 0 and 1) and 2`, `INT64(1)`},
+	}
+
+	venv := vtenv.NewTestEnv()
+	cfg := &Config{
+		Collation:         collations.CollationUtf8mb4ID,
+		Environment:       venv,
+		NoConstantFolding: true,
+		NoCompilation:     true,
+	}
+	for _, tc := range testCases {
+		t.Run(tc.expression, func(t *testing.T) {
+			expr, err := venv.Parser().ParseExpr(tc.expression)
+			require.NoError(t, err)
+			translated, err := Translate(expr, cfg)
+			require.NoError(t, err)
+
+			buf := sqlparser.NewTrackedBuffer(nil)
+			translated.(*UntypedExpr).ir.format(buf)
+			require.Equal(t, tc.formatted, buf.String())
+
+			env := EmptyExpressionEnv(venv)
+			res, err := env.Evaluate(translated)
+			require.NoError(t, err)
+			require.Equal(t, tc.result, res.String())
+
+			reparsed, err := venv.Parser().ParseExpr(buf.String())
+			require.NoError(t, err)
+			retranslated, err := Translate(reparsed, cfg)
+			require.NoError(t, err)
+			res, err = env.Evaluate(retranslated)
+			require.NoError(t, err)
+			assert.Equal(t, tc.result, res.String())
+		})
+	}
+}
+
+// countingOperand is an operand that counts how often translation visits,
+// compiles, simplifies and evaluates it.
+type countingOperand struct {
+	CallExpr
+	isConstant                                       bool
+	visits, compiles, simplifies, evals, constChecks int
+}
+
+func (c *countingOperand) callable() []IR {
+	c.visits++
+	return nil
+}
+
+func (c *countingOperand) compile(comp *compiler) (ctype, error) {
+	c.compiles++
+	comp.asm.adjustStack(1)
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
+}
+
+func (c *countingOperand) constant() bool {
+	return c.isConstant
+}
+
+func (c *countingOperand) eval(*ExpressionEnv) (eval, error) {
+	c.evals++
+	return newEvalInt64(1), nil
+}
+
+func (c *countingOperand) constForExecution() bool {
+	c.constChecks++
+	return true
+}
+
+func (c *countingOperand) simplify(*ExpressionEnv) error {
+	c.simplifies++
+	return nil
+}
+
+// TestNestedComparisonTranslation pins the translation cost of nested BETWEEN,
+// IN and simple CASE: resolving the comparison classes and the type scan of
+// every level must not compile, validate, simplify, evaluate or walk the
+// innermost operand once per level.
+func TestNestedComparisonTranslation(t *testing.T) {
+	lit := func(i int64) IR { return NewLiteralInt(i) }
+
+	testCases := []struct {
+		name string
+		// constant makes the innermost operand a constant, which a BETWEEN
+		// evaluates when it resolves the plan of a program that runs.
+		constant bool
+		nest     func(ast *astCompiler, inner IR) (IR, error)
+	}{
+		{"BETWEEN left operand", true, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.newBetweenExpr(inner, lit(0), lit(3), false), nil
+		}},
+		{"BETWEEN lower bound", true, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.newBetweenExpr(lit(1), inner, lit(3), false), nil
+		}},
+		{"BETWEEN upper bound", true, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.newBetweenExpr(lit(1), lit(0), inner, false), nil
+		}},
+		{"IN left operand", false, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.translateComparisonExpr2(sqlparser.InOp, inner, TupleExpr{lit(0), lit(1)})
+		}},
+		{"IN list element", false, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.translateComparisonExpr2(sqlparser.InOp, lit(1), TupleExpr{inner, lit(2)})
+		}},
+		{"simple CASE WHEN operand", false, func(ast *astCompiler, inner IR) (IR, error) {
+			when := ast.translateCaseComparison(&nullOperand{}, inner, compareCaseEQ{}, nil, nil)
+			return &CaseExpr{cases: []WhenThen{{when: when, then: lit(1)}}, Else: lit(0)}, nil
+		}},
+		{"BETWEEN lower bound inside IN list element", true, func(ast *astCompiler, inner IR) (IR, error) {
+			return ast.translateComparisonExpr2(sqlparser.InOp, lit(1), TupleExpr{ast.newBetweenExpr(lit(1), inner, lit(3), false), lit(2)})
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			venv := vtenv.NewTestEnv()
+			count := func(depth int) *countingOperand {
+				ast := astCompiler{cfg: &Config{
+					Collation:   collations.CollationUtf8mb4ID,
+					Environment: venv,
+				}}
+				operand := &countingOperand{isConstant: tc.constant}
+				var expr IR = operand
+				for range depth {
+					var err error
+					expr, err = tc.nest(&ast, expr)
+					require.NoError(t, err)
+				}
+				require.NoError(t, ast.cardExpr(expr))
+				_, err := simplifyExpr(EmptyExpressionEnv(venv), expr)
+				require.NoError(t, err)
+				return operand
+			}
+
+			shallow, deep := count(2), count(16)
+			assert.Equal(t, shallow.visits, deep.visits, "cardinality checks of the innermost operand")
+			assert.Equal(t, shallow.compiles, deep.compiles, "compiles of the innermost operand")
+			assert.Equal(t, shallow.simplifies, deep.simplifies, "simplifications of the innermost operand")
+			assert.Equal(t, shallow.evals, deep.evals, "evaluations of the innermost operand")
+			assert.Equal(t, shallow.constChecks, deep.constChecks, "constForExecution checks of the innermost operand")
+		})
+	}
+}
+
+// nullOperand is a composite operand that evaluates to NULL.
+type nullOperand struct {
+	CallExpr
+}
+
+func (*nullOperand) eval(*ExpressionEnv) (eval, error) {
+	return nil, nil
+}
+
+func (*nullOperand) compile(comp *compiler) (ctype, error) {
+	comp.asm.adjustStack(1)
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
+}
+
+// countingLeaf is a late-typed leaf that counts how often its type resolves.
+type countingLeaf struct {
+	Column
+	typeofs int
+}
+
+func (c *countingLeaf) typeof(*ExpressionEnv) (ctype, error) {
+	c.typeofs++
+	return ctype{Type: sqltypes.Int64, Col: collationNumeric}, nil
+}
+
+// TestWideComparisonEvaluation pins the evaluation cost of a wide IN:
+// resolving the declared classes of its NULL elements must not resolve the
+// type of a late-typed leaf once per element, nor must comparing as JSON
+// convert the left operand once per element.
+func TestWideComparisonEvaluation(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	count := func(width int) int {
+		leaf := &countingLeaf{}
+		tuple := make(TupleExpr, width)
+		late := make([]int, width)
+		for idx := range tuple {
+			tuple[idx] = &nullOperand{}
+			late[idx] = idx + 1
+		}
+		in := &InExpr{
+			Left:         NewLiteralInt(0),
+			Right:        tuple,
+			PrefixJSON:   inJSONUnknown,
+			JSONScanRHS:  width,
+			JSONScanLate: late,
+			declared:     &declaredClasses{leaves: []typedIR{leaf}},
+		}
+		res, err := in.eval(EmptyExpressionEnv(venv))
+		require.NoError(t, err)
+		require.Nil(t, res)
+		return leaf.typeofs
+	}
+
+	assert.Equal(t, count(2), count(16), "type resolutions of a late-typed leaf")
+
+	allocations := func(width int) float64 {
+		left := newEvalText([]byte("a"), collationJSON)
+		tuple := &evalTuple{t: slices.Repeat([]eval{json.ValueTrue}, width)}
+		return testing.AllocsPerRun(10, func() {
+			in, err := new(InExpr).compareList(venv.CollationEnv(), &declaredLookup{}, left, tuple, inJSONYes)
+			require.NoError(t, err)
+			require.Equal(t, boolFalse, in)
+		})
+	}
+
+	assert.Equal(t, allocations(2), allocations(16), "conversions of the left operand to JSON")
+
+	// The compiled program reads the classes that the compiler resolved.
+	fields := FieldResolver([]*querypb.Field{
+		{Name: "j", Type: sqltypes.TypeJSON, Charset: collations.CollationBinaryID},
+		{Name: "i", Type: sqltypes.Int64, Charset: collations.CollationBinaryID},
+	})
+	for _, expression := range []string{"coalesce(i, j) in (j, '1')", "coalesce(i, j) not in (j, '1')"} {
+		parsed, err := venv.Parser().ParseExpr(expression)
+		require.NoError(t, err)
+		compiled, err := Translate(parsed, &Config{
+			ResolveColumn: fields.Column,
+			ResolveType:   fields.Type,
+			Collation:     collations.CollationUtf8mb4ID,
+			Environment:   venv,
+		})
+		require.NoError(t, err)
+		env := NewExpressionEnv(t.Context(), nil, NewEmptyVCursor(venv, time.UTC))
+		env.Row = []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`)), sqltypes.NULL}
+		_, err = env.Evaluate(compiled)
+		require.NoError(t, err)
+		assert.Nil(t, compiled.IR().(*InExpr).declared.sets.Load(), expression)
+	}
+}
+
+// TestTupleBindDeclaredClass pins the evaluation cost of an IN over a tuple
+// bind: without a JSON value, it resolves no declared class for its left
+// operand.
+func TestTupleBindDeclaredClass(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := FieldResolver([]*querypb.Field{{Name: "i", Type: sqltypes.Int64}})
+	parsed, err := venv.Parser().ParseExpr("coalesce(i, i) in ::vals")
+	require.NoError(t, err)
+	translated, err := Translate(parsed, &Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	})
+	require.NoError(t, err)
+
+	vals := &querypb.BindVariable{Type: querypb.Type_TUPLE, Values: []*querypb.Value{sqltypes.ValueToProto(sqltypes.NewInt64(1))}}
+	env := NewExpressionEnv(t.Context(), map[string]*querypb.BindVariable{"vals": vals}, NewEmptyVCursor(venv, time.UTC))
+	env.Row = []sqltypes.Value{sqltypes.NewInt64(1)}
+	res, err := env.EvaluateAST(translated)
+	require.NoError(t, err)
+	require.Equal(t, `INT64(1)`, res.String())
+	assert.Nil(t, translated.(*UntypedExpr).IR().(*InExpr).declared.sets.Load())
+}
+
+// TestNestedComparisonEvaluation pins the evaluation cost of nested BETWEEN,
+// IN and simple CASE: resolving the declared classes of every level must not
+// compile the innermost operand once per level.
+func TestNestedComparisonEvaluation(t *testing.T) {
+	lit := func(i int64) IR { return NewLiteralInt(i) }
+	jsonLit := &Literal{inner: json.NewNumber("1", json.NumberTypeSigned)}
+
+	testCases := []struct {
+		name string
+		nest func(inner IR) IR
+	}{
+		{"BETWEEN lower bound", func(inner IR) IR {
+			return &BetweenExpr{Left: jsonLit, From: inner, To: lit(5), declared: &declaredClasses{}}
+		}},
+		{"IN list element", func(inner IR) IR {
+			return &InExpr{
+				Left:         lit(1),
+				Right:        TupleExpr{inner, &nullOperand{}},
+				PrefixJSON:   inJSONUnknown,
+				JSONScanRHS:  2,
+				JSONScanLate: []int{1, 2},
+				declared:     &declaredClasses{},
+			}
+		}},
+		{"simple CASE WHEN operand", func(inner IR) IR {
+			when := &ComparisonExpr{Left: jsonLit, Right: inner, Op: compareCaseEQ{declaredWhen: &declaredClasses{}}}
+			return &CaseExpr{cases: []WhenThen{{when: when, then: lit(1)}}, Else: lit(0)}
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			venv := vtenv.NewTestEnv()
+			count := func(depth int) int {
+				operand := &countingOperand{}
+				var expr IR = operand
+				for range depth {
+					expr = tc.nest(expr)
+				}
+				res, err := expr.eval(EmptyExpressionEnv(venv))
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				return operand.compiles
+			}
+
+			assert.Equal(t, count(2), count(16), "compiles of the innermost operand")
+		})
+	}
+}
+
+// TestSimpleCaseBaseClasses pins the memory of a wide simple CASE: its WHENs
+// share the declared classes of its base.
+func TestSimpleCaseBaseClasses(t *testing.T) {
+	venv := vtenv.NewTestEnv()
+	fields := FieldResolver([]*querypb.Field{
+		{Name: "j", Type: sqltypes.TypeJSON, Charset: collations.CollationBinaryID},
+		{Name: "i", Type: sqltypes.Int64, Charset: collations.CollationBinaryID},
+	})
+	parsed, err := venv.Parser().ParseExpr("case coalesce(i, j) when coalesce(j, i) then 2 when j then 1 else 0 end")
+	require.NoError(t, err)
+
+	ast := astCompiler{cfg: &Config{
+		ResolveColumn: fields.Column,
+		Collation:     collations.CollationUtf8mb4ID,
+		Environment:   venv,
+	}}
+	expr, err := ast.translateExpr(parsed)
+	require.NoError(t, err)
+
+	whens := expr.(*CaseExpr).cases
+	first, second := whens[0].when.(cmpOperands), whens[1].when.(cmpOperands)
+	require.NotNil(t, first.declaredClasses(0))
+	assert.Same(t, first.declaredClasses(0), second.declaredClasses(0))
+	assert.Len(t, first.declaredClasses(1).leaves, 2)
+	assert.Nil(t, second.declaredClasses(1))
+
+	// The cache of the base holds no class of a WHEN.
+	env := NewExpressionEnv(t.Context(), nil, NewEmptyVCursor(venv, time.UTC))
+	env.Fields = []*querypb.Field{{Type: sqltypes.TypeJSON}, {Type: sqltypes.Int64}}
+	env.Row = []sqltypes.Value{sqltypes.MakeTrusted(sqltypes.TypeJSON, []byte(`1`)), sqltypes.NULL}
+	_, err = expr.eval(env)
+	require.NoError(t, err)
+	sets := first.declaredClasses(0).sets.Load()
+	require.NotNil(t, sets)
+	assert.Equal(t, []cmpClass{classString, classUnknown}, (*sets)[0].classes)
+}
+
+// TestNestedComparisonLeaves pins the leaves that evaluation resolves for
+// every row: a comparison must not hold those under the comparisons nested
+// in its operands.
+func TestNestedComparisonLeaves(t *testing.T) {
+	testCases := []struct {
+		name string
+		nest func(inner string) string
+	}{
+		{"BETWEEN left operand", func(inner string) string {
+			return "(" + inner + ") between coalesce(j, i) and 5"
+		}},
+		{"BETWEEN lower bound", func(inner string) string {
+			return "coalesce(j, i) between (" + inner + ") and 5"
+		}},
+		{"IN left operand", func(inner string) string {
+			return "(" + inner + ") in (coalesce(j, i), 1)"
+		}},
+		{"IN list element", func(inner string) string {
+			return "coalesce(j, i) in ((" + inner + "), 1)"
+		}},
+		{"simple CASE base operand", func(inner string) string {
+			return "case " + inner + " when coalesce(j, i) then j else i end"
+		}},
+		{"simple CASE WHEN operand", func(inner string) string {
+			return "case coalesce(j, i) when " + inner + " then j else i end"
+		}},
+	}
+
+	venv := vtenv.NewTestEnv()
+	fields := FieldResolver([]*querypb.Field{
+		{Name: "j", Type: sqltypes.TypeJSON, Charset: collations.CollationBinaryID},
+		{Name: "i", Type: sqltypes.Int64, Charset: collations.CollationBinaryID},
+	})
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			count := func(depth int) int {
+				expression := "i"
+				for range depth {
+					expression = tc.nest(expression)
+				}
+				parsed, err := venv.Parser().ParseExpr(expression)
+				require.NoError(t, err)
+
+				ast := astCompiler{cfg: &Config{
+					ResolveColumn: fields.Column,
+					Collation:     collations.CollationUtf8mb4ID,
+					Environment:   venv,
+				}}
+				expr, err := ast.translateExpr(parsed)
+				require.NoError(t, err)
+
+				if simple, ok := expr.(*CaseExpr); ok {
+					expr = simple.cases[0].when
+				}
+				ops := expr.(cmpOperands)
+				leaves := 0
+				for k := range ops.cmpOperandCount() {
+					if declared := ops.declaredClasses(k); declared != nil {
+						leaves += len(declared.leaves)
+					}
+				}
+				return leaves
+			}
+
+			assert.Equal(t, count(2), count(16), "leaves of the outermost comparison")
+		})
+	}
 }

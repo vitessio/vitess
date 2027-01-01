@@ -419,6 +419,43 @@ func TestMemorySortGetFields(t *testing.T) {
 	utils.MustMatch(t, result, got)
 }
 
+func TestMemorySortExecuteNoFields(t *testing.T) {
+	fields := sqltypes.MakeTestFields(
+		"c1|c2",
+		"varbinary|decimal",
+	)
+	// A projection or a join returns no fields when it is not asked for them.
+	fp := &fakePrimitive{
+		results: []*sqltypes.Result{{Rows: sqltypes.MakeTestResult(
+			fields,
+			"a|1",
+			"g|2",
+			"c|4",
+			"c|3",
+		).Rows}},
+	}
+
+	ms := &MemorySort{
+		OrderBy: []evalengine.OrderByParams{{
+			WeightStringCol: -1,
+			Col:             1,
+		}},
+		Input: fp,
+	}
+
+	result, err := ms.TryExecute(t.Context(), &noopVCursor{}, nil, false)
+	require.NoError(t, err)
+
+	wantResult := &sqltypes.Result{Rows: sqltypes.MakeTestResult(
+		fields,
+		"a|1",
+		"g|2",
+		"c|3",
+		"c|4",
+	).Rows}
+	utils.MustMatch(t, wantResult, result)
+}
+
 func TestMemorySortExecuteTruncate(t *testing.T) {
 	fields := sqltypes.MakeTestFields(
 		"c1|c2|c3",
