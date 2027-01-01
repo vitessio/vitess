@@ -2178,6 +2178,903 @@
     }
   },
   {
+    "comment": "Recursive CTE that cannot be merged, joined in the WHERE clause",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from user e, cte where e.manager_id = cte.id) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from user e, cte where e.manager_id = cte.id) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with an unqualified column of the CTE in the WHERE clause",
+    "query": "WITH RECURSIVE emp_cte AS (SELECT id, 1 AS level FROM user WHERE manager_id IS NULL UNION ALL SELECT e.id, level + 1 FROM emp_cte cte, user e WHERE e.manager_id = cte.id AND level < 5) SELECT * FROM emp_cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "WITH RECURSIVE emp_cte AS (SELECT id, 1 AS level FROM user WHERE manager_id IS NULL UNION ALL SELECT e.id, level + 1 FROM emp_cte cte, user e WHERE e.manager_id = cte.id AND level < 5) SELECT * FROM emp_cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_id": 0,
+          "level": 1
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select id, 1 as `level` from `user` where 1 != 1",
+            "Query": "select id, 1 as `level` from `user` where manager_id is null"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.id, :level + 1 as `level + 1` from `user` as e where 1 != 1",
+            "Query": "select e.id, :level + 1 as `level + 1` from `user` as e where :level < 5 and e.manager_id = :cte_id"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, joined in the WHERE clause, as is another one",
+    "query": "with recursive a as (select id, name from user where id = 1 union all select e.id, e.name from a, user e where e.manager_id = a.id), b as (select id, name from user where id = 2 union all select e.id, e.name from b, user e where e.manager_id = b.id) select name from a union all select name from b",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive a as (select id, name from user where id = 1 union all select e.id, e.name from a, user e where e.manager_id = a.id), b as (select id, name from user where id = 2 union all select e.id, e.name from b, user e where e.manager_id = b.id) select name from a union all select name from b",
+      "Instructions": {
+        "OperatorType": "Concatenate",
+        "Inputs": [
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "a_id": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, `name` from `user` where 1 != 1",
+                    "Query": "select id, `name` from `user` where id = 1",
+                    "Values": [
+                      "1"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, e.`name` from `user` as e where 1 != 1",
+                    "Query": "select e.id, e.`name` from `user` as e where e.manager_id = :a_id"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "b_id": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, `name` from `user` where 1 != 1",
+                    "Query": "select id, `name` from `user` where id = 2",
+                    "Values": [
+                      "2"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, e.`name` from `user` as e where 1 != 1",
+                    "Query": "select e.id, e.`name` from `user` as e where e.manager_id = :b_id"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, alone in its recursive part with a subquery in the WHERE clause",
+    "query": "with recursive cte as (select col from user union all select cte.col + 1 from cte where cte.col < (select max(col) from user)) select col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col from user union all select cte.col + 1 from cte where cte.col < (select max(col) from user)) select col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from `user` where 1 != 1",
+            "Query": "select col from `user`"
+          },
+          {
+            "OperatorType": "UncorrelatedSubquery",
+            "Variant": "PulloutValue",
+            "PulloutVars": [
+              "__sq1"
+            ],
+            "Inputs": [
+              {
+                "InputName": "SubQuery",
+                "OperatorType": "Aggregate",
+                "Variant": "Scalar",
+                "Aggregates": "max(0) AS max(col)",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select max(col) from `user` where 1 != 1",
+                    "Query": "select max(col) from `user`"
+                  }
+                ]
+              },
+              {
+                "InputName": "Outer",
+                "OperatorType": "Route",
+                "Variant": "Reference",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select :cte_col + 1 as `cte.col + 1` from dual where 1 != 1",
+                "Query": "select :cte_col + 1 as `cte.col + 1` from dual where :cte_col < :__sq1"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a correlated subquery on the CTE in the WHERE clause",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from user_extra ue where ue.user_id = cte.id)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from user_extra ue where ue.user_id = cte.id)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "SemiJoin",
+                "Inputs": [
+                  {
+                    "InputName": "Outer",
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                    "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id"
+                  },
+                  {
+                    "InputName": "SubQuery",
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select 1 from user_extra as ue where 1 != 1",
+                    "Query": "select 1 from user_extra as ue where ue.user_id = :cte_id limit 1",
+                    "Values": [
+                      ":cte_id"
+                    ],
+                    "Vindex": "user_index"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a derived table on the CTE in a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.id in (select d.user_id from (select ue.user_id from user_extra ue where ue.col = cte.id) d)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.id in (select d.user_id from (select ue.user_id from user_extra ue where ue.col = cte.id) d)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id and e.id in (select d.user_id from (select ue.user_id from user_extra as ue where ue.col = :cte_id) as d)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a derived table that has a column of the CTE by its name",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.id in (select d.id from (select cte.id) d)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.id in (select d.id from (select cte.id) d)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id and e.id in (select d.id from (select :cte_id as id from dual) as d)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a predicate on a derived table that has a column of the CTE by its name",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id) d where d.id = e.manager_id)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id) d where d.id = e.manager_id)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id and exists (select 1 from (select :cte_id as id from dual) as d where d.id = e.manager_id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a predicate on a derived table that has a column of the CTE by another name",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id as boss) d where d.boss = e.manager_id)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id as boss) d where d.boss = e.manager_id)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id and exists (select 1 from (select :cte_id as boss from dual) as d where d.boss = e.manager_id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a predicate on a derived table that has a column of the CTE by the name of another one",
+    "query": "with recursive cte(id, boss) as (select id, manager_id from user where manager_id is null union all select e.id, cte.boss from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id as boss) d where d.boss = e.manager_id)) select id, boss from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(id, boss) as (select id, manager_id from user where manager_id is null union all select e.id, cte.boss from cte, user e where e.manager_id = cte.id and exists (select 1 from (select cte.id as boss) d where d.boss = e.manager_id)) select id, boss from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:id",
+          "1:boss"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_boss": 1,
+              "cte_id": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "RenameFields",
+                "Columns": [
+                  "id",
+                  "boss"
+                ],
+                "Indices": [
+                  0,
+                  1
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, manager_id from `user` where 1 != 1",
+                    "Query": "select id, manager_id from `user` where manager_id is null"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, :cte_boss as boss from `user` as e where 1 != 1",
+                "Query": "select e.id, :cte_boss as boss from `user` as e where e.manager_id = :cte_id and exists (select 1 from (select :cte_id as boss from dual) as d where d.boss = e.manager_id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a UNION on the CTE in a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, unsharded e where e.id = cte.id and e.col in (select a.col from unsharded_a a where a.id = cte.id union select b.col from unsharded_b b where b.id = cte.id)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, unsharded e where e.id = cte.id and e.col in (select a.col from unsharded_a a where a.id = cte.id union select b.col from unsharded_b b where b.id = cte.id)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Unsharded",
+                "Keyspace": {
+                  "Name": "main",
+                  "Sharded": false
+                },
+                "FieldQuery": "select e.`name`, e.id from unsharded as e where 1 != 1",
+                "Query": "select e.`name`, e.id from unsharded as e where e.id = :cte_id and e.col in (select a.col from unsharded_a as a where a.id = :cte_id union select b.col from unsharded_b as b where b.id = :cte_id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "main.unsharded_a",
+        "main.unsharded_b",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the HAVING of a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col in (select max(ue.col) from user_extra ue where ue.user_id = e.id having max(ue.col) > cte.id)) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col in (select max(ue.col) from user_extra ue where ue.user_id = e.id having max(ue.col) > cte.id)) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id and e.col in (select max(ue.col) from user_extra as ue where ue.user_id = e.id having max(ue.col) > :cte_id)"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the ON clause of an outer join of two tables",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte join user e on e.manager_id = cte.id left join user_extra ue on ue.user_id = e.id and ue.col = cte.id) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte join user e on e.manager_id = cte.id left join user_extra ue on ue.user_id = e.id and ue.col = cte.id) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e left join user_extra as ue on ue.user_id = e.id and ue.col = :cte_id where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e left join user_extra as ue on ue.user_id = e.id and ue.col = :cte_id where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, joined by STRAIGHT_JOIN with a predicate on the CTE in the WHERE clause",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte straight_join user e on e.manager_id = cte.id where cte.id < 10) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte straight_join user e on e.manager_id = cte.id where cte.id < 10) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                "Query": "select e.`name`, e.id from `user` as e where :cte_id < 10 and e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, outer joined to a table of every shard",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte left join user e on e.manager_id = cte.id) select name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte left join user e on e.manager_id = cte.id) select name from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:name"
+        ],
+        "Columns": "0",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select `name`, id from `user` where 1 != 1",
+                "Query": "select `name`, id from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Join",
+                "Variant": "LeftJoin",
+                "JoinColumnIndexes": "R:0,R:1",
+                "JoinVars": {
+                  "cte_id": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Reference",
+                    "Keyspace": {
+                      "Name": "main",
+                      "Sharded": false
+                    },
+                    "FieldQuery": "select :cte_id as id from dual where 1 != 1",
+                    "Query": "select :cte_id as id from dual"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.`name`, e.id from `user` as e where 1 != 1",
+                    "Query": "select e.`name`, e.id from `user` as e where e.manager_id = :cte_id"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, outer joined to a table in the same route",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte left join user e on e.id = 3 and e.manager_id = cte.id) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an outer join between the CTE and a table in the same route"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, outer joined to a table in the same route with a predicate on the CTE in the WHERE clause",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte left join unsharded e on e.id = cte.id where cte.id < 10) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an outer join between the CTE and a table in the same route"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, on the right of an outer join in the same route, which MySQL rejects",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from user e left join cte on e.manager_id = cte.id where e.id = 3) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an outer join between the CTE and a table in the same route"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the ORDER BY of a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col = (select ue.col from user_extra ue where ue.user_id = e.id order by cte.id limit 1)) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the GROUP BY of a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col in (select max(ue.col) from user_extra ue where ue.user_id = e.id group by cte.id)) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the PARTITION BY of a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.id in (select count(*) over (partition by cte.id) from user_extra ue where ue.user_id = 5)) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in the LIMIT of a subquery",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col = (select ue.col from user_extra ue where ue.user_id = e.id limit cte.id)) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in MATCH",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and match(cte.name) against ('a')) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.`name`"
+  },
+  {
+    "comment": "Recursive CTE that cannot be merged, with a column of the CTE in VALUES",
+    "query": "with recursive cte as (select name, id from user where manager_id is null union all select e.name, e.id from cte, user e where e.manager_id = cte.id and e.col = values(cte.id)) select name from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with a column of the CTE in ORDER BY, GROUP BY, PARTITION BY, LIMIT, MATCH or VALUES: cte.id"
+  },
+  {
     "comment": "Merge into a single dual route",
     "query": "WITH RECURSIVE cte AS (SELECT 1 as n UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT n FROM cte",
     "plan": {
@@ -2237,6 +3134,54 @@
         "Vindex": "user_index"
       },
       "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a subquery on the CTE on the term side - merged",
+    "query": "with recursive rc as (select id as cid from unsharded where id = 1 union all select us.id from unsharded us, rc where us.col = rc.cid and us.id in (select rc.cid + a.col from unsharded_a a)) select u.col + rc.cid from rc join user u on u.id = 5",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "with recursive rc as (select id as cid from unsharded where id = 1 union all select us.id from unsharded us, rc where us.col = rc.cid and us.id in (select rc.cid + a.col from unsharded_a a)) select u.col + rc.cid from rc join user u on u.id = 5",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "R:0",
+        "JoinVars": {
+          "rc_cid": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "with recursive rc as (select id as cid from unsharded where 1 != 1 union all select us.id from rc, unsharded as us where 1 != 1) select rc.cid from rc where 1 != 1",
+            "Query": "with recursive rc as (select id as cid from unsharded where id = 1 union all select us.id from rc, unsharded as us where us.col = rc.cid and us.id in (select rc.cid + a.col from unsharded_a as a)) select rc.cid from rc"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select u.col + :rc_cid as `u.col + rc.cid` from `user` as u where 1 != 1",
+            "Query": "select u.col + :rc_cid as `u.col + rc.cid` from `user` as u where u.id = 5",
+            "Values": [
+              "5"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "main.unsharded_a",
         "user.user"
       ]
     }
@@ -2395,6 +3340,1095 @@
     }
   },
   {
+    "comment": "Recursive CTE with a column list of one name",
+    "query": "with recursive cte(node) as (select id from user where manager_id is null union all select e.id from cte join user e on e.manager_id = cte.node) select node from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(node) as (select id from user where manager_id is null union all select e.id from cte join user e on e.manager_id = cte.node) select node from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:node"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_node": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "RenameFields",
+                "Columns": [
+                  "node"
+                ],
+                "Indices": [
+                  0
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id from `user` where 1 != 1",
+                    "Query": "select id from `user` where manager_id is null"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id from `user` as e where 1 != 1",
+                "Query": "select e.id from `user` as e where e.manager_id = :cte_node"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a column list, one of its columns written in another case",
+    "query": "with recursive cte(Boss, node) as (select manager_id, id from user where manager_id is null union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select NODE from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(Boss, node) as (select manager_id, id from user where manager_id is null union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select NODE from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "Columns": "1",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_node": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "RenameFields",
+                "Columns": [
+                  "Boss",
+                  "node"
+                ],
+                "Indices": [
+                  0,
+                  1
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select manager_id, id from `user` where 1 != 1",
+                    "Query": "select manager_id, id from `user` where manager_id is null"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.manager_id, e.id from `user` as e where 1 != 1",
+                "Query": "select e.manager_id, e.id from `user` as e where e.manager_id = :cte_node"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a column written in another case",
+    "query": "with recursive cte as (select id, name from user where manager_id is null union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select NAME from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, name from user where manager_id is null union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select NAME from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "Columns": "1",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select id, `name` from `user` where 1 != 1",
+                "Query": "select id, `name` from `user` where manager_id is null"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, e.`name` from `user` as e where 1 != 1",
+                "Query": "select e.id, e.`name` from `user` as e where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a seed that joins two routes and names its columns",
+    "query": "with recursive cte as (select m.id as boss, e.id as node from user e join user m on m.id = e.manager_id where e.id = 8 union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select node from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select m.id as boss, e.id as node from user e join user m on m.id = e.manager_id where e.id = 8 union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select node from cte",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "Columns": "1",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_node": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Join",
+                "Variant": "Join",
+                "JoinColumnIndexes": "R:0,L:0",
+                "JoinVars": {
+                  "e_manager_id": 1
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id as node, e.manager_id from `user` as e where 1 != 1",
+                    "Query": "select e.id as node, e.manager_id from `user` as e where e.id = 8",
+                    "Values": [
+                      "8"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select m.id as boss from `user` as m where 1 != 1",
+                    "Query": "select m.id as boss from `user` as m where m.id = :e_manager_id",
+                    "Values": [
+                      ":e_manager_id"
+                    ],
+                    "Vindex": "user_index"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.manager_id, e.id from `user` as e where 1 != 1",
+                "Query": "select e.manager_id, e.id from `user` as e where e.manager_id = :cte_node"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a column list ordered by an expression that the seed and the term select",
+    "query": "with recursive cte(node, nxt) as (select id, id + 1 from user where manager_id is null union all select e.id, e.id + 1 from cte join user e on e.manager_id = cte.node) select node from cte order by cte.node + 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(node, nxt) as (select id, id + 1 from user where manager_id is null union all select e.id, e.id + 1 from cte join user e on e.manager_id = cte.node) select node from cte order by cte.node + 1",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:node"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Sort",
+            "Variant": "Memory",
+            "OrderBy": "(1|2) ASC",
+            "ResultColumns": 1,
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_node": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "RenameFields",
+                    "Columns": [
+                      "node",
+                      "nxt"
+                    ],
+                    "Indices": [
+                      0,
+                      1
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as `id + 1`, weight_string(dt.c1) from (select id, id + 1 from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as `id + 1`, weight_string(dt.c1) from (select id, id + 1 from `user` where manager_id is null) as dt(c0, c1)"
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, e.id + 1, weight_string(e.id + 1) from `user` as e where 1 != 1",
+                    "Query": "select e.id, e.id + 1, weight_string(e.id + 1) from `user` as e where e.manager_id = :cte_node"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE ordered by an expression that the seed selects twice and the term once",
+    "query": "with recursive cte(node, x, y) as (select id, id + 1, id + 1 from user where manager_id is null union all select e.id, cte.x, e.id + 1 from cte join user e on e.manager_id = cte.node) select node from cte order by cte.node + 1",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(node, x, y) as (select id, id + 1, id + 1 from user where manager_id is null union all select e.id, cte.x, e.id + 1 from cte join user e on e.manager_id = cte.node) select node from cte order by cte.node + 1",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(1|2) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "0,2,3",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_node": 0,
+                  "cte_x": 1
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "RenameFields",
+                    "Columns": [
+                      "node",
+                      "x",
+                      "y"
+                    ],
+                    "Indices": [
+                      0,
+                      1,
+                      2
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as `id + 1`, dt.c2 as `id + 1`, weight_string(dt.c2) from (select id, id + 1, id + 1 from `user` where 1 != 1) as dt(c0, c1, c2) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as `id + 1`, dt.c2 as `id + 1`, weight_string(dt.c2) from (select id, id + 1, id + 1 from `user` where manager_id is null) as dt(c0, c1, c2)"
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, :cte_x as x, e.id + 1, weight_string(e.id + 1) from `user` as e where 1 != 1",
+                    "Query": "select e.id, :cte_x as x, e.id + 1, weight_string(e.id + 1) from `user` as e where e.manager_id = :cte_node"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE ordered by two columns that every select fills with the same expression",
+    "query": "with recursive cte(node, boss, parent) as (select id, manager_id, manager_id from user where manager_id is null union all select e.id, e.manager_id, e.manager_id from cte join user e on e.manager_id = cte.node) select node from cte order by boss, parent",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(node, boss, parent) as (select id, manager_id, manager_id from user where manager_id is null union all select e.id, e.manager_id, e.manager_id from cte join user e on e.manager_id = cte.node) select node from cte order by boss, parent",
+      "Instructions": {
+        "OperatorType": "SimpleProjection",
+        "ColumnNames": [
+          "0:node"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Sort",
+            "Variant": "Memory",
+            "OrderBy": "(1|3) ASC, (2|3) ASC",
+            "ResultColumns": 1,
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_node": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "RenameFields",
+                    "Columns": [
+                      "node",
+                      "boss",
+                      "parent"
+                    ],
+                    "Indices": [
+                      0,
+                      1,
+                      2
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as manager_id, dt.c2 as manager_id, weight_string(dt.c1) from (select id, manager_id, manager_id from `user` where 1 != 1) as dt(c0, c1, c2) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as manager_id, dt.c2 as manager_id, weight_string(dt.c1) from (select id, manager_id, manager_id from `user` where manager_id is null) as dt(c0, c1, c2)"
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, e.manager_id, e.manager_id, weight_string(e.manager_id) from `user` as e where 1 != 1",
+                    "Query": "select e.id, e.manager_id, e.manager_id, weight_string(e.manager_id) from `user` as e where e.manager_id = :cte_node"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT over two columns that every select fills with the same expression",
+    "query": "with recursive cte as (select id, name, name as label from user where manager_id is null union all select e.id, e.name, e.name from cte join user e on e.manager_id = cte.id) select distinct id, name, label from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, name, name as label from user where manager_id is null union all select e.id, e.name, e.name from cte join user e on e.manager_id = cte.id) select distinct id, name, label from cte",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:3)",
+          "(1:4)",
+          "(2:5)"
+        ],
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "0,1,2,3,4,4",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_id": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select dt.c0 as id, dt.c1 as `name`, dt.c2 as label, weight_string(dt.c0), weight_string(dt.c1) from (select id, `name`, `name` as label from `user` where 1 != 1) as dt(c0, c1, c2) where 1 != 1",
+                    "Query": "select dt.c0 as id, dt.c1 as `name`, dt.c2 as label, weight_string(dt.c0), weight_string(dt.c1) from (select id, `name`, `name` as label from `user` where manager_id is null) as dt(c0, c1, c2)"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.id, e.`name`, e.`name`, weight_string(e.id), weight_string(e.`name`) from `user` as e where 1 != 1",
+                    "Query": "select e.id, e.`name`, e.`name`, weight_string(e.id), weight_string(e.`name`) from `user` as e where e.manager_id = :cte_id"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE grouped by two columns that every select fills with the same expression",
+    "query": "with recursive cte as (select id, name, name as label from user where manager_id is null union all select e.id, e.name, e.name from cte join user e on e.manager_id = cte.id) select name, label, count(*) from cte group by name, label",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, name, name as label from user where manager_id is null union all select e.id, e.name, e.name from cte join user e on e.manager_id = cte.id) select name, label, count(*) from cte group by name, label",
+      "Instructions": {
+        "OperatorType": "Aggregate",
+        "Variant": "Ordered",
+        "Aggregates": "count_star(2) AS count(*)",
+        "GroupBy": "(0|3), (1|4)",
+        "ResultColumns": 3,
+        "Inputs": [
+          {
+            "OperatorType": "Projection",
+            "Expressions": [
+              ":1 as name",
+              ":2 as label",
+              "1 as 1",
+              "weight_string(:1) as weight_string(`name`)",
+              "weight_string(:2) as weight_string(label)"
+            ],
+            "Inputs": [
+              {
+                "OperatorType": "Sort",
+                "Variant": "Memory",
+                "OrderBy": "(1|3) ASC, (2|3) ASC",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "cte_id": 0
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select dt.c0 as id, dt.c1 as `name`, dt.c2 as label, weight_string(dt.c1) from (select id, `name`, `name` as label from `user` where 1 != 1) as dt(c0, c1, c2) where 1 != 1",
+                        "Query": "select dt.c0 as id, dt.c1 as `name`, dt.c2 as label, weight_string(dt.c1) from (select id, `name`, `name` as label from `user` where manager_id is null) as dt(c0, c1, c2)"
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.id, e.`name`, e.`name`, weight_string(e.`name`) from `user` as e where 1 != 1",
+                        "Query": "select e.id, e.`name`, e.`name`, weight_string(e.`name`) from `user` as e where e.manager_id = :cte_id"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE ordered by two columns that only the term fills with the same expression",
+    "query": "with recursive cte(node, boss, parent) as (select id, id, manager_id from user where manager_id is null union all select e.id, e.manager_id, e.manager_id from cte join user e on e.manager_id = cte.node) select node from cte order by boss, parent",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE whose parts return the weight string of a column at different positions"
+  },
+  {
+    "comment": "Aggregation of a recursive CTE whose seed is a UNION",
+    "query": "with recursive cte(node) as ((select id from user where id = 1 union select id from user where id = 2) union all select e.id from cte join user e on e.manager_id = cte.node) select max(node) + min(node) from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(node) as ((select id from user where id = 1 union select id from user where id = 2) union all select e.id from cte join user e on e.manager_id = cte.node) select max(node) + min(node) from cte",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "max(node) + min(node) as max(node) + min(node)"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Scalar",
+            "Aggregates": "max(0|2) AS max(node), min(1|2) AS min(node)",
+            "Inputs": [
+              {
+                "OperatorType": "SimpleProjection",
+                "Columns": "0,0,1",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "cte_node": 0
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "RenameFields",
+                        "Columns": [
+                          "node"
+                        ],
+                        "Indices": [
+                          0
+                        ],
+                        "Inputs": [
+                          {
+                            "OperatorType": "Distinct",
+                            "Collations": [
+                              "(0:1)",
+                              "1"
+                            ],
+                            "Inputs": [
+                              {
+                                "OperatorType": "Concatenate",
+                                "Inputs": [
+                                  {
+                                    "OperatorType": "Route",
+                                    "Variant": "EqualUnique",
+                                    "Keyspace": {
+                                      "Name": "user",
+                                      "Sharded": true
+                                    },
+                                    "FieldQuery": "select dt.c0 as id, weight_string(dt.c0) from (select id from `user` where 1 != 1) as dt(c0) where 1 != 1",
+                                    "Query": "select dt.c0 as id, weight_string(dt.c0) from (select distinct id from `user` where id = 1) as dt(c0)",
+                                    "Values": [
+                                      "1"
+                                    ],
+                                    "Vindex": "user_index"
+                                  },
+                                  {
+                                    "OperatorType": "Route",
+                                    "Variant": "EqualUnique",
+                                    "Keyspace": {
+                                      "Name": "user",
+                                      "Sharded": true
+                                    },
+                                    "FieldQuery": "select dt.c0 as id, weight_string(dt.c0) from (select id from `user` where 1 != 1) as dt(c0) where 1 != 1",
+                                    "Query": "select dt.c0 as id, weight_string(dt.c0) from (select distinct id from `user` where id = 2) as dt(c0)",
+                                    "Values": [
+                                      "2"
+                                    ],
+                                    "Vindex": "user_index"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.id, weight_string(e.id) from `user` as e where 1 != 1",
+                        "Query": "select e.id, weight_string(e.id) from `user` as e where e.manager_id = :cte_node"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT whose seed is a UNION in a single route",
+    "query": "with recursive cte as (select id, name from user union select id, name from music union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select distinct id, name from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, name from user union select id, name from music union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select distinct id, name from cte",
+      "Instructions": {
+        "OperatorType": "Distinct",
+        "Collations": [
+          "(0:2)",
+          "(1:3)"
+        ],
+        "ResultColumns": 2,
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Distinct",
+                "Collations": [
+                  "(0:4)",
+                  "(1:5)",
+                  "2",
+                  "3"
+                ],
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, `name`, weight_string(id), weight_string(`name`), weight_string(id), weight_string(`name`) from `user` where 1 != 1 union select id, `name`, weight_string(id), weight_string(`name`), weight_string(id), weight_string(`name`) from music where 1 != 1",
+                    "Query": "select id, `name`, weight_string(id), weight_string(`name`), weight_string(id), weight_string(`name`) from `user` union select id, `name`, weight_string(id), weight_string(`name`), weight_string(id), weight_string(`name`) from music"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, e.`name`, weight_string(e.id), weight_string(e.`name`) from `user` as e where 1 != 1",
+                "Query": "select e.id, e.`name`, weight_string(e.id), weight_string(e.`name`) from `user` as e where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.music",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with an expression that only one of the two selects of the seed selects",
+    "query": "with recursive cte as (select id, id + 1 as nxt from user where id = 1 union all select id, id + 2 from user where id = 2 union all select e.id, e.id + 1 from cte join user e on e.manager_id = cte.id) select id + 1 from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, id + 1 as nxt from user where id = 1 union all select id, id + 2 from user where id = 2 union all select e.id, e.id + 1 from cte join user e on e.manager_id = cte.id) select id + 1 from cte",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "id + 1 as id + 1"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "JoinVars": {
+              "cte_id": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Concatenate",
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, id + 1 as nxt from `user` where 1 != 1",
+                    "Query": "select id, id + 1 as nxt from `user` where id = 1",
+                    "Values": [
+                      "1"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id, id + 2 from `user` where 1 != 1",
+                    "Query": "select id, id + 2 from `user` where id = 2",
+                    "Values": [
+                      "2"
+                    ],
+                    "Vindex": "user_index"
+                  }
+                ]
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.id, e.id + 1 from `user` as e where 1 != 1",
+                "Query": "select e.id, e.id + 1 from `user` as e where e.manager_id = :cte_id"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with a star that cannot be expanded in the second select of the seed",
+    "query": "with recursive cte as (select id, name from user where id = 1 union all select * from user where id = 2 union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select id + 1 from cte",
+    "plan": "VT09015: schema tracking required"
+  },
+  {
+    "comment": "Recursive CTE with a column read from a select after a star that cannot be expanded",
+    "query": "with recursive cte as (select id, name from user where id = 1 union all select * from user where id = 2 union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select name from cte",
+    "plan": "VT09015: schema tracking required"
+  },
+  {
+    "comment": "Recursive CTE whose seed is merged and has a star that cannot be expanded",
+    "query": "with recursive cte as (select id, name from user where id = 1 union all select * from user where id = 1 union all select u.id, u.name from cte join user u on u.manager_id = cte.id) select id + 1 from cte order by id",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select id, name from user where id = 1 union all select * from user where id = 1 union all select u.id, u.name from cte join user u on u.manager_id = cte.id) select id + 1 from cte order by id",
+      "Instructions": {
+        "OperatorType": "Projection",
+        "Expressions": [
+          "id + 1 as id + 1"
+        ],
+        "Inputs": [
+          {
+            "OperatorType": "Sort",
+            "Variant": "Memory",
+            "OrderBy": "(0|2) ASC",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_id": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "EqualUnique",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select dt.c0 as id, dt.c1 as `name`, weight_string(dt.c0) from (select id, `name` from `user` where 1 != 1 union all select * from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                    "Query": "select dt.c0 as id, dt.c1 as `name`, weight_string(dt.c0) from (select id, `name` from `user` where id = 1 union all select * from `user` where id = 1) as dt(c0, c1)",
+                    "Values": [
+                      "1"
+                    ],
+                    "Vindex": "user_index"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select u.id, u.`name`, weight_string(u.id) from `user` as u where 1 != 1",
+                    "Query": "select u.id, u.`name`, weight_string(u.id) from `user` as u where u.manager_id = :cte_id"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE ordered by an expression that only the seed selects",
+    "query": "with recursive cte as (select id, id + 1 as nxt from user where manager_id is null union all select e.id, cte.nxt + 1 from cte join user e on e.manager_id = cte.id) select id from cte order by id + 1",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an expression that has to be a column of the CTE, as in ORDER BY, GROUP BY or an aggregate, and that not every part of the CTE selects"
+  },
+  {
+    "comment": "Recursive CTE in a derived table that is ordered by an expression on one of its columns",
+    "query": "with recursive cte as (select id, name from user where manager_id is null union all select e.id, e.name from cte join user e on e.manager_id = cte.id) select d.node from (select id as node from cte) d order by d.node + 1",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an expression that has to be a column of the CTE, as in ORDER BY, GROUP BY or an aggregate, and that not every part of the CTE selects"
+  },
+  {
+    "comment": "Recursive CTE with a column list joined to itself",
+    "query": "with recursive cte(boss, node) as (select manager_id, id from user where manager_id is null union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select a.node, b.node from cte a join cte b on b.boss = a.node and b.node > a.node",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(boss, node) as (select manager_id, id from user where manager_id is null union all select e.manager_id, e.id from cte join user e on e.manager_id = cte.node) select a.node, b.node from cte a join cte b on b.boss = a.node and b.node > a.node",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "L:0,R:0",
+        "JoinVars": {
+          "a_node": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_node": 1
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "RenameFields",
+                    "Columns": [
+                      "boss",
+                      "node"
+                    ],
+                    "Indices": [
+                      0,
+                      1
+                    ],
+                    "Inputs": [
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select manager_id, id from `user` where 1 != 1",
+                        "Query": "select manager_id, id from `user` where manager_id is null"
+                      }
+                    ]
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select e.manager_id, e.id from `user` as e where 1 != 1",
+                    "Query": "select e.manager_id, e.id from `user` as e where e.manager_id = :cte_node"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "Filter",
+                "Predicate": "JP(2)::0 = :a_node and JP(3)::1 > :a_node",
+                "Inputs": [
+                  {
+                    "OperatorType": "RecurseCTE",
+                    "JoinVars": {
+                      "cte_node": 1
+                    },
+                    "Inputs": [
+                      {
+                        "OperatorType": "RenameFields",
+                        "Columns": [
+                          "boss",
+                          "node"
+                        ],
+                        "Indices": [
+                          0,
+                          1
+                        ],
+                        "Inputs": [
+                          {
+                            "OperatorType": "Route",
+                            "Variant": "Scatter",
+                            "Keyspace": {
+                              "Name": "user",
+                              "Sharded": true
+                            },
+                            "FieldQuery": "select manager_id, id from `user` where 1 != 1",
+                            "Query": "select manager_id, id from `user` where manager_id is null"
+                          }
+                        ]
+                      },
+                      {
+                        "OperatorType": "Route",
+                        "Variant": "Scatter",
+                        "Keyspace": {
+                          "Name": "user",
+                          "Sharded": true
+                        },
+                        "FieldQuery": "select e.manager_id, e.id from `user` as e where 1 != 1",
+                        "Query": "select e.manager_id, e.id from `user` as e where e.manager_id = :cte_node"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Delete with a subquery on a recursive CTE with the same expression in two columns of the seed",
+    "query": "delete from user_extra where user_id in (with recursive cte as (select id as root, id as node from user where manager_id is null union all select cte.root, e.id from cte join user e on e.manager_id = cte.node) select node from cte)",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "DELETE",
+      "Original": "delete from user_extra where user_id in (with recursive cte as (select id as root, id as node from user where manager_id is null union all select cte.root, e.id from cte join user e on e.manager_id = cte.node) select node from cte)",
+      "Instructions": {
+        "OperatorType": "UncorrelatedSubquery",
+        "Variant": "PulloutIn",
+        "PulloutVars": [
+          "__sq_has_values",
+          "__sq1"
+        ],
+        "Inputs": [
+          {
+            "InputName": "SubQuery",
+            "OperatorType": "SimpleProjection",
+            "Columns": "1",
+            "Inputs": [
+              {
+                "OperatorType": "RecurseCTE",
+                "JoinVars": {
+                  "cte_node": 1,
+                  "cte_root": 0
+                },
+                "Inputs": [
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select id as root, id as node from `user` where 1 != 1",
+                    "Query": "select id as root, id as node from `user` where manager_id is null"
+                  },
+                  {
+                    "OperatorType": "Route",
+                    "Variant": "Scatter",
+                    "Keyspace": {
+                      "Name": "user",
+                      "Sharded": true
+                    },
+                    "FieldQuery": "select :cte_root as root, e.id from `user` as e where 1 != 1",
+                    "Query": "select :cte_root as root, e.id from `user` as e where e.manager_id = :cte_node"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "InputName": "Outer",
+            "OperatorType": "Delete",
+            "Variant": "IN",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "Query": "delete from user_extra where :__sq_has_values and user_id in ::__vals",
+            "Values": [
+              "::__sq1"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
     "comment": "Query that can be merged, dual on the RHS of the UNION",
     "query": "with recursive cte as (select id from user where id = 72 union all select id+1 from cte where id < 100) select * from cte",
     "plan": {
@@ -2489,6 +4523,548 @@
       },
       "TablesUsed": [
         "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Merged recursive CTE with a column list, joined on a column that the query does not select",
+    "query": "with recursive cte(id, lvl) as (select 1, 1 union all select u.id, cte.lvl + 1 from cte join unsharded u on u.col = cte.id) select m.foo from cte join music m on m.user_id = cte.lvl",
+    "plan": {
+      "Type": "Join",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte(id, lvl) as (select 1, 1 union all select u.id, cte.lvl + 1 from cte join unsharded u on u.col = cte.id) select m.foo from cte join music m on m.user_id = cte.lvl",
+      "Instructions": {
+        "OperatorType": "Join",
+        "Variant": "Join",
+        "JoinColumnIndexes": "R:0",
+        "JoinVars": {
+          "cte_lvl": 2
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "with recursive cte(id, lvl) as (select 1, 1 from dual where 1 != 1 union all select u.id, cte.lvl + 1 from cte, unsharded as u where 1 != 1) select 1, 1, cte.lvl from cte where 1 != 1",
+            "Query": "with recursive cte(id, lvl) as (select 1, 1 from dual union all select u.id, cte.lvl + 1 from cte, unsharded as u where u.col = cte.id) select 1, 1, cte.lvl from cte"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "EqualUnique",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select m.foo from music as m where 1 != 1",
+            "Query": "select m.foo from music as m where m.user_id = :cte_lvl",
+            "Values": [
+              ":cte_lvl"
+            ],
+            "Vindex": "user_index"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.music"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged compares text by its collation, and text in a binary collation as the binary string it is returned as",
+    "query": "with recursive cte as (select col, textcol3, textcol4 from user union select e.intcol, e.textcol3, e.textcol4 from cte join user e on e.col = cte.col where e.intcol > 5) select col, textcol3, textcol4 from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3, textcol4 from user union select e.intcol, e.textcol3, e.textcol4 from cte join user e on e.col = cte.col where e.intcol > 5) select col, textcol3, textcol4 from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0",
+          "1: utf8mb4_general_ci",
+          "2"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col, textcol3, textcol4 from `user` where 1 != 1",
+            "Query": "select col, textcol3, textcol4 from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.intcol, e.textcol3, e.textcol4 from `user` as e where 1 != 1",
+            "Query": "select e.intcol, e.textcol3, e.textcol4 from `user` as e where e.col = :cte_col and e.intcol > 5"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged carries the columns that its term only copies from the CTE",
+    "query": "with recursive cte as (select col, intcol, textcol3, textcol4, 0 as depth from user union select e.col, cte.col, cte.textcol3, cte.col, cte.depth + 1 from cte join user e on e.intcol = cte.col) select col, intcol, textcol3, textcol4, depth from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, intcol, textcol3, textcol4, 0 as depth from user union select e.col, cte.col, cte.textcol3, cte.col, cte.depth + 1 from cte join user e on e.intcol = cte.col) select col, intcol, textcol3, textcol4, depth from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "CarriedColumns": {
+          "1": 0,
+          "2": 2
+        },
+        "Collations": [
+          "0",
+          "1",
+          "2: utf8mb4_general_ci",
+          "3",
+          "4"
+        ],
+        "JoinVars": {
+          "cte_col": 0,
+          "cte_depth": 4,
+          "cte_textcol3": 2
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col, intcol, textcol3, textcol4, 0 as depth from `user` where 1 != 1",
+            "Query": "select col, intcol, textcol3, textcol4, 0 as depth from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.col, :cte_col as col, :cte_textcol3 as textcol3, :cte_col as col, :cte_depth + 1 as `cte.depth + 1` from `user` as e where 1 != 1",
+            "Query": "select e.col, :cte_col as col, :cte_textcol3 as textcol3, :cte_col as col, :cte_depth + 1 as `cte.depth + 1` from `user` as e where e.intcol = :cte_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged does not compare the weight string that ORDER BY adds",
+    "query": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col from cte order by textcol3",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col from cte order by textcol3",
+      "Instructions": {
+        "OperatorType": "Sort",
+        "Variant": "Memory",
+        "OrderBy": "(1|2) ASC",
+        "ResultColumns": 1,
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1: utf8mb4_general_ci"
+            ],
+            "JoinVars": {
+              "cte_col": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select dt.c0 as col, dt.c1 as textcol3, weight_string(dt.c1) from (select col, textcol3 from `user` where 1 != 1) as dt(c0, c1) where 1 != 1",
+                "Query": "select dt.c0 as col, dt.c1 as textcol3, weight_string(dt.c1) from (select col, textcol3 from `user`) as dt(c0, c1)"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.intcol, e.textcol3, weight_string(e.textcol3) from `user` as e where 1 != 1",
+                "Query": "select e.intcol, e.textcol3, weight_string(e.textcol3) from `user` as e where e.col = :cte_col"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged does not limit its rows before removing duplicates",
+    "query": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, textcol3 from cte limit 10",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, textcol3 from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, textcol3 from cte limit 10",
+      "Instructions": {
+        "OperatorType": "Limit",
+        "Count": "10",
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1: utf8mb4_general_ci"
+            ],
+            "JoinVars": {
+              "cte_col": 0
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, textcol3 from `user` where 1 != 1",
+                "Query": "select col, textcol3 from `user`"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.intcol, e.textcol3 from `user` as e where 1 != 1",
+                "Query": "select e.intcol, e.textcol3 from `user` as e where e.col = :cte_col"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged as the source of an insert, where its offsets are planned twice",
+    "query": "insert into user_extra(user_id, col) with recursive cte as (select col, intcol from user union select e.col, e.intcol from cte join user e on e.col = cte.intcol) select col, intcol from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "INSERT",
+      "Original": "insert into user_extra(user_id, col) with recursive cte as (select col, intcol from user union select e.col, e.intcol from cte join user e on e.col = cte.intcol) select col, intcol from cte",
+      "Instructions": {
+        "OperatorType": "Insert",
+        "Variant": "Select",
+        "Keyspace": {
+          "Name": "user",
+          "Sharded": true
+        },
+        "AutoIncrement": "select next :n /* INT64 */ values from seq:Offset(2)",
+        "VindexOffsetFromSelect": {
+          "user_index": "[0]"
+        },
+        "Inputs": [
+          {
+            "OperatorType": "RecurseCTE",
+            "Collations": [
+              "0",
+              "1"
+            ],
+            "JoinVars": {
+              "cte_intcol": 1
+            },
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, intcol from `user` where 1 != 1",
+                "Query": "select col, intcol from `user` lock in share mode"
+              },
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select e.col, e.intcol from `user` as e where 1 != 1",
+                "Query": "select e.col, e.intcol from `user` as e where e.col = :cte_intcol lock in share mode"
+              }
+            ]
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on an aggregate that is not text",
+    "query": "with recursive cte as (select col, count(*) as c from user group by col union select e.intcol, e.col from cte join user e on e.col = cte.col) select col, c from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col, count(*) as c from user group by col union select e.intcol, e.col from cte join user e on e.col = cte.col) select col, c from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0",
+          "1"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Aggregate",
+            "Variant": "Ordered",
+            "Aggregates": "sum_count_star(1) AS c",
+            "GroupBy": "0",
+            "Inputs": [
+              {
+                "OperatorType": "Route",
+                "Variant": "Scatter",
+                "Keyspace": {
+                  "Name": "user",
+                  "Sharded": true
+                },
+                "FieldQuery": "select col, count(*) as c from `user` where 1 != 1 group by col",
+                "OrderBy": "0 ASC",
+                "Query": "select col, count(*) as c from `user` group by col order by col asc"
+              }
+            ]
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.intcol, e.col from `user` as e where 1 != 1",
+            "Query": "select e.intcol, e.col from `user` as e where e.col = :cte_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with an outer join that is not on the CTE",
+    "query": "with recursive cte as (select col from user union select a.col from cte join unsharded u on u.col = cte.col left join unsharded_a a on a.col = u.col) select col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col from user union select a.col from cte join unsharded u on u.col = cte.col left join unsharded_a a on a.col = u.col) select col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from `user` where 1 != 1",
+            "Query": "select col from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select a.col from unsharded as u left join unsharded_a as a on a.col = u.col where 1 != 1",
+            "Query": "select a.col from unsharded as u left join unsharded_a as a on a.col = u.col where u.col = :cte_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "main.unsharded_a",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a column of unknown type",
+    "query": "with recursive cte as (select id, col from user union select e.id, e.col from cte join user e on e.col = cte.col) select id, col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a column of unknown type: id"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a column of a type that cannot be compared",
+    "query": "with recursive cte as (select col, null as parent from user union select e.col, cte.col from cte join user e on e.col = cte.col) select col, parent from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a column of type NULL_TYPE: null as parent"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text expression, whose collation is not reliable",
+    "query": "with recursive cte as (select col, concat(textcol3, 'x') as t from user union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, t from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not a column of a table: concat(textcol3, 'x') as t"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column of a derived table, whose collation is not reliable",
+    "query": "with recursive cte as (select col, t from (select col, max(textcol3) as t from user group by col) as dt union select e.intcol, e.textcol3 from cte join user e on e.col = cte.col) select col, t from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not a column of a table: t"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column in another character set than the connection's",
+    "query": "with recursive cte as (select col, textcol1 from user union select e.intcol, e.textcol1 from cte join user e on e.col = cte.col) select col, textcol1 from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not in the character set of the connection: textcol1"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged on a text column in an unsupported collation",
+    "query": "with recursive cte as (select col, textcol2 from user union select e.col, e.name from cte join user e on e.col = cte.col) select col, textcol2 from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT on a text column that is not in the character set of the connection: textcol2"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a LIMIT on its UNION",
+    "query": "with recursive cte as (select col from user union select e.col from cte join user_extra e on e.col = cte.col limit 10) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT and a LIMIT on the UNION"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a UNION as its seed",
+    "query": "with recursive cte as (select col from user union all select col from user_extra union select e.intcol from cte join music e on e.intcol = cte.col) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with UNION DISTINCT and more than one non-recursive SELECT"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with an outer join on the CTE",
+    "query": "with recursive cte as (select col from user union select u.col from cte left join unsharded u on u.col = cte.col) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an outer join between the CTE and a table in the same route"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with an outer join on the CTE, whose ON clause does not use it",
+    "query": "with recursive cte as (select col from user union select u.col from cte left join unsharded u on u.col = 5) select col from cte",
+    "plan": "VT12001: unsupported: cross-shard recursive CTE with an outer join between the CTE and a table in the same route"
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with an outer join on the CTE that a predicate makes an inner join",
+    "query": "with recursive cte as (select col from user union select u.col from cte left join unsharded u on u.col = cte.col where u.col is not null) select col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col from user union select u.col from cte left join unsharded u on u.col = cte.col where u.col is not null) select col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from `user` where 1 != 1",
+            "Query": "select col from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Unsharded",
+            "Keyspace": {
+              "Name": "main",
+              "Sharded": false
+            },
+            "FieldQuery": "select u.col from unsharded as u where 1 != 1",
+            "Query": "select u.col from unsharded as u where u.col is not null and u.col = :cte_col"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "main.unsharded",
+        "user.user"
+      ]
+    }
+  },
+  {
+    "comment": "Recursive CTE with DISTINCT that cannot be merged with a predicate on the CTE in the WHERE clause of its term",
+    "query": "with recursive cte as (select col from user union select e.col from cte, user_extra e where e.col = cte.col + 1) select col from cte",
+    "plan": {
+      "Type": "Complex",
+      "QueryType": "SELECT",
+      "Original": "with recursive cte as (select col from user union select e.col from cte, user_extra e where e.col = cte.col + 1) select col from cte",
+      "Instructions": {
+        "OperatorType": "RecurseCTE",
+        "Collations": [
+          "0"
+        ],
+        "JoinVars": {
+          "cte_col": 0
+        },
+        "Inputs": [
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select col from `user` where 1 != 1",
+            "Query": "select col from `user`"
+          },
+          {
+            "OperatorType": "Route",
+            "Variant": "Scatter",
+            "Keyspace": {
+              "Name": "user",
+              "Sharded": true
+            },
+            "FieldQuery": "select e.col from user_extra as e where 1 != 1",
+            "Query": "select e.col from user_extra as e where e.col = :cte_col + 1"
+          }
+        ]
+      },
+      "TablesUsed": [
+        "user.user",
+        "user.user_extra"
       ]
     }
   },
