@@ -219,6 +219,76 @@ func TestOrderedAggregateStreamExecuteTruncate(t *testing.T) {
 	utils.MustMatch(t, wantResults, results)
 }
 
+func TestOrderedAggregateStreamExecuteAsync(t *testing.T) {
+	fields := sqltypes.MakeTestFields(
+		"count(*)|.0",
+		"int64|decimal",
+	)
+	shardResults := make([]*sqltypes.Result, 1000)
+	for i := range shardResults {
+		shardResults[i] = sqltypes.MakeTestResult(fields, "1|0.0")
+	}
+	fp := &fakePrimitive{
+		results: shardResults,
+		async:   true,
+	}
+
+	aggr := NewAggregateParam(AggregateSum, 0, nil, "", collations.MySQL8())
+	aggr.OrigOpcode = AggregateCountStar
+
+	oa := &OrderedAggregate{
+		Aggregates:  []*AggregateParams{aggr},
+		GroupByKeys: []*GroupByParams{{KeyCol: 1}},
+		Input:       fp,
+	}
+
+	var results []*sqltypes.Result
+	err := oa.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(qr *sqltypes.Result) error {
+		results = append(results, qr)
+		return nil
+	})
+	require.NoError(t, err)
+
+	wantResults := sqltypes.MakeTestStreamingResults(
+		fields,
+		"1000|0.0",
+	)
+	utils.MustMatch(t, wantResults, results)
+}
+
+func TestOrderedAggregateStreamExecuteGroupByAsync(t *testing.T) {
+	fields := sqltypes.MakeTestFields(
+		"col",
+		"varbinary",
+	)
+	shardResults := make([]*sqltypes.Result, 1000)
+	for i := range shardResults {
+		shardResults[i] = sqltypes.MakeTestResult(fields, "a")
+	}
+	fp := &fakePrimitive{
+		results: shardResults,
+		async:   true,
+	}
+
+	oa := &OrderedAggregate{
+		GroupByKeys: []*GroupByParams{{KeyCol: 0}},
+		Input:       fp,
+	}
+
+	var results []*sqltypes.Result
+	err := oa.TryStreamExecute(t.Context(), &noopVCursor{}, nil, true, func(qr *sqltypes.Result) error {
+		results = append(results, qr)
+		return nil
+	})
+	require.NoError(t, err)
+
+	wantResults := sqltypes.MakeTestStreamingResults(
+		fields,
+		"a",
+	)
+	utils.MustMatch(t, wantResults, results)
+}
+
 func TestOrderedAggregateGetFields(t *testing.T) {
 	input := sqltypes.MakeTestResult(
 		sqltypes.MakeTestFields(
