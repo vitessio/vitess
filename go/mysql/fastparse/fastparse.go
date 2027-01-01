@@ -243,6 +243,8 @@ next:
 //
 // It is equivalent to strconv.ParseFloat(s, 64) in case it succeeds,
 // but on error it will return the best effort value of what it has parsed so far.
+// The error for an unparsed tail keeps s, which must not change before its
+// message is read.
 func ParseFloat64(s string) (float64, error) {
 	if len(s) == 0 {
 		return 0.0, errors.New("cannot parse float64 from empty string")
@@ -267,7 +269,7 @@ func ParseFloat64(s string) (float64, error) {
 	}
 
 	if l < len(s[ws:]) {
-		return val, fmt.Errorf("unparsed tail left after parsing float64 from %q: %q", s, s[ws+uint(l):])
+		return val, &unparsedTailError{s: s, tail: s[ws+uint(l):]}
 	}
 	if errors.Is(err, strconv.ErrRange) {
 		if val < 0 {
@@ -278,6 +280,16 @@ func ParseFloat64(s string) (float64, error) {
 	}
 
 	return val, err
+}
+
+// unparsedTailError builds its message only when it is read: most callers
+// want the value and discard the error.
+type unparsedTailError struct {
+	s, tail string
+}
+
+func (e *unparsedTailError) Error() string {
+	return fmt.Sprintf("unparsed tail left after parsing float64 from %q: %q", e.s, e.tail)
 }
 
 func isSpace(c byte) bool {
