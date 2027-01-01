@@ -54,6 +54,37 @@ func TestTruncateQuery(t *testing.T) {
 			max:   1005,
 			want:  "select * from test where name = 'abc'",
 		},
+		// Exercise byte limits on either side of the multibyte character.
+		{
+			query: "select 'éclair délicieux'",
+			max:   20,
+			want:  "select ' [TRUNCATED]",
+		},
+		{
+			query: "select 'éclair délicieux'",
+			max:   21,
+			want:  "select ' [TRUNCATED]",
+		},
+		{
+			query: "select 'éclair délicieux'",
+			max:   22,
+			want:  "select 'é [TRUNCATED]",
+		},
+		{
+			query: "select 'éclair délicieux'",
+			max:   23,
+			want:  "select 'éc [TRUNCATED]",
+		},
+		{
+			query: "select 'éclair délicieux'",
+			max:   24,
+			want:  "select 'écl [TRUNCATED]",
+		},
+		{
+			query: "select _binary'\x80\x80\x80\x80\x80\x80\x80\x80 trailing bytes'",
+			max:   33,
+			want:  "select _binary'\x80\x80\x80 [TRUNCATED]",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s-%d", tt.query, tt.max), func(t *testing.T) {
