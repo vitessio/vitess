@@ -54,6 +54,7 @@ type sizegen struct {
 	sizes      types.Sizes
 	codegen    map[string]*codeFile
 	known      map[*types.Named]*typeState
+	shared     map[string]bool
 }
 
 type codeFlag uint32
@@ -80,8 +81,17 @@ type typeState struct {
 	pod       bool // struct with only primitives
 }
 
-func newSizegen(mod *packages.Module, sizes types.Sizes) *sizegen {
+// newSizegen returns a sizegen that treats defaultSharedTypes and the shared types as shared.
+func newSizegen(mod *packages.Module, sizes types.Sizes, shared []string) *sizegen {
+	sharedTypes := make(map[string]bool, len(defaultSharedTypes)+len(shared))
+	for _, name := range defaultSharedTypes {
+		sharedTypes[name] = true
+	}
+	for _, name := range shared {
+		sharedTypes[name] = true
+	}
 	return &sizegen{
+		shared:     sharedTypes,
 		DebugTypes: true,
 		mod:        mod,
 		sizes:      sizes,
@@ -507,6 +517,12 @@ func (sizegen *sizegen) sizeStmtForType(fieldName *jen.Statement, field types.Ty
 		}), codeWithUnsafe | keyFlag | valFlag
 
 	case *types.Pointer:
+		if named, ok := types.Unalias(node.Elem()).(*types.Named); ok && sizegen.shared[named.String()] {
+			// The pointee is shared by every holder of the pointer, so it is not
+			// owned by the object being sized. Only the pointer itself, which is
+			// already part of the size of the enclosing struct, is counted.
+			return nil, 0
+		}
 		if basic, ok := node.Elem().(*types.Basic); ok {
 			stmts := []jen.Code{
 				jen.Id("size").Op("+=").Do(mallocsize(jen.Lit(sizegen.sizes.Sizeof(basic)))),
@@ -591,18 +607,29 @@ var defaultGenTypes = []string{
 	"vitess.io/vitess/go/sqltypes.Result",
 }
 
+// defaultSharedTypes are process-wide objects that are referenced, but not owned,
+// by the types we generate size info for. Following pointers to them would charge
+// the full size of the shared object to every holder. Only pointers whose type is
+// statically known are skipped; one held in a non-empty interface is still sized.
+var defaultSharedTypes = []string{
+	"vitess.io/vitess/go/mysql/collations.Environment",
+	"vitess.io/vitess/go/vt/sqlparser.Parser",
+	"vitess.io/vitess/go/vt/vtenv.Environment",
+}
+
 func main() {
 	var (
-		patterns, generate []string
-		verify             bool
+		patterns, generate, shared []string
+		verify                     bool
 	)
 
 	pflag.StringSliceVar(&patterns, "in", []string{`./go/...`}, "Go packages to load the generator")
 	pflag.StringSliceVar(&generate, "gen", defaultGenTypes, "Typename of the Go struct to generate size info for")
+	pflag.StringSliceVar(&shared, "shared", nil, "Typename of a shared type that is referenced by pointer but not owned, so its size is not counted, in addition to the default shared types")
 	pflag.BoolVar(&verify, "verify", false, "ensure that the generated files are correct")
 	pflag.Parse()
 
-	result, err := GenerateSizeHelpers(patterns, generate)
+	result, err := GenerateSizeHelpers(patterns, generate, shared)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -647,9 +674,30 @@ func VerifyFilesOnDisk(result map[string]*jen.File) (errors []error) {
 	return errors
 }
 
+// resolveSharedAliases replaces each shared type name that is an alias with the name of the
+// type it stands for, because pointers are matched against the name of their target type.
+func resolveSharedAliases(scopes map[string]*types.Scope, shared []string) []string {
+	resolved := make([]string, len(shared))
+	for i, name := range shared {
+		resolved[i] = name
+		pkgname, typename, ok := strings.CutLast(name, ".")
+		if !ok || scopes[pkgname] == nil {
+			continue
+		}
+		if obj := scopes[pkgname].Lookup(typename); obj != nil {
+			if named, ok := types.Unalias(obj.Type()).(*types.Named); ok {
+				resolved[i] = named.String()
+			}
+		}
+	}
+	return resolved
+}
+
 // GenerateSizeHelpers generates the auxiliary code that implements CachedSize helper methods
-// for all the types listed in typePatterns
-func GenerateSizeHelpers(packagePatterns []string, typePatterns []string) (map[string]*jen.File, error) {
+// for all the types listed in typePatterns. Pointers to defaultSharedTypes and to any of the sharedTypes are not followed.
+// This only applies to pointers whose type is statically known to point to a shared type: a pointer held in a
+// non-empty interface is still sized through its CachedSize method, so it can charge the shared object.
+func GenerateSizeHelpers(packagePatterns []string, typePatterns []string, sharedTypes []string) (map[string]*jen.File, error) {
 	loaded, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesSizes | packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports | packages.NeedModule,
 	}, packagePatterns...)
@@ -661,12 +709,12 @@ func GenerateSizeHelpers(packagePatterns []string, typePatterns []string) (map[s
 		return nil, err
 	}
 
-	sizegen := newSizegen(loaded[0].Module, loaded[0].TypesSizes)
-
 	scopes := make(map[string]*types.Scope)
 	for _, pkg := range loaded {
 		scopes[pkg.PkgPath] = pkg.Types.Scope()
 	}
+
+	sizegen := newSizegen(loaded[0].Module, loaded[0].TypesSizes, resolveSharedAliases(scopes, sharedTypes))
 
 	for _, gen := range typePatterns {
 		pkgname, typename, ok := strings.CutLast(gen, ".")
@@ -681,7 +729,10 @@ func GenerateSizeHelpers(packagePatterns []string, typePatterns []string) (map[s
 
 		if typename == "*" {
 			for _, name := range scope.Names() {
-				sizegen.generateKnownType(scope.Lookup(name).Type().(*types.Named))
+				// An alias has no helper of its own: it is generated for the type it names.
+				if named, ok := scope.Lookup(name).Type().(*types.Named); ok {
+					sizegen.generateKnownType(named)
+				}
 			}
 		} else {
 			tt := scope.Lookup(typename)

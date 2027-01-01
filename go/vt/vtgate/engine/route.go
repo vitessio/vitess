@@ -81,8 +81,10 @@ type Route struct {
 	// Query specifies the query to be executed.
 	Query string
 
-	// QueryStatement is the parsed AST of Query
-	QueryStatement sqlparser.Statement
+	// WarmingReadQuery is Query without its FOR UPDATE lock clause. It is only set
+	// when Query has one and the route can warm replicas, and is used instead of
+	// Query for warming replica reads.
+	WarmingReadQuery string
 
 	// FieldQuery specifies the query to be executed for a GetFieldInfo request.
 	FieldQuery string
@@ -524,11 +526,19 @@ func orderByToString(in any) string {
 	return obp.String()
 }
 
-func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, queries []*querypb.BoundQuery) {
+// CanWarmReplicaReads returns whether the route's opcode supports warming replica
+// reads, so a warming query is only worth keeping for routes that return true.
+func (route *Route) CanWarmReplicaReads() bool {
 	switch route.Opcode {
 	case Unsharded, Scatter, Equal, EqualUnique, IN, MultiEqual:
-		// no-op
+		return true
 	default:
+		return false
+	}
+}
+
+func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, queries []*querypb.BoundQuery) {
+	if !route.CanWarmReplicaReads() {
 		return
 	}
 
@@ -538,11 +548,11 @@ func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCurs
 
 	// Remove FOR UPDATE locks for warming reads if present
 	warmingQueries := queries
-	if modifiedQuery, ok := removeForUpdateLocks(route.QueryStatement); ok {
+	if route.WarmingReadQuery != "" {
 		warmingQueries = make([]*querypb.BoundQuery, len(queries))
 		for i, query := range queries {
 			warmingQueries[i] = &querypb.BoundQuery{
-				Sql:           modifiedQuery,
+				Sql:           route.WarmingReadQuery,
 				BindVariables: query.BindVariables,
 			}
 		}
@@ -592,12 +602,9 @@ func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCurs
 	}(replicaVCursor)
 }
 
-func removeForUpdateLocks(stmt sqlparser.Statement) (string, bool) {
-	sel, ok := stmt.(sqlparser.SelectStatement)
-	if !ok {
-		return "", false
-	}
-
+// RemoveForUpdateLocks returns the query for sel with its FOR UPDATE lock clause
+// removed, and whether sel had such a clause.
+func RemoveForUpdateLocks(sel sqlparser.SelectStatement) (string, bool) {
 	lock := sel.GetLock()
 	if lock != sqlparser.ForUpdateLock &&
 		lock != sqlparser.ForUpdateLockNoWait &&
@@ -605,8 +612,19 @@ func removeForUpdateLocks(stmt sqlparser.Statement) (string, bool) {
 		return "", false
 	}
 
-	clonedSel := sqlparser.CloneSelectStatement(sel)
-	clonedSel.SetLock(sqlparser.NoLock)
+	// Copy only the root: rendering reads the children, and the lock is a field of the root.
+	var unlocked sqlparser.SelectStatement
+	switch sel := sel.(type) {
+	case *sqlparser.Select:
+		cp := *sel
+		unlocked = &cp
+	case *sqlparser.Union:
+		cp := *sel
+		unlocked = &cp
+	default:
+		return "", false
+	}
+	unlocked.SetLock(sqlparser.NoLock)
 
-	return sqlparser.String(clonedSel), true
+	return sqlparser.String(unlocked), true
 }
