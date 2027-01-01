@@ -43,10 +43,13 @@ import (
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/mysqlctl"
 	"vitess.io/vitess/go/vt/schemadiff"
+	"vitess.io/vitess/go/vt/sqlparser"
+	"vitess.io/vitess/go/vt/vterrors"
 	vttablet "vitess.io/vitess/go/vt/vttablet/common"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	tabletmanagerdatapb "vitess.io/vitess/go/vt/proto/tabletmanagerdata"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 )
 
 // TestSetStateFailureClassified checks that a failed state save is classified
@@ -387,6 +390,17 @@ func TestDeferSecondaryKeys(t *testing.T) {
 		StrictIndexOrdering: false,
 	}
 
+	// saveEarlierAction saves a post copy action for t1 as an earlier attempt
+	// of the stream would have, e.g. one that failed before dropping the keys.
+	saveEarlierAction := func(task string) error {
+		action, err := json.Marshal(PostCopyAction{Type: PostCopyActionSQL, Task: fmt.Sprintf(task, dbName)})
+		if err != nil {
+			return err
+		}
+		_, err = dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.post_copy_action (vrepl_id, table_name, action) values (%d, 't1', '%s')", id, action), 1)
+		return err
+	}
+
 	tests := []struct {
 		name                  string
 		tableName             string
@@ -561,6 +575,94 @@ func TestDeferSecondaryKeys(t *testing.T) {
 			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
 		},
 		{
+			// The AUTO_INCREMENT column c1 isn't first in the primary key, so key c1 is the
+			// only index that MySQL accepts for it and dropping it fails with ER_WRONG_AUTO_KEY.
+			name:         "AutoIncOnlySK",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int not null auto_increment, primary key (id, c1), key c1 (c1))",
+			strippedDDL:  "create table t1 (id int not null, c1 int not null auto_increment, primary key (id, c1), key c1 (c1))",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_Reshard),
+		},
+		{
+			name:         "AutoInc2SK",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c2 (c2), key c1 (c1))",
+			strippedDDL:  "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1 (c1))",
+			actionDDL:    "alter table %s.t1 add key c2 (c2)",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
+		},
+		{
+			// Only one index needs to start with the AUTO_INCREMENT column, so the others are deferred.
+			name:         "AutoInc2SKSameFirstColumn",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1_c2 (c1, c2), key c1 (c1))",
+			strippedDDL:  "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1_c2 (c1, c2))",
+			actionDDL:    "alter table %s.t1 add key c1 (c1)",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
+		},
+		{
+			// The primary key starts with the AUTO_INCREMENT column, so every secondary key is deferred.
+			name:         "AutoIncPK1SK",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null auto_increment, c1 int default null, primary key (id), key id_c1 (id, c1))",
+			strippedDDL:  "create table t1 (id int not null auto_increment, c1 int default null, primary key (id))",
+			actionDDL:    "alter table %s.t1 add key id_c1 (id, c1)",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_Reshard),
+		},
+		{
+			// An earlier version saved this post copy action and then failed to drop key c1
+			// with ER_WRONG_AUTO_KEY. Nothing is deferred now, and the post copy action is
+			// deleted, as key c1 is still there.
+			name:         "AutoIncOnlySKEarlierAction",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int not null auto_increment, primary key (id, c1), key c1 (c1))",
+			strippedDDL:  "create table t1 (id int not null, c1 int not null auto_increment, primary key (id, c1), key c1 (c1))",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_Reshard),
+			preStashHook: func() error { return saveEarlierAction("alter table %s.t1 add key c1 (c1)") },
+		},
+		{
+			// As above, with another key that is deferred now.
+			name:         "AutoInc2SKEarlierAction",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1 (c1), key c2 (c2))",
+			strippedDDL:  "create table t1 (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1 (c1))",
+			actionDDL:    "alter table %s.t1 add key c2 (c2)",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_Reshard),
+			preStashHook: func() error { return saveEarlierAction("alter table %s.t1 add key c1 (c1), add key c2 (c2)") },
+		},
+		{
+			// An earlier attempt saved its post copy action but didn't drop key c1.
+			name:         "2SKEarlierActionNotDropped",
+			tableName:    "t1",
+			initialDDL:   "create table t1 (id int not null, c1 int default null, c2 int default null, primary key (id), key c1 (c1), key c2 (c2))",
+			strippedDDL:  "create table t1 (id int not null, c1 int default null, c2 int default null, primary key (id))",
+			actionDDL:    "alter table %s.t1 add key c1 (c1), add key c2 (c2)",
+			WorkflowType: int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
+			preStashHook: func() error { return saveEarlierAction("alter table %s.t1 add key c1 (c1)") },
+		},
+		{
+			// An earlier attempt dropped key c2, so it must still be re-added.
+			name:                  "1SKEarlierActionDropped",
+			tableName:             "t1",
+			initialDDL:            "create table t1 (id int not null, c1 int default null, c2 int default null, primary key (id), key c1 (c1))",
+			strippedDDL:           "create table t1 (id int not null, c1 int default null, c2 int default null, primary key (id))",
+			actionDDL:             "alter table %s.t1 add key c1 (c1), add key c2 (c2)",
+			WorkflowType:          int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
+			expectFinalSchemaDiff: true,
+			preStashHook:          func() error { return saveEarlierAction("alter table %s.t1 add key c2 (c2)") },
+		},
+		{
+			// Fulltext keys aren't deferred, so a retry after the other keys were dropped
+			// finds nothing left to do.
+			name:          "1SK1FTRetry",
+			tableName:     "t1",
+			initialDDL:    "create table t1 (id int not null, c1 int default null, txt text, primary key (id), key c1 (c1), fulltext key txt (txt))",
+			strippedDDL:   "create table t1 (id int not null, c1 int default null, txt text, primary key (id), fulltext key txt (txt))",
+			actionDDL:     "alter table %s.t1 add key c1 (c1)",
+			WorkflowType:  int32(binlogdatapb.VReplicationWorkflowType_MoveTables),
+			postStashHook: func() error { return stashSecondaryKeysAsRetry(ctx, vr, "t1") },
+		},
+		{
 			name:            "2SKRetryNoErr",
 			tableName:       "t1",
 			initialDDL:      "create table t1 (id int not null, c1 int default null, c2 int default null, primary key (id), key c1 (c1), key c2 (c2))",
@@ -650,7 +752,7 @@ func TestDeferSecondaryKeys(t *testing.T) {
 			// If the table has any secondary keys, drop them and
 			// store an ALTER TABLE statement to re-add them after
 			// the table is copied.
-			err = vr.stashSecondaryKeys(ctx, tcase.tableName)
+			err = stashSecondaryKeysAsRetry(ctx, vr, tcase.tableName)
 			if tcase.wantStashErr != "" {
 				require.EqualError(t, err, tcase.wantStashErr)
 			} else {
@@ -713,6 +815,505 @@ func TestDeferSecondaryKeys(t *testing.T) {
 				"Expected %d post copy action records, got %d", expectedPostCopyActionRecs, len(res.Rows))
 		})
 	}
+}
+
+// TestDeferrableSecondaryKeys tests which secondary keys can be dropped for
+// the copy phase: MySQL needs an index that starts with the AUTO_INCREMENT
+// column and with the columns of each foreign key, on either side of it.
+func TestDeferrableSecondaryKeys(t *testing.T) {
+	tests := []struct {
+		name           string
+		createTable    string
+		referencingFKs [][]string
+		want           []string
+	}{
+		{
+			name:        "no requirements",
+			createTable: "create table t1 (id int not null, c1 int, c2 int, primary key (id), key c1 (c1), key c2 (c2))",
+			want:        []string{"c1", "c2"},
+		},
+		{
+			name:        "fulltext keys aren't deferred",
+			createTable: "create table t1 (id int not null, c1 int, txt text, primary key (id), key c1 (c1), fulltext key txt (txt))",
+			want:        []string{"c1"},
+		},
+		{
+			name:        "auto_increment column not first in the primary key",
+			createTable: "create table t1 (id int not null, c1 int not null auto_increment, c2 int, primary key (id, c1), key c2 (c2), key c1 (c1))",
+			want:        []string{"c2"},
+		},
+		{
+			name:        "auto_increment column first in the primary key",
+			createTable: "create table t1 (id int not null auto_increment, c1 int, primary key (id), key id_c1 (id, c1))",
+			want:        []string{"id_c1"},
+		},
+		{
+			name:        "foreign key served by an index that starts with its columns",
+			createTable: "create table t1 (id int not null, a int, b int, primary key (id), key a_b (a, b), key b (b), foreign key (a) references t2 (id))",
+			want:        []string{"b"},
+		},
+		{
+			name:        "foreign key served by the primary key",
+			createTable: "create table t1 (id int not null, c1 int, primary key (id), key id (id), key c1 (c1), foreign key (id) references t2 (id))",
+			want:        []string{"id", "c1"},
+		},
+		{
+			name:        "foreign key columns in another order don't count",
+			createTable: "create table t1 (id int not null, a int, b int, primary key (id), key b_a (b, a), key a_b (a, b), foreign key (a, b) references t2 (x, y))",
+			want:        []string{"b_a"},
+		},
+		{
+			name:        "column prefix index doesn't count",
+			createTable: "create table t1 (id int not null, s varchar(100), primary key (id), key s10 (s(10)), key s (s), foreign key (s) references t2 (s))",
+			want:        []string{"s10"},
+		},
+		{
+			name:           "referenced by another table",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c2"},
+		},
+		{
+			name:           "referenced by another table on the primary key",
+			createTable:    "create table t1 (id int not null, c1 int, primary key (id), key c1 (c1))",
+			referencingFKs: [][]string{{"id"}},
+			want:           []string{"c1"},
+		},
+		{
+			// MySQL 8.4 with restrict_fk_on_non_standard_key only accepts c1 for the foreign key.
+			name:           "referenced columns prefer a unique key on exactly them",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int not null, primary key (id), unique key c1_c2 (c1, c2), unique key c1 (c1))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c1_c2"},
+		},
+		{
+			name:           "referenced columns fall back to an index that starts with them",
+			createTable:    "create table t1 (id int not null, c1 int not null, c2 int not null, primary key (id), key c2 (c2), key c1_c2 (c1, c2))",
+			referencingFKs: [][]string{{"c1"}},
+			want:           []string{"c2"},
+		},
+		{
+			name:           "one index serves several requirements",
+			createTable:    "create table t1 (id int not null, a int not null, b int not null, primary key (id), key a (a), unique key a_b (a, b), foreign key (a) references t2 (id))",
+			referencingFKs: [][]string{{"a", "b"}},
+			want:           []string{"a"},
+		},
+		{
+			name:           "self-referencing foreign key",
+			createTable:    "create table t1 (id int not null, code int not null, parent_code int, c1 int, primary key (id), unique key code (code), key parent_code (parent_code), key c1 (c1), foreign key (parent_code) references t1 (code))",
+			referencingFKs: [][]string{{"code"}},
+			want:           []string{"c1"},
+		},
+	}
+	parser := sqlparser.NewTestParser()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmt, err := parser.ParseStrictDDL(tt.createTable)
+			require.NoError(t, err)
+			createTable, ok := stmt.(*sqlparser.CreateTable)
+			require.True(t, ok)
+			var got []string
+			for _, index := range deferrableSecondaryKeys(createTable.GetTableSpec(), tt.referencingFKs) {
+				got = append(got, index.Info.Name.String())
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestStashSecondaryKeysReferencedTable tests that the keys of a table that
+// foreign keys reference are deferred, except the ones that the foreign keys
+// need, and that they are restored after the copy.
+func TestStashSecondaryKeysReferencedTable(t *testing.T) {
+	ctx := t.Context()
+	tests := []struct {
+		name         string
+		parent       string
+		children     []string
+		wantStripped []string
+	}{
+		{
+			name:         "single column",
+			parent:       "create table stash_parent (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			children:     []string{"create table stash_child (id int not null, p_c1 int not null, primary key (id), key p_c1 (p_c1), foreign key (p_c1) references stash_parent (c1))"},
+			wantStripped: []string{"c1", "PRIMARY"},
+		},
+		{
+			// The foreign key references (y, x), so x_y doesn't serve it.
+			name:         "multiple columns in index order",
+			parent:       "create table stash_parent (id int not null, x int not null, y int not null, primary key (id), unique key x_y (x, y), unique key y_x (y, x))",
+			children:     []string{"create table stash_child (id int not null, p_y int not null, p_x int not null, primary key (id), key p_y_p_x (p_y, p_x), foreign key (p_y, p_x) references stash_parent (y, x))"},
+			wantStripped: []string{"PRIMARY", "y_x"},
+		},
+		{
+			name:         "child in another database",
+			parent:       "create table stash_parent (id int not null, c1 int not null, c2 int, primary key (id), unique key c1 (c1), key c2 (c2))",
+			children:     []string{"create table stash_other.stash_child (id int not null, p_c1 int not null, primary key (id), key p_c1 (p_c1), foreign key (p_c1) references " + vrepldb + ".stash_parent (c1))"},
+			wantStripped: []string{"c1", "PRIMARY"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vr, dbClient := newStashTestVReplicator(t)
+			_, err := dbClient.ExecuteFetch("create database if not exists stash_other", 1)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := dbClient.ExecuteFetch("drop database if exists stash_other", 1)
+				assert.NoError(t, err)
+			})
+			createStashTestTable(t, dbClient, "stash_parent", tt.parent)
+			for _, child := range tt.children {
+				_, err := dbClient.ExecuteFetch(child, 1)
+				require.NoError(t, err)
+			}
+			t.Cleanup(func() {
+				for _, child := range []string{"stash_child", "stash_other.stash_child"} {
+					_, err := dbClient.ExecuteFetch("drop table if exists "+child, 1)
+					assert.NoError(t, err)
+				}
+			})
+			wantIndexes := tableIndexNames(t, dbClient, "stash_parent")
+
+			referencingFKs, err := vr.getReferencingForeignKeys(ctx)
+			require.NoError(t, err)
+			require.NoError(t, vr.stashSecondaryKeys(ctx, "stash_parent", referencingFKs["stash_parent"], nil))
+			assert.Equal(t, tt.wantStripped, tableIndexNames(t, dbClient, "stash_parent"))
+
+			require.NoError(t, vr.execPostCopyActions(ctx, ctx, "stash_parent"))
+			assert.Equal(t, wantIndexes, tableIndexNames(t, dbClient, "stash_parent"))
+		})
+	}
+}
+
+// newStashTestVReplicator returns a vreplicator for a MoveTables stream and a
+// DB client using the test database, for tests that stash secondary keys.
+func newStashTestVReplicator(t *testing.T) (*vreplicator, binlogplayer.DBClient) {
+	tablet := addTablet(100)
+	t.Cleanup(func() { deleteTablet(tablet) })
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter: &binlogdatapb.Filter{
+			Rules: []*binlogdatapb.Rule{{Match: "/.*"}},
+		},
+	}
+	id := int32(1)
+	stats := binlogplayer.NewStats()
+	t.Cleanup(stats.Stop)
+	dbClient := playerEngine.dbClientFactoryFiltered()
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+	dbName := dbClient.DBName()
+	_, err := dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.vreplication (id, workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, options) values (%d, 'test', '', '', 99999, 99999, 0, 0, 'Running', '%s', '{}') on duplicate key update workflow='test', source='', pos='', max_tps=99999, max_replication_lag=99999, time_updated=0, transaction_timestamp=0, state='Running', db_name='%s'",
+		id, dbName, dbName), 1)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, query := range []string{
+			"delete from _vt.post_copy_action",
+			fmt.Sprintf("delete from _vt.vreplication where id = %d", id),
+		} {
+			_, err := dbClient.ExecuteFetch(query, 1)
+			assert.NoError(t, err)
+		}
+	})
+	_, err = dbClient.ExecuteFetch("use "+dbName, 1)
+	require.NoError(t, err)
+	vr := newVReplicator(id, bls, newTabletConnector(tablet), stats, dbClient, env.Mysqld, playerEngine, vttablet.DefaultVReplicationConfig)
+	vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_MoveTables)
+	return vr, dbClient
+}
+
+// createStashTestTable creates a table in the test database and drops it when
+// the test ends.
+func createStashTestTable(t *testing.T, dbClient binlogplayer.DBClient, name, createTable string) {
+	t.Cleanup(func() {
+		_, err := dbClient.ExecuteFetch("drop table if exists "+name, 1)
+		assert.NoError(t, err)
+	})
+	_, err := dbClient.ExecuteFetch(createTable, 1)
+	require.NoError(t, err)
+}
+
+// tableIndexNames returns the names of the table's indexes, in order.
+func tableIndexNames(t *testing.T, dbClient binlogplayer.DBClient, tableName string) []string {
+	res, err := dbClient.ExecuteFetch(fmt.Sprintf("select distinct index_name from information_schema.statistics where table_schema=database() and table_name='%s' order by index_name", tableName), 10)
+	require.NoError(t, err)
+	var names []string
+	for _, row := range res.Rows {
+		names = append(names, row[0].ToString())
+	}
+	return names
+}
+
+// TestDeferSecondaryKeysShardMergeEarlierActions tests a shard merge whose two
+// streams an earlier version left with the same post copy action, after it
+// failed to drop the AUTO_INCREMENT column's only key. One stream then defers
+// the other key, the other one has nothing left to defer, and both post copy
+// actions must still succeed when the latter finishes copying first.
+func TestDeferSecondaryKeysShardMergeEarlierActions(t *testing.T) {
+	ctx := t.Context()
+	tablet := addTablet(100)
+	defer deleteTablet(tablet)
+	dbClient := playerEngine.dbClientFactoryFiltered()
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+	dbName := dbClient.DBName()
+	const tableName = "stash_merge"
+	t.Cleanup(func() {
+		_, err := dbClient.ExecuteFetch("drop table if exists "+dbName+"."+tableName, 1)
+		assert.NoError(t, err)
+		_, err = dbClient.ExecuteFetch("delete from _vt.post_copy_action where table_name='"+tableName+"'", 1)
+		assert.NoError(t, err)
+		_, err = dbClient.ExecuteFetch("delete from _vt.vreplication where id in (1, 2)", 1)
+		assert.NoError(t, err)
+	})
+	_, err := dbClient.ExecuteFetch(fmt.Sprintf("create table %s.%s (id int not null, c1 int not null auto_increment, c2 int default null, primary key (id, c1), key c1 (c1), key c2 (c2))", dbName, tableName), 1)
+	require.NoError(t, err)
+
+	earlier, err := json.Marshal(PostCopyAction{
+		Type: PostCopyActionSQL,
+		Task: fmt.Sprintf("alter table %s.%s add key c1 (c1), add key c2 (c2)", dbName, tableName),
+	})
+	require.NoError(t, err)
+	stats := binlogplayer.NewStats()
+	defer stats.Stop()
+	newStream := func(id int32) *vreplicator {
+		_, err := dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.vreplication (id, workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, options) values (%d, 'test', '', '', 99999, 99999, 0, 0, 'Running', '%s', '{}')", id, dbName), 1)
+		require.NoError(t, err)
+		_, err = dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.post_copy_action (vrepl_id, table_name, action) values (%d, '%s', '%s')", id, tableName, earlier), 1)
+		require.NoError(t, err)
+		bls := &binlogdatapb.BinlogSource{
+			Keyspace: env.KeyspaceName,
+			Shard:    env.ShardName,
+			Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}},
+		}
+		vr := newVReplicator(id, bls, newTabletConnector(tablet), stats, dbClient, env.Mysqld, playerEngine, vttablet.DefaultVReplicationConfig)
+		vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_Reshard)
+		return vr
+	}
+	first, second := newStream(1), newStream(2)
+
+	// The first stream defers key c2, the second one finds nothing left to defer.
+	require.NoError(t, stashSecondaryKeysAsRetry(ctx, first, tableName))
+	require.NoError(t, stashSecondaryKeysAsRetry(ctx, second, tableName))
+
+	indexes := func() []string {
+		qr, err := dbClient.ExecuteFetch(fmt.Sprintf("select distinct index_name from information_schema.statistics where table_schema='%s' and table_name='%s' order by index_name", dbName, tableName), -1)
+		require.NoError(t, err)
+		var names []string
+		for _, row := range qr.Rows {
+			names = append(names, row[0].ToString())
+		}
+		return names
+	}
+
+	// The second stream finishes copying first, and leaves re-adding key c2 to the
+	// first one, as their post copy actions are the same.
+	require.NoError(t, second.execPostCopyActions(ctx, ctx, tableName))
+	assert.Equal(t, []string{"c1", "PRIMARY"}, indexes())
+	require.NoError(t, first.execPostCopyActions(ctx, ctx, tableName))
+	assert.Equal(t, []string{"c1", "c2", "PRIMARY"}, indexes())
+	qr, err := dbClient.ExecuteFetch("select id from _vt.post_copy_action where table_name='"+tableName+"'", -1)
+	require.NoError(t, err)
+	assert.Empty(t, qr.Rows)
+}
+
+// TestMergeEarlierPostCopyAction tests merging the stream's post copy action
+// from an earlier attempt into the one that it is about to save.
+func TestMergeEarlierPostCopyAction(t *testing.T) {
+	ctx := t.Context()
+	tablet := addTablet(100)
+	defer deleteTablet(tablet)
+	dbClient := playerEngine.dbClientFactoryFiltered()
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+	dbName := dbClient.DBName()
+	const id, tableName = int32(1), "stash_merge_earlier"
+	t.Cleanup(func() {
+		_, err := dbClient.ExecuteFetch("drop table if exists "+dbName+"."+tableName, 1)
+		assert.NoError(t, err)
+		_, err = dbClient.ExecuteFetch("delete from _vt.post_copy_action where table_name='"+tableName+"'", 1)
+		assert.NoError(t, err)
+	})
+	// The table has key c1, and key c2 was dropped.
+	_, err := dbClient.ExecuteFetch(fmt.Sprintf("create table %s.%s (id int not null, c1 int default null, c2 int default null, primary key (id), key c1 (c1))", dbName, tableName), 1)
+	require.NoError(t, err)
+
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}},
+	}
+	stats := binlogplayer.NewStats()
+	defer stats.Stop()
+	vr := newVReplicator(id, bls, newTabletConnector(tablet), stats, dbClient, env.Mysqld, playerEngine, vttablet.DefaultVReplicationConfig)
+	vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_Reshard)
+	sqlAction := func(task string) string {
+		action, err := json.Marshal(PostCopyAction{Type: PostCopyActionSQL, Task: fmt.Sprintf(task, dbName+"."+tableName)})
+		require.NoError(t, err)
+		return string(action)
+	}
+
+	tests := []struct {
+		name string
+		// earlier is the post copy action that an earlier attempt saved.
+		earlier string
+		// reAdd re-adds the keys that the stream is about to drop.
+		reAdd    string
+		want     string
+		wantCode vtrpcpb.Code
+	}{
+		{
+			name:    "earlier key dropped",
+			earlier: sqlAction("alter table %s add key c2 (c2)"),
+			reAdd:   "alter table %s add key c1 (c1)",
+			want:    "alter table %s add key c1 (c1), add key c2 (c2)",
+		},
+		{
+			name:    "earlier key still there",
+			earlier: sqlAction("alter table %s add key c1 (c1)"),
+			reAdd:   "alter table %s add key c1 (c1)",
+			want:    "alter table %s add key c1 (c1)",
+		},
+		{
+			// Another stream of a shard merge dropped key c2 after this stream
+			// decided to drop it, so it must be re-added once.
+			name:    "key dropped meanwhile",
+			earlier: sqlAction("alter table %s add key c2 (c2)"),
+			reAdd:   "alter table %s add key c1 (c1), add key c2 (c2)",
+			want:    "alter table %s add key c1 (c1), add key c2 (c2)",
+		},
+		{
+			name:     "task not a string",
+			earlier:  `{"type": 1, "task": 3}`,
+			reAdd:    "alter table %s add key c1 (c1)",
+			wantCode: vtrpcpb.Code_FAILED_PRECONDITION,
+		},
+		{
+			name:     "not a SQL action",
+			earlier:  fmt.Sprintf(`{"type": %d, "task": "alter table %s.%s add key c2 (c2)"}`, PostCopyActionNone, dbName, tableName),
+			reAdd:    "alter table %s add key c1 (c1)",
+			wantCode: vtrpcpb.Code_FAILED_PRECONDITION,
+		},
+		{
+			name:     "not an ALTER TABLE",
+			earlier:  sqlAction("drop table %s"),
+			reAdd:    "alter table %s add key c1 (c1)",
+			wantCode: vtrpcpb.Code_FAILED_PRECONDITION,
+		},
+		{
+			name:     "not only adding keys",
+			earlier:  sqlAction("alter table %s add key c2 (c2), drop key c1"),
+			reAdd:    "alter table %s add key c1 (c1)",
+			wantCode: vtrpcpb.Code_FAILED_PRECONDITION,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmt, err := vr.vre.env.Parser().ParseStrictDDL(fmt.Sprintf(tt.reAdd, dbName+"."+tableName))
+			require.NoError(t, err)
+			alterReAdd := stmt.(*sqlparser.AlterTable)
+
+			earlierID, err := vr.mergeEarlierPostCopyAction(ctx, tableName, &savedPostCopyAction{id: 7, action: tt.earlier}, alterReAdd)
+			if tt.wantCode != vtrpcpb.Code_OK {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantCode, vterrors.Code(err), err.Error())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, uint64(7), earlierID)
+			assert.Equal(t, fmt.Sprintf(tt.want, dbName+"."+tableName), sqlparser.String(alterReAdd))
+		})
+	}
+}
+
+// TestInitTablesForCopySerializable tests that the copy phase defers secondary
+// keys when the stream's client uses the SERIALIZABLE isolation level, which
+// turns plain reads in a transaction into locking reads.
+func TestInitTablesForCopySerializable(t *testing.T) {
+	ctx := t.Context()
+	tablet := addTablet(100)
+	defer deleteTablet(tablet)
+	dbClient := playerEngine.dbClientFactoryFiltered()
+	require.NoError(t, dbClient.Connect())
+	t.Cleanup(dbClient.Close)
+	dbName := dbClient.DBName()
+	const id, tableName = int32(1), "stash_serializable"
+	cleanup := func() {
+		for _, query := range []string{
+			"drop table if exists " + dbName + "." + tableName,
+			fmt.Sprintf("delete from _vt.post_copy_action where vrepl_id = %d", id),
+			fmt.Sprintf("delete from _vt.copy_state where vrepl_id = %d", id),
+			fmt.Sprintf("delete from _vt.vreplication_log where vrepl_id = %d", id),
+		} {
+			_, err := dbClient.ExecuteFetch(query, 1)
+			assert.NoError(t, err)
+		}
+	}
+	t.Cleanup(func() {
+		cleanup()
+		_, err := dbClient.ExecuteFetch(fmt.Sprintf("delete from _vt.vreplication where id = %d", id), 1)
+		assert.NoError(t, err)
+	})
+	_, err := dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.vreplication (id, workflow, source, pos, max_tps, max_replication_lag, time_updated, transaction_timestamp, state, db_name, workflow_type, defer_secondary_keys, options) values (%d, 'test', '', '', 99999, 99999, 0, 0, 'Init', '%s', %d, 1, '{}')",
+		id, dbName, binlogdatapb.VReplicationWorkflowType_Reshard), 1)
+	require.NoError(t, err)
+	_, err = dbClient.ExecuteFetch("set session transaction isolation level serializable", 1)
+	require.NoError(t, err)
+
+	bls := &binlogdatapb.BinlogSource{
+		Keyspace: env.KeyspaceName,
+		Shard:    env.ShardName,
+		Filter:   &binlogdatapb.Filter{Rules: []*binlogdatapb.Rule{{Match: tableName}}},
+	}
+	stats := binlogplayer.NewStats()
+	defer stats.Stop()
+	vr := newVReplicator(id, bls, newTabletConnector(tablet), stats, dbClient, env.Mysqld, playerEngine, vttablet.DefaultVReplicationConfig)
+	vr.WorkflowType = int32(binlogdatapb.VReplicationWorkflowType_Reshard)
+
+	for name, earlier := range map[string]string{
+		"no earlier post copy action": "",
+		"earlier post copy action":    "alter table %s add key c1 (c1)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cleanup()
+			_, err := dbClient.ExecuteFetch(fmt.Sprintf("create table %s.%s (id int not null, c1 int default null, c2 int default null, primary key (id), key c1 (c1), key c2 (c2))", dbName, tableName), 1)
+			require.NoError(t, err)
+			if earlier != "" {
+				// An earlier attempt saved its post copy action but didn't drop the key.
+				action, err := json.Marshal(PostCopyAction{Type: PostCopyActionSQL, Task: fmt.Sprintf(earlier, dbName+"."+tableName)})
+				require.NoError(t, err)
+				_, err = dbClient.ExecuteFetch(fmt.Sprintf("insert into _vt.post_copy_action (vrepl_id, table_name, action) values (%d, '%s', %s)", id, tableName, encodeString(string(action))), 1)
+				require.NoError(t, err)
+			}
+			vr.colInfoMap, err = vr.buildColInfoMap(ctx)
+			require.NoError(t, err)
+
+			require.NoError(t, newVCopier(vr).initTablesForCopy(ctx))
+
+			qr, err := dbClient.ExecuteFetch(fmt.Sprintf("select action from _vt.post_copy_action where vrepl_id=%d and table_name='%s'", id, tableName), 1)
+			require.NoError(t, err)
+			require.Len(t, qr.Rows, 1)
+			var action PostCopyAction
+			require.NoError(t, json.Unmarshal([]byte(qr.Rows[0][0].ToString()), &action))
+			assert.Equal(t, fmt.Sprintf("alter table %s.%s add key c1 (c1), add key c2 (c2)", dbName, tableName), action.Task)
+			qr, err = dbClient.ExecuteFetch(fmt.Sprintf("select distinct index_name from information_schema.statistics where table_schema='%s' and table_name='%s'", dbName, tableName), -1)
+			require.NoError(t, err)
+			require.Len(t, qr.Rows, 1)
+			assert.Equal(t, "PRIMARY", qr.Rows[0][0].ToString())
+		})
+	}
+}
+
+// stashSecondaryKeysAsRetry stashes the table's secondary keys like a new
+// attempt of the stream's copy phase, which first reads the post copy actions
+// that earlier attempts saved.
+func stashSecondaryKeysAsRetry(ctx context.Context, vr *vreplicator, tableName string) error {
+	earlier, err := vr.getPostCopyActions()
+	if err != nil {
+		return err
+	}
+	return vr.stashSecondaryKeys(ctx, tableName, nil, earlier[tableName])
 }
 
 // TestCancelledDeferSecondaryKeys tests that the ALTER
@@ -1005,7 +1606,7 @@ func TestCancelledDeferSecondaryKeys(t *testing.T) {
 			})
 
 			// Setup the ALTER work.
-			err = vr.stashSecondaryKeys(ctx, tableName)
+			err = vr.stashSecondaryKeys(ctx, tableName, nil, nil)
 			require.NoError(t, err)
 
 			stopCtx, interrupt := tc.setup(t)
