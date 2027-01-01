@@ -1217,7 +1217,7 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 		streamType := StreamTypeUnknown
 
 		for _, rule := range vrs.BinlogSource.Filter.Rules {
-			typ, err := sm.templatizeRule(ctx, rule)
+			typ, err := sm.templatizeRule(ctx, vrs.BinlogSource, rule)
 			if err != nil {
 				return nil, err
 			}
@@ -1246,7 +1246,7 @@ func (sm *StreamMigrator) templatize(ctx context.Context, tabletStreams []*VRepl
 
 // templatizeRule replaces keyrange values with keyRangePlaceholder, which
 // createTargetStreams then substitutes with each target shard's key range.
-func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb.Rule) (StreamType, error) {
+func (sm *StreamMigrator) templatizeRule(ctx context.Context, bls *binlogdatapb.BinlogSource, rule *binlogdatapb.Rule) (StreamType, error) {
 	vtable, ok := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
 	if !ok && !schema.IsInternalOperationTableName(rule.Match) {
 		return StreamTypeUnknown, fmt.Errorf("table %v not found in vschema", rule.Match)
@@ -1265,7 +1265,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	case rule.Filter == vreplication.ExcludeStr:
 		return StreamTypeUnknown, fmt.Errorf("unexpected rule in vreplication: %v", rule)
 	default:
-		if err := sm.templatizeKeyRange(ctx, rule); err != nil {
+		if err := sm.templatizeKeyRange(ctx, bls, rule); err != nil {
 			return StreamTypeUnknown, err
 		}
 
@@ -1273,7 +1273,7 @@ func (sm *StreamMigrator) templatizeRule(ctx context.Context, rule *binlogdatapb
 	}
 }
 
-func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogdatapb.Rule) error {
+func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, bls *binlogdatapb.BinlogSource, rule *binlogdatapb.Rule) error {
 	statement, err := sm.parser.Parse(rule.Filter)
 	if err != nil {
 		return err
@@ -1296,12 +1296,15 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 			continue
 		}
 
+		// in_keyrange takes either just the key range, or all of the vindex
+		// columns followed by the vindex and the key range, the same forms
+		// that VStreamer accepts. The key range is always the last argument.
 		var krExpr sqlparser.Expr
-		switch len(funcExpr.Exprs) {
-		case 1:
+		switch n := len(funcExpr.Exprs); {
+		case n == 1:
 			krExpr = funcExpr.Exprs[0]
-		case 3:
-			krExpr = funcExpr.Exprs[2]
+		case n >= 3:
+			krExpr = funcExpr.Exprs[n-1]
 		default:
 			return fmt.Errorf("unexpected in_keyrange parameters: %v", sqlparser.String(funcExpr))
 		}
@@ -1317,12 +1320,54 @@ func (sm *StreamMigrator) templatizeKeyRange(ctx context.Context, rule *binlogda
 
 	// There was no in_keyrange expression. Create a new one.
 	vtable := sm.ts.SourceKeyspaceSchema().Tables[rule.Match]
-	inkr := sqlparser.NewFuncExpr("in_keyrange",
-		sqlparser.NewColName(vtable.ColumnVindexes[0].Columns[0].String()),
-		sqlparser.NewStrLiteral(vtable.ColumnVindexes[0].Type),
-		sqlparser.NewStrLiteral(keyRangePlaceholder))
-	sel.AddWhere(inkr)
+	cv := vtable.ColumnVindexes[0]
+	args := make([]sqlparser.Expr, 0, len(cv.Columns)+2)
+	for _, col := range cv.Columns {
+		// The filter runs against the source table, whose column can have
+		// a different name than the target table's vindex column.
+		colName, err := matchColInSelect(col, sel)
+		if err != nil {
+			return err
+		}
+		args = append(args, &sqlparser.ColName{Name: colName.Name})
+	}
+	vindexName, err := sm.inKeyrangeVindexName(ctx, bls, vtable, cv)
+	if err != nil {
+		return err
+	}
+	args = append(args, sqlparser.NewStrLiteral(vindexName), sqlparser.NewStrLiteral(keyRangePlaceholder))
+	sel.AddWhere(sqlparser.NewFuncExpr("in_keyrange", args...))
 	return setTemplatizedFilter(rule, statement)
+}
+
+// inKeyrangeVindexName returns the name by which the source VStreamer of the
+// stream with binlog source bls finds the vindex cv of table vtable.
+func (sm *StreamMigrator) inKeyrangeVindexName(ctx context.Context, bls *binlogdatapb.BinlogSource, vtable *vindexes.BaseTable, cv *vindexes.ColumnVindex) (string, error) {
+	// Name the vindex by its keyspace qualified name, as the materializer
+	// does for the forward streams, so that VStreamer builds it with its
+	// params. A vindex built from its type alone has no params.
+	if bls.ExternalCluster == "" {
+		return fmt.Sprintf("%s.%s", vtable.Keyspace.Name, cv.Name), nil
+	}
+	// A stream from an external cluster only sees that cluster's vschema,
+	// where this keyspace's qualified name may not resolve. A single-column
+	// vindex without params keeps the type name used before, for
+	// compatibility. VStreamer first looks that name up as a vindex name in
+	// the external vschema, so it can be ambiguous or resolve to another
+	// vindex there, and only creates the vindex from its type if no vindex
+	// has that name. Any other vindex cannot be created from its type, so it
+	// is expected in the external keyspace under the same name, as the
+	// materializer expects.
+	if len(cv.Columns) == 1 {
+		vschema, err := sm.ts.TopoServer().GetVSchema(ctx, vtable.Keyspace.Name)
+		if err != nil {
+			return "", vterrors.Wrapf(err, "failed to get the vschema for keyspace %s", vtable.Keyspace.Name)
+		}
+		if len(vschema.GetVindexes()[cv.Name].GetParams()) == 0 {
+			return cv.Type, nil
+		}
+	}
+	return fmt.Sprintf("%s.%s", bls.Keyspace, cv.Name), nil
 }
 
 // setTemplatizedFilter sets rule's filter to statement, into which exactly one
