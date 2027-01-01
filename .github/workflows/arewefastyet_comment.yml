@@ -17,8 +17,8 @@ jobs:
       name: github-app
       deployment: false
     timeout-minutes: 5
-    # Skip the other vitessio repositories, such as vitess-security.
-    if: (github.repository_owner != 'vitessio' || github.repository == 'vitessio/vitess') && github.event.label.name == 'Benchmark me'
+    # Only run in vitessio/vitess, not in forks or the other vitessio repositories.
+    if: github.repository == 'vitessio/vitess' && github.event.label.name == 'Benchmark me'
 
     steps:
       - name: Harden the runner (Audit all outbound calls)

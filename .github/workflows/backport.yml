@@ -28,8 +28,8 @@ jobs:
       name: github-app
       deployment: false
     timeout-minutes: 10
-    # Skip the other vitessio repositories, such as vitess-security.
-    if: (github.repository_owner != 'vitessio' || github.repository == 'vitessio/vitess') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    # Only run in vitessio/vitess, not in forks or the other vitessio repositories.
+    if: github.repository == 'vitessio/vitess' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
