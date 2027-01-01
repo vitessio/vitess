@@ -512,6 +512,18 @@ func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 	if err := ts.removeMirrorRules(ctx); err != nil {
 		return err
 	}
+	return ts.deleteCellMirrorRules(ctx)
+}
+
+// deleteCellMirrorRules removes this workflow's mirror rules from each cell's
+// SrvVSchema in place using a version-checked update, preserving other fields
+// such as routing rules. Unlike deleteMirrorRules, it does not skip partial or
+// multi-tenant migrations so MoveTablesCreate rollback can clear orphaned rules
+// even after removing global ones.
+func (ts *trafficSwitcher) deleteCellMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+		return nil
+	}
 	cells, err := ts.TopoServer().GetKnownCells(ctx)
 	if err != nil {
 		return err

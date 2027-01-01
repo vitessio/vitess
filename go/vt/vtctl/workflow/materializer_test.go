@@ -1605,6 +1605,7 @@ func TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails(t *testing.
 		return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
 			Workflow:     request.Workflow,
 			WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+			Options:      `{"tenant_id": "123"}`,
 			Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 				{
 					Id: 1,
@@ -1698,6 +1699,7 @@ func TestMoveTablesCreateRollbackFailsOnMissingCellSrvVSchemaWhenRestoreFails(t 
 		return &tabletmanagerdatapb.ReadVReplicationWorkflowResponse{
 			Workflow:     request.Workflow,
 			WorkflowType: binlogdatapb.VReplicationWorkflowType_MoveTables,
+			Options:      `{"tenant_id": "123"}`,
 			Streams: []*tabletmanagerdatapb.ReadVReplicationWorkflowResponse_Stream{
 				{
 					Id: 1,

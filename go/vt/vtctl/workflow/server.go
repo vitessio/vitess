@@ -1337,7 +1337,11 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			// would publish that broken state, so only remove the mirror rules
 			// from the cells without publishing the unrestored vschema.
 			if restoreFailed {
-				if cerr := ts.deleteMirrorRules(ctx); cerr != nil {
+				// removeMirrorRules already updated the global topology above;
+				// clear any remaining cell copies directly (including for
+				// partial/multi-tenant creates) without rebuilding the
+				// unrestored target vschema.
+				if cerr := ts.deleteCellMirrorRules(ctx); cerr != nil {
 					err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
 				}
 			} else if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
