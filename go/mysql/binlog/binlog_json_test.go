@@ -17,6 +17,8 @@ limitations under the License.
 package binlog
 
 import (
+	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -342,6 +344,91 @@ func TestParseBinaryJSONDiffPathEscaping(t *testing.T) {
 			val, err := ParseBinaryJSONDiff(data)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, val.RawStr())
+		})
+	}
+}
+
+func TestParseBinaryJSONDiffLongLengths(t *testing.T) {
+	testcases := []struct {
+		name      string
+		length    int
+		encoded   []byte
+		stringLen int
+	}{
+		{name: "127", length: 127, encoded: []byte{0x7f}, stringLen: 125},
+		{name: "128", length: 128, encoded: []byte{0x80}, stringLen: 126},
+		{name: "153", length: 153, encoded: []byte{0x99}, stringLen: 150},
+		{name: "250", length: 250, encoded: []byte{0xfa}, stringLen: 247},
+		{name: "251", length: 251, encoded: []byte{0xfc, 0xfb, 0x00}, stringLen: 248},
+		{name: "303", length: 303, encoded: []byte{0xfc, 0x2f, 0x01}, stringLen: 300},
+		{name: "65536", length: 65536, encoded: []byte{0xfd, 0x00, 0x00, 0x01}, stringLen: 65532},
+		// Use a small payload to exercise the 8-byte form without a large allocation.
+		{name: "8-byte length", length: 303, encoded: []byte{0xfe, 0x2f, 0x01, 0, 0, 0, 0, 0, 0}, stringLen: 300},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "$." + strings.Repeat("a", tc.length-2)
+			text := strings.Repeat("b", tc.stringLen)
+			// Inside binary JSON, string lengths still use 7-bit varints.
+			value := binary.AppendUvarint([]byte{jsonString}, uint64(len(text)))
+			value = append(value, text...)
+			require.Len(t, value, tc.length)
+			for _, op := range []struct {
+				typ  jsonDiffOp
+				name string
+			}{
+				{jsonDiffOpReplace, "JSON_REPLACE"},
+				{jsonDiffOpInsert, "JSON_INSERT"},
+				{jsonDiffOpRemove, "JSON_REMOVE"},
+			} {
+				t.Run(op.name, func(t *testing.T) {
+					data := append([]byte{byte(op.typ)}, tc.encoded...)
+					data = append(data, path...)
+					expected := op.name + "(%s, _utf8mb4'" + path + "'"
+					if op.typ != jsonDiffOpRemove {
+						data = append(data, tc.encoded...)
+						data = append(data, value...)
+						expected += ", CAST(JSON_QUOTE(_utf8mb4'" + text + "') as JSON)"
+					}
+					expected += ")"
+					val, err := ParseBinaryJSONDiff(data)
+					require.NoError(t, err)
+					require.Equal(t, expected, val.RawStr())
+
+					// Check that the next diff starts at the correct position.
+					data = append(data, byte(jsonDiffOpRemove), 5, '$', '.', 'e', 'n', 'd')
+					val, err = ParseBinaryJSONDiff(data)
+					require.NoError(t, err)
+					require.Equal(t, "JSON_REMOVE("+expected+", _utf8mb4'$.end')", val.RawStr())
+				})
+			}
+		})
+	}
+}
+
+func TestParseBinaryJSONDiffInvalidLengths(t *testing.T) {
+	testcases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "missing"},
+		{name: "truncated 2-byte length", data: []byte{0xfc, 1}},
+		{name: "truncated 3-byte length", data: []byte{0xfd, 1, 0}},
+		{name: "truncated 8-byte length", data: []byte{0xfe, 1, 0, 0, 0, 0, 0, 0}},
+		{name: "null marker", data: []byte{0xfb}},
+		{name: "invalid marker", data: []byte{0xff}},
+		{name: "missing payload", data: []byte{0x80}},
+		{name: "length overflows int", data: []byte{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := append([]byte{byte(jsonDiffOpRemove)}, tc.data...)
+			_, err := ParseBinaryJSONDiff(data)
+			require.ErrorContains(t, err, "cannot read JSON diff path length")
+
+			data = append([]byte{byte(jsonDiffOpReplace), 3, '$', '.', 'a'}, tc.data...)
+			_, err = ParseBinaryJSONDiff(data)
+			require.ErrorContains(t, err, "cannot read JSON diff value length")
 		})
 	}
 }

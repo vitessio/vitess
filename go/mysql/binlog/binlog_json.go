@@ -196,7 +196,10 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 		outer = true
 
 		// Read the JSON document path that we want to operate on.
-		pathLen, readTo := readVariableLength(data, pos)
+		pathLen, readTo, err := readJSONDiffLength(data, pos)
+		if err != nil {
+			return sqltypes.Value{}, vterrors.Wrapf(err, "cannot read JSON diff path length")
+		}
 		pos = readTo
 		path := data[pos : pos+pathLen]
 		pos += pathLen
@@ -213,7 +216,10 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 
 		diff.WriteString(", ")
 		// Read the value that we want to set.
-		valueLen, readTo := readVariableLength(data, pos)
+		valueLen, readTo, err := readJSONDiffLength(data, pos)
+		if err != nil {
+			return sqltypes.Value{}, vterrors.Wrapf(err, "cannot read JSON diff value length for path %q", path)
+		}
 		pos = readTo
 		// Parse the native JSON type and its value that we want to set
 		// (string, number, object, array, null).
@@ -230,6 +236,44 @@ func ParseBinaryJSONDiff(data []byte) (sqltypes.Value, error) {
 	}
 
 	return sqltypes.MakeTrusted(sqltypes.Expression, diff.Bytes()), nil
+}
+
+// readJSONDiffLength reads a net_field_length() integer, not the 7-bit
+// variable-length integer used inside binary JSON values. It also checks that
+// the payload fits and returns the position immediately after the length.
+func readJSONDiffLength(data []byte, pos int) (int, int, error) {
+	if pos < 0 || pos >= len(data) {
+		return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "missing JSON diff field length at position %d", pos)
+	}
+	marker := data[pos]
+	pos++
+	length := uint64(marker)
+	size := 0
+	switch marker {
+	case 0xfc:
+		size = 2
+	case 0xfd:
+		size = 3
+	case 0xfe:
+		size = 8
+	case 0xfb, 0xff:
+		return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "invalid JSON diff field length marker: %d", marker)
+	}
+	if size > len(data)-pos {
+		return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "truncated JSON diff field length at position %d", pos-1)
+	}
+	if size != 0 {
+		length = 0
+		for i := range size {
+			length |= uint64(data[pos+i]) << (8 * i)
+		}
+		pos += size
+	}
+	// Check before converting to int to avoid overflow for 8-byte lengths.
+	if length > uint64(len(data)-pos) {
+		return 0, 0, vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "JSON diff field length %d exceeds available bytes", length)
+	}
+	return int(length), pos, nil
 }
 
 // jsonDataType has the values used in the mysql json binary representation to denote types.
