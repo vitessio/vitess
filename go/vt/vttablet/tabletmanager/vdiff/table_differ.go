@@ -424,10 +424,18 @@ func (td *tableDiffer) startSourceDataStreams(ctx context.Context) error {
 // reported for a VStreamRows query and returns it re-encoded. Only the source
 // positions are decoded, because they are the ones written into the target
 // streams' stop_pos; nothing reads the target's snapshot position.
+//
+// A position that does not parse is returned as an ERWrongValue error. The
+// engine persists last_error as text and rebuilds it before deciding whether
+// to retry, and an error without an errno is rebuilt as ERUnknownError, which
+// counts as ephemeral: the engine would then restart the vdiff, and stop and
+// restart the target workflow, every 30 seconds for as long as the source
+// keeps reporting the position.
 func decodeSnapshotPosition(gtid string, tablet *topodatapb.Tablet) (string, error) {
 	pos, err := replication.DecodePosition(gtid)
 	if err != nil {
-		return "", vterrors.Wrapf(err, "invalid snapshot position from tablet %s", topoproto.TabletAliasString(tablet.Alias))
+		return "", sqlerror.NewSQLErrorf(sqlerror.ERWrongValue, sqlerror.SSUnknownSQLState,
+			"invalid snapshot position from tablet %s: %v", topoproto.TabletAliasString(tablet.Alias), err)
 	}
 	return replication.EncodePosition(pos), nil
 }
