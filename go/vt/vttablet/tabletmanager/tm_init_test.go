@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -1367,21 +1368,27 @@ func TestValidateFlags(t *testing.T) {
 }
 
 // TestStartFailureStopsBackgroundGoroutines checks that a failed Start promptly
-// stops the keyspace rebuild and shard sync goroutines it has spawned. They use
-// the topo server, which the caller may close as soon as Start has returned.
+// stops the keyspace rebuild, shard sync and shard health monitor goroutines it
+// has spawned. They use the topo server, which the caller may close as soon as
+// Start has returned.
 func TestStartFailureStopsBackgroundGoroutines(t *testing.T) {
 	savedInterval := rebuildKeyspaceRetryInterval
 	t.Cleanup(func() { rebuildKeyspaceRetryInterval = savedInterval })
 	// Start can only return in time if stopping the keyspace rebuild interrupts
 	// its wait between retries.
 	rebuildKeyspaceRetryInterval = time.Hour
+	savedTrackHealth := trackShardTabletHealth
+	t.Cleanup(func() { trackShardTabletHealth = savedTrackHealth })
+	trackShardTabletHealth = true
 
 	tests := []struct {
 		name string
 		// failStart makes Start fail after it has spawned the goroutines.
-		failStart     func(t *testing.T, factory *memorytopo.Factory)
-		wantErr       string
-		wantShardSync bool
+		failStart func(t *testing.T, factory *memorytopo.Factory)
+		wantErr   string
+		// wantShardLoops is set if Start gets far enough to start the shard sync
+		// loop and the shard health monitor.
+		wantShardLoops bool
 	}{
 		{
 			name: "createKeyspaceShard fails after starting the keyspace rebuild",
@@ -1391,15 +1398,15 @@ func TestStartFailureStopsBackgroundGoroutines(t *testing.T) {
 			wantErr: "failed to read SrvVSchema",
 		},
 		{
-			name: "handleRestore fails after starting the keyspace rebuild and shard sync",
+			name: "handleRestore fails after starting all of them",
 			failStart: func(t *testing.T, _ *memorytopo.Factory) {
 				// --restore-from-backup without a my.cnf makes Start fail in handleRestore.
 				savedRestore := restoreFromBackup
 				t.Cleanup(func() { restoreFromBackup = savedRestore })
 				restoreFromBackup = true
 			},
-			wantErr:       "without a my.cnf file",
-			wantShardSync: true,
+			wantErr:        "without a my.cnf file",
+			wantShardLoops: true,
 		},
 	}
 	for _, tt := range tests {
@@ -1436,8 +1443,9 @@ func TestStartFailureStopsBackgroundGoroutines(t *testing.T) {
 			rebuildDone, shardSyncDone := tm._rebuildKeyspaceDone, tm._shardSyncDone
 			tm.mutex.Unlock()
 			require.NotNil(t, rebuildDone, "Start should have started a keyspace rebuild before failing")
-			if tt.wantShardSync {
+			if tt.wantShardLoops {
 				require.NotNil(t, shardSyncDone, "Start should have started the shard sync loop before failing")
+				require.NotNil(t, tm.shardHealthMonitor, "Start should have started the shard health monitor before failing")
 			}
 
 			assertStopped := func(name string, done <-chan struct{}) {
@@ -1448,9 +1456,68 @@ func TestStartFailureStopsBackgroundGoroutines(t *testing.T) {
 				}
 			}
 			assertStopped("rebuildKeyspace", rebuildDone)
-			if tt.wantShardSync {
+			if tt.wantShardLoops {
 				assertStopped("shardSyncLoop", shardSyncDone)
+				tm.shardHealthMonitor.mu.Lock()
+				defer tm.shardHealthMonitor.mu.Unlock()
+				assert.True(t, tm.shardHealthMonitor.stopped, "shard health monitor is still running after Start failed")
 			}
 		})
 	}
+}
+
+// TestStartWithRestoreKeepsBackgroundGoroutines checks that a Start that hands
+// over to a restore in the background counts as successful, and so leaves the
+// keyspace rebuild and shard sync goroutines running. Nothing starts them again:
+// without shard sync, a tablet that later becomes primary would not notice that
+// another primary has taken over.
+func TestStartWithRestoreKeepsBackgroundGoroutines(t *testing.T) {
+	savedInterval, savedRestore := rebuildKeyspaceRetryInterval, restoreFromBackup
+	t.Cleanup(func() { rebuildKeyspaceRetryInterval, restoreFromBackup = savedInterval, savedRestore })
+	rebuildKeyspaceRetryInterval = time.Hour
+	restoreFromBackup = true
+
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "cell1")
+	// With only one of two shards populated the keyspace rebuild keeps
+	// retrying, so its goroutine never exits on its own.
+	tablet := newTestTablet(t, 1, "ks", "-80", nil)
+	fakeDb := newTestMysqlDaemon(t, 1)
+	// The database exists already, so the restore finds nothing to do.
+	fakeDb.FetchSuperQueryMap = map[string]*sqltypes.Result{
+		"SHOW DATABASES": sqltypes.MakeTestResult(sqltypes.MakeTestFields("Database", "varchar"), "vt_ks"),
+	}
+	tm := &TabletManager{
+		BatchCtx:            ctx,
+		TopoServer:          ts,
+		Cnf:                 &mysqlctl.Mycnf{DataDir: filepath.Join(t.TempDir(), "data")},
+		MysqlDaemon:         fakeDb,
+		DBConfigs:           &dbconfigs.DBConfigs{},
+		SemiSyncMonitor:     semisyncmonitor.CreateTestSemiSyncMonitor(fakeDb.DB(), exporter),
+		QueryServiceControl: tabletservermock.NewController(),
+	}
+	require.NoError(t, tm.Start(tablet, nil))
+	t.Cleanup(tm.Stop)
+
+	tm.mutex.Lock()
+	rebuildDone, shardSyncDone := tm._rebuildKeyspaceDone, tm._shardSyncDone
+	tm.mutex.Unlock()
+	assertRunning := func(name string, done <-chan struct{}) {
+		require.NotNil(t, done, "Start should have started the "+name+" goroutine")
+		select {
+		case <-done:
+			assert.Fail(t, name+" goroutine was stopped although Start succeeded")
+		default:
+		}
+	}
+	assertRunning("rebuildKeyspace", rebuildDone)
+	assertRunning("shardSyncLoop", shardSyncDone)
+
+	// The restore goroutine opens the state manager last. Wait for that, so the
+	// goroutine does not outlive the test.
+	require.Eventually(t, func() bool {
+		tm.tmState.mu.Lock()
+		defer tm.tmState.mu.Unlock()
+		return tm.tmState.isOpen
+	}, 30*time.Second, 10*time.Millisecond, "the restore did not finish")
 }
