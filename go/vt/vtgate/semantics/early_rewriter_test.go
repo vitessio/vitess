@@ -562,6 +562,9 @@ func TestHavingColumnName(t *testing.T) {
 		sql:    "select id, sum(t1.foo) as XYZ from t1 having sum(XYZ) > 1",
 		expErr: "Invalid use of group function",
 	}, {
+		sql:    "select missing + 2 as foo from t1 having foo = 42",
+		expErr: "Unknown column 'missing' in 'having clause'",
+	}, {
 		sql:     "select foo + 2 as foo from t1 having foo = 42",
 		expSQL:  "select foo + 2 as foo from t1 having t1.foo + 2 = 42",
 		expDeps: TS0,
@@ -691,6 +694,9 @@ func TestOrderByColumnName(t *testing.T) {
 	}, {
 		sql:    "select id, sum(foo) as sumOfFoo from t1 order by max(sumOfFoo)",
 		expErr: "Invalid use of group function",
+	}, {
+		sql:    "select id, sum(missing) as sumOfMissing from t1 order by sumOfMissing",
+		expErr: "column 'missing' not found",
 	}, {
 		sql:     "select id, sum(foo) as foo from t1 order by foo + 1",
 		expSQL:  "select id, sum(foo) as foo from t1 order by foo + 1 asc",

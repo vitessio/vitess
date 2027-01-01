@@ -262,10 +262,23 @@ func canIgnoreOrdering(ctx *plancontext.PlanningContext, expr sqlparser.Expr) bo
 	case *sqlparser.NullVal, *sqlparser.Literal, *sqlparser.Argument:
 		return true
 	case *sqlparser.Subquery:
-		return ctx.SemTable.RecursiveDeps(expr).IsEmpty()
+		return ctx.SemTable.RecursiveDeps(expr).IsEmpty() && !hasUnresolvedColumn(ctx, expr)
 	default:
 		return false
 	}
+}
+
+// hasUnresolvedColumn returns true if semantic analysis could not bind one of the columns in the expression,
+// which means that the dependencies of the expression are incomplete.
+func hasUnresolvedColumn(ctx *plancontext.PlanningContext, expr sqlparser.Expr) (found bool) {
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if col, ok := node.(*sqlparser.ColName); ok {
+			_, bound := ctx.SemTable.Direct[col]
+			found = found || !bound
+		}
+		return !found, nil
+	}, expr)
+	return found
 }
 
 func (qp *QueryProjection) calculateDistinct(ctx *plancontext.PlanningContext) {

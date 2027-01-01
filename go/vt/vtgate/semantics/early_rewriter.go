@@ -694,11 +694,8 @@ func (r *earlyRewriter) fillInQualifiers(cursor *sqlparser.CopyOnWriteCursor) {
 	if !ok || col.Qualifier.NonEmpty() {
 		return
 	}
-	ts, found := r.binder.direct[col]
-	if !found {
-		panic("uh oh")
-	}
-	offset := ts.TableOffset()
+	// a column that could not be resolved has no binding, and stays unqualified as well
+	offset := r.binder.direct[col].TableOffset()
 	if offset < 0 {
 		// this is a column that is not coming from a table - it's an alias introduced in a SELECT expression
 		// Example: select (1+1) as foo from bar order by foo
