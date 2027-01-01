@@ -261,6 +261,7 @@ type shardLockUnavailableError struct{ cause error }
 
 func (e *shardLockUnavailableError) Error() string { return e.cause.Error() }
 func (e *shardLockUnavailableError) Cause() error  { return e.cause }
+func (e *shardLockUnavailableError) Unwrap() error { return e.cause }
 
 // BuildTabletFromInput builds a tablet record from input parameters.
 func BuildTabletFromInput(alias *topodatapb.TabletAlias, port, grpcPort int32, db *dbconfigs.DBConfigs, collationEnv *collations.Environment) (*topodatapb.Tablet, error) {
@@ -1515,7 +1516,8 @@ type errantGTIDsError struct {
 	error
 }
 
-func (e *errantGTIDsError) Cause() error { return e.error }
+func (e *errantGTIDsError) Cause() error  { return e.error }
+func (e *errantGTIDsError) Unwrap() error { return e.error }
 
 // fenceRevertTimeout bounds fenceFormerPrimary's revert after a failure, which
 // runs after the caller's deadline when that deadline caused the failure.

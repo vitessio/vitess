@@ -233,6 +233,11 @@ func (o *VitessError) Cause() error {
 	return o.Err
 }
 
+// Unwrap lets errors.Is and errors.As see the error a VitessError carries.
+func (o *VitessError) Unwrap() error {
+	return o.Err
+}
+
 var _ error = (*VitessError)(nil)
 
 // errorWithoutState is an error that does not have any state, e.g. the state will be unknown
