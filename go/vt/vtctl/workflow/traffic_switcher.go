@@ -524,16 +524,10 @@ func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
 			return nil
 		})
 		if err != nil {
-			if topo.IsErrType(err, topo.NoNode) {
-				// A missing SrvVSchema does not mean vtgate stopped mirroring:
-				// VSchemaManager keeps its cached schema on NoNode, so publish a
-				// fresh schema without this workflow's rules before destructive
-				// cleanup instead of skipping the cell.
-				if rerr := ts.TopoServer().RebuildSrvVSchema(ctx, []string{cell}); rerr != nil {
-					return vterrors.Wrapf(rerr, "failed to rebuild SrvVSchema in cell %s", cell)
-				}
-				continue
-			}
+			// A missing SrvVSchema does not mean vtgate stopped mirroring:
+			// VSchemaManager keeps its cached schema on NoNode, and rebuilding the
+			// cell from global topology could publish unsafe target routes or an
+			// unrestored vschema. Fail the cleanup instead.
 			return vterrors.Wrapf(err, "failed to update SrvVSchema in cell %s", cell)
 		}
 	}

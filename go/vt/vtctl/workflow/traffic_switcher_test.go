@@ -792,31 +792,23 @@ func TestDeleteMirrorRulesSkipsCellsWithoutRules(t *testing.T) {
 	require.Empty(t, got)
 }
 
-// TestDeleteMirrorRulesRepublishesMissingCellSrvVSchema verifies that
-// deleteMirrorRules republishes a clean SrvVSchema when a cell's SrvVSchema is
-// missing, instead of skipping the cell (vtgate may retain its cached schema)
-// or failing cleanup for cells that never had mirror rules.
-func TestDeleteMirrorRulesRepublishesMissingCellSrvVSchema(t *testing.T) {
+// TestDeleteMirrorRulesFailsOnMissingCellSrvVSchema verifies that a missing
+// cell SrvVSchema fails deleteMirrorRules instead of being skipped or rebuilt
+// from global topology (which could publish unsafe target routes or an
+// unrestored vschema).
+func TestDeleteMirrorRulesFailsOnMissingCellSrvVSchema(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	env, ts := newTrafficSwitcherEnv(t, []string{"t1"}, "sourceks", []string{"0"}, "targetks", []string{"0"}, "wf1")
 	defer env.close()
 
-	require.NoError(t, topotools.SaveRoutingRules(ctx, env.ts, map[string][]string{
-		"t1": {"sourceks.t1"},
-	}))
 	require.NoError(t, env.ts.RebuildSrvVSchema(ctx, nil))
 	require.NoError(t, env.ts.DeleteSrvVSchema(ctx, defaultCellName))
 
-	require.NoError(t, ts.deleteMirrorRules(ctx))
-
-	srvVSchema, err := env.ts.GetSrvVSchema(ctx, defaultCellName)
-	require.NoError(t, err)
-	require.Empty(t, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
-	require.Equal(t, map[string][]string{
-		"t1": {"sourceks.t1"},
-	}, topotools.GetRoutingRulesMap(srvVSchema.GetRoutingRules()))
+	err := ts.deleteMirrorRules(ctx)
+	require.ErrorContains(t, err, "failed to update SrvVSchema in cell")
+	require.ErrorContains(t, err, "node doesn't exist")
 }
 
 // TestDeleteMirrorRulesFailsOnCellSrvVSchemaReadError verifies that a failure
