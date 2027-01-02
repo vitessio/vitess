@@ -838,9 +838,16 @@ func (hc *HealthCheckImpl) Close() error {
 	}
 	hc.healthByAlias = nil
 	hc.healthData = nil
+	hc.mu.Unlock()
+
+	// Stop waits for the watcher goroutine, which may need hc.mu to finish a callback,
+	// so it must not be called with hc.mu held. healthByAlias is nil by now, so such a
+	// callback does nothing.
 	for _, tw := range hc.topoWatchers {
 		tw.Stop()
 	}
+
+	hc.mu.Lock()
 	for s := range hc.subscribers {
 		close(s)
 	}
