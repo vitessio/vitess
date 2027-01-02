@@ -176,11 +176,11 @@ func replaceWithNamedPipe(t *testing.T, path string) {
 	require.NoError(t, syscall.Mkfifo(path, 0o600))
 }
 
-// returnsWithin runs reload, which may read the named pipe pipe, and returns
+// returnsWithin runs reload, which may read the named pipes pipes, and returns
 // its error, failing the test if it does not return within 30 seconds. It then
 // releases the reads that reload waits on, one by one, so that a reload left
-// waiting on the pipe does not hold up the tests after this one.
-func returnsWithin(t *testing.T, pipe string, reload func() error) error {
+// waiting on a pipe does not hold up the tests after this one.
+func returnsWithin(t *testing.T, reload func() error, pipes ...string) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- reload() }()
@@ -188,13 +188,16 @@ func returnsWithin(t *testing.T, pipe string, reload func() error) error {
 	case err := <-done:
 		return err
 	case <-time.After(30 * time.Second):
-		t.Errorf("a reload must not wait on the named pipe %s", pipe)
+		t.Errorf("a reload must not wait on the named pipes %v", pipes)
 	}
 	for {
-		// Opening a named pipe to write without waiting succeeds only while
-		// a reader waits on it, and closing it ends that reader's read.
-		if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			w.Close()
+		for _, pipe := range pipes {
+			// Opening a named pipe to write without waiting succeeds only
+			// while a reader waits on it, and closing it ends that reader's
+			// read.
+			if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				w.Close()
+			}
 		}
 		select {
 		case err := <-done:
@@ -241,11 +244,11 @@ func TestReadTLSFileLeavesANamedPipeToItsWriter(t *testing.T) {
 	}
 
 	var got []byte
-	err := returnsWithin(t, pipe, func() error {
+	err := returnsWithin(t, func() error {
 		var err error
 		got, err = readTLSFile(pipe, false)
 		return err
-	})
+	}, pipe)
 	require.NoError(t, err)
 	require.Equal(t, want, got, "the writer of a named pipe that a reload refused must still serve what it holds to the next reader")
 	require.NoError(t, <-written)
@@ -327,24 +330,25 @@ func TestFirstLoadsDoNotWaitOnAFirstLoadReadingANamedPipe(t *testing.T) {
 	}
 }
 
-// TestFirstLoadsShareTheReadOfAKeyFileThatIsANamedPipe checks that a server
-// and a client given the same key file, a named pipe that is written once, as
-// `--grpc-key` and `--tablet-grpc-key` can be, both load, whichever loads
-// first, in a process that does not reload its files: the second load shares
-// the first one's read of the pipe, as Vitess shared the load of each path
-// before these files could be reloaded, rather than wait on the pipe for good.
-func TestFirstLoadsShareTheReadOfAKeyFileThatIsANamedPipe(t *testing.T) {
-	loadServer := func(cert, key string) error {
-		_, err := ServerConfig(cert, key, "", "", "")
+// TestFirstLoadsShareTheReadOfFilesThatAreNamedPipes checks that a server and
+// a client given the same certificate, key and CA files, each a named pipe
+// that is written once, as `--grpc-key` and `--tablet-grpc-key` can be, both
+// load, whichever loads first, in a process that does not reload its files:
+// the second load shares the first one's read of each pipe, as Vitess shared
+// the load of each path before these files could be reloaded, rather than wait
+// on a pipe for good.
+func TestFirstLoadsShareTheReadOfFilesThatAreNamedPipes(t *testing.T) {
+	loadServer := func(cert, key, ca string) error {
+		_, err := ServerConfig(cert, key, ca, "", "")
 		return err
 	}
-	loadClient := func(cert, key string) error {
-		_, err := ClientConfig(VerifyIdentity, cert, key, "", "", "")
+	loadClient := func(cert, key, ca string) error {
+		_, err := ClientConfig(VerifyIdentity, cert, key, ca, "", "")
 		return err
 	}
 	for _, tc := range []struct {
 		name          string
-		first, second func(cert, key string) error
+		first, second func(cert, key, ca string) error
 	}{
 		{name: "the server first", first: loadServer, second: loadClient},
 		{name: "the client first", first: loadClient, second: loadServer},
@@ -355,30 +359,43 @@ func TestFirstLoadsShareTheReadOfAKeyFileThatIsANamedPipe(t *testing.T) {
 			t.Cleanup(ResetCachedFilesForTest)
 			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 			live := t.TempDir()
-			cert, key := path.Join(live, "cert.pem"), path.Join(live, "key.pem")
-			copyFile(t, cert, certs.ServerCert)
-			copyFile(t, key, certs.ServerKey)
-			contents, err := os.ReadFile(key)
-			require.NoError(t, err)
-			replaceWithNamedPipe(t, key)
-			written := make(chan error, 1)
-			go func() {
-				w, err := os.OpenFile(key, os.O_WRONLY, 0)
-				if err != nil {
-					written <- err
-					return
-				}
-				_, err = w.Write(contents)
-				if closeErr := w.Close(); err == nil {
-					err = closeErr
-				}
-				written <- err
-			}()
+			cert, key, ca := path.Join(live, "cert.pem"), path.Join(live, "key.pem"), path.Join(live, "ca.pem")
+			written := map[string]chan error{}
+			for _, file := range []struct{ path, from string }{
+				{cert, certs.ServerCert},
+				{key, certs.ServerKey},
+				{ca, certs.ServerCA},
+			} {
+				contents, err := os.ReadFile(file.from)
+				require.NoError(t, err)
+				require.NoError(t, syscall.Mkfifo(file.path, 0o600))
+				done := make(chan error, 1)
+				written[file.path] = done
+				go func() {
+					w, err := os.OpenFile(file.path, os.O_WRONLY, 0)
+					if err != nil {
+						done <- err
+						return
+					}
+					_, err = w.Write(contents)
+					if closeErr := w.Close(); err == nil {
+						err = closeErr
+					}
+					done <- err
+				}()
+			}
 
-			require.NoError(t, tc.first(cert, key), "the first load must take what the named pipe gives")
-			require.NoError(t, <-written)
-			require.NoError(t, returnsWithin(t, key, func() error { return tc.second(cert, key) }),
-				"the second load must share the first one's read of the named pipe")
+			require.NoError(t, tc.first(cert, key, ca), "the first load must take what the named pipes give")
+			for pipe, done := range written {
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(30 * time.Second):
+					require.Failf(t, "the first load must read every named pipe", "nothing read %s", pipe)
+				}
+			}
+			require.NoError(t, returnsWithin(t, func() error { return tc.second(cert, key, ca) }, cert, key, ca),
+				"the second load must share the first one's reads of the named pipes")
 		})
 	}
 }
@@ -398,7 +415,7 @@ func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
 	require.NoError(t, err)
 
 	replaceWithNamedPipe(t, files.ca)
-	err = returnsWithin(t, files.ca, func() error { _, err := ReloadCachedFiles(); return err })
+	err = returnsWithin(t, func() error { _, err := ReloadCachedFiles(); return err }, files.ca)
 	require.ErrorContains(t, err, files.ca+" is a named pipe, not a regular file", "a reload must refuse a CA file that is a named pipe, naming it")
 	config, err := files.clientConfig(certs.ServerName)
 	require.NoError(t, err)
@@ -408,7 +425,7 @@ func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
 	require.NoError(t, os.Remove(files.ca))
 	copyFile(t, files.ca, certs.ServerCA)
 	replaceWithNamedPipe(t, files.crl)
-	err = returnsWithin(t, files.crl, func() error { _, err := ReloadCachedFiles(); return err })
+	err = returnsWithin(t, func() error { _, err := ReloadCachedFiles(); return err }, files.crl)
 	require.ErrorContains(t, err, files.crl+" is a named pipe, not a regular file", "a reload must refuse a CRL file that is a named pipe, naming it")
 }
 
