@@ -29,6 +29,8 @@ import (
 
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/vt/topo"
+	"vitess.io/vitess/go/vt/topotools"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
@@ -48,6 +50,41 @@ func (dr *switcherDryRun) addParticipatingTablesToKeyspace(ctx context.Context, 
 
 func (dr *switcherDryRun) deleteRoutingRules(ctx context.Context) error {
 	dr.drLog.Log("Routing rules for participating tables will be deleted")
+	return nil
+}
+
+func (dr *switcherDryRun) deleteMirrorRules(ctx context.Context) error {
+	if dr.ts.SourceKeyspaceName() == "" || dr.ts.TargetKeyspaceName() == "" || dr.ts.MigrationType() == binlogdatapb.MigrationType_SHARDS || dr.ts.IsPartialMigration() || dr.ts.IsMultiTenantMigration() {
+		return nil
+	}
+	// Only log when there is something to delete: MoveTables workflows that
+	// never mirrored traffic have no mirror rules.
+	// GetMirrorRules returns a copy of the rules, so removing from it here
+	// changes nothing.
+	mrs, err := topotools.GetMirrorRules(ctx, dr.ts.TopoServer())
+	if err != nil {
+		return err
+	}
+	if dr.ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) > 0 {
+		dr.drLog.Log("Mirror rules for participating tables will be deleted")
+		return nil
+	}
+	// The global rules may already be gone after a failed partial cleanup
+	// while a cell's SrvVSchema still has them, so check cells too.
+	cells, err := dr.ts.TopoServer().GetKnownCells(ctx)
+	if err != nil {
+		return err
+	}
+	for _, cell := range cells {
+		srvVSchema, err := dr.ts.TopoServer().GetSrvVSchema(ctx, cell)
+		if err != nil {
+			return vterrors.Wrapf(err, "failed to read SrvVSchema in cell %s", cell)
+		}
+		if dr.ts.removeMirrorRulesFromMap(topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()), mirrorTabletTypes) > 0 {
+			dr.drLog.Log("Mirror rules for participating tables will be deleted")
+			return nil
+		}
+	}
 	return nil
 }
 

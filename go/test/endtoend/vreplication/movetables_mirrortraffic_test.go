@@ -18,16 +18,20 @@ package vreplication
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/grpcclient"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
 	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	vschemapb "vitess.io/vitess/go/vt/proto/vschema"
 	vtgatepb "vitess.io/vitess/go/vt/proto/vtgate"
 	"vitess.io/vitess/go/vt/vtgate/executorcontext"
 	"vitess.io/vitess/go/vt/vttablet/tabletconn"
@@ -213,4 +217,82 @@ func TestMoveTablesMirrorTraffic_AllowReads(t *testing.T) {
 	// Clean up: switch traffic and verify mirror rules are removed
 	mt.SwitchReadsAndWrites()
 	confirmNoMirrorRules(t)
+}
+
+// TestMoveTablesMirrorTraffic_Cancel verifies that cancelling a MoveTables
+// workflow removes its mirror rules from global topology and cell SrvVSchema,
+// preventing orphaned mirror queries or denied-table errors if a new
+// MoveTables workflow is later created for the same tables.
+func TestMoveTablesMirrorTraffic_Cancel(t *testing.T) {
+	currentWorkflowType = binlogdatapb.VReplicationWorkflowType_MoveTables
+	setSidecarDBName("_vt")
+	ogReplicas := defaultReplicas
+	ogRdOnly := defaultRdonly
+	t.Cleanup(func() {
+		defaultReplicas = ogReplicas
+		defaultRdonly = ogRdOnly
+	})
+	defaultRdonly = 0
+	defaultReplicas = 0
+	vc = setupMinimalCluster(t)
+	t.Cleanup(vc.TearDown)
+
+	_ = setupMinimalTargetKeyspace(t)
+
+	tables := "customer,loadtest"
+	mt1 := newMoveTables(vc, &moveTablesWorkflow{
+		workflowInfo: &workflowInfo{
+			vc:             vc,
+			workflowName:   "wf1",
+			targetKeyspace: defaultTargetKs,
+		},
+		sourceKeyspace: defaultSourceKs,
+		tables:         tables,
+		mirrorFlags:    []string{"--percent", "100"},
+	}, workflowFlavorVtctld)
+
+	mt1.Create()
+	require.NoError(t, waitForWorkflowState(vc, defaultKsWorkflow, binlogdatapb.VReplicationWorkflowState_Running.String()))
+
+	mt1.MirrorTraffic()
+	confirmMirrorRulesExist(t)
+
+	// Cancelling the workflow should delete mirror rules from both global topo
+	// and cell SrvVSchema.
+	mt1.Cancel()
+	confirmNoMirrorRules(t)
+
+	srvVSchemaOut, err := vc.VtctldClient.ExecuteCommandWithOutput("GetSrvVSchema", vc.CellNames[0])
+	require.NoError(t, err)
+	var srvVSchema vschemapb.SrvVSchema
+	require.NoError(t, protojson.Unmarshal([]byte(srvVSchemaOut), &srvVSchema))
+	require.Empty(t, srvVSchema.GetMirrorRules().GetRules())
+
+	// Creating a new workflow for the same tables must not trigger orphaned
+	// mirrored queries against the target's denied tables.
+	mt2 := newMoveTables(vc, &moveTablesWorkflow{
+		workflowInfo: &workflowInfo{
+			vc:             vc,
+			workflowName:   "wf2",
+			targetKeyspace: defaultTargetKs,
+		},
+		sourceKeyspace: defaultSourceKs,
+		tables:         tables,
+	}, workflowFlavorVtctld)
+	mt2.Create()
+	require.NoError(t, waitForWorkflowState(vc, defaultTargetKs+".wf2", binlogdatapb.VReplicationWorkflowState_Running.String()))
+
+	vtgateConn := getConnection(t, vc.ClusterConfig.hostname, vc.ClusterConfig.vtgateMySQLPort)
+	t.Cleanup(vtgateConn.Close)
+
+	qr, err := execVtgateQuery(vtgateConn, defaultSourceKs, "SELECT count(*) FROM customer")
+	require.NoError(t, err)
+	require.NotEmpty(t, qr.Rows)
+
+	varsBody := getHTTPBody(t, fmt.Sprintf("http://localhost:%d/debug/vars", vc.ClusterConfig.vtgatePort))
+	errCountVal, _, _, err := jsonparser.Get(varsBody, "VttabletCallErrorCount")
+	if err == nil {
+		require.NotContainsf(t, string(errCountVal), defaultTargetKs,
+			"unexpected target vttablet errors after workflow cancel: %s", string(errCountVal))
+	}
 }

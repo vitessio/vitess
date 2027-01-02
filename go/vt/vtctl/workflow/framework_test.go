@@ -98,7 +98,15 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, ctx context.Context, cell string, sourceKeyspace, targetKeyspace *testKeyspace) *testEnv {
 	t.Helper()
-	ts, topoFactory := memorytopo.NewServerAndFactory(ctx, cell)
+	return newTestEnvWithCells(t, ctx, []string{cell}, cell, sourceKeyspace, targetKeyspace)
+}
+
+// newTestEnvWithCells creates a testEnv with the given cells, using cell as
+// the primary cell where the tablets live. allCells is passed to the topology
+// server so tests can exercise per-cell SrvVSchema behavior.
+func newTestEnvWithCells(t *testing.T, ctx context.Context, allCells []string, cell string, sourceKeyspace, targetKeyspace *testKeyspace) *testEnv {
+	t.Helper()
+	ts, topoFactory := memorytopo.NewServerAndFactory(ctx, allCells...)
 	env := &testEnv{
 		ts:             ts,
 		topoFactory:    topoFactory,

@@ -443,6 +443,136 @@ func (ts *trafficSwitcher) deleteRoutingRules(ctx context.Context) error {
 	return nil
 }
 
+var mirrorTabletTypes = []topodatapb.TabletType{
+	topodatapb.TabletType_PRIMARY,
+	topodatapb.TabletType_REPLICA,
+	topodatapb.TabletType_RDONLY,
+}
+
+func mirrorRuleEndpoints(sourceKeyspace, targetKeyspace, table string, tabletType topodatapb.TabletType) (string, string) {
+	fromTable := fmt.Sprintf("%s.%s", sourceKeyspace, table)
+	if tabletType != topodatapb.TabletType_PRIMARY {
+		fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
+	}
+	toTable := fmt.Sprintf("%s.%s", targetKeyspace, table)
+	return fromTable, toTable
+}
+
+func (ts *trafficSwitcher) removeMirrorRulesFromMap(mrs map[string]map[string]float32, types []topodatapb.TabletType) int {
+	var removed int
+	for _, table := range ts.Tables() {
+		for _, tabletType := range types {
+			fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
+			targets, ok := mrs[fromTable]
+			if !ok {
+				continue
+			}
+			if _, ok := targets[toTable]; ok {
+				delete(targets, toTable)
+				removed++
+				if len(targets) == 0 {
+					delete(mrs, fromTable)
+				}
+			}
+		}
+	}
+	return removed
+}
+
+// removeMirrorRules removes any mirror rules created for this workflow's tables
+// from the global topology without disturbing mirror rules belonging to other
+// workflows. Reshard workflows cannot have mirror rules, so it is a no-op for
+// them.
+func (ts *trafficSwitcher) removeMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+		return nil
+	}
+	mrs, err := topotools.GetMirrorRules(ctx, ts.TopoServer())
+	if err != nil {
+		return err
+	}
+	if removed := ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes); removed > 0 {
+		if err := topotools.SaveMirrorRules(ctx, ts.TopoServer(), mrs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteMirrorRules removes any mirror rules created for this workflow's tables
+// from the global topology and from the cells whose SrvVSchema still contains
+// them. Each affected cell's SrvVSchema is updated in place using a
+// version-checked update so its other fields, such as its routing rules, are
+// preserved rather than rebuilt from the global topology. It skips Reshard,
+// partial, and multi-tenant workflows, which cannot have mirror rules.
+func (ts *trafficSwitcher) deleteMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS || ts.IsPartialMigration() || ts.IsMultiTenantMigration() {
+		return nil
+	}
+	if err := ts.removeMirrorRules(ctx); err != nil {
+		return err
+	}
+	return ts.deleteCellMirrorRules(ctx)
+}
+
+// deleteCellMirrorRules removes this workflow's mirror rules from each cell's
+// SrvVSchema in place using a version-checked update, preserving other fields
+// such as routing rules. Unlike deleteMirrorRules, it does not skip partial or
+// multi-tenant migrations so MoveTablesCreate rollback can clear orphaned rules
+// even after removing global ones.
+func (ts *trafficSwitcher) deleteCellMirrorRules(ctx context.Context) error {
+	if ts.SourceKeyspaceName() == "" || ts.TargetKeyspaceName() == "" || ts.MigrationType() == binlogdatapb.MigrationType_SHARDS {
+		return nil
+	}
+	cells, err := ts.TopoServer().GetKnownCells(ctx)
+	if err != nil {
+		return err
+	}
+	for _, cell := range cells {
+		err := ts.TopoServer().UpdateSrvVSchemaFields(ctx, cell, func(srvVSchema *vschemapb.SrvVSchema) error {
+			if !ts.updateCellMirrorRules(srvVSchema) {
+				return topo.NewError(topo.NoUpdateNeeded, cell)
+			}
+			return nil
+		})
+		if err != nil {
+			// A missing SrvVSchema does not mean vtgate stopped mirroring:
+			// VSchemaManager keeps its cached schema on NoNode, and rebuilding the
+			// cell from global topology could publish unsafe target routes or an
+			// unrestored vschema. Fail the cleanup instead.
+			return vterrors.Wrapf(err, "failed to update SrvVSchema in cell %s", cell)
+		}
+	}
+	return nil
+}
+
+// updateCellMirrorRules removes this workflow's mirror rules from the
+// SrvVSchema, preserving its other fields. It reports whether the SrvVSchema
+// changed.
+func (ts *trafficSwitcher) updateCellMirrorRules(srvVSchema *vschemapb.SrvVSchema) bool {
+	mrs := topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules())
+	if ts.removeMirrorRulesFromMap(mrs, mirrorTabletTypes) == 0 {
+		return false
+	}
+	srvVSchema.MirrorRules = mirrorRulesFromMap(mrs)
+	return true
+}
+
+// mirrorRulesFromMap converts a mirror rules map back to its protobuf form.
+func mirrorRulesFromMap(mrs map[string]map[string]float32) *vschemapb.MirrorRules {
+	rules := &vschemapb.MirrorRules{Rules: make([]*vschemapb.MirrorRule, 0)}
+	for fromTable, targets := range mrs {
+		for toTable, percent := range targets {
+			rules.Rules = append(rules.Rules, &vschemapb.MirrorRule{
+				FromTable: fromTable,
+				ToTable:   toTable,
+				Percent:   percent,
+			})
+		}
+	}
+	return rules
+}
+
 func (ts *trafficSwitcher) deleteShardRoutingRules(ctx context.Context) error {
 	if !ts.isPartialMigration {
 		return nil
@@ -1672,31 +1802,19 @@ func (ts *trafficSwitcher) mirrorTableTraffic(ctx context.Context, types []topod
 	}
 
 	var numExisting int
-	for _, table := range ts.Tables() {
-		for _, tabletType := range types {
-			fromTable := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
-			if tabletType != topodatapb.TabletType_PRIMARY {
-				fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
-			}
-			toTable := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
-
-			if _, ok := mrs[fromTable]; !ok {
-				mrs[fromTable] = make(map[string]float32)
-			}
-
-			if _, ok := mrs[fromTable][toTable]; ok {
-				numExisting++
-			}
-
-			if percent == 0 {
-				// When percent is 0, remove mirror rule if it exists.
-				if _, ok := mrs[fromTable][toTable]; ok {
-					delete(mrs[fromTable], toTable)
-					if len(mrs[fromTable]) == 0 {
-						delete(mrs, fromTable)
-					}
+	if percent == 0 {
+		// When percent is 0, remove mirror rules if they exist.
+		numExisting = ts.removeMirrorRulesFromMap(mrs, types)
+	} else {
+		for _, table := range ts.Tables() {
+			for _, tabletType := range types {
+				fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
+				if _, ok := mrs[fromTable]; !ok {
+					mrs[fromTable] = make(map[string]float32)
 				}
-			} else {
+				if _, ok := mrs[fromTable][toTable]; ok {
+					numExisting++
+				}
 				mrs[fromTable][toTable] = percent
 			}
 		}
@@ -1719,12 +1837,8 @@ func (ts *trafficSwitcher) mirrorTableTraffic(ctx context.Context, types []topod
 	// for this workflow (PRIMARY, REPLICA, or RDONLY).
 	allowReads := false
 	for _, table := range ts.Tables() {
-		for _, tabletType := range []topodatapb.TabletType{topodatapb.TabletType_PRIMARY, topodatapb.TabletType_REPLICA, topodatapb.TabletType_RDONLY} {
-			fromTable := fmt.Sprintf("%s.%s", ts.SourceKeyspaceName(), table)
-			if tabletType != topodatapb.TabletType_PRIMARY {
-				fromTable = fmt.Sprintf("%s@%s", fromTable, topoproto.TabletTypeLString(tabletType))
-			}
-			toTable := fmt.Sprintf("%s.%s", ts.TargetKeyspaceName(), table)
+		for _, tabletType := range mirrorTabletTypes {
+			fromTable, toTable := mirrorRuleEndpoints(ts.SourceKeyspaceName(), ts.TargetKeyspaceName(), table, tabletType)
 			if targets, ok := mrs[fromTable]; ok {
 				if _, ok := targets[toTable]; ok {
 					allowReads = true

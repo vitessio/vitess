@@ -62,6 +62,7 @@ func WithLogger(l logutil.Logger) ServerOption {
 // WorkflowActionOption values passed to the server functions.
 type workflowActionOptions struct {
 	ignoreSourceKeyspace bool
+	skipMirrorRules      bool
 }
 
 // WorkflowActionOption alters how we perform the certain workflow operations
@@ -89,5 +90,16 @@ func newFuncWorkflowActionOption(f func(*workflowActionOptions)) *funcWorkflowAc
 func IgnoreSourceKeyspace() WorkflowActionOption {
 	return newFuncWorkflowActionOption(func(o *workflowActionOptions) {
 		o.ignoreSourceKeyspace = true
+	})
+}
+
+// skipMirrorRules makes dropArtifacts skip its mirror-rule deletion step.
+// It is used by the MoveTablesCreate rollback, which deletes the mirror rules
+// itself so that a failure there does not stop the rest of the rollback:
+// unlike cancel and complete, the rollback cannot be retried by running the
+// same command again.
+func skipMirrorRules() WorkflowActionOption {
+	return newFuncWorkflowActionOption(func(o *workflowActionOptions) {
+		o.skipMirrorRules = true
 	})
 }

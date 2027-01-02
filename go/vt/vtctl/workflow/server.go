@@ -1309,15 +1309,43 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 					err = vterrors.Wrapf(err, "failed to cleanup denied table entries: %v", cerr)
 				}
 			}
-			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}); cerr != nil {
+			// Remove any mirror rules for the workflow's tables, e.g. orphaned ones
+			// left behind by a previously cancelled workflow for the same tables.
+			// Unlike cancel and complete, this rollback cannot be retried, so a
+			// failure here is recorded and the rest of the cleanup continues. Only
+			// the global topology is updated here: the rebuild below publishes the
+			// rules together with the restored target vschema once cleanup has
+			// finished.
+			if cerr := ts.removeMirrorRules(ctx); cerr != nil {
+				err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
+			}
+			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, skipMirrorRules()); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to cleanup workflow artifacts: %v", cerr)
 			}
-			if vschema.Sharded || origVSchema == nil {
-				// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
-				return
+			// We don't modify the vschema for sharded keyspaces, so there's nothing to restore.
+			restoreFailed := false
+			if !vschema.Sharded && origVSchema != nil {
+				if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
+					restoreFailed = true
+					err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
+				}
 			}
-			if cerr := s.ts.SaveVSchema(ctx, origVSchema); cerr != nil {
-				err = vterrors.Wrapf(err, "failed to restore original target vschema: %v", cerr)
+			// Only publish once the original target vschema has been restored.
+			// Rebuilding earlier sends cells a target vschema that lists the new
+			// tables without routing rules for them, temporarily making
+			// unqualified table names ambiguous. If the restore failed, rebuild
+			// would publish that broken state, so only remove the mirror rules
+			// from the cells without publishing the unrestored vschema.
+			if restoreFailed {
+				// removeMirrorRules already updated the global topology above;
+				// clear any remaining cell copies directly (including for
+				// partial/multi-tenant creates) without rebuilding the
+				// unrestored target vschema.
+				if cerr := ts.deleteCellMirrorRules(ctx); cerr != nil {
+					err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
+				}
+			} else if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
+				err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
 			}
 		}
 	}()
@@ -1333,6 +1361,12 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 		if err := setupInitialDeniedTables(ctx, ts); err != nil {
 			return nil, vterrors.Wrapf(err, "failed to put initial denied tables entries in place on the target shards")
 		}
+	}
+	// Clear any mirror rules orphaned by an older release for these tables so a
+	// successful create does not inherit them; the rebuild below publishes the
+	// clean state to the cells.
+	if err := ts.removeMirrorRules(ctx); err != nil {
+		return nil, err
 	}
 	if err := s.ts.RebuildSrvVSchema(ctx, nil); err != nil {
 		return nil, err
@@ -2399,6 +2433,17 @@ func (s *Server) dropTargets(
 		defer stopKeepAlive()
 	}
 
+	// Remove the mirror rules before stopping the workflow and dropping the
+	// target tables and denied tables so that vtgate stops mirroring reads to
+	// them as soon as possible. Doing this while the workflow is still running
+	// is safer: if it fails, the workflow keeps replicating, so reads that were
+	// already switched to the target do not go stale until cancel is retried.
+	// A failure here leaves the tables in place and the operation can be
+	// retried.
+	if err := sw.deleteMirrorRules(ctx); err != nil {
+		return nil, err
+	}
+
 	// Stop the workflow before we delete the artifacts so that it doesn't try and
 	// continue doing work, and producing errors, as we delete the related artifacts.
 	if err = ts.ForAllTargets(func(target *MigrationTarget) error {
@@ -2755,7 +2800,13 @@ func (s *Server) dropSources(
 
 func (s *Server) dropArtifacts(ctx context.Context, keepRoutingRules bool, sw iswitcher, opts ...WorkflowActionOption) error {
 	wopts := processWorkflowActionOptions(opts)
-
+	// Remove mirror rules first so a failure here leaves the workflow streams
+	// in place and the operation can be retried.
+	if !wopts.skipMirrorRules {
+		if err := sw.deleteMirrorRules(ctx); err != nil {
+			return err
+		}
+	}
 	if !wopts.ignoreSourceKeyspace {
 		if err := sw.dropSourceReverseVReplicationStreams(ctx); err != nil {
 			return err
