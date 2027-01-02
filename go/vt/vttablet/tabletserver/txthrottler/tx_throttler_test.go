@@ -22,7 +22,10 @@ package txthrottler
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -238,6 +241,229 @@ func TestUpdateMaxLagTickerLowTargetLag(t *testing.T) {
 	require.NoError(t, throttlerImpl.Open())
 	throttler.Close()
 	assert.Zero(t, throttlerImpl.throttlerRunning.Get())
+}
+
+// fakeHealthCheck is a healthcheck whose updates are sent by the test. Like the real
+// one, it closes its subscriber channel when it is closed.
+type fakeHealthCheck struct {
+	discovery.HealthCheck
+	cells  []string
+	ch     chan *discovery.TabletHealth
+	closed bool
+}
+
+func (hc *fakeHealthCheck) Subscribe(string) chan *discovery.TabletHealth { return hc.ch }
+
+func (hc *fakeHealthCheck) RegisterStats() {}
+
+func (hc *fakeHealthCheck) Close() error {
+	hc.closed = true
+	close(hc.ch)
+	return nil
+}
+
+// newCellsRefreshEnv must be called outside of the synctest bubble, because the stats of
+// an Env start a goroutine that never exits.
+func newCellsRefreshEnv(t *testing.T) tabletenv.Env {
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.EnableTxThrottler = true
+	return tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
+}
+
+// cellsRefreshTest is an open throttler that finds its cells in the topology.
+// It must be used in a synctest bubble, and the fields that aren't atomic must only be
+// read after synctest.Wait().
+type cellsRefreshTest struct {
+	throttler *txThrottler
+
+	// healthChecks has every healthcheck that the throttler created, oldest first.
+	healthChecks []*fakeHealthCheck
+	// failHealthCheck makes the creation of a healthcheck fail.
+	failHealthCheck atomic.Bool
+	// recorded counts the replication lag records that reached the throttler.
+	recorded int
+	// throttlerClosed is set when the wrapped throttler is closed.
+	throttlerClosed bool
+}
+
+func newCellsRefreshTest(t *testing.T, env tabletenv.Env, topoServer *topo.Server) *cellsRefreshTest {
+	test := &cellsRefreshTest{}
+
+	t.Cleanup(resetTxThrottlerFactories)
+	healthCheckFactory = func(ctx context.Context, topoServer *topo.Server, cell, keyspace, shard string, cellsToWatch []string) (discovery.HealthCheck, error) {
+		if test.failHealthCheck.Load() {
+			return nil, errors.New("can't create the healthcheck")
+		}
+		hc := &fakeHealthCheck{cells: cellsToWatch, ch: make(chan *discovery.TabletHealth, 1)}
+		test.healthChecks = append(test.healthChecks, hc)
+		return hc, nil
+	}
+
+	mockThrottler := NewMockThrottler(gomock.NewController(t))
+	mockThrottler.EXPECT().UpdateConfiguration(gomock.Any(), true /* copyZeroValues */).AnyTimes()
+	mockThrottler.EXPECT().MaxLag(gomock.Any()).Return(uint32(0)).AnyTimes()
+	mockThrottler.EXPECT().RecordReplicationLag(gomock.Any(), gomock.Any()).Do(func(time.Time, *discovery.TabletHealth) { test.recorded++ }).AnyTimes()
+	mockThrottler.EXPECT().Close().Do(func() { test.throttlerClosed = true }).AnyTimes()
+	throttlerFactory = func(name, unit string, threadCount int, maxRate int64, maxReplicationLagConfig throttler.MaxReplicationLagModuleConfig) (throttler.Throttler, error) {
+		return mockThrottler, nil
+	}
+
+	test.throttler = NewTxThrottler(env, topoServer).(*txThrottler)
+	test.throttler.InitDBConfig(&querypb.Target{
+		Cell:     "cell1",
+		Keyspace: "keyspace",
+		Shard:    "shard",
+	})
+	require.NoError(t, test.throttler.Open())
+	t.Cleanup(test.throttler.Close)
+	return test
+}
+
+// waitForRefresh advances the fake clock past the next refresh of the cells.
+func (test *cellsRefreshTest) waitForRefresh() {
+	time.Sleep(test.throttler.config.TxThrottlerTopoRefreshInterval)
+	synctest.Wait()
+}
+
+// requireLagRecorded sends an update to the newest healthcheck and requires that it
+// reaches the wrapped throttler.
+func (test *cellsRefreshTest) requireLagRecorded(t *testing.T, msg string) {
+	t.Helper()
+	before := test.recorded
+	test.healthChecks[len(test.healthChecks)-1].ch <- &discovery.TabletHealth{
+		Target: &querypb.Target{Cell: "cell1", TabletType: topodatapb.TabletType_REPLICA},
+	}
+	synctest.Wait()
+	require.Equal(t, before+1, test.recorded, msg)
+}
+
+// TestLagRecordedAfterCellsRefresh verifies that the throttler still records
+// replication lag after it refreshed its cells from the topology, both when the cells
+// changed and when the topology couldn't be read.
+func TestLagRecordedAfterCellsRefresh(t *testing.T) {
+	t.Run("cells changed", func(t *testing.T) {
+		env := newCellsRefreshEnv(t)
+		synctest.Test(t, func(t *testing.T) {
+			ts := memorytopo.NewServer(t.Context(), "cell1", "cell2")
+			test := newCellsRefreshTest(t, env, ts)
+			test.requireLagRecorded(t, "lag must be recorded before the refresh")
+
+			// Refresh twice, because the throttler must survive more than one change.
+			for _, cell := range []string{"cell3", "cell4"} {
+				require.NoError(t, ts.CreateCellInfo(t.Context(), cell, &topodatapb.CellInfo{}))
+				test.waitForRefresh()
+				test.requireLagRecorded(t, "lag must be recorded after adding "+cell)
+			}
+
+			require.Len(t, test.healthChecks, 3)
+			assert.True(t, test.healthChecks[0].closed)
+			assert.True(t, test.healthChecks[1].closed)
+			assert.False(t, test.healthChecks[2].closed)
+			assert.Equal(t, []string{"cell1", "cell2", "cell3", "cell4"}, test.healthChecks[2].cells)
+		})
+	})
+
+	t.Run("topology read failed", func(t *testing.T) {
+		env := newCellsRefreshEnv(t)
+		synctest.Test(t, func(t *testing.T) {
+			ts, factory := memorytopo.NewServerAndFactory(t.Context(), "cell1", "cell2")
+			test := newCellsRefreshTest(t, env, ts)
+			test.requireLagRecorded(t, "lag must be recorded before the refresh")
+
+			factory.SetError(errors.New("topology is unavailable"))
+			test.waitForRefresh()
+			test.requireLagRecorded(t, "lag must be recorded after a failed topology read")
+
+			factory.SetError(nil)
+			test.waitForRefresh()
+			test.requireLagRecorded(t, "lag must be recorded after the topology recovered")
+
+			// The cells never changed, so the first healthcheck must still be in use.
+			require.Len(t, test.healthChecks, 1)
+			assert.False(t, test.healthChecks[0].closed)
+		})
+	})
+}
+
+// TestCellsRefreshRetriesHealthCheck verifies that the next refresh starts a
+// healthcheck if the previous one had to close the old healthcheck but couldn't start
+// a new one.
+func TestCellsRefreshRetriesHealthCheck(t *testing.T) {
+	env := newCellsRefreshEnv(t)
+	synctest.Test(t, func(t *testing.T) {
+		ts := memorytopo.NewServer(t.Context(), "cell1", "cell2")
+		test := newCellsRefreshTest(t, env, ts)
+
+		require.NoError(t, ts.CreateCellInfo(t.Context(), "cell3", &topodatapb.CellInfo{}))
+		test.failHealthCheck.Store(true)
+		test.waitForRefresh()
+		require.Len(t, test.healthChecks, 1)
+		require.True(t, test.healthChecks[0].closed)
+
+		test.failHealthCheck.Store(false)
+		test.waitForRefresh()
+		require.Len(t, test.healthChecks, 2)
+		test.requireLagRecorded(t, "lag must be recorded after the retry")
+	})
+}
+
+// blockingFactory is a topology whose directory listings wait for unblock while block
+// is set.
+type blockingFactory struct {
+	topo.Factory
+	block   atomic.Bool
+	unblock chan struct{}
+}
+
+func (f *blockingFactory) Create(cell, serverAddr, root string) (topo.Conn, error) {
+	conn, err := f.Factory.Create(cell, serverAddr, root)
+	return &blockingConn{Conn: conn, factory: f}, err
+}
+
+type blockingConn struct {
+	topo.Conn
+	factory *blockingFactory
+}
+
+func (c *blockingConn) ListDir(ctx context.Context, dirPath string, full bool) ([]topo.DirEntry, error) {
+	if c.factory.block.Load() {
+		<-c.factory.unblock
+	}
+	return c.Conn.ListDir(ctx, dirPath, full)
+}
+
+// TestCloseDuringCellsRefresh verifies that Close waits for a refresh that is still
+// reading the topology. Otherwise the refresh could replace the healthcheck after Close
+// returned, and nothing would ever close the replacement.
+func TestCloseDuringCellsRefresh(t *testing.T) {
+	env := newCellsRefreshEnv(t)
+	synctest.Test(t, func(t *testing.T) {
+		_, memoryFactory := memorytopo.NewServerAndFactory(t.Context(), "cell1", "cell2")
+		factory := &blockingFactory{Factory: memoryFactory, unblock: make(chan struct{})}
+		ts, err := topo.NewWithFactory(factory, "" /* serverAddress */, "" /* root */)
+		require.NoError(t, err)
+		test := newCellsRefreshTest(t, env, ts)
+
+		factory.block.Store(true)
+		test.waitForRefresh()
+
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			test.throttler.Close()
+		}()
+		synctest.Wait()
+		assert.False(t, test.healthChecks[0].closed, "the healthcheck must not be closed during a refresh")
+		assert.False(t, test.throttlerClosed, "the throttler must not be closed during a refresh")
+
+		close(factory.unblock)
+		<-closed
+		synctest.Wait()
+		assert.True(t, test.throttlerClosed)
+		for i, hc := range test.healthChecks {
+			assert.True(t, hc.closed, "healthcheck %d was never closed", i)
+		}
+	})
 }
 
 func TestFetchKnownCells(t *testing.T) {

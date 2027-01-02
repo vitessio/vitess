@@ -161,9 +161,13 @@ type txThrottlerStateImpl struct {
 	throttleMu sync.Mutex
 	throttler  throttler.Throttler
 
+	// ctx lives as long as the state. It must outlive any single healthcheck,
+	// because healthChecksProcessor runs on it and replaces the healthcheck.
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// The healthcheck fields are owned by healthChecksProcessor while it runs.
+	// Other goroutines must wait for it to exit before they use them.
 	healthCheck      discovery.HealthCheck
 	healthCheckChan  chan *discovery.TabletHealth
 	healthCheckCells []string
@@ -315,8 +319,8 @@ func newTxThrottlerState(txThrottler *txThrottler, config *tabletenv.TabletConfi
 		return nil, err
 	}
 	state.healthCheck.RegisterStats()
+	state.waitForTermination.Add(2)
 	go state.healthChecksProcessor(txThrottler.topoServer, target)
-	state.waitForTermination.Add(1)
 	go state.updateMaxLag()
 
 	return state, nil
@@ -331,29 +335,47 @@ func (ts *txThrottlerStateImpl) initHealthCheckStream(topoServer *topo.Server, t
 	return nil
 }
 
+// closeHealthCheckStream closes the current healthcheck. It must not cancel ts.ctx,
+// because healthChecksProcessor also calls it to replace the healthcheck.
 func (ts *txThrottlerStateImpl) closeHealthCheckStream() {
 	if ts.healthCheck == nil {
 		return
 	}
-	ts.cancel()
 	ts.healthCheck.Close()
+	ts.healthCheck = nil
+	// Close also closes the channel. Drop it, so that healthChecksProcessor doesn't
+	// receive nil from it if no new healthcheck takes its place.
+	ts.healthCheckChan = nil
 }
 
 func (ts *txThrottlerStateImpl) updateHealthCheckCells(topoServer *topo.Server, target *querypb.Target) error {
 	fetchCtx, cancel := context.WithTimeout(ts.ctx, topo.RemoteOperationTimeout)
 	defer cancel()
 
-	knownCells := fetchKnownCells(fetchCtx, topoServer, target)
-	if !slices.Equal(knownCells, ts.healthCheckCells) {
-		log.Info("txThrottler: restarting healthcheck stream due to topology cells update")
-		ts.healthCheckCells = knownCells
-		ts.closeHealthCheckStream()
-		return ts.initHealthCheckStream(topoServer, target)
+	// A failed read doesn't mean that the cells changed, so keep watching the current
+	// ones until the next refresh. Falling back to the local cell, as we do when we
+	// open, would drop the replicas in every other cell.
+	knownCells, err := topoServer.GetKnownCells(fetchCtx)
+	if err != nil {
+		return vterrors.Wrap(err, "keeping the current cells")
+	}
+	if slices.Equal(knownCells, ts.healthCheckCells) {
+		return nil
+	}
+
+	log.Info("txThrottler: restarting healthcheck stream due to topology cells update")
+	ts.closeHealthCheckStream()
+	ts.healthCheckCells = knownCells
+	if err := ts.initHealthCheckStream(topoServer, target); err != nil {
+		// Forget the cells, so that the next refresh tries again.
+		ts.healthCheckCells = nil
+		return err
 	}
 	return nil
 }
 
 func (ts *txThrottlerStateImpl) healthChecksProcessor(topoServer *topo.Server, target *querypb.Target) {
+	defer ts.waitForTermination.Done()
 	var cellsUpdateTicks <-chan time.Time
 	if ts.cellsFromTopo {
 		ticker := time.NewTicker(ts.config.TxThrottlerTopoRefreshInterval)
@@ -412,14 +434,14 @@ outerloop:
 }
 
 func (ts *txThrottlerStateImpl) deallocateResources() {
-	// Close healthcheck and topo watchers
-	ts.closeHealthCheckStream()
-	ts.healthCheck = nil
-
+	// Stop healthChecksProcessor and updateMaxLag, and wait for both to exit. After
+	// that nothing replaces ts.healthCheck or calls StatsUpdate(), so we can safely
+	// close the healthcheck, with its topo watchers, and the throttler.
+	ts.cancel()
 	ts.done <- true
 	ts.waitForTermination.Wait()
-	// After ts.healthCheck is closed txThrottlerStateImpl.StatsUpdate() is guaranteed not
-	// to be executing, so we can safely close the throttler.
+
+	ts.closeHealthCheckStream()
 	ts.throttler.Close()
 	ts.throttler = nil
 }
