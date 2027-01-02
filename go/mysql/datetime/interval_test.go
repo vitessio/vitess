@@ -120,6 +120,24 @@ func TestParseInterval(t *testing.T) {
 				unit: IntervalSecond,
 			},
 		},
+		{
+			// A non-numeric interval has no fields. MySQL treats it as NULL
+			// rather than an error, so ParseInterval must return nil instead
+			// of panicking on an empty field slice.
+			in:   "abc",
+			tt:   IntervalDay,
+			want: nil,
+		},
+		{
+			in:   "",
+			tt:   IntervalDay,
+			want: nil,
+		},
+		{
+			in:   "-",
+			tt:   IntervalDay,
+			want: nil,
+		},
 	}
 
 	for _, tc := range testCases {
