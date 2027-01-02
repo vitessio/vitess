@@ -2259,3 +2259,100 @@ func TestGetHealthyTabletStatsDuringHealthUpdates(t *testing.T) {
 	wg.Wait()
 	assert.Zero(t, empty.Load(), "a reader saw an empty healthy list")
 }
+
+// pausingFilter is a TabletFilter that pauses the topology watcher once, right before
+// it calls the healthcheck about a tablet.
+type pausingFilter struct {
+	once   sync.Once
+	paused chan struct{}
+	resume chan struct{}
+}
+
+func (f *pausingFilter) IsIncluded(*topodatapb.Tablet) bool {
+	f.once.Do(func() {
+		close(f.paused)
+		<-f.resume
+	})
+	return true
+}
+
+// TestHealthCheckCloseDuringTopologyUpdate verifies that Close doesn't deadlock with a topology
+// watcher that is about to report a change, and that subscribers don't hear about that change.
+func TestHealthCheckCloseDuringTopologyUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// known is whether the healthcheck has the tablet before the change.
+		known  bool
+		change func(ctx context.Context, ts *topo.Server, tablet *topodatapb.Tablet) error
+	}{
+		{
+			name: "add tablet",
+			change: func(ctx context.Context, ts *topo.Server, tablet *topodatapb.Tablet) error {
+				return ts.CreateTablet(ctx, tablet)
+			},
+		},
+		{
+			name:  "remove tablet",
+			known: true,
+			change: func(ctx context.Context, ts *topo.Server, tablet *topodatapb.Tablet) error {
+				return ts.DeleteTablet(ctx, tablet.Alias)
+			},
+		},
+		{
+			name:  "replace tablet",
+			known: true,
+			change: func(ctx context.Context, ts *topo.Server, tablet *topodatapb.Tablet) error {
+				_, err := ts.UpdateTabletFields(ctx, tablet.Alias, func(tablet *topodatapb.Tablet) error {
+					tablet.PortMap["grpc"]++
+					return nil
+				})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ts := memorytopo.NewServer(ctx, "cell")
+			t.Cleanup(ts.Close)
+			hc := createTestHc(ctx, ts)
+
+			// Replace the watcher with one that hasn't started yet, so that the
+			// first thing it does on its goroutine is to report the change.
+			hc.topoWatchers[0].Stop()
+			tw := NewTopologyWatcher(ctx, ts, hc, nil, "cell", time.Hour, true)
+			hc.topoWatchers = []*TopologyWatcher{tw}
+
+			tablet := createTestTablet(0, "cell", "a")
+			createFakeConn(tablet, make(chan *querypb.StreamHealthResponse))
+			if tc.known {
+				require.NoError(t, ts.CreateTablet(ctx, tablet))
+				tw.loadTablets()
+				require.NotNil(t, hc.registeredHealthCheck(tablet.Alias))
+			}
+			require.NoError(t, tc.change(ctx, ts, tablet))
+
+			updates := hc.Subscribe(t.Name())
+			filter := &pausingFilter{paused: make(chan struct{}), resume: make(chan struct{})}
+			tw.tabletFilter = filter
+			tw.Start()
+			<-filter.paused
+
+			closed := make(chan error, 1)
+			go func() { closed <- hc.Close() }()
+			// Stop cancels this context, then waits for the watcher.
+			<-tw.ctx.Done()
+			close(filter.resume)
+
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "Close deadlocked with the topology watcher")
+			}
+
+			update, open := <-updates
+			assert.Nil(t, update, "subscriber received an update after Close started")
+			assert.False(t, open, "Close left the subscriber's channel open")
+		})
+	}
+}
