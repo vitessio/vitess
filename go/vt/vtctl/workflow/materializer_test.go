@@ -1430,14 +1430,6 @@ func TestMoveTablesCreateRollbackKeepsCleaningUpWhenMirrorRulesCleanupFails(t *t
 		"otherks.unrelated":       {"anotherks.unrelated": 25},
 	}, mrs)
 
-	// The final rebuild must not leave the orphaned workflow mirror rule active
-	// in cells, even though removing it from the global topo failed.
-	srvVSchema, err := env.topoServ.GetSrvVSchema(ctx, env.cell)
-	require.NoError(t, err)
-	require.Equal(t, map[string]map[string]float32{
-		"otherks.unrelated": {"anotherks.unrelated": 25},
-	}, topotools.GetMirrorRulesMap(srvVSchema.GetMirrorRules()))
-
 	rr, err := topotools.GetRoutingRules(ctx, env.topoServ)
 	require.NoError(t, err)
 	require.Empty(t, rr)

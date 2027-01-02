@@ -1316,9 +1316,7 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 			// the global topology is updated here: the rebuild below publishes the
 			// rules together with the restored target vschema once cleanup has
 			// finished.
-			removeMirrorRulesFailed := false
 			if cerr := ts.removeMirrorRules(ctx); cerr != nil {
-				removeMirrorRulesFailed = true
 				err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
 			}
 			if cerr := s.dropArtifacts(ctx, false, &switcher{s: s, ts: ts}, skipMirrorRules()); cerr != nil {
@@ -1348,13 +1346,6 @@ func (s *Server) moveTablesCreate(ctx context.Context, req *vtctldatapb.MoveTabl
 				}
 			} else if cerr := s.ts.RebuildSrvVSchema(ctx, nil); cerr != nil {
 				err = vterrors.Wrapf(err, "failed to rebuild SrvVSchema: %v", cerr)
-			} else if removeMirrorRulesFailed {
-				// The rebuild above republished the orphaned global mirror rules
-				// to the cells; strip them so they don't stay active after the
-				// streams are deleted.
-				if cerr := ts.deleteCellMirrorRules(ctx); cerr != nil {
-					err = vterrors.Wrapf(err, "failed to cleanup mirror rules: %v", cerr)
-				}
 			}
 		}
 	}()
