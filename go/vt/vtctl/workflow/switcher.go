@@ -84,6 +84,10 @@ func (r *switcher) switchTableReads(ctx context.Context, cells []string, servedT
 	return r.ts.switchTableReads(ctx, cells, servedTypes, rebuildSrvVSchema, direction)
 }
 
+func (r *switcher) clearReverseVReplicationMessage(ctx context.Context) error {
+	return r.ts.clearReverseVReplicationMessage(ctx)
+}
+
 func (r *switcher) startReverseVReplication(ctx context.Context) error {
 	return r.ts.startReverseVReplication(ctx)
 }

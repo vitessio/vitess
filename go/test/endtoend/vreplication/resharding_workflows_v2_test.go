@@ -911,6 +911,8 @@ func testRestOfWorkflow(t *testing.T, onlineDDL *reshardOnlineDDL) {
 	validateReadsRouteToSource(t, "replica,rdonly")
 	validateWritesRouteToSource(t)
 
+	testReverseTrafficWithoutReverseReplication(t)
+
 	// trying to complete an unswitched workflow should error
 	err = tstWorkflowComplete(t)
 	require.Error(t, err)
@@ -926,6 +928,54 @@ func testRestOfWorkflow(t *testing.T, onlineDDL *reshardOnlineDDL) {
 
 	err = tstWorkflowComplete(t)
 	require.NoError(t, err)
+}
+
+// testReverseTrafficWithoutReverseReplication checks that ReverseTraffic with
+// reverse replication disabled leaves the original workflow's streams stopped and
+// not frozen, so that Workflow start can start them again.
+func testReverseTrafficWithoutReverseReplication(t *testing.T) {
+	waitForLowLag(t, defaultTargetKs, "wf1")
+	tstWorkflowSwitchReadsAndWrites(t)
+	checkStates(t, wrangler.WorkflowStateNotSwitched, wrangler.WorkflowStateAllSwitched)
+
+	keyspace := defaultSourceKs
+	if currentWorkflowType == binlogdatapb.VReplicationWorkflowType_Reshard {
+		keyspace = defaultTargetKs
+	}
+	waitForLowLag(t, keyspace, "wf1_reverse")
+
+	command := "MoveTables"
+	if currentWorkflowType == binlogdatapb.VReplicationWorkflowType_Reshard {
+		command = "Reshard"
+	}
+	output, err := vc.VtctldClient.ExecuteCommandWithOutput(command, "--workflow", "wf1", "--target-keyspace", defaultTargetKs,
+		workflowActionReverseTraffic, "--enable-reverse-replication=false", "--timeout=90s")
+	require.NoError(t, err, output)
+	validateReadsRouteToSource(t, "replica,rdonly")
+	validateWritesRouteToSource(t)
+
+	output, err = vc.VtctldClient.ExecuteCommandWithOutput("GetWorkflows", defaultTargetKs, "--show-all")
+	require.NoError(t, err, output)
+	var response vtctldatapb.GetWorkflowsResponse
+	require.NoError(t, protojson.Unmarshal([]byte(output), &response))
+	streams := 0
+	for _, wf := range response.Workflows {
+		if wf.Name != "wf1" {
+			continue
+		}
+		for _, shardStreams := range wf.ShardStreams {
+			for _, stream := range shardStreams.Streams {
+				streams++
+				require.Equal(t, binlogdatapb.VReplicationWorkflowState_Stopped.String(), stream.State)
+				require.Empty(t, stream.Message)
+			}
+		}
+	}
+	require.NotZero(t, streams, "no wf1 streams found: %s", output)
+
+	output, err = vc.VtctldClient.ExecuteCommandWithOutput("Workflow", "--keyspace", defaultTargetKs, "start", "--workflow", "wf1")
+	require.NoError(t, err, output)
+	require.NoError(t, waitForWorkflowState(vc, defaultTargetKs+".wf1", binlogdatapb.VReplicationWorkflowState_Running.String()))
 }
 
 func setupCluster(t *testing.T) *VitessCluster {
