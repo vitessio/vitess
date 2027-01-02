@@ -210,24 +210,6 @@ func testClientServer(t *testing.T, combineCerts bool) {
 	require.NoError(t, serverEG.Wait())
 }
 
-func getServerConfigWithoutCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Config, error) {
-	return vttls.ServerConfig(
-		keypairs.ServerCert,
-		keypairs.ServerKey,
-		keypairs.ClientCA,
-		keypairs.ClientCRL,
-		"")
-}
-
-func getServerConfigWithCombinedCerts(keypairs ClientServerKeyPairs) (*tls.Config, error) {
-	return vttls.ServerConfig(
-		keypairs.ServerCert,
-		keypairs.ServerKey,
-		keypairs.ClientCA,
-		keypairs.ClientCRL,
-		keypairs.ServerCA)
-}
-
 func getClientConfig(keypairs ClientServerKeyPairs) (*tls.Config, error) {
 	return vttls.ClientConfig(
 		vttls.VerifyIdentity,
@@ -236,20 +218,6 @@ func getClientConfig(keypairs ClientServerKeyPairs) (*tls.Config, error) {
 		keypairs.ServerCA,
 		keypairs.ServerCRL,
 		keypairs.ServerName)
-}
-
-func testServerTLSConfigCaching(t *testing.T, getServerConfig func(ClientServerKeyPairs) (*tls.Config, error)) {
-	testConfigGeneration(t, "servertlstest", getServerConfig, func(config *tls.Config) *x509.CertPool {
-		return config.ClientCAs
-	})
-}
-
-func TestServerTLSConfigCachingWithoutCombinedCerts(t *testing.T) {
-	testServerTLSConfigCaching(t, getServerConfigWithoutCombinedCerts)
-}
-
-func TestServerTLSConfigCachingWithCombinedCerts(t *testing.T) {
-	testServerTLSConfigCaching(t, getServerConfigWithCombinedCerts)
 }
 
 func TestClientTLSConfigCaching(t *testing.T) {

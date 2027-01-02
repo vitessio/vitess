@@ -142,6 +142,8 @@ Flags:
       --tablet-manager-grpc-server-name string                                        the server name to use to validate server certificate
       --tablet-manager-protocol string                                                Protocol to use to make tabletmanager RPCs to vttablets. (default "grpc")
       --tablet-refresh-interval duration                                              Interval at which vtgate refreshes tablet information from topology server. (default 10s)
+      --tls-reload-interval duration                                                  how often to check the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and of its gRPC, MySQL and LDAP clients for changes and reload them, 0 to disable; the etcd topo server (--topo-etcd-tls-*) and the Vault authentication client read their TLS files once at startup and need a restart
+      --tls-reload-on-sighup[=true|false]                                             reload the TLS certificate, key, CA and CRL files of the process's gRPC and MySQL servers and of its gRPC, MySQL and LDAP clients on SIGHUP; without it, SIGHUP reloads only the CRL of vtgate's MySQL server; the etcd topo server (--topo-etcd-tls-*) and the Vault authentication client read their TLS files once at startup and need a restart
       --topo-consul-lock-delay duration                                               LockDelay for consul session. (default 15s)
       --topo-consul-lock-session-checks string                                        List of checks for consul session. (default "serfHealth")
       --topo-consul-lock-session-ttl string                                           TTL for consul session.

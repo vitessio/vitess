@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -112,6 +113,14 @@ type (
 var expiredCRLWarnings sync.Map
 
 const expiredCRLWarningInterval = time.Minute
+
+// expiredCRLWarningsSweepAfter is how long a throttled warning lives
+// after it was last refreshed: a CRL that is still consulted refreshes
+// its entry at least once per interval, so one whose entry is older
+// than this is no longer consulted, and its key goes with it. The
+// sweep keeps expiredCRLWarnings bounded across the CRL versions that
+// a CA rotation issues.
+const expiredCRLWarningsSweepAfter = time.Hour
 
 // maxBoundIssuers bounds how many issuers found in verified chains
 // have their bindings kept, see crlChecker.bound: a peer that holds
@@ -238,6 +247,17 @@ func warnExpiredCRL(crl *x509.RevocationList, key string) {
 		slog.String("crl_number", crlNumber(crl)),
 		slog.Time("next_update", crl.NextUpdate),
 	)
+	// Warnings are rare, so sweeping the keys of CRLs that are no
+	// longer consulted here costs nothing worth counting. A key is
+	// deleted only while it still holds the time read here: one that
+	// another warning recorded meanwhile has to stay, or the next
+	// handshake would warn again at once.
+	expiredCRLWarnings.Range(func(key, last any) bool {
+		if time.Since(last.(time.Time)) >= expiredCRLWarningsSweepAfter {
+			expiredCRLWarnings.CompareAndDelete(key, last)
+		}
+		return true
+	})
 }
 
 // isRevoked reports whether crl, which has to be one of the checker's,
@@ -252,7 +272,7 @@ func (c *crlChecker) isRevoked(cert *x509.Certificate, crl *x509.RevocationList)
 	return revoked
 }
 
-// newCRLChecker loads the CRLs in crl and, when ca is set, the CA
+// newCRLChecker reads the CRLs in crl and, when ca is set, the CA
 // certificates that the CRLs may be signed by.
 func newCRLChecker(crl, ca string) (*crlChecker, error) {
 	crls, err := loadCRLSet(crl)
@@ -261,8 +281,7 @@ func newCRLChecker(crl, ca string) (*crlChecker, error) {
 	}
 	var issuers []*x509.Certificate
 	if ca != "" {
-		issuers, err = loadx509Certificates(ca)
-		if err != nil {
+		if issuers, err = readx509Certificates(ca); err != nil {
 			return nil, err
 		}
 	}
@@ -474,6 +493,23 @@ func (c *crlChecker) bindCRLs(issuer *x509.Certificate) ([]*x509.RevocationList,
 	return newestCompleteCRLs(crls), nil
 }
 
+// crlsValidatedBy returns the CRLs of crls that issuer validates, as
+// bindCRLs binds them, passing over the ones it does not validate rather
+// than failing on them: they are another CA's, or were validated under a CA
+// certificate that issuer replaced.
+func crlsValidatedBy(crls []*x509.RevocationList, issuer *x509.Certificate) []*x509.RevocationList {
+	var validated []*x509.RevocationList
+	for _, crl := range crls {
+		if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) || namesAnotherKey(crl, issuer) {
+			continue
+		}
+		if crl.CheckSignatureFrom(issuer) == nil {
+			validated = append(validated, crl)
+		}
+	}
+	return validated
+}
+
 // newestCompleteCRLs keeps, of several complete CRLs that one issuer
 // certificate validated, the newest for each scope alone: a complete
 // CRL supersedes the ones issued before it, and an entry of an older
@@ -510,6 +546,49 @@ func crlScope(crl *x509.RevocationList) string {
 		}
 	}
 	return ""
+}
+
+// describeCRLScope renders the scope of crl for an operator: "complete"
+// for a CRL without an issuing distribution point, the URIs of its
+// distribution point when it names it by them, and the encoding of the
+// extension otherwise.
+func describeCRLScope(crl *x509.RevocationList) string {
+	scope := crlScope(crl)
+	if scope == "" {
+		return "complete"
+	}
+	for _, extension := range crl.Extensions {
+		if !extension.Id.Equal(oidIssuingDistributionPoint) {
+			continue
+		}
+		var idp issuingDistributionPoint
+		if _, err := asn1.Unmarshal(extension.Value, &idp); err != nil {
+			break
+		}
+		// distributionPoint [0] holds a DistributionPointName, whose
+		// fullName [0] holds GeneralNames, whose uniformResourceIdentifier
+		// is [6].
+		var name asn1.RawValue
+		if _, err := asn1.Unmarshal(idp.DistributionPoint.Bytes, &name); err != nil || name.Class != asn1.ClassContextSpecific || name.Tag != 0 {
+			break
+		}
+		var uris []string
+		for rest := name.Bytes; len(rest) > 0; {
+			var general asn1.RawValue
+			var err error
+			if rest, err = asn1.Unmarshal(rest, &general); err != nil {
+				uris = nil
+				break
+			}
+			if general.Class == asn1.ClassContextSpecific && general.Tag == 6 {
+				uris = append(uris, string(general.Bytes))
+			}
+		}
+		if len(uris) > 0 {
+			return "distribution point " + strings.Join(uris, ", ")
+		}
+	}
+	return "issuing distribution point " + scope
 }
 
 // newerCRL reports whether a is a newer CRL than b: by number when
@@ -637,7 +716,11 @@ func loadCRLSet(crl string) ([]*x509.RevocationList, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseCRLSet(crl, body)
+}
 
+// parseCRLSet parses the CRLs in body, the contents of the file crl.
+func parseCRLSet(crl string, body []byte) ([]*x509.RevocationList, error) {
 	crlSet := make([]*x509.RevocationList, 0)
 	for len(body) > 0 {
 		var block *pem.Block

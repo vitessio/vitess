@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"log/slog"
@@ -44,6 +46,7 @@ import (
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/trace"
 	"vitess.io/vitess/go/vt/callerid"
@@ -382,33 +385,56 @@ func TestDefaultWorkloadOLAP(t *testing.T) {
 }
 
 func TestInitTLSConfigWithoutServerCA(t *testing.T) {
-	testInitTLSConfig(t, false)
+	testInitTLSConfig(t, false, true)
 }
 
 func TestInitTLSConfigWithServerCA(t *testing.T) {
-	testInitTLSConfig(t, true)
+	testInitTLSConfig(t, true, true)
 }
 
-// testInitTLSConfig also checks the floor of the listener's TLS config, on
-// startup and after a reload on SIGHUP: the deprecated TLSv1.2 lowers it,
-// with a deprecation warning at startup, and the other settings keep TLS 1.3.
-func testInitTLSConfig(t *testing.T, serverCA bool) {
+// TestInitTLSConfigReloadsTheCRLAloneByDefault checks that without
+// --tls-reload-on-sighup the listener reloads its CRL alone.
+func TestInitTLSConfigReloadsTheCRLAloneByDefault(t *testing.T) {
+	testInitTLSConfig(t, false, false)
+}
+
+// TestInitTLSConfigFloorWithoutServerCA and TestInitTLSConfigFloorWithServerCA
+// check the floor of the listener's TLS config, on startup and after a
+// reload on SIGHUP with --tls-reload-on-sighup both on and off: the
+// deprecated TLSv1.2 lowers it, with a deprecation warning at startup, and
+// the other settings keep TLS 1.3. Without that flag SIGHUP reloads the CRL
+// alone, which rebuilds the config the process started with, so that path
+// has to keep the floor too.
+func TestInitTLSConfigFloorWithoutServerCA(t *testing.T) {
+	testInitTLSConfigFloor(t, false)
+}
+
+func TestInitTLSConfigFloorWithServerCA(t *testing.T) {
+	testInitTLSConfigFloor(t, true)
+}
+
+func testInitTLSConfigFloor(t *testing.T, serverCA bool) {
 	for version, wantMinVersion := range map[string]uint16{
 		"": tls.VersionTLS13, "TLSv1.3": tls.VersionTLS13, "TLSv1.2": tls.VersionTLS12,
 	} {
-		t.Run("version="+version, func(t *testing.T) {
-			testInitTLSConfigVersion(t, serverCA, version, wantMinVersion)
-		})
+		for _, reloadAllOnSIGHUP := range []bool{true, false} {
+			t.Run(fmt.Sprintf("version=%s/reloadAllOnSIGHUP=%t", version, reloadAllOnSIGHUP), func(t *testing.T) {
+				testInitTLSConfigFloorVersion(t, serverCA, version, wantMinVersion, reloadAllOnSIGHUP)
+			})
+		}
 	}
 }
 
-func testInitTLSConfigVersion(t *testing.T, serverCA bool, version string, wantMinVersion uint16) {
+func testInitTLSConfigFloorVersion(t *testing.T, serverCA bool, version string, wantMinVersion uint16, reloadAllOnSIGHUP bool) {
 	synctest.Test(t, func(t *testing.T) {
 		// Create the certs.
 		ctx := utils.LeakCheckContext(t)
 
 		root := t.TempDir()
 		tlstest.CreateCA(root)
+		// The CRL file is what makes a SIGHUP without
+		// --tls-reload-on-sighup do anything at all: it reloads the CRL
+		// alone, and nothing else, under the CA it loaded.
 		tlstest.CreateCRL(root, tlstest.CA)
 		tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
 
@@ -421,8 +447,9 @@ func testInitTLSConfigVersion(t *testing.T, serverCA bool, version string, wantM
 		srv := &mysqlServer{tcpListener: &mysql.Listener{}}
 		err := initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
 			path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
-			path.Join(root, "ca-crl.pem"), serverCACert, true, version)
+			path.Join(root, "ca-crl.pem"), serverCACert, true, version, reloadAllOnSIGHUP)
 		require.NoError(t, err)
+		t.Cleanup(srv.tlsReloader.Stop)
 
 		serverConfig := srv.tcpListener.TLSConfig.Load()
 		require.NotNil(t, serverConfig, "init tls config shouldn't create nil server config")
@@ -452,6 +479,101 @@ func testInitTLSConfigVersion(t *testing.T, serverCA bool, version string, wantM
 	})
 }
 
+// TestInitTLSConfigWithoutACRLLeavesSIGHUPAlone checks that without
+// --tls-reload-on-sighup, a SIGHUP to a MySQL server that has TLS but no
+// CRL file leaves its config as it was, and counts no failed reload.
+func TestInitTLSConfigWithoutACRLLeavesSIGHUPAlone(t *testing.T) {
+	ctx := utils.LeakCheckContext(t)
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+
+	srv := &mysqlServer{tcpListener: &mysql.Listener{}}
+	require.NoError(t, initTLSConfig(ctx, srv, path.Join(root, "server-cert.pem"),
+		path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "",
+		true, "TLSv1.3", false))
+	t.Cleanup(srv.tlsReloader.Stop)
+	loaded := srv.tcpListener.TLSConfig.Load().(*tls.Config)
+	reloadErrors := func() int64 {
+		return expvar.Get("TLSReloadErrors").(*stats.CountersWithSingleLabel).Counts()["mysql"]
+	}
+	errorsBefore := reloadErrors()
+
+	// The channel holds one signal, and the reloader takes the next one
+	// off it only once it handled the one before: once the third send
+	// returns, the reloader handled the first.
+	for range 3 {
+		srv.sigChan <- syscall.SIGHUP
+	}
+	assert.Equal(t, errorsBefore, reloadErrors(), "a SIGHUP must not count a failed reload for a server without a CRL file")
+	assert.Same(t, loaded, srv.tcpListener.TLSConfig.Load().(*tls.Config), "a SIGHUP must leave the config of a server without a CRL file as it was")
+}
+
+// testInitTLSConfig checks that once it gets a SIGHUP, the MySQL
+// listener serves the certificate that replaced its files on disk with
+// reloadAllOnSIGHUP, as with --tls-reload-on-sighup, and reloads its
+// CRL alone, keeping the certificate it serves, without it.
+func testInitTLSConfig(t *testing.T, serverCA, reloadAllOnSIGHUP bool) {
+	ctx := utils.LeakCheckContext(t)
+
+	// Two unrelated sets of files, the second one installed over the
+	// first one under the same paths.
+	oldRoot, newRoot, live := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		tlstest.CreateCA(root)
+		tlstest.CreateCRL(root, tlstest.CA)
+		tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+	}
+	install := func(root string, names ...string) {
+		for _, name := range names {
+			b, err := os.ReadFile(path.Join(root, name))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path.Join(live, name), b, 0o600))
+		}
+	}
+	served := func(srv *mysqlServer) *tls.Config {
+		return srv.tcpListener.TLSConfig.Load().(*tls.Config)
+	}
+	certOf := func(root string) []byte {
+		b, err := os.ReadFile(path.Join(root, "server-cert.pem"))
+		require.NoError(t, err)
+		block, _ := pem.Decode(b)
+		require.NotNil(t, block)
+		return block.Bytes
+	}
+
+	serverCACert := ""
+	if serverCA {
+		serverCACert = path.Join(live, "ca-cert.pem")
+	}
+
+	install(oldRoot, "server-cert.pem", "server-key.pem", "ca-cert.pem", "ca-crl.pem")
+	srv := &mysqlServer{tcpListener: &mysql.Listener{}}
+	require.NoError(t, initTLSConfig(ctx, srv, path.Join(live, "server-cert.pem"),
+		path.Join(live, "server-key.pem"), path.Join(live, "ca-cert.pem"),
+		path.Join(live, "ca-crl.pem"), serverCACert, true, "TLSv1.3", reloadAllOnSIGHUP))
+	t.Cleanup(srv.tlsReloader.Stop)
+	loaded := served(srv)
+	require.Equal(t, certOf(oldRoot), loaded.Certificates[0].Certificate[0])
+
+	if !reloadAllOnSIGHUP {
+		// The CRL stays one that the CA the listener keeps issued.
+		install(newRoot, "server-cert.pem", "server-key.pem", "ca-cert.pem")
+		srv.sigChan <- syscall.SIGHUP
+		assert.Eventually(t, func() bool {
+			return served(srv) != loaded
+		}, 30*time.Second, 10*time.Millisecond, "the listener must reload its CRL after SIGHUP")
+		require.Equal(t, certOf(oldRoot), served(srv).Certificates[0].Certificate[0], "the listener must keep its certificate without --tls-reload-on-sighup")
+		return
+	}
+
+	install(newRoot, "server-cert.pem", "server-key.pem", "ca-cert.pem", "ca-crl.pem")
+	srv.sigChan <- syscall.SIGHUP
+	assert.Eventually(t, func() bool {
+		return bytes.Equal(certOf(newRoot), served(srv).Certificates[0].Certificate[0])
+	}, 30*time.Second, 10*time.Millisecond, "the listener must serve the new certificate after SIGHUP")
+}
+
 // TestInitTLSConfigRejectsOldTLSVersion checks that VTGate's MySQL
 // listener refuses a minimal TLS version older than 1.2, or an unknown one,
 // before it builds a TLS config. The certificates are valid, so without the
@@ -467,7 +589,7 @@ func TestInitTLSConfigRejectsOldTLSVersion(t *testing.T) {
 			srv := &mysqlServer{tcpListener: &mysql.Listener{}}
 			err := initTLSConfig(t.Context(), srv, path.Join(root, "server-cert.pem"),
 				path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"),
-				path.Join(root, "ca-crl.pem"), "", true, version)
+				path.Join(root, "ca-crl.pem"), "", true, version, false)
 			require.ErrorContains(t, err, "TLSv1.3")
 			assert.Equal(t, vtrpcpb.Code_INVALID_ARGUMENT, vterrors.Code(err))
 			assert.Nil(t, srv.tcpListener.TLSConfig.Load(), "no TLS config may be stored")
@@ -1589,6 +1711,155 @@ func TestShutdownDrainKeepsHeartbeatUntilDrained(t *testing.T) {
 	srv.shutdownMysqlProtocolAndDrain()
 	require.Equal(t, int64(0), connsAtCancel.Load(),
 		"the heartbeat must be cancelled only after all client connections have drained")
+}
+
+// TestShutdownDrainReloadsTLSConfigWithoutTheListener checks what
+// --mysql-server-drain-onterm leaves running behind it: shutdown clears the
+// listeners before its clients drain, and stops the TLS reloader only once the
+// drain is over, so a reload that publishes a config in that window, which is
+// where a --tls-reload-interval check or a reload already reading the files
+// lands, has no srv.tcpListener to store it on.
+//
+// It rotates the certificate of a server with a client still draining, as the
+// panic was reported with --tls-reload-interval, and it asks for that reload
+// with a SIGHUP rather than a call to Reload, so that what the drain is shown
+// to leave running is the reloader itself: with Stop moved to before the drain
+// that SIGHUP is left unanswered. That the config reaches the listener rather
+// than the field srv no longer holds is then checked once the drain has closed
+// the listener for good, and a SIGHUP after the shutdown has returned must
+// reload nothing, which is what Stop is for.
+func TestShutdownDrainReloadsTLSConfigWithoutTheListener(t *testing.T) {
+	origDrain := mysqlDrainOnTerm
+	mysqlDrainOnTerm = true
+	t.Cleanup(func() { mysqlDrainOnTerm = origDrain })
+
+	root := t.TempDir()
+	tlstest.CreateCA(root)
+	tlstest.CreateCRL(root, tlstest.CA)
+	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")
+	// An unrelated certificate to rotate to, of which the first one is kept a
+	// copy, so that the files can be rotated back to what the server started
+	// with, and on to it again, as a rotation replaces them.
+	other := t.TempDir()
+	tlstest.CreateCA(other)
+	tlstest.CreateSignedCert(other, tlstest.CA, "02", "server", "server.example.com")
+	first := t.TempDir()
+
+	copyPair := func(from, to string) {
+		for _, name := range []string{"server-cert.pem", "server-key.pem"} {
+			b, err := os.ReadFile(path.Join(from, name))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path.Join(to, name), b, 0o600))
+		}
+	}
+	rotate := func(from string) { copyPair(from, root) }
+	certOf := func(dir string) []byte {
+		b, err := os.ReadFile(path.Join(dir, "server-cert.pem"))
+		require.NoError(t, err)
+		block, _ := pem.Decode(b)
+		require.NotNil(t, block)
+		return block.Bytes
+	}
+	// Keep what the server starts with, so that the files can be rotated back
+	// to it, and on to the other pair again.
+	copyPair(root, first)
+
+	listener, err := mysql.NewListener("tcp", "127.0.0.1:", mysql.NewAuthServerNone(), &testHandler{}, 0, 0, false, false, 0, 0, false)
+	require.NoError(t, err)
+	defer listener.Close()
+
+	vh := &vtgateHandler{connections: map[uint32]*mysql.Conn{}}
+	vh.connections[1] = &mysql.Conn{ConnectionID: 1}
+	srv := &mysqlServer{tcpListener: listener, vtgateHandle: vh}
+	require.NoError(t, initTLSConfig(t.Context(), srv,
+		path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"),
+		path.Join(root, "ca-cert.pem"), path.Join(root, "ca-crl.pem"), "",
+		false, "TLSv1.3", true))
+	// The shutdown below stops the reloader; stopping it again is nothing.
+	t.Cleanup(func() { srv.tlsReloader.Stop() })
+	stored := func() []byte {
+		return listener.TLSConfig.Load().(*tls.Config).Certificates[0].Certificate[0]
+	}
+	// sighup hands the reloader a SIGHUP the way the signal package does, which
+	// drops a signal rather than waiting for a receiver: once nothing is reading
+	// the channel, as after the reloader is stopped, the test has no more reason
+	// to wait for one than a real SIGHUP has.
+	sighup := func() {
+		select {
+		case srv.sigChan <- syscall.SIGHUP:
+		default:
+		}
+	}
+
+	// That a SIGHUP does reload the files of a running server and hand the
+	// config to the listener: what the drain asks for below is a reload that
+	// happens, not one that never did.
+	rotate(other)
+	sighup()
+	assert.Eventually(t, func() bool { return bytes.Equal(stored(), certOf(other)) },
+		30*time.Second, 10*time.Millisecond,
+		"a SIGHUP must reload the files of a running server and hand them to the listener")
+
+	// A client is still connected, so the drain waits for it as it does in a
+	// deployment, and by the time it waits it has closed the listener and
+	// cleared srv.tcpListener.
+	shutdown := make(chan struct{})
+	go func() {
+		defer close(shutdown)
+		srv.shutdownMysqlProtocolAndDrain()
+	}()
+	assert.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			return true
+		}
+		_ = conn.Close()
+		return false
+	}, 30*time.Second, 10*time.Millisecond, "shutdown must close the listener")
+
+	// The reload of the drain, on the reloader's own: the certificate goes back
+	// to the one the server started with, and the SIGHUP is what a running
+	// --tls-reload-on-sighup or --tls-reload-interval server does with it.
+	select {
+	case <-shutdown:
+		require.FailNow(t, "the drain must still be waiting for its last client")
+	default:
+	}
+	rotate(first)
+	sighup()
+	assert.Eventually(t, func() bool { return bytes.Equal(stored(), certOf(first)) },
+		30*time.Second, 10*time.Millisecond,
+		"a reload during the drain must reach the listener; the reloader is stopped only once the drain is over")
+
+	// The client disconnects, and the drain ends with the listener cleared.
+	vh.mu.Lock()
+	delete(vh.connections, 1)
+	vh.mu.Unlock()
+	select {
+	case <-shutdown:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the drain must end once its last client has disconnected")
+	}
+	require.Nil(t, srv.tcpListener, "shutdown must have cleared the listener")
+
+	// A reload publishing a config now, with srv.tcpListener provably cleared,
+	// stores it on the listener it was given.
+	rotate(other)
+	before := listener.TLSConfig.Load()
+	var reloadErr error
+	require.NotPanics(t, func() {
+		reloadErr = srv.tlsReloader.Reload(true)
+	}, "a reload that publishes a config after shutdown cleared the listener must not use it")
+	require.NoError(t, reloadErr, "the reload of the server's own files must load")
+	assert.NotSame(t, before, listener.TLSConfig.Load(), "the config it published must reach the listener")
+	assert.Equal(t, certOf(other), stored(), "and it must be the one the files hold")
+
+	// And nothing reloads behind the shutdown.
+	published := listener.TLSConfig.Load()
+	sighup()
+	assert.Never(t, func() bool {
+		return listener.TLSConfig.Load() != published
+	}, 500*time.Millisecond, 10*time.Millisecond, "a SIGHUP after the shutdown has returned must reload nothing")
 }
 
 func TestComBinlogDumpGTID(t *testing.T) {
