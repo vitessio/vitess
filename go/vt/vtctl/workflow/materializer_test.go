@@ -1550,6 +1550,67 @@ func TestMoveTablesCreateRollbackRestoresVSchemaBeforeRebuild(t *testing.T) {
 	require.Empty(t, topotools.GetMirrorRulesMap(cellSrvVSchema.GetMirrorRules()))
 }
 
+// TestMoveTablesCreateRollbackRebuildErrorPropagates verifies that a failed
+// per-cell SrvVSchema rebuild at the end of a MoveTablesCreate rollback is
+// reported in the error returned by the create.
+func TestMoveTablesCreateRollbackRebuildErrorPropagates(t *testing.T) {
+	ms := &vtctldatapb.MaterializeSettings{
+		Workflow:       "workflow",
+		SourceKeyspace: "sourceks",
+		TargetKeyspace: "targetks",
+		TableSettings: []*vtctldatapb.TableMaterializeSettings{{
+			TargetTable:      "t1",
+			SourceExpression: "select * from t1",
+		}},
+	}
+
+	ctx := t.Context()
+	env := newTestMaterializerEnv(t, ctx, ms, []string{"-"}, []string{"-"})
+	defer env.close()
+
+	originalVSchema := &vschemapb.Keyspace{
+		MultiTenantSpec: &vschemapb.MultiTenantSpec{
+			TenantIdColumnName: "tenant_id",
+			TenantIdColumnType: sqltypes.Int64,
+		},
+		Tables: map[string]*vschemapb.Table{
+			"t0": {},
+		},
+	}
+	require.NoError(t, env.ws.ts.SaveVSchema(ctx, &topo.KeyspaceVSchemaInfo{
+		Name:     ms.TargetKeyspace,
+		Keyspace: originalVSchema,
+	}))
+
+	env.tmc.expectFetchAsAllPrivsQuery(startingTargetTabletUID, getNonEmptyTable, &sqltypes.Result{})
+	sourceDeleteQuery := fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_sourceks"), encodeString(ReverseWorkflowName(ms.Workflow)))
+	targetDeleteQuery := fmt.Sprintf(sqlDeleteWorkflow, encodeString("vt_targetks"), encodeString(ms.Workflow))
+	env.tmc.expectVRQuery(startingSourceTabletUID, sourceDeleteQuery, &sqltypes.Result{})
+	env.tmc.expectVRQuery(startingTargetTabletUID, targetDeleteQuery, &sqltypes.Result{})
+
+	rebuildErr := errors.New("cell unavailable")
+	env.topoFactory.AddOperationError(memorytopo.Update, topo.SrvVSchemaFile, rebuildErr)
+
+	_, err := env.ws.MoveTablesCreate(ctx, &vtctldatapb.MoveTablesCreateRequest{
+		Workflow:       ms.Workflow,
+		SourceKeyspace: ms.SourceKeyspace,
+		TargetKeyspace: ms.TargetKeyspace,
+		IncludeTables:  []string{"t1"},
+		NoRoutingRules: true,
+		WorkflowOptions: &vtctldatapb.WorkflowOptions{
+			TenantId: "123",
+		},
+	})
+	require.ErrorContains(t, err, "cannot use --no-routing-rules in a multi-tenant migration")
+	require.ErrorContains(t, err, "failed to rebuild SrvVSchema")
+	require.ErrorContains(t, err, rebuildErr.Error())
+	env.tmc.verifyQueries(t)
+
+	got, err := env.ws.ts.GetVSchema(ctx, ms.TargetKeyspace)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(got.Keyspace, originalVSchema), "got: %v, want: %v", got.Keyspace, originalVSchema)
+}
+
 // TestMoveTablesCreateRollbackSkipsRebuildWhenVSchemaRestoreFails verifies
 // that when restoring the original target vschema fails during a failed
 // MoveTablesCreate rollback, the rollback does not rebuild the per-cell
